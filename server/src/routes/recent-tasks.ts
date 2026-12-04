@@ -1,9 +1,11 @@
 import { Router, type Request, type Response } from "express";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { issues } from "@paperclipai/db";
 import { importRecentTasksSchema, recordRecentTaskSchema } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { forbidden } from "../errors.js";
-import { issueService, logActivity, recentTaskService } from "../services/index.js";
+import { accessService, logActivity, recentTaskService } from "../services/index.js";
 import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import { assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
@@ -41,7 +43,47 @@ function assertPersonalCompanyAccess(req: Request, companyId: string) {
 export function recentTaskRoutes(db: Db) {
   const router = Router();
   const svc = recentTaskService(db);
-  const issues = issueService(db);
+  const access = accessService(db);
+
+  /**
+   * The task IDs the caller may read, with the same rules as task reads
+   * (private tasks, personal conversations). Recents never stores, returns,
+   * or confirms a task the caller cannot read.
+   */
+  async function readableIssueIds(req: Request, companyId: string, ids: readonly string[]) {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return new Set<string>();
+    const rows = await db.select({
+      id: issues.id,
+      companyId: issues.companyId,
+      projectId: issues.projectId,
+      parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+      status: issues.status,
+      originKind: issues.originKind,
+      originId: issues.originId,
+      responsibleUserId: issues.responsibleUserId,
+    }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, unique)));
+    const decisions = await access.decideReads(req.actor, rows.map((row) => ({
+      type: "issue" as const,
+      companyId: row.companyId,
+      issueId: row.id,
+      projectId: row.projectId,
+      parentIssueId: row.parentId,
+      assigneeAgentId: row.assigneeAgentId,
+      assigneeUserId: row.assigneeUserId,
+      status: row.status,
+    })));
+    return new Set(rows.filter((row, index) => decisions[index]?.allowed && dashboardConversationReadable(req.actor, row))
+      .map((row) => row.id));
+  }
+
+  async function readableList(req: Request, companyId: string, userId: string) {
+    const list = await svc.list(companyId, userId);
+    const readable = await readableIssueIds(req, companyId, list.entries.map((entry) => entry.issueId));
+    return { entries: list.entries.filter((entry) => readable.has(entry.issueId)) };
+  }
 
   async function logChange(
     req: Request,
@@ -50,8 +92,10 @@ export function recentTaskRoutes(db: Db) {
     details: Record<string, unknown>,
   ) {
     const actor = getActorInfo(req);
-    // Company entity keeps these personal navigation receipts out of task
-    // activity; clients refresh their own Recents from the userId.
+    // A company entry keeps these personal navigation receipts out of task
+    // activity. It never names a task, so the company activity feed cannot
+    // reveal which (possibly private) task someone opened. The live event
+    // reaches only the owner's clients (see live-events-ws).
     await logActivity(db, {
       companyId,
       actorType: actor.actorType,
@@ -72,7 +116,7 @@ export function recentTaskRoutes(db: Db) {
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
     res.setHeader("Cache-Control", "private, no-store");
-    res.json(await svc.list(companyId, userId));
+    res.json(await readableList(req, companyId, userId));
   });
 
   router.post("/companies/:companyId/recent-tasks/me", validate(recordRecentTaskSchema), async (req, res) => {
@@ -81,14 +125,13 @@ export function recentTaskRoutes(db: Db) {
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
     const { issueId, touch } = req.body as { issueId: string; touch: boolean };
-    const issue = await issues.getById(issueId);
     // One 404 for missing, cross-company, and unreadable tasks: no existence oracle.
-    if (!issue || issue.companyId !== companyId || !dashboardConversationReadable(req.actor, issue)) {
+    if (!(await readableIssueIds(req, companyId, [issueId])).has(issueId)) {
       res.status(404).json({ error: "Issue not found" });
       return;
     }
     const entry = await svc.record(companyId, userId, issueId, touch);
-    if (entry) await logChange(req, companyId, "recent_tasks.recorded", { userId, issueId });
+    if (entry) await logChange(req, companyId, "recent_tasks.recorded", { userId });
     res.json({ entry });
   });
 
@@ -97,9 +140,12 @@ export function recentTaskRoutes(db: Db) {
     assertPersonalCompanyAccess(req, companyId);
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
-    const imported = await svc.importEntries(companyId, userId, req.body.entries);
+    const entries = req.body.entries as Array<{ issueId: string; recordedAt: string }>;
+    // Unknown and unreadable tasks are skipped alike.
+    const readable = await readableIssueIds(req, companyId, entries.map((entry) => entry.issueId));
+    const imported = await svc.importEntries(companyId, userId, entries.filter((entry) => readable.has(entry.issueId)));
     if (imported > 0) await logChange(req, companyId, "recent_tasks.imported", { userId, count: imported });
-    res.json(await svc.list(companyId, userId));
+    res.json(await readableList(req, companyId, userId));
   });
 
   router.delete("/companies/:companyId/recent-tasks/me/:issueId", async (req, res) => {
@@ -113,7 +159,7 @@ export function recentTaskRoutes(db: Db) {
       return;
     }
     const removed = await svc.remove(companyId, userId, issueId);
-    if (removed) await logChange(req, companyId, "recent_tasks.removed", { userId, issueId });
+    if (removed) await logChange(req, companyId, "recent_tasks.removed", { userId });
     res.status(204).end();
   });
 

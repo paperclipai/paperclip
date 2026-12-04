@@ -10,7 +10,36 @@ import { recentTasksApi } from "@/api/recentTasks";
  * summaries and cached task details supply.
  */
 export const RECENT_TASKS_UPDATED_EVENT = "paperclip:recent-tasks-updated";
-/** Browser storage that held Recents before the server kept them. Read once to import. */
+/** Asks mounted Recents to reload the server list after a change failed to save. */
+export const RECENT_TASKS_RESYNC_EVENT = "paperclip:recent-tasks-resync";
+/** One retry absorbs a brief network error before the client gives up. */
+const SAVE_RETRY_DELAY_MS = 2_000;
+
+interface RecentTasksResyncDetail {
+  storageKey: string;
+}
+
+/**
+ * A change that the server did not save must not look saved. The mirror goes
+ * back to the server list, so this tab shows what every other client shows.
+ */
+function requestResync(storageKey: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<RecentTasksResyncDetail>(RECENT_TASKS_RESYNC_EVENT, { detail: { storageKey } }));
+}
+
+async function withRetry<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request();
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_DELAY_MS));
+    return request();
+  }
+}
+/**
+ * Browser storage that held Recents before the server kept them, newest version
+ * first. Read once to import.
+ */
 const LEGACY_STORAGE_PREFIXES = ["paperclip.recentTasks.v3:", "paperclip.recentTasks.v2:", "paperclip.recentTasks:"];
 
 export interface RecentTaskEntry {
@@ -172,8 +201,12 @@ function trackRecord(storageKey: string, companyId: string, issueId: string, rec
   const settle = (record: RecentTaskRecord | null, failed: boolean) => {
     if (scope.pendingRecords.get(issueId) !== change) return;
     // The next list fetch decides a failed record.
-    if (failed) scope.pendingRecords.delete(issueId);
-    else change.acknowledgedAfterFetch = scope.fetchCount;
+    if (failed) {
+      scope.pendingRecords.delete(issueId);
+      requestResync(storageKey);
+      return;
+    }
+    change.acknowledgedAfterFetch = scope.fetchCount;
     // Adopt server time so the order matches every other client.
     const serverAt = record ? new Date(record.recordedAt).getTime() : NaN;
     if (!Number.isFinite(serverAt)) return;
@@ -181,7 +214,7 @@ function trackRecord(storageKey: string, companyId: string, issueId: string, rec
     writeRecentTasks(storageKey, scope.entries.map((entry) =>
       entry.id === issueId && entry.recordedAt !== serverAt ? { ...entry, recordedAt: serverAt } : entry));
   };
-  void recentTasksApi.record(companyId, { issueId, touch }).then(
+  void withRetry(() => recentTasksApi.record(companyId, { issueId, touch })).then(
     (response) => settle(response?.entry ?? null, false),
     () => settle(null, true),
   );
@@ -305,9 +338,13 @@ export function removeRecentTask(companyId: string, issueId: string, userId: str
   const change: PendingChange = { recordedAt: 0, acknowledgedAfterFetch: null };
   scope.pendingRemovals.set(issueId, change);
   writeRecentTasks(storageKey, scope.entries.filter((entry) => entry.id !== issueId));
-  void recentTasksApi.remove(companyId, issueId).then(
+  void withRetry(() => recentTasksApi.remove(companyId, issueId)).then(
     () => { if (scope.pendingRemovals.get(issueId) === change) change.acknowledgedAfterFetch = scope.fetchCount; },
-    () => { if (scope.pendingRemovals.get(issueId) === change) scope.pendingRemovals.delete(issueId); },
+    () => {
+      if (scope.pendingRemovals.get(issueId) !== change) return;
+      scope.pendingRemovals.delete(issueId);
+      requestResync(storageKey);
+    },
   );
 }
 
@@ -377,7 +414,9 @@ export async function importLegacyRecentTasks(companyId: string, userId: string 
     return null;
   }
   if (present.length === 0) return null;
-  const entries = readLegacyRecords(companyId, present);
+  // Only the newest version is the browser's history. Older keys may hold
+  // writes from tabs of earlier releases that promoted machine activity.
+  const entries = readLegacyRecords(companyId, present.slice(0, 1));
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const valid = entries.filter((entry) => UUID.test(entry.issueId));
   try {

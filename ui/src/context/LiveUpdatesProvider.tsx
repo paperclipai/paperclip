@@ -1652,8 +1652,11 @@ function invalidateActivityQueries(
   const subtaskParents = Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string") : undefined;
   if (action?.startsWith("recent_tasks.")) {
-    // Recents are personal and kept on the server: only the owner's clients refetch.
-    if (readString(details?.userId) === (currentActor.userId ?? "local-board")) {
+    // Recents are personal and kept on the server. The live socket delivers
+    // these events only to the owner's connections and strips details; a
+    // payload that still names another person is not for this client.
+    const ownerId = readString(details?.userId);
+    if (!ownerId || ownerId === (currentActor.userId ?? "local-board")) {
       queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.all(companyId) });
     }
     return;

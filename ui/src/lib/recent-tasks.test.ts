@@ -4,10 +4,12 @@ import type { Issue } from "@paperclipai/shared";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  RECENT_TASKS_RESYNC_EVENT,
   RECENT_TASKS_UPDATED_EVENT,
   applyServerRecentTasks,
   beginRecentTasksFetch,
   getRecentTasksStorageKey,
+  importLegacyRecentTasks,
   readRecentTasks,
   recordRecentTask,
   recordStartedRoutineRunTask,
@@ -88,6 +90,48 @@ describe("recent task client mirror", () => {
     // A list requested after the save is authoritative (for example a removal elsewhere).
     applyServerRecentTasks(storageKey, "company-1", [], beginRecentTasksFetch(storageKey));
     expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+  });
+
+  it.each(["record", "remove"] as const)("retries a failed %s once, then reloads the server list instead of looking saved", async (kind) => {
+    vi.useFakeTimers();
+    const resync = vi.fn();
+    window.addEventListener(RECENT_TASKS_RESYNC_EVENT, resync);
+    try {
+      const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+      if (kind === "remove") recordRecentTask(issue("1"), "user-1", 10);
+      await vi.runAllTimersAsync();
+      const failing = kind === "record" ? api.record : api.remove;
+      failing.mockReset().mockRejectedValue(new Error("offline"));
+      if (kind === "record") recordRecentTask(issue("1"), "user-1", 10);
+      else removeRecentTask("company-1", "1", "user-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(failing).toHaveBeenCalledTimes(1);
+      expect(resync).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(failing).toHaveBeenCalledTimes(2);
+      expect(resync).toHaveBeenCalledOnce();
+      expect(resync.mock.calls[0]?.[0].detail).toEqual({ storageKey });
+      // The server list now decides: the unsaved change is not kept.
+      applyServerRecentTasks(storageKey, "company-1",
+        kind === "record" ? [] : [{ issueId: "1", recordedAt: new Date(10).toISOString() }], beginRecentTasksFetch(storageKey));
+      expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual(kind === "record" ? [] : ["1"]);
+    } finally {
+      window.removeEventListener(RECENT_TASKS_RESYNC_EVENT, resync);
+      vi.useRealTimers();
+    }
+  });
+
+  it("imports only the newest browser storage version and deletes every old copy", async () => {
+    const id = (n: number) => `${n}${n}${n}${n}${n}${n}${n}${n}-${n}${n}${n}${n}-4${n}${n}${n}-8${n}${n}${n}-${n}${n}${n}${n}${n}${n}${n}${n}${n}${n}${n}${n}`;
+    const keys = ["paperclip.recentTasks.v3:company-1:user-1", "paperclip.recentTasks.v2:company-1:user-1", "paperclip.recentTasks:company-1:user-1"];
+    localStorage.setItem(keys[0]!, JSON.stringify([{ ...issue(id(1)), recordedAt: 100 }]));
+    // An old tab promoted machine activity here after the v3 migration.
+    localStorage.setItem(keys[1]!, JSON.stringify([{ ...issue(id(2)), recordedAt: 999 }]));
+    localStorage.setItem(keys[2]!, JSON.stringify([{ ...issue(id(1)), recordedAt: 999 }]));
+    api.importEntries.mockReset().mockResolvedValue({ entries: [] });
+    await importLegacyRecentTasks("company-1", "user-1");
+    expect(api.importEntries).toHaveBeenCalledWith("company-1", { entries: [{ issueId: id(1), recordedAt: new Date(100).toISOString() }] });
+    expect(keys.map(key => localStorage.getItem(key))).toEqual([null, null, null]);
   });
 
   it("removes a task everywhere and does not let a stale list bring it back", () => {

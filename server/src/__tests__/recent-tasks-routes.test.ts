@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { activityLog, companyMemberships, issues, userRecentTasks } from "@paperclipai/db";
 import { RECENT_TASKS_MAX_ENTRIES } from "@paperclipai/shared";
 import { recentTaskRoutes } from "../routes/recent-tasks.js";
@@ -16,6 +16,12 @@ import {
 
 describeEmbeddedPostgres("server-side Recents", () => {
   const ctx = useEmbeddedPostgres("paperclip-recent-tasks-");
+  const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+  beforeAll(() => { process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce"; });
+  afterAll(() => {
+    if (oldPrivacy === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = oldPrivacy;
+  });
 
   async function fixture() {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Recents");
@@ -101,6 +107,34 @@ describeEmbeddedPostgres("server-side Recents", () => {
     expect((await request(agentApp).get(url(f.companyId))).status).toBe(403);
   });
 
+  it("never stores, returns, or confirms a task the caller cannot read", async () => {
+    const f = await fixture();
+    const privateId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: privateId, companyId: f.companyId, title: "Private", visibility: "private", privacyRootIssueId: privateId,
+      responsibleUserId: "someone-else", createdByUserId: "someone-else",
+    });
+    const client = app(f.actor);
+    // The same 404 as a task that does not exist.
+    const privateRes = await request(client).post(url(f.companyId)).send({ issueId: privateId });
+    const missingRes = await request(client).post(url(f.companyId)).send({ issueId: randomUUID() });
+    expect(privateRes.status).toBe(404);
+    expect(privateRes.body).toEqual(missingRes.body);
+
+    const imported = await request(client).post(`${url(f.companyId)}/import`).send({
+      entries: [
+        { issueId: privateId, recordedAt: new Date(2_000).toISOString() },
+        { issueId: f.rows[0]!.id, recordedAt: new Date(1_000).toISOString() },
+      ],
+    });
+    expect(imported.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([f.rows[0]!.id]);
+
+    // A row that becomes unreadable later is not returned.
+    await ctx.db.insert(userRecentTasks).values({ companyId: f.companyId, userId: f.userId, issueId: privateId, recordedAt: new Date() });
+    const list = await request(client).get(url(f.companyId));
+    expect(list.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([f.rows[0]!.id]);
+  });
+
   it("removes a task, logs each change, and tells only the owner's clients to refresh", async () => {
     const f = await fixture();
     const [one] = f.rows;
@@ -120,7 +154,9 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const logged = await ctx.db.select({ action: activityLog.action, entityType: activityLog.entityType, details: activityLog.details })
       .from(activityLog).where(eq(activityLog.companyId, f.companyId));
     expect(logged.map((row) => row.action).sort()).toEqual(["recent_tasks.recorded", "recent_tasks.removed"]);
+    // The company feed never names the task someone opened.
     expect(logged.every((row) => row.entityType === "company" && (row.details as { userId?: string }).userId === f.userId)).toBe(true);
+    expect(JSON.stringify(logged)).not.toContain(one!.id);
     const published = events.filter((event) => event.type === "activity.logged").map((event) => event.payload.action);
     expect(published).toEqual(["recent_tasks.recorded", "recent_tasks.removed"]);
   });

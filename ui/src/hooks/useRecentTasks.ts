@@ -6,6 +6,7 @@ import { issuesApi } from "@/api/issues";
 import { recentTasksApi } from "@/api/recentTasks";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  RECENT_TASKS_RESYNC_EVENT,
   RECENT_TASKS_UPDATED_EVENT,
   applyServerRecentTasks,
   beginRecentTasksFetch,
@@ -84,6 +85,15 @@ export function useRecentTasks({
     staleTime: 30_000,
   });
   const serverList = listQuery.data;
+  useEffect(() => {
+    if (!storageKey || !companyId) return;
+    const onResync = (event: Event) => {
+      if ((event as CustomEvent<{ storageKey: string }>).detail?.storageKey !== storageKey) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.list(companyId, userId) });
+    };
+    window.addEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
+    return () => window.removeEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
+  }, [companyId, queryClient, storageKey, userId]);
   useEffect(() => {
     if (storageKey && companyId && serverList) {
       applyServerRecentTasks(storageKey, companyId, serverList.entries, serverList.fetchToken);
