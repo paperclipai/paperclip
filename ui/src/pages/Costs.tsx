@@ -891,7 +891,13 @@ export function Costs({
               </div>
 
               {activeBudgetIncidents.length > 0 ? (
-                <div className="grid gap-4 xl:grid-cols-2">
+                <div className="space-y-3">
+                  {policyMutation.error && (
+                    <p role="alert" className="text-sm text-destructive">
+                      Could not update the budget policy. Review your settings and try again.
+                    </p>
+                  )}
+                  <div className="grid gap-4 xl:grid-cols-2">
                   {activeBudgetIncidents.slice(0, 2).map((incident) => {
                     const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
                     return (
@@ -915,6 +921,7 @@ export function Costs({
                     />
                     );
                   })}
+                  </div>
                 </div>
               ) : null}
 
