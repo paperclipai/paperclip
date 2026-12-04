@@ -66,7 +66,7 @@ import {
   type MarkdownEditorRef,
 } from "@/components/MarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
-import { trackRecentAssignee, trackRecentAssigneeUser } from "@/lib/recent-assignees";
+import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
   InlineEntitySelector,
   type InlineEntityOption,
@@ -663,11 +663,6 @@ export function TaskChatComposer({
   };
 
   function updatePendingAssignee(value: string | null) {
-    if (!creation && value && companyId) {
-      const selection = parseAssigneeValue(value);
-      if (selection?.assigneeAgentId) trackRecentAssignee(selection.assigneeAgentId, companyId);
-      if (selection?.assigneeUserId) trackRecentAssigneeUser(selection.assigneeUserId, companyId);
-    }
     setPendingAssignee(value);
     onPendingAssigneeChange?.(value);
   }
@@ -1666,7 +1661,10 @@ export function TaskChatComposer({
                 noneLabel="No assignee"
                 searchPlaceholder="Search assignees…"
                 emptyMessage="No matches."
-                onChange={updatePendingAssignee}
+                onChange={(value) => {
+                  if (value && companyId) trackRecentAssigneeSelection(value, companyId);
+                  updatePendingAssignee(value);
+                }}
                 disabled={disabled}
                 triggerTestId="task-chat-composer-assignee"
                 className="h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"

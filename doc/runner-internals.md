@@ -562,6 +562,14 @@ that classification finishes.
 - A runner that died before its first authenticated connection can restart on
   the same run only when its durable root proves that no provider authority or
   checkpoint exists. Paperclip quarantines the incomplete root first.
+- A sandbox startup that passes its deadline is cancelled, and its task is stopped.
+  Paperclip queues the same wake again when the provider confirms the stop and the
+  saved evidence shows no process request, session, turn, Runner checkpoint, or
+  result. The new run uses the interrupted preparation retry limits. It resumes
+  the saved session when the stopped task still holds the session state of the
+  earlier run. Otherwise, it starts a new session. Messages that wait behind the
+  cancelled run stay in order behind the new run. A startup that a person, a pause,
+  a budget, or a reassignment stopped is not queued again.
 - A live but mismatched or unverifiable process fails closed. Paperclip does not
   signal it or spawn a replacement.
 - A persisted proposed or terminal result is reconciled before any runner or

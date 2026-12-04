@@ -124,9 +124,11 @@ test("new-task assignee, model, and project sheets scroll by touch and retain th
   const modelTrigger = page.getByRole("button", { name: "Select model and effort", exact: true });
   await assigneeTrigger.tap();
   const assigneePicker = page.getByRole("dialog", { name: "Select assignee", exact: true });
-  const lastAssignee = await swipeToLastOption(page, assigneePicker);
-  await expect(lastAssignee).toContainText("Touch Agent 22");
-  await lastAssignee.tap();
+  const assigneeList = assigneePicker.getByRole("listbox", { name: "Assignees" });
+  const targetAssignee = assigneeList.getByRole("option", { name: /Touch Agent 22/ });
+  await expect(assigneeList.getByRole("option").last()).toHaveText("No assignee");
+  await swipeToLastOption(page, assigneePicker, assigneeList, targetAssignee);
+  await targetAssignee.tap();
   await expect(assigneePicker).toBeHidden();
   await expect(assigneeTrigger).toBeFocused();
   await modelTrigger.tap();
