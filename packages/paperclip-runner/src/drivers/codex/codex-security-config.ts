@@ -287,7 +287,7 @@ export function createIsolatedCodexAppServerArgs(
   // Selected task values are inherited, never serialized into configuration argv.
   for (const key of configuredEnvironmentKeys(explicitSource)) delete commandEnvironment[key];
   if (instructionWorkingCopyRoot && source.AGENT_HOME === instructionWorkingCopyRoot) commandEnvironment.AGENT_HOME = instructionWorkingCopyRoot;
-  const npmCacheRoot = usesPreconfiguredHome(source) || externalRunnerSandbox
+  const npmCacheRoot = explicitSource === undefined || usesPreconfiguredHome(source) || externalRunnerSandbox
     || configuredEnvironmentKeys(explicitSource).some(key => key.toLowerCase() === "npm_config_cache")
     ? undefined : codexNpmCacheRoot(source);
   if (npmCacheRoot) commandEnvironment.npm_config_cache = npmCacheRoot;

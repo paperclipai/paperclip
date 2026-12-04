@@ -1,11 +1,16 @@
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { CONFIGURED_ENVIRONMENT_KEYS } from "../../configured-environment.js";
 import { createIsolatedCodexAppServerArgs } from "./codex-security-config.js";
 import { codexNpmCacheRoot } from "./codex-tool-cache.js";
+import { resolveCodexCommand } from "./codex-command.js";
+
+const execFileAsync = promisify(execFile);
 
 describe.skipIf(process.platform === "win32")("npm cache for sandboxed Codex commands", () => {
   const roots: string[] = [];
@@ -49,6 +54,47 @@ describe.skipIf(process.platform === "win32")("npm cache for sandboxed Codex com
     }
     expect(existsSync("/does/not/exist")).toBe(false);
   });
+
+  it("adds nothing when the launch takes the process environment, as the developer trace command does", () => {
+    const source = withHome();
+    const saved = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = source.CODEX_HOME;
+    try {
+      expect(createIsolatedCodexAppServerArgs().join("\n")).not.toContain("npm_config_cache");
+      expect(existsSync(join(codexHome, "tmp"))).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = saved;
+    }
+  });
+
+  it("lets a command write the cache and nothing beside it inside the pinned Codex sandbox", async (context) => {
+    let codex: string;
+    try {
+      codex = resolveCodexCommand();
+    } catch {
+      return context.skip();
+    }
+    const source = withHome();
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const args = createIsolatedCodexAppServerArgs({ ...source, PAPERCLIP_WORKSPACE_CWD: workspace });
+    const launch = args.slice(0, args.lastIndexOf("app-server"));
+    const env = { PATH: process.env.PATH, HOME: codexHome, CODEX_HOME: codexHome };
+    try {
+      await execFileAsync(codex, ["sandbox", "--", "/usr/bin/true"], { env, cwd: workspace, timeout: 60_000 });
+    } catch {
+      return context.skip();
+    }
+    for (const profile of ["paperclip-runner-workspace-only", "paperclip-runner-workspace-read-only"]) {
+      const written = join(cache, `${profile}-written`);
+      const beside = join(codexHome, "tmp", `${profile}-beside`);
+      await execFileAsync(codex, ["sandbox", ...launch, "-P", profile, "-C", workspace, "--", "/bin/sh", "-c",
+        `touch "${written}"; touch "${beside}"; exit 0`], { env, cwd: workspace, timeout: 60_000 });
+      expect(existsSync(written)).toBe(true);
+      expect(existsSync(beside)).toBe(false);
+    }
+  }, 120_000);
 
   it("keeps the npm settings of a preconfigured HOME, an external sandbox and a configured cache", () => {
     const preconfigured = { ...withHome(), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
