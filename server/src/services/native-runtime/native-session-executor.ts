@@ -17218,6 +17218,7 @@ async function createRunnerdBackendWithinSessionClaim(
           savePluginRunnerCheckpoint(root, state, state);
         });
       }, onDispatched: input.onTaskDispatched,
+      mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
     };
     if (input.remoteWarmRecovery?.releasedSource && description.releaseResumeVersion !== 1) throw new Error("Plugin Runner release/resume unavailable");
     if (input.execution.session.lifecyclePolicy.mode === "warm" && (!credentials.accountIdentity || description.warmTaskVersion !== 1)) throw new Error("Plugin warm task capability or account unavailable");

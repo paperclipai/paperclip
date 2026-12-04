@@ -1489,6 +1489,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
   it.each([
     ["non-status response", { kind: "accepted", taskId: "task" }],
     ["non-running phase without executionStopped", { kind: "status", taskId: "task", phase: "completed", executionStopped: false }],
+    ["malformed status payload", { kind: "status", taskId: "" }],
   ])("reports probe_failed instead of process_not_running for %s", async (_label, response) => {
     const task = vi.fn(async (_operation: any): Promise<unknown> => response);
     const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
@@ -1498,5 +1499,52 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       reason: "probe_failed",
     });
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+  });
+
+  it("attaches probe_transport_failed when the status RPC rejects", async () => {
+    const rpcError = new Error("plugin rpc transport timeout");
+    const task = vi.fn(async (): Promise<unknown> => {
+      throw rpcError;
+    });
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBe(rpcError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "probe_transport_failed",
+    });
+  });
+
+  it("maps adoption activation reattachment errors through mapReattachmentError", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "completed", executionStopped: true, sessionStateAvailable: false };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    const mapped = new RemoteRunnerRecoveryError({
+      stage: "process_verification",
+      reason: "process_not_running",
+      providerTurnIssued: false,
+    });
+    const mapReattachmentError = vi.fn(() => mapped);
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      task,
+      projectIds: [],
+      harness: "codex",
+      adoptIdentity: requirements.identity,
+      mapReattachmentError,
+    });
+    const registration = await owner.registration({} as never, "run");
+    registration.activate();
+    const caught = await registration.ready().catch(error => error);
+    await registration.release("detach");
+    expect(mapReattachmentError).toHaveBeenCalledOnce();
+    expect(caught).toBe(mapped);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      providerTurnIssued: false,
+    });
   });
 });
