@@ -10,6 +10,14 @@ import { FlyoutAppearanceProvider, FlyoutHeader, FlyoutOptions } from "./ui/flyo
 import { Check, User } from "lucide-react";
 import { cn } from "../lib/utils";
 
+/** Candidate managers in alphabetical order, without terminated or excluded agents. */
+export function reportsToPickerRows(agents: Agent[], excludeAgentIds: string[] = []): Agent[] {
+  const exclude = new Set(excludeAgentIds);
+  return agents
+    .filter((a) => a.status !== "terminated" && !exclude.has(a.id))
+    .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base", numeric: true }));
+}
+
 export function ReportsToPicker({
   agents,
   value,
@@ -32,10 +40,7 @@ export function ReportsToPicker({
   disabledAgentIds?: string[];
 }) {
   const [open, setOpen] = useState(false);
-  const exclude = new Set(excludeAgentIds);
-  const rows = agents.filter(
-    (a) => a.status !== "terminated" && !exclude.has(a.id),
-  );
+  const rows = reportsToPickerRows(agents, excludeAgentIds);
   const current = value ? agents.find((a) => a.id === value) : null;
   const terminatedManager = current?.status === "terminated";
   const unknownManager = Boolean(value && !current);
