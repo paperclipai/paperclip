@@ -22,6 +22,7 @@ import {
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
+import { queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -162,6 +163,10 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async buildQueueSnapshot({ issue, actor, wake, state, queueRun, activeRun }): Promise<IssueQueuedCommentQueue> {
+      // A saved card response is read the same way the board read path does.
+      const response = wake && queuedInteractionId(wake.payload)
+        ? await readQueuedInteractionResponse(tx, companyId, issue.id, wake.payload)
+        : null;
       const wakeCommentIds = queuedCommentIdsFromWakePayload(wake?.payload ?? null);
       const claimed = state === "deferred" ? firstTurnClaimedCommentIds(activeRun) : new Set<string>();
       if (wake) heldByFirstTurn = wakeCommentIds.filter((id) => claimed.has(id));
@@ -180,10 +185,12 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
               )
           : [];
       const byId = new Map(rows.map((row) => [row.id, row]));
-      const comments = commentIds.flatMap((id) => {
-        const row = byId.get(id);
-        return row && !row.deletedAt ? [row] : [];
-      });
+      const comments = wake && queuedInteractionId(wake.payload)
+        ? response && !response.toolActionOutcome ? [response.comment] : []
+        : commentIds.flatMap((id) => {
+            const row = byId.get(id);
+            return row && !row.deletedAt ? [row] : [];
+          });
 
       const assignedAgent = issue.assigneeAgentId
         ? await tx
@@ -219,6 +226,13 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         actorType: actor.actorType,
         actorId: actor.actorId,
       });
+      if (wake && queuedInteractionId(wake.payload)) {
+        queue.entries = comments.length > 0 && response ? [{
+          comment: response.comment, source: response.source, position: 0, canEdit: false,
+          canDiscard: actor.actorType === "user" && Boolean(response.discardableByUserId) && actor.actorId === response.discardableByUserId,
+        }] : [];
+        return queue;
+      }
       // Same view as the read path: what the starting run's first turn takes is sent.
       const firstTurnWake = wake && state === "deferred" && activeRun?.status === "running" && wakeCommentIds.length > 0
         ? await tx.select(firstTurnWakeColumns).from(agentWakeupRequests)
@@ -297,7 +311,8 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
         const lookup = decideQueuedCommentWakeLookup({
           wakePresent: wakeRow !== null,
           wakeIssueIdMatches: readNonEmptyString(wakePayload.issueId) === input.issue.id,
-          hasQueuedCommentIds: queuedCommentIdsFromWakePayload(wakeRow?.payload ?? null).length > 0,
+          hasQueuedCommentIds: queuedCommentIdsFromWakePayload(wakeRow?.payload ?? null).length > 0
+            || Boolean(queuedInteractionId(wakeRow?.payload ?? null)),
           wakeStatus: wakeRow?.status ?? null,
           wakeHasRunId: Boolean(wakeRow?.runId),
         });

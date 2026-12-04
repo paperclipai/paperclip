@@ -241,7 +241,9 @@ export async function readBoardQueuedComments(input: {
   });
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
-    queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard: false }] : [];
+    const canDiscard = Boolean(response?.discardableByUserId) && input.actor.actorType === "user"
+      && input.actor.actorId === response?.discardableByUserId;
+    queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard }] : [];
   } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
     // A starting run (a booting sandbox, say) cannot be steered yet, but its
     // first turn takes these messages. The view shows them as sent.

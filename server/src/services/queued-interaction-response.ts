@@ -31,6 +31,20 @@ export function isToolActionConfirmation(interaction: { kind: string; payload?: 
 }
 
 /**
+ * A declined connection is a notice, not a decision the agent still has to act
+ * on: the card already shows Declined and the agent sees that outcome on its
+ * next turn. The person who declined it can therefore discard the queued
+ * notice. Accepted or answered cards stay, because continuation recovery
+ * redelivers them, and a tool action's outcome is never queued.
+ */
+export function discardableQueuedInteractionUserId(interaction: {
+  kind: string; status: string; resolvedByUserId?: string | null; resolvedByAgentId?: string | null;
+}): string | null {
+  return interaction.kind === "connection_intent" && interaction.status === "rejected"
+    && !interaction.resolvedByAgentId ? interaction.resolvedByUserId ?? null : null;
+}
+
+/**
  * One readable line for a queued response. The steering body also carries the
  * typed JSON receipt for the agent; people only ever see this line.
  */
@@ -129,7 +143,8 @@ export async function readQueuedInteractionResponse(db: Db, companyId: string, i
     requiresFreshSession: record(record(payload)._paperclipWakeContext).forceFreshSession === true,
     summary: heading,
   };
-  return { comment, source, toolActionOutcome: isToolActionConfirmation(interaction) };
+  return { comment, source, toolActionOutcome: isToolActionConfirmation(interaction),
+    discardableByUserId: discardableQueuedInteractionUserId(interaction) };
 }
 
 /** A saved answer is a live continuation, even though its card is no longer pending. */
