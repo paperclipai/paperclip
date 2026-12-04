@@ -90,7 +90,7 @@ export function AttentionInteractionResolver({
       : null;
   }, [initialInteraction, interactionId]);
 
-  const { data: interactions, isLoading, error } = useQuery({
+  const { data: interactions, isLoading } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
     enabled: !!issueId && !hydratedInitialInteraction,
@@ -165,7 +165,7 @@ export function AttentionInteractionResolver({
     );
   }
 
-  if (error || !interaction) {
+  if (!interaction) {
     return (
       <div className="space-y-3 py-3">
         <p className="text-xs text-muted-foreground">

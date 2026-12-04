@@ -225,7 +225,13 @@ describe("native history readiness and stable projection", () => {
   let container: HTMLDivElement;
   let root: Root;
   let latest: ReturnType<typeof useNativeRunTranscripts>;
-  function StateProbe({ runs = [{ id: "one", status: "running", runtimeMode: "native" as const }], enabled = true }) {
+  function StateProbe({
+    runs = [{ id: "one", status: "running", runtimeMode: "native" as const }],
+    enabled = true,
+  }: {
+    runs?: Array<{ id: string; status: string; runtimeMode: "native"; conversationOnly?: boolean }>;
+    enabled?: boolean;
+  }) {
     latest = useNativeRunTranscripts(runs, { enabled });
     return null;
   }
@@ -366,5 +372,56 @@ describe("native history readiness and stable projection", () => {
     await act(async () => { latest.retry(); });
     expect(eventsMock.mock.calls.filter(([id]) => id === "one").map(([, cursor]) => cursor)).toEqual([0, 7]);
     expect(latest.isInitialHydrating).toBe(false);
+  });
+
+  it("restarts with full events immediately when conversationOnly toggles off during an in-flight read", async () => {
+    conversationEventsMock.mockImplementation(() => new Promise(() => {}));
+    eventsMock.mockResolvedValue([{ seq: 3, payload: {}, eventType: "log" }]);
+    const compactRun = { id: "expand-run", status: "succeeded", runtimeMode: "native" as const, conversationOnly: true };
+    await act(async () => { root.render(<StateProbe runs={[compactRun]} />); });
+    expect(conversationEventsMock).toHaveBeenCalledTimes(1);
+    const compactSignal = conversationEventsMock.mock.calls[0][3].signal as AbortSignal;
+    expect(compactSignal.aborted).toBe(false);
+    expect(eventsMock).not.toHaveBeenCalled();
+
+    await act(async () => { root.render(<StateProbe runs={[{ ...compactRun, conversationOnly: false }]} />); });
+    expect(compactSignal.aborted).toBe(true);
+    expect(eventsMock).toHaveBeenCalledTimes(1);
+    expect(eventsMock.mock.calls[0][0]).toBe("expand-run");
+    expect(latest.hydratedRunIds.has("expand-run")).toBe(true);
+    expect(latest.transcriptByRun.has("expand-run")).toBe(true);
+  });
+
+  it("finishes terminal hydration and stops polling when a live run succeeds during an in-flight poll", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveFirstRead!: (rows: Array<{ seq: number; payload: Record<string, unknown>; eventType: string }>) => void;
+      eventsMock
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstRead = resolve; }))
+        .mockResolvedValueOnce([{ seq: 2, payload: {}, eventType: "log" }]);
+
+      const liveRun = { id: "finishing-run", status: "running", runtimeMode: "native" as const };
+      await act(async () => { root.render(<StateProbe runs={[liveRun]} />); });
+      expect(eventsMock).toHaveBeenCalledTimes(1);
+
+      // Run completes before the in-flight poll resolves.
+      await act(async () => { root.render(<StateProbe runs={[{ ...liveRun, status: "succeeded" }]} />); });
+      expect(eventsMock).toHaveBeenCalledTimes(1);
+
+      // Resolving the first read must trigger one final terminal catchup read and then stop polling.
+      await act(async () => {
+        resolveFirstRead([{ seq: 1, payload: {}, eventType: "log" }]);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(eventsMock).toHaveBeenCalledTimes(2);
+      expect(eventsMock.mock.calls[1][1]).toBe(1);
+      expect(latest.terminalHydratedRunIds.has("finishing-run")).toBe(true);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(eventsMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

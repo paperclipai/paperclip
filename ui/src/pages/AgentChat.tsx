@@ -47,55 +47,73 @@ export function AgentChat() {
   const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
   // Start resolving the chat by route ref immediately in parallel with the
   // agent roster and session reads so cold opens avoid a serial waterfall.
-  const prefetchedChat = useQuery({
-    queryKey: ["agent-chats", "by-ref", selectedCompanyId, agentRef],
-    queryFn: () => agentChatsApi.get(selectedCompanyId!, agentRef),
-    enabled: enabled && !!selectedCompanyId && !!agentRef && (!agent || !session.isFetched),
-    retry: false,
-  });
+  // Seed the canonical detail cache entry instead of keeping a second live
+  // useQuery source that could diverge on invalidation.
+  useEffect(() => {
+    if (!enabled || !selectedCompanyId || !agentRef || (agent && session.isFetched)) return;
+    let cancelled = false;
+    const byRefKey = queryKeys.agentChats.byRef(selectedCompanyId, agentRef);
+    void client
+      .fetchQuery({
+        queryKey: byRefKey,
+        queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
+        staleTime: 0,
+        gcTime: 0,
+      })
+      .then((prefetched) => {
+        if (cancelled || !prefetched || prefetched.companyId !== selectedCompanyId) return;
+        if (prefetched.id) {
+          startIssueChatBootstrap(client, selectedCompanyId, prefetched.id, [
+            prefetched.id,
+            prefetched.identifier,
+          ]);
+        }
+        if (prefetched.conversationAgentId) {
+          const detailKey = queryKeys.agentChats.detail(
+            selectedCompanyId,
+            prefetched.conversationUserId ?? null,
+            prefetched.conversationAgentId,
+          );
+          if (client.getQueryState(detailKey)?.data === undefined) {
+            client.setQueryData<Issue | null>(detailKey, prefetched);
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore speculative prefetch errors; the canonical chat query handles
+        // error rendering and retries once agent + session settle.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, selectedCompanyId, agentRef, agent, session.isFetched, client]);
   const chatKey = queryKeys.agentChats.detail(selectedCompanyId, userId, agent?.id);
   const chat = useQuery({
     queryKey: chatKey,
     queryFn: () => agentChatsApi.get(selectedCompanyId!, agent!.id),
     initialData: () => {
       if (!enabled || !agent || !session.isSuccess) return undefined;
-      const listed = client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))
+      return client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))
         ?.find(issue => issue.companyId === selectedCompanyId && issue.conversationAgentId === agent?.id);
-      if (listed) return listed;
-      const prefetched = prefetchedChat.data;
-      if (
-        prefetched !== undefined &&
-        (prefetched === null ||
-          (prefetched.companyId === selectedCompanyId &&
-            prefetched.conversationAgentId === agent.id &&
-            (!userId || prefetched.conversationUserId === userId)))
-      ) {
-        return prefetched;
-      }
-      return undefined;
     },
     initialDataUpdatedAt: () => {
       const listState = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
-      if (listState?.data !== undefined) {
-        return listState.isInvalidated ? 0 : listState.dataUpdatedAt;
-      }
-      return prefetchedChat.dataUpdatedAt || undefined;
+      return listState?.isInvalidated ? 0 : listState?.dataUpdatedAt;
     },
     enabled: enabled && !!agent && session.isFetched,
   });
-  // As soon as the conversation issue id is known (even before agents/session
-  // settle), start the single chat-bootstrap request so TaskDetailSurface's
-  // first-frame reads share it instead of fanning out individually.
-  const bootstrapChatIssue = chat.data ?? prefetchedChat.data ?? null;
+  // As soon as the conversation issue id is known, start the single
+  // chat-bootstrap request so TaskDetailSurface's first-frame reads share it
+  // instead of fanning out individually.
   if (
     enabled &&
     selectedCompanyId &&
-    bootstrapChatIssue?.id &&
-    bootstrapChatIssue.companyId === selectedCompanyId
+    chat.data?.id &&
+    chat.data.companyId === selectedCompanyId
   ) {
-    startIssueChatBootstrap(client, selectedCompanyId, bootstrapChatIssue.id, [
-      bootstrapChatIssue.id,
-      bootstrapChatIssue.identifier,
+    startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
+      chat.data.id,
+      chat.data.identifier,
     ]);
   }
   const sessionView = useQueryView(session);

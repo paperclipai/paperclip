@@ -120,4 +120,28 @@ describe("AttentionInteractionResolver initialInteraction", () => {
     });
     expect(container.querySelector('[data-testid="interaction-card"]')?.textContent).toBe("Choose rollout strategy:answered");
   });
+
+  it("still renders initialInteraction when the shared interactions query holds a stale cached error", async () => {
+    listInteractionsMock.mockRejectedValueOnce(new Error("previous fetch failed"));
+    await queryClient.prefetchQuery({
+      queryKey: queryKeys.issues.interactions(QUESTION_INTERACTION.issueId),
+      queryFn: () => listInteractionsMock(QUESTION_INTERACTION.issueId),
+    }).catch(() => {});
+    listInteractionsMock.mockReset();
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AttentionInteractionResolver
+            companyId={QUESTION_INTERACTION.companyId}
+            issueId={QUESTION_INTERACTION.issueId}
+            interactionId={QUESTION_INTERACTION.id}
+            initialInteraction={QUESTION_INTERACTION}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-testid="interaction-card"]')?.textContent).toBe("Choose rollout strategy:pending");
+    expect(listInteractionsMock).not.toHaveBeenCalled();
+  });
 });

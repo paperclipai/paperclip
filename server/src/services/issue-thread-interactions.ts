@@ -766,6 +766,25 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
   ]).nullable().optional(),
 });
 
+function hydrateInteractionForIssue(
+  row: IssueThreadInteractionRow,
+  issue?: { status: string },
+): IssueThreadInteraction {
+  return hydrateInteraction(
+    issue &&
+      isTerminalIssueStatus(issue.status) &&
+      row.status === "pending" &&
+      !staysOpenOnTerminalIssue(row, issue.status)
+      ? {
+          ...row,
+          status: "expired",
+          result: buildAdministrativeOutcomeResult(row, "issue_closed"),
+          resolvedAt: row.updatedAt,
+        }
+      : row,
+  );
+}
+
 function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
@@ -4827,21 +4846,9 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
-      const interactions = rows.filter((row) => !isHeldRoutineSuggestion(row, issue?.status)).map((row) =>
-        hydrateInteraction(
-          issue &&
-            isTerminalIssueStatus(issue.status) &&
-            row.status === "pending" &&
-            !staysOpenOnTerminalIssue(row, issue.status)
-            ? {
-                ...row,
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedAt: row.updatedAt,
-              }
-            : row,
-        ),
-      );
+      const interactions = rows
+        .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
+        .map((row) => hydrateInteractionForIssue(row, issue));
       return withAcceptanceReadiness(interactions, issue);
     },
 
@@ -4882,21 +4889,7 @@ export function issueThreadInteractionService(
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
         try {
-          hydrated.push(
-            hydrateInteraction(
-              issue &&
-                isTerminalIssueStatus(issue.status) &&
-                row.status === "pending" &&
-                !staysOpenOnTerminalIssue(row, issue.status)
-                ? {
-                    ...row,
-                    status: "expired",
-                    result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                    resolvedAt: row.updatedAt,
-                  }
-                : row,
-            ),
-          );
+          hydrated.push(hydrateInteractionForIssue(row, issue));
         } catch {
           // Skip unparseable legacy rows rather than failing the whole batch;
           // callers fall back to per-issue reads when an inline interaction is absent.

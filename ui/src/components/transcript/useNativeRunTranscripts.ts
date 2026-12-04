@@ -81,6 +81,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   };
   const gapPendingRef = useRef(new Set<string>());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
+  const inFlightStatusByRunRef = useRef(new Map<string, string>());
+  const latestRunByIdRef = useRef(new Map<string, NativeRunTranscriptSource>());
   const controllersByRunRef = useRef(new Map<string, AbortController>());
   const timersByRunRef = useRef(new Map<string, number>());
   const pendingRefreshRef = useRef(new Set<string>());
@@ -108,9 +110,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
     const controller = controllersByRunRef.current.get(runId);
     if (controller) {
-      if (markInterrupted && historyReadsRef.current.get(runId) === controller.signal) {
-        interruptedReadsRef.current.add(runId);
+      if (historyReadsRef.current.get(runId) === controller.signal) {
+        if (markInterrupted) interruptedReadsRef.current.add(runId);
         historyReadsRef.current.delete(runId);
+        inFlightStatusByRunRef.current.delete(runId);
       }
       controllersByRunRef.current.delete(runId);
       controller.abort();
@@ -139,6 +142,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     abortAllRuns(false);
     setEventsByRun(new Map()); setErrorsByRun(new Map()); setHydratedRunIds(new Set()); setHydratedStatusByRun(new Map());
     hydratedStatusByRunRef.current.clear(); errorsByRunRef.current.clear();
+    inFlightStatusByRunRef.current.clear(); latestRunByIdRef.current.clear();
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear();
     sequencesRef.current.clear(); gapPendingRef.current.clear(); interruptedReadsRef.current.clear();
@@ -182,6 +186,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       abortAllRuns(true);
       return;
     }
+    const nextLatestById = new Map<string, NativeRunTranscriptSource>();
+    for (const run of nativeRuns) nextLatestById.set(run.id, run);
+    latestRunByIdRef.current = nextLatestById;
     const changedModes = new Set<string>();
     for (const run of nativeRuns) {
       const mode = Boolean(run.conversationOnly);
@@ -253,6 +260,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       const controller = new AbortController();
       controllersByRunRef.current.set(run.id, controller);
       historyReadsRef.current.set(run.id, controller.signal);
+      inFlightStatusByRunRef.current.set(run.id, run.status);
       let failed = false;
       try {
         const saved = savedHistory.get(run.id);
@@ -324,16 +332,22 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           return next;
         });
       }
-      if (historyReadsRef.current.get(run.id) === controller.signal) historyReadsRef.current.delete(run.id);
+      if (historyReadsRef.current.get(run.id) === controller.signal) {
+        historyReadsRef.current.delete(run.id);
+        inFlightStatusByRunRef.current.delete(run.id);
+      }
       if (controllersByRunRef.current.get(run.id) === controller) controllersByRunRef.current.delete(run.id);
       if (!mountedRef.current || controller.signal.aborted) return;
       setHydratedRunIds((previous) => previous.has(run.id) ? previous : new Set([...previous, run.id]));
+      const latestRun = latestRunByIdRef.current.get(run.id);
+      if (!latestRun) return;
       if (pendingRefreshRef.current.has(run.id)) {
-        void refreshRun(run);
-      } else if ((isLive(run.status) && !streamHealthyRef.current) || failed) {
+        void refreshRun(latestRun);
+      } else if ((isLive(latestRun.status) && !streamHealthyRef.current) || failed) {
         const timer = window.setTimeout(() => {
           timersByRunRef.current.delete(run.id);
-          void refreshRun(run);
+          const currentRun = latestRunByIdRef.current.get(run.id);
+          if (currentRun) void refreshRun(currentRun);
         }, EVENT_POLL_INTERVAL_MS);
         timersByRunRef.current.set(run.id, timer);
       }
@@ -341,7 +355,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     for (const run of nativeRuns) {
       refreshByRunRef.current.set(run.id, (force = false) => {
         if (force) pendingRefreshRef.current.add(run.id);
-        void refreshRun(run);
+        void refreshRun(latestRunByIdRef.current.get(run.id) ?? run);
       });
       // Do not abort sibling in-flight reads or re-fetch already-hydrated
       // terminal runs merely because another run arrived or the live stream
@@ -357,7 +371,21 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         hydratedStatusByRunRef.current.get(run.id) !== run.status ||
         errorsByRunRef.current.has(run.id) ||
         sequence(run.id).needsCatchup;
-      if (needsRefresh) void refreshRun(run);
+      if (needsRefresh) {
+        if (historyReadsRef.current.has(run.id)) {
+          if (
+            retryChanged ||
+            companyChanged ||
+            becameActive ||
+            inFlightStatusByRunRef.current.get(run.id) !== run.status ||
+            sequence(run.id).needsCatchup
+          ) {
+            pendingRefreshRef.current.add(run.id);
+          }
+        } else {
+          void refreshRun(run);
+        }
+      }
     }
   }, [nativeRuns, retryGeneration, visible, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory, abortRun, abortAllRuns]);
 
