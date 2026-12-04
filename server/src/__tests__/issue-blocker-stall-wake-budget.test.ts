@@ -166,4 +166,36 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(calls).toHaveLength(5);
     expect(resumed.retryAt).toBeNull();
   });
+
+  it("stops re-dispatching a stall whose wake is refused by a setting that cannot change", async () => {
+    const f = await fixture();
+    const { calls, enqueueWakeup } = wakeRecorder();
+    // An isolated worktree without a project is a setting on the waiter. The
+    // sweep cannot fix it and the next wake meets it again, so retrying forever
+    // only repeats the refusal, and that path posts a comment each time.
+    const skipAsMisconfigured = async (minutesAgo: number) => {
+      const at = new Date(Date.now() - minutesAgo * 60_000);
+      await db.update(agentWakeupRequests)
+        .set({ status: "skipped", reason: "workspace_worktree_requires_project", requestedAt: at })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "queued")));
+      await db.update(agentWakeupRequests).set({ requestedAt: at })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "skipped")));
+    };
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    await skipAsMisconfigured(11);
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    await skipAsMisconfigured(11);
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(3);
+    // Third refusal spends the budget, and it stays spent.
+    await skipAsMisconfigured(11);
+    const spent = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(3);
+    expect(spent.retryAt).toBeNull();
+    await skipAsMisconfigured(24 * 60);
+    const muchLater = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(3);
+    expect(muchLater.retryAt).toBeNull();
+  });
 });
