@@ -7,13 +7,15 @@ import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import type { RunFailureReportOptions } from "./run-failure-diagnostics.js";
+import { isNewTerminalRunFailure, isPendingNativeRetry, isRunFailureStatus, reportRunFailure } from "./run-failure-report.js";
 import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode">>;
+  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -208,6 +210,15 @@ function resolveDurationSeconds(
  * remove the delay.
  */
 export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+  if (
+    isPendingNativeRetry({
+      status: run.status,
+      runtimeMode: run.runtimeMode ?? "legacy",
+      nativePhase: run.nativePhase ?? null,
+    })
+  ) {
+    return;
+  }
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
@@ -296,6 +307,33 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
   }
 }
 
+/**
+ * Emits post-commit terminal failure telemetry (`agent.task_run`) and, unless
+ * disabled with `failureReport: false`, reports the failure to Sentry.
+ * Skips pending native retries (`failed` with `nativePhase: "retryable_failure"`).
+ * When `before` is provided, emits only when `isNewTerminalRunFailure(before, run)`
+ * is true. Always fire-and-forget; never blocks or throws.
+ */
+export function emitTerminalRunFailure(
+  db: Db,
+  run: HeartbeatRun,
+  options?: {
+    before?: Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase"> | null;
+    failureReport?: RunFailureReportOptions | false;
+  },
+): boolean {
+  if (options?.before !== undefined) {
+    if (!options.before || !isNewTerminalRunFailure(options.before, run)) return false;
+  } else if (!isRunFailureStatus(run.status) || isPendingNativeRetry(run)) {
+    return false;
+  }
+  void emitAgentTaskRun(db, run);
+  if (options?.failureReport !== false) {
+    void reportRunFailure(db, run, options?.failureReport);
+  }
+  return true;
+}
+
 /** Loads a committed run before emitting telemetry, keeping database rows out of application contracts. */
 export async function emitAgentTaskRunById(
   db: Db,
@@ -318,6 +356,7 @@ export async function emitAgentTaskRunById(
         stderrExcerpt: heartbeatRuns.stderrExcerpt,
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
+        nativePhase: heartbeatRuns.nativePhase,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)

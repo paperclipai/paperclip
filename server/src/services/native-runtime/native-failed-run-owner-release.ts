@@ -6,7 +6,8 @@ import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { activityLog, afterTransactionCommit, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
-import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
+import { emitTerminalRunFailure } from "../agent-task-run-telemetry.js";
+import { isNewTerminalRunFailure } from "../run-failure-report.js";
 import { logger } from "../../middleware/logger.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "../owner-proof.js";
@@ -369,10 +370,10 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
         processPid: null, processGroupId: null, processStartedAt: null, executionControlDeadlineAt: null } : {}),
     }).where(eq(heartbeatRuns.id, run.id)).returning();
     if (release.kind === "operator_containment" && settledRun) {
-      if (run.status !== settledRun.status) {
+      if (isNewTerminalRunFailure(run, settledRun)) {
         const telemetryDb = release.telemetryDb ?? db;
         afterTransactionCommit(() => {
-          void emitAgentTaskRun(telemetryDb, settledRun);
+          emitTerminalRunFailure(telemetryDb, settledRun, { failureReport: false });
         });
       }
       await preserveNativeFailedWorkspace(tx, settledRun);

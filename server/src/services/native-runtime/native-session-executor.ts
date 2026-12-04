@@ -45,7 +45,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
 import { measureRunnerOperation, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
-import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
+import { emitTerminalRunFailure } from "../agent-task-run-telemetry.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { releaseRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
@@ -318,7 +318,7 @@ import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { reportRunFailure } from "../run-failure-report.js";
+import { isNewTerminalRunFailure } from "../run-failure-report.js";
 import {
   REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
   REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT, RemoteRunnerRecoveryError, attachRemoteRunnerRecoveryDiagnostic, boundRemoteRunnerExitEvidence,
@@ -13949,7 +13949,8 @@ async function executePaperclipNativeSessionAttempt(
           throw new Error("native_session_lease_lost");
         }
         const [runBeforeWrite] = await tx
-          .select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+          .select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
+            nativePhase: heartbeatRuns.nativePhase, resultJson: heartbeatRuns.resultJson,
             runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeSessionId: heartbeatRuns.nativeSessionId,
             costAccountedAt: heartbeatRuns.costAccountedAt })
           .from(heartbeatRuns)
@@ -14017,7 +14018,7 @@ async function executePaperclipNativeSessionAttempt(
         if (
           updatedRun &&
           runBeforeWrite &&
-          updatedRun.status !== runBeforeWrite.status
+          isNewTerminalRunFailure(runBeforeWrite, updatedRun)
         ) {
           terminalRunToReport = updatedRun;
         }
@@ -14200,8 +14201,7 @@ async function executePaperclipNativeSessionAttempt(
       // Pass the raw error only for closed settlement labels: its text bypasses
       // the identity redactor applied to the persisted message above.
       if (terminalRunToReport) {
-        void emitAgentTaskRun(input.db, terminalRunToReport);
-        void reportRunFailure(input.db, terminalRunToReport, { nativeCloseFailure: error });
+        emitTerminalRunFailure(input.db, terminalRunToReport, { failureReport: { nativeCloseFailure: error } });
       }
       await boundedExecutionCleanup(async () => {
         await stoppedLeaseRenewal;

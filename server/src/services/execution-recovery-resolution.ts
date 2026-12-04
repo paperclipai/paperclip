@@ -82,6 +82,8 @@ export function executionRecoverySettlementNote(input: {
 
 type ExecutionReconciliationInput = {
   db: Db;
+  /** Root database handle for post-commit telemetry when `db` is an outer transaction. */
+  telemetryDb?: Db;
   companyId: string;
   issueId: string;
   agentId: string | null;
@@ -93,12 +95,13 @@ type ExecutionReconciliationInput = {
 };
 
 export async function validateExecutionReconciliation(input: ExecutionReconciliationInput) {
+  const telemetryDb = input.telemetryDb ?? input.db;
   if (input.controllerContainment) {
     // Validation and contained-owner settlement must roll back together even
     // when a caller is not already inside the board route's transaction.
-    return input.db.transaction(tx => validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }, input.db));
+    return input.db.transaction(tx => validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }, telemetryDb));
   }
-  return validateExecutionReconciliationInScope(input, input.db);
+  return validateExecutionReconciliationInScope(input, telemetryDb);
 }
 
 async function validateExecutionReconciliationInScope(input: ExecutionReconciliationInput, telemetryDb: Db) {

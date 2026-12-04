@@ -50,8 +50,8 @@ import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { logger } from "../../middleware/logger.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
-import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
+import { emitTerminalRunFailure } from "../agent-task-run-telemetry.js";
+import { isNewTerminalRunFailure } from "../run-failure-report.js";
 import { nativeControllerAuthorityDigest, isNativeRunnerOwnershipHeld, readNativeRemoteExecutionOwnership } from "./native-runner-ownership.js";
 import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
@@ -2243,8 +2243,7 @@ export async function claimNativeRestartRecoveries(input: {
         retryAt: new Date(now.getTime() + 30_000) };
     });
     if (terminalRunToReport) {
-      void emitAgentTaskRun(input.db, terminalRunToReport);
-      void reportRunFailure(input.db, terminalRunToReport);
+      emitTerminalRunFailure(input.db, terminalRunToReport);
     }
     if (claimScope && "leaseOwner" in disposition) input.onClaim?.(disposition, claimScope);
     dispositions.push(disposition.kind === "awaiting_evidence"
@@ -2314,8 +2313,7 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
       return { kind: "blocked" as const, runId: row.run.id, reason };
     });
     if (terminalRunToEmit) {
-      void emitAgentTaskRun(db, terminalRunToEmit);
-      void reportRunFailure(db, terminalRunToEmit);
+      emitTerminalRunFailure(db, terminalRunToEmit);
     }
     return result;
   } catch (error) {

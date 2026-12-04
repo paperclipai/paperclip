@@ -46,7 +46,7 @@ const pendingRunFailureReports = new Set<Promise<void>>();
 /** Bounds the shutdown wait, so one stuck report cannot hang the process exit. */
 const PENDING_REPORT_DRAIN_TIMEOUT_MS = 5_000;
 
-function isRunFailureStatus(status: string): status is RunFailureStatus {
+export function isRunFailureStatus(status: string): status is RunFailureStatus {
   return status === "failed" || status === "timed_out" || status === "cancelled";
 }
 
@@ -57,18 +57,22 @@ type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "
  * `nativePhase: "retryable_failure"`. That is not terminal: the retry or the
  * workspace copy-back retry can still finish the run as succeeded.
  */
-function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
+export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
   return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
 }
 
 /**
- * Whether a status write is a new terminal failure to pass to `reportRunFailure`.
- * A status change counts. A run that leaves a pending native retry but stays
- * `failed` also counts, because `reportRunFailure` skipped its earlier write.
+ * Whether a status write is a new terminal failure for telemetry and
+ * `reportRunFailure`. A write into a pending native retry (`failed` with
+ * `nativePhase: "retryable_failure"`) is not terminal. A run that leaves a
+ * pending native retry into a terminal failure status counts, even when
+ * `status` stays `failed`, because its earlier write was skipped.
  */
 export function isNewTerminalRunFailure(before: RunFailureTransitionState, after: RunFailureTransitionState): boolean {
+  if (!isRunFailureStatus(after.status)) return false;
+  if (isPendingNativeRetry(after)) return false;
   if (after.status !== before.status) return true;
-  return isPendingNativeRetry(before) && !isPendingNativeRetry(after);
+  return isPendingNativeRetry(before);
 }
 
 function readTaskId(run: HeartbeatRun): string | null {
