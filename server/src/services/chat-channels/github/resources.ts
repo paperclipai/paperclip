@@ -256,7 +256,7 @@ export function createGitHubResources(db: Db, options: GitHubResourceOptions) {
     return {
       items: rows.slice(0, query.limit).map((row) => ({
         ...row,
-        executionDefaults: normalizeChatExecutionDefaultsForProvider("github", row.executionDefaults) ?? null,
+        executionDefaults: normalizeChatExecutionDefaultsForProvider("github", row.executionDefaults),
       })),
       nextOffset: rows.length > query.limit ? query.offset + query.limit : null,
       totalCount: counts!.totalCount,

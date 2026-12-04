@@ -2183,9 +2183,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           const [taskResource] = await taskTx.select({ executionDefaults: chatEndpointResources.executionDefaults })
             .from(chatEndpointResources).where(and(eq(chatEndpointResources.id, resource.id), eq(chatEndpointResources.endpointId, taskEndpoint.id)));
           const executionDefaults = resolveChatExecutionDefaults(
+            taskEndpoint.provider,
             taskEndpoint.executionDefaults,
             taskResource?.executionDefaults,
-            { provider: taskEndpoint.provider },
           );
           const responsibleUserId = taskUserId ?? taskEndpoint.sponsorUserId;
           await assertChatTaskCreationAccess(db, {

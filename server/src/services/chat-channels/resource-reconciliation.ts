@@ -180,7 +180,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
     const provider = endpoint?.provider ?? "";
     return resources.map((resource) => ({
       ...resource,
-      executionDefaults: normalizeChatExecutionDefaultsForProvider(provider, resource.executionDefaults) ?? null,
+      executionDefaults: normalizeChatExecutionDefaultsForProvider(provider, resource.executionDefaults),
       participants: imessageResourceParticipants(resource),
     }));
   }
@@ -287,7 +287,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
             const normalizedDefaults = normalizeChatExecutionDefaultsForProvider(
               endpoint.provider,
               entry.executionDefaults,
-            ) ?? null;
+            );
             await assertChatExecutionDefaultsAccess(db, {
               companyId: endpoint.companyId,
               assigneeAgentId: endpoint.assignedAgentId,
@@ -325,7 +325,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
               .set({
                 enabled: entry.enabled,
                 ...(entry.executionDefaults !== undefined
-                  ? { executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, entry.executionDefaults) ?? null }
+                  ? { executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, entry.executionDefaults) }
                   : {}),
                 updatedAt: new Date(),
               })

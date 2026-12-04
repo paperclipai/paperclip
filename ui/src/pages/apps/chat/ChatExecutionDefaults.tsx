@@ -58,24 +58,24 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
     () => new Map(projectList.map((project) => [project.id, project])),
     [projectList],
   );
-  const recentProjectIds = useMemo(() => getRecentProjectIds(), [companyId]);
-  const noneLabel = resource ? "Use connection defaults" : "No project";
-  const projectValue = resource
-    ? (current.projectId === undefined ? "" : current.projectId ?? NO_PROJECT_OPTION_ID)
-    : (current.projectId ?? "");
+  const [recentProjectIds, setRecentProjectIds] = useState<string[]>(() => getRecentProjectIds());
+  useEffect(() => {
+    setRecentProjectIds(getRecentProjectIds());
+  }, [companyId]);
+  const noneLabel = resource ? "Use connection defaults" : "Use task defaults";
+  const projectValue = current.projectId === undefined ? "" : (current.projectId ?? NO_PROJECT_OPTION_ID);
   const unavailableProjectId =
     current.projectId && !projects.isPending && !projectsById.has(current.projectId)
       ? current.projectId
       : null;
   const projectOptions = useMemo<InlineEntityOption[]>(() => {
-    const options: InlineEntityOption[] = [];
-    if (resource) {
-      options.push({
+    const options: InlineEntityOption[] = [
+      {
         id: NO_PROJECT_OPTION_ID,
         label: "No project",
         searchText: "no project none clear",
-      });
-    }
+      },
+    ];
     if (unavailableProjectId) {
       options.push({
         id: unavailableProjectId,
@@ -91,7 +91,7 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
       });
     }
     return options;
-  }, [projectList, resource, unavailableProjectId]);
+  }, [projectList, unavailableProjectId]);
   const workspaceValue = selectionKey(current.workspace);
   const choices = useMemo(() => {
     const map = new Map<string, TaskWorkspaceSelection>();
@@ -122,7 +122,10 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
       change({ ...rest, projectId: null });
       return;
     }
-    if (projectsById.has(nextId)) trackRecentProject(nextId);
+    if (projectsById.has(nextId)) {
+      trackRecentProject(nextId);
+      setRecentProjectIds(getRecentProjectIds());
+    }
     change({ ...rest, projectId: nextId });
   };
   const loadError = projects.isError || (allowWorkspace && workspaces.isError);
@@ -235,7 +238,11 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
       />
       {!allowWorkspace && (
         <p className="text-xs text-muted-foreground">
-          New tasks use isolated workspaces from the project default. Project access is checked for each task.
+          {current.projectId
+            ? "New tasks use the project’s default workspace. Project access is checked for each task."
+            : resource && current.projectId === undefined
+              ? "New tasks inherit the connection’s project and its default workspace. Project access is checked for each task."
+              : "New tasks use the default task workspace. Select a project to use its default workspace."}
         </p>
       )}
     </div>

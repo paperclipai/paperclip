@@ -134,7 +134,7 @@ async function submitForm() {
 }
 
 describe("ChatExecutionDefaults", () => {
-  it("uses the searchable rich project selector and hides workspace config when allowWorkspace is false", async () => {
+  it("uses the searchable rich project selector, updates recent ordering, and hides workspace config when allowWorkspace is false", async () => {
     await renderEditor({
       value: {
         projectId: "proj-paperclip",
@@ -145,7 +145,7 @@ describe("ChatExecutionDefaults", () => {
 
     expect(container.querySelectorAll("select")).toHaveLength(0);
     expect(container.textContent).not.toContain("Workspace");
-    expect(container.textContent).toContain("New tasks use isolated workspaces from the project default.");
+    expect(container.textContent).toContain("New tasks use the project’s default workspace.");
     expect(mocks.workspaces).not.toHaveBeenCalled();
 
     expect(projectTrigger()!.textContent).toContain("Paperclip");
@@ -155,11 +155,18 @@ describe("ChatExecutionDefaults", () => {
     const visibleOptions = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].map(
       (btn) => btn.textContent?.trim(),
     );
-    expect(visibleOptions).toEqual(["No project", "Security Ops"]);
+    expect(visibleOptions).toEqual(["Use task defaults", "Security Ops"]);
     await clickOption("Security Ops");
 
     expect(projectTrigger()!.textContent).toContain("Security Ops");
     expect(projectTrigger()!.querySelector('[aria-label="Private project"]')).not.toBeNull();
+
+    await openProjectPicker();
+    const reorderedLabels = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].map(
+      (btn) => btn.textContent?.trim(),
+    );
+    expect(reorderedLabels.slice(0, 2)).toEqual(["Use task defaults", "Security Ops"]);
+    await clickOption("Security Ops");
 
     await submitForm();
     expect(mocks.save).toHaveBeenCalledWith({ projectId: "proj-secret" });
@@ -176,16 +183,18 @@ describe("ChatExecutionDefaults", () => {
     });
 
     expect(projectTrigger()!.textContent).toContain("Use connection defaults");
+    expect(container.textContent).toContain("New tasks inherit the connection’s project and its default workspace.");
 
     await openProjectPicker();
     await clickOption("No project");
     expect(projectTrigger()!.textContent).toContain("No project");
+    expect(container.textContent).toContain("New tasks use the default task workspace. Select a project to use its default workspace.");
 
     await submitForm();
     expect(mocks.save).toHaveBeenCalledWith({ projectId: null });
   });
 
-  it("preserves the workspace selector for non-GitHub connections", async () => {
+  it("preserves distinct Use task defaults (undefined) and No project (null) states for non-resource endpoints", async () => {
     mocks.workspaces.mockResolvedValue([
       { id: "ws-1", name: "Shared files", status: "active", closedAt: null },
     ]);
@@ -201,11 +210,32 @@ describe("ChatExecutionDefaults", () => {
     });
 
     expect(mocks.workspaces).toHaveBeenCalledWith("company-1", { selectableForTask: true });
-    expect(projectTrigger()!.textContent).toContain("No project");
+    expect(projectTrigger()!.textContent).toContain("Use task defaults");
     expect(container.querySelectorAll("select")).toHaveLength(1);
+
+    await openProjectPicker();
+    await clickOption("No project");
+    expect(projectTrigger()!.textContent).toContain("No project");
+
+    await submitForm();
+    expect(mocks.save).toHaveBeenCalledWith({ projectId: null });
+
+    mocks.save.mockClear();
+    await renderEditor({
+      value: { projectId: null },
+      allowWorkspace: true,
+    });
+    expect(projectTrigger()!.textContent).toContain("No project");
+
+    await openProjectPicker();
+    await clickOption("Use task defaults");
+    expect(projectTrigger()!.textContent).toContain("Use task defaults");
+
+    await submitForm();
+    expect(mocks.save).toHaveBeenCalledWith(null);
   });
 
-  it("clears a saved project back to No project and surfaces unavailable saved projects", async () => {
+  it("clears a saved project back to Use task defaults and surfaces unavailable saved projects", async () => {
     await renderEditor({
       value: { projectId: "proj-deleted" },
       allowWorkspace: false,
@@ -214,8 +244,9 @@ describe("ChatExecutionDefaults", () => {
     expect(projectTrigger()!.textContent).toContain("Saved project (unavailable)");
 
     await openProjectPicker();
-    await clickOption("No project");
-    expect(projectTrigger()!.textContent).toContain("No project");
+    await clickOption("Use task defaults");
+    expect(projectTrigger()!.textContent).toContain("Use task defaults");
+    expect(container.textContent).toContain("New tasks use the default task workspace. Select a project to use its default workspace.");
 
     await submitForm();
     expect(mocks.save).toHaveBeenCalledWith(null);

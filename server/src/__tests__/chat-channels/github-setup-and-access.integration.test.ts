@@ -11,7 +11,8 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatSdkState, companySecrets, companies, companyMemberships, issueComments, issues, projects, toolConnections } from "@paperclipai/db";
+import { agents, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatSdkState, companySecrets, companies, companyMemberships, issueComments, issues, projects, projectWorkspaces, toolConnections } from "@paperclipai/db";
+import { instanceSettingsService } from "../../services/instance-settings.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {
@@ -3369,6 +3370,14 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
   });
 
   it("strips workspace overrides from GitHub execution defaults on read, write, and task creation while preserving project defaults", async () => {
+    const previousExperimental = await instanceSettingsService(db).getExperimental();
+    onTestFinished(async () => {
+      await instanceSettingsService(db).updateExperimental({
+        enableIsolatedWorkspaces: previousExperimental.enableIsolatedWorkspaces,
+      });
+    });
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+
     const fixture = await seedCompany();
     const { callbacks, endpoint, service } = await configuredGitHubEndpoint(fixture);
     const [project] = await db
@@ -3377,6 +3386,21 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
         companyId: fixture.companyId,
         name: "GitHub Review Project",
         status: "in_progress",
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultMode: "isolated_workspace",
+        },
+      })
+      .returning();
+    const [projectWorkspace] = await db
+      .insert(projectWorkspaces)
+      .values({
+        companyId: fixture.companyId,
+        projectId: project!.id,
+        name: "paperclipai/paperclip",
+        sourceType: "git_repo",
+        repoUrl: "https://github.com/paperclipai/paperclip",
+        isPrimary: true,
       })
       .returning();
     const [resource] = await service.listResources(endpoint.id);
@@ -3463,6 +3487,16 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     expect(conversations).toHaveLength(1);
     const [task] = await db.select().from(issues).where(eq(issues.id, conversations[0]!.issueId));
     expect(task?.projectId).toBe(project!.id);
-    expect(task?.workspaceSelection).toBeNull();
+    expect(task?.projectWorkspaceId).toBe(projectWorkspace!.id);
+    expect(task?.executionWorkspaceSettings).toMatchObject({ mode: "isolated_workspace" });
+    expect(task?.workspaceSelection).toEqual({
+      version: 1,
+      source: "project",
+      selection: {
+        kind: "configured_source",
+        projectWorkspaceId: projectWorkspace!.id,
+        mode: "managed_isolated",
+      },
+    });
   });
 });

@@ -57,17 +57,19 @@ export async function assertChatTaskCreationAccess(
 export function normalizeChatExecutionDefaultsForProvider(
   provider: string,
   defaults: ChatExecutionDefaults | null | undefined,
-): ChatExecutionDefaults | null | undefined {
-  if (provider !== "github" || defaults == null) return defaults;
-  if (defaults.workspace === undefined) return defaults;
-  const { workspace: _ignored, ...rest } = defaults;
-  return Object.keys(rest).length > 0 ? rest : null;
+): ChatExecutionDefaults | null {
+  if (defaults == null) return null;
+  const normalized: ChatExecutionDefaults = {
+    ...(defaults.projectId !== undefined ? { projectId: defaults.projectId } : {}),
+    ...(provider !== "github" && defaults.workspace !== undefined ? { workspace: defaults.workspace } : {}),
+  };
+  return Object.keys(normalized).length > 0 ? normalized : null;
 }
 
 export function resolveChatExecutionDefaults(
+  provider: string,
   endpoint: ChatExecutionDefaults | null | undefined,
   resource: ChatExecutionDefaults | null | undefined,
-  options?: { provider?: string },
 ): ChatExecutionDefaults {
   const base = chatExecutionDefaultsSchema.parse(endpoint ?? {});
   const override = chatExecutionDefaultsSchema.parse(resource ?? {});
@@ -77,7 +79,7 @@ export function resolveChatExecutionDefaults(
     ...(override.projectId !== undefined ? { projectId: override.projectId } : {}),
     ...(override.workspace !== undefined ? { workspace: override.workspace } : {}),
   };
-  if (options?.provider === "github") {
+  if (provider === "github") {
     delete resolved.workspace;
   }
   return resolved;
