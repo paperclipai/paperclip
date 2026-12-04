@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { MAX_ISSUE_REQUEST_DEPTH } from "../index.js";
 import {
   addIssueCommentSchema,
+  addIssueSwarmCommentSchema,
+  issueChannelInputSchema,
+  issueKvLabelsPatchSchema,
+  issueKvLabelsSchema,
+  issueResultSchemaRefSchema,
+  issueSchemaBlocksSchema,
   paperclipQuestionSetPayloadSchema,
   issueCommentMetadataSchema,
+  issueDocumentBatchQuerySchema,
   createIssueSchema,
   issueBlockedInboxAttentionSchema,
   resolveIssueRecoveryActionSchema,
@@ -16,6 +24,23 @@ import {
 import { createAgentSchema } from "./agent.js";
 
 describe("issue validators", () => {
+  it("bounds document batches before deduplication and normalizes keys and IDs", () => {
+    const id = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+    expect(issueDocumentBatchQuerySchema.parse({ key: " SENTRY-CASE ", issueIds: ` ${id},${id} ` })).toEqual({
+      key: "sentry-case", issueIds: [id.toLowerCase()], includeBody: true,
+    });
+    expect(issueDocumentBatchQuerySchema.parse({ key: "notes", issueIds: Array(200).fill(id).join(","), includeBody: "false" }).includeBody).toBe(false);
+    expect(issueDocumentBatchQuerySchema.safeParse({ key: "notes", issueIds: Array(201).fill(id).join(",") }).success).toBe(false);
+    expect(issueDocumentBatchQuerySchema.safeParse({ key: "notes", issueIds: [id] }).success).toBe(false);
+  });
+
+  it.each(["BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR", "PAPERCLIP_GITHUB_LAUNCHER_DIR"])("rejects task-owned managed shell selector %s", key => {
+    for (const name of [key, key.toLowerCase()]) {
+      const overrides = {adapterConfig:{env:{[name]:"/workspace/startup"}}};
+      expect(createIssueSchema.safeParse({title:"Task",assigneeAdapterOverrides:overrides}).success).toBe(false);
+      expect(updateIssueSchema.safeParse({assigneeAdapterOverrides:overrides}).success).toBe(false);
+    }
+  });
   it("retains an optional nonnegative integer version for prepared-task promotion", () => {
     expect(updateIssueSchema.parse({ status: "todo", expectedStatusVersion: 0 }).expectedStatusVersion).toBe(0);
     expect(updateIssueSchema.parse({}).expectedStatusVersion).toBeUndefined();
@@ -46,6 +71,14 @@ describe("issue validators", () => {
     for (const patch of [{ actionId: "bad-id" }, { attemptCount: -1 }, { attemptCount: 0.5 }, { maxAttempts: 0 }, { kind: "prose" }]) {
       expect(issueCommentMetadataSchema.safeParse({ ...metadata, recovery: { ...recovery, ...patch } }).success).toBe(false);
     }
+  });
+
+  it("accepts an optional attachment-preparation identity and rejects malformed markers", () => {
+    const metadata = { version: 1, sections: [{ rows: [{ type: "text", text: "Details" }] }] };
+    const attachmentPreparation = { attachmentId: "9af8228f-0be7-45ae-a104-6fbe0af6f1d3" };
+    expect(issueCommentMetadataSchema.parse({ ...metadata, attachmentPreparation }).attachmentPreparation).toEqual(attachmentPreparation);
+    expect(issueCommentMetadataSchema.parse(metadata).attachmentPreparation).toBeUndefined();
+    expect(issueCommentMetadataSchema.safeParse({ ...metadata, attachmentPreparation: { attachmentId: "bad-id" } }).success).toBe(false);
   });
 
   it("uses the same bounded unique upload ID contract for comment and update requests", () => {
@@ -354,6 +387,37 @@ describe("issue validators", () => {
     } }).success).toBe(true);
   });
 
+  it.each(["backlog", "in_progress", "blocked"] as const)("allows a complete controller containment request to retain %s status for locked route validation", sourceIssueStatus => {
+    const input = { actionId: "22222222-2222-4222-8222-222222222222", outcome: "restored", sourceIssueStatus,
+      executionReconciliation: { runId: "11111111-1111-4111-8111-111111111111", providerStopped: true,
+        controllerStopped: true, controllerAuthorityDigest: "a".repeat(64), actionOutcome: "mixed",
+        outcomeEvidence: "The original-host controller and provider stopped; action outcomes were reviewed." } };
+    // The real historical HTTP request failed here before its route could
+    // enforce same-status/current-authority checks. Syntax grants no authority.
+    expect(resolveIssueRecoveryActionSchema.parse(input)).toEqual(input);
+  });
+
+  it.each(["controller-only", "digest-only", "missing-action", "wrong-outcome", "partial-with-workspace-evidence"] as const)(
+    "rejects incomplete controller containment even when ordinary status validation would pass: %s", mode => {
+      const complete = { runId: "11111111-1111-4111-8111-111111111111", providerStopped: true,
+        controllerStopped: true, controllerAuthorityDigest: "a".repeat(64), actionOutcome: "mixed",
+        outcomeEvidence: "The original-host controller and provider stopped; action outcomes were reviewed." };
+      const ordinary = { runId: complete.runId, providerStopped: complete.providerStopped,
+        actionOutcome: complete.actionOutcome, outcomeEvidence: complete.outcomeEvidence };
+      const input = { actionId: mode === "missing-action" ? undefined : "22222222-2222-4222-8222-222222222222",
+        outcome: mode === "wrong-outcome" ? "blocked" : "restored",
+        sourceIssueStatus: mode === "wrong-outcome" ? "blocked" : "todo",
+        executionReconciliation: mode === "controller-only" ? { ...ordinary, controllerStopped: true }
+          : mode === "digest-only" ? { ...ordinary, controllerAuthorityDigest: complete.controllerAuthorityDigest }
+          : mode === "partial-with-workspace-evidence" ? { ...ordinary, controllerStopped: true,
+            workspaceRepairEvidence: "Retained workspace files were repaired and inspected separately." }
+          : complete };
+      const result = resolveIssueRecoveryActionSchema.safeParse(input);
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error.issues).toContainEqual(expect.objectContaining({ path: ["executionReconciliation"] }));
+    },
+  );
+
   it("allows cancelled recovery resolutions to atomically restore the source issue status", () => {
     expect(
       resolveIssueRecoveryActionSchema.parse({
@@ -391,6 +455,15 @@ describe("issue validators", () => {
         outcome: "escalated",
       }).success,
     ).toBe(false);
+  });
+
+  it("lets only a /swarm request through with an empty body, so the route refuses it in its own words", () => {
+    expect(addIssueSwarmCommentSchema.parse({ body: "", nativeCommand: "swarm" })).toMatchObject({ body: "", nativeCommand: "swarm" });
+    expect(addIssueSwarmCommentSchema.safeParse({ body: "", nativeCommand: undefined }).success).toBe(false);
+    // An empty ordinary comment is refused exactly as before.
+    expect(addIssueCommentSchema.safeParse({ body: "" }).error?.issues).toEqual([{ origin: "string", code: "too_small", minimum: 1,
+      inclusive: true, path: ["body"], message: "Too small: expected string to have >=1 characters" }]);
+    expect(addIssueCommentSchema.safeParse({ body: "", nativeCommand: "swarm" }).success).toBe(false);
   });
 
   it("normalizes escaped line breaks in issue comment bodies", () => {
@@ -499,6 +572,19 @@ describe("issue validators", () => {
 
     expect(response.summaryMarkdown).toBe("Summary\n\nNext action");
     expect(document.body).toBe("# Plan\n\nShip it");
+  });
+
+  it("accepts one answer per question up to the 64-question payload limit", () => {
+    const answers = Array.from({ length: 64 }, (_, i) => ({
+      questionId: `q${i}`,
+      optionIds: [],
+      otherText: null,
+    }));
+
+    expect(respondIssueThreadInteractionSchema.safeParse({ answers }).success).toBe(true);
+    expect(
+      respondIssueThreadInteractionSchema.safeParse({ answers: [...answers, answers[0]] }).success,
+    ).toBe(false);
   });
 
   it("clamps oversized requestDepth values on create", () => {
@@ -665,6 +751,12 @@ describe("issue validators", () => {
     expect(updateIssueSchema.safeParse(overrides).success).toBe(false);
   });
 
+  it.each(["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "paperclip_runner_prepared_harness_home"])("rejects task-level prepared storage via %s", key => {
+    const overrides = { assigneeAdapterOverrides: { adapterConfig: { env: { [key]: "/home/agent/.claude", TASK_FLAG: "kept" } } } };
+    expect(createIssueSchema.safeParse({ title: "Task", ...overrides }).success).toBe(false);
+    expect(updateIssueSchema.safeParse(overrides).success).toBe(false);
+  });
+
   it("rejects retired model profiles in agent runtime config", () => {
     const parsed = createAgentSchema.safeParse({
       name: "Coder",
@@ -703,10 +795,143 @@ describe("persisted canonical question initial text", () => {
       expect(paperclipQuestionSetPayloadSchema.safeParse(input({ initialText })).success).toBe(codePoints === 100_000);
     }
   });
+  it("bounds question text by the string length the Runner parser enforces", () => {
+    const within = paperclipQuestionSetPayloadSchema.safeParse(input({ prompt: "😀".repeat(2000) }));
+    expect(within.success).toBe(true);
+    for (const payload of [
+      input({ prompt: "😀".repeat(2000) + "x" }),
+      input({ id: "😀".repeat(81) }),
+      { ...input({}), title: "😀".repeat(501) },
+      { ...input({}), submitLabel: "😀".repeat(101) },
+    ]) {
+      expect(paperclipQuestionSetPayloadSchema.safeParse(payload).success).toBe(false);
+    }
+  });
   it("rejects non-text modes and unbounded or nonstring defaults", () => {
     for (const initialText of [null, 1, "x".repeat(100_001), "a".repeat(100_000) + "😀"]) {
       expect(paperclipQuestionSetPayloadSchema.safeParse(input({ initialText })).success).toBe(false);
     }
     expect(paperclipQuestionSetPayloadSchema.safeParse(input({ answerMode: "single_select", options: [{ id: "a", label: "A" }], initialText: "a" })).success).toBe(false);
+  });
+});
+
+describe("structured parity fields on canonical issue and comment validators", () => {
+  it("validates kvLabels, resultSchemaRef, channel, and schemaBlocks on createIssueSchema", () => {
+    const parsed = createIssueSchema.parse({
+      title: "Structured task",
+      kvLabels: { "stage.phase": "triage", severity: "high" },
+      resultSchemaRef: "  Finding@1 ",
+      channel: "  #build/auth  ",
+      schemaBlocks: [
+        { schema: "finding", version: 1, data: { severity: "high", title: "Leak" } },
+      ],
+    });
+    expect(parsed.kvLabels).toEqual({ "stage.phase": "triage", severity: "high" });
+    expect(parsed.resultSchemaRef).toBe("finding@1");
+    expect(parsed.channel).toBe("#build/auth");
+    expect(parsed.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Leak" } },
+    ]);
+
+    expect(
+      createIssueSchema.parse({
+        title: "UUID channel",
+        channel: "11111111-1111-4111-8111-111111111111",
+        resultSchemaRef: null,
+      }),
+    ).toMatchObject({
+      channel: "11111111-1111-4111-8111-111111111111",
+      resultSchemaRef: null,
+    });
+
+    // Reject reserved paperclip.* keys, >64 kvLabels, invalid schema refs, subtree/blank channels, >32 schemaBlocks
+    expect(
+      createIssueSchema.safeParse({
+        title: "Reserved key",
+        kvLabels: { "paperclip.internal": "1" },
+      }).success,
+    ).toBe(false);
+    expect(
+      createIssueSchema.safeParse({
+        title: "Too many labels",
+        kvLabels: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`k${i}`, "v"])),
+      }).success,
+    ).toBe(false);
+    for (const badRef of ["finding", "finding@0", "@1", "", "bad name@1"]) {
+      expect(
+        createIssueSchema.safeParse({ title: "Bad ref", resultSchemaRef: badRef }).success,
+      ).toBe(false);
+    }
+    for (const badChannel of ["", "   ", "#", "build/auth/", "build/*", "bad space"]) {
+      expect(
+        createIssueSchema.safeParse({ title: "Bad channel", channel: badChannel }).success,
+      ).toBe(false);
+    }
+    expect(
+      createIssueSchema.safeParse({
+        title: "Too many blocks",
+        schemaBlocks: Array.from({ length: 33 }, () => ({
+          schema: "finding",
+          version: 1,
+          data: {},
+        })),
+      }).success,
+    ).toBe(false);
+  });
+
+  it("supports kvLabels set/unset, null clears, and comment structured fields on updateIssueSchema and addIssueCommentSchema", () => {
+    const patch = updateIssueSchema.parse({
+      kvLabels: { stage: "review", stale_key: null },
+      resultSchemaRef: null,
+      channel: null,
+      schemaBlocks: [{ schema: "test-report", version: 1, data: { passed: true } }],
+      comment: "Verified locally",
+      commentKvLabels: { verdict: "pass" },
+      commentSchemaBlocks: [{ schema: "test-report", version: 1, data: { passed: true } }],
+    });
+    expect(patch.kvLabels).toEqual({ stage: "review", stale_key: null });
+    expect(patch.resultSchemaRef).toBeNull();
+    expect(patch.channel).toBeNull();
+    expect(patch.schemaBlocks).toHaveLength(1);
+    expect(patch.commentKvLabels).toEqual({ verdict: "pass" });
+    expect(patch.commentSchemaBlocks).toHaveLength(1);
+
+    // Omitted fields remain undefined (no injected defaults)
+    const emptyPatch = updateIssueSchema.parse({});
+    expect(emptyPatch.kvLabels).toBeUndefined();
+    expect(emptyPatch.resultSchemaRef).toBeUndefined();
+    expect(emptyPatch.channel).toBeUndefined();
+    expect(emptyPatch.schemaBlocks).toBeUndefined();
+
+    // Reserved keys rejected on unset too
+    expect(
+      updateIssueSchema.safeParse({ kvLabels: { "paperclip.system": null } }).success,
+    ).toBe(false);
+
+    const comment = addIssueCommentSchema.parse({
+      body: "Found issue",
+      kvLabels: { kind: "audit" },
+      schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "low", title: "Nit" } }],
+    });
+    expect(comment.kvLabels).toEqual({ kind: "audit" });
+    expect(comment.schemaBlocks).toHaveLength(1);
+    expect(
+      addIssueCommentSchema.safeParse({
+        body: "Bad key",
+        kvLabels: { "paperclip.secret": "no" },
+      }).success,
+    ).toBe(false);
+
+    // Ensure Zod v4 z.toJSONSchema succeeds for Public MCP tool input schemas
+    const jsonSchema = z.toJSONSchema(
+      z.object({
+        kvLabels: issueKvLabelsSchema.optional(),
+        kvPatch: issueKvLabelsPatchSchema.optional(),
+        resultSchemaRef: issueResultSchemaRefSchema.nullable().optional(),
+        channel: issueChannelInputSchema.nullable().optional(),
+        schemaBlocks: issueSchemaBlocksSchema.optional(),
+      }),
+    );
+    expect(jsonSchema).toMatchObject({ type: "object" });
   });
 });
