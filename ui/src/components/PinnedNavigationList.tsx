@@ -41,7 +41,7 @@ function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; use
       className="absolute right-10 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100"><PinOff className="size-3.5" /></button>
     {handle}
   </div>;
-  return <SortablePinnedRow id={item.key} label={item.label} className="relative"
+  return <SortablePinnedRow id={item.key} label={item.label} data-pin-key={item.key} className="relative"
     handleClassName="right-3 size-7" handleIconClassName="size-3.5">
     {handle => {
       if (item.project) {
