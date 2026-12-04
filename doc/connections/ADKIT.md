@@ -1,9 +1,9 @@
 # AdKit
 
 Updated: 2026-12-03. Status: catalog definition reviewed against official
-documentation, live provider metadata and the provider's server source. A
-local instance completed discovery, client registration and the start of
-sign-in. Live account qualification is outstanding.
+documentation, live provider metadata and the provider's server source. Browser
+sign-in completed the live lifecycle on a local instance with a real AdKit
+account and read calls only. No write was executed.
 
 AdKit (`adkit.so`) is an ads manager for AI agents. Its hosted MCP server reads
 and changes ad campaigns on Meta, Google, TikTok, LinkedIn, Reddit, Microsoft
@@ -97,7 +97,8 @@ The authorization server supports the `authorization_code` and
 (`token_endpoint_auth_method: none`). It advertises one scope, `mcp`. It does
 not advertise a Client ID Metadata Document or a revocation endpoint. The
 server reports MCP protocol version `2024-11-05`, a handshake-based version
-(see [MCP protocol versions](./MCP-PROTOCOL-VERSIONS.md)).
+(see [MCP protocol versions](./MCP-PROTOCOL-VERSIONS.md)). Discovery and calls
+through Paperclip worked with it.
 
 ## Scopes
 
@@ -119,17 +120,24 @@ choice, the connection follows the default of each AdKit project. A new AdKit
 project starts on Draft + Publish. The workspace role of the user is the upper
 limit. Source: [Access levels](https://adkit.so/docs/agents/access-levels).
 
+The user can also change the level after sign-in, in AdKit under
+**Devices & Keys**. The live run did this: the approval used the default
+level, the entry was then set to Read-only, and `adkit_status` reported
+`level: read` and `canPublish: false`.
+
 ## Token behavior
 
-These statements come from the AdKit server source. They were not exercised
-through Paperclip.
-
-- An access token is valid for 30 days. The token response carries
-  `expires_in` and a refresh token.
+- An access token is valid for 30 days. In the live run, the stored expiry
+  was 30 days after sign-in.
+- The token response carries a refresh token. In the live run, Paperclip
+  stored `oauth.access_token` and `oauth.refresh_token` references on the
+  grant. A token refresh was not exercised.
 - The grant ends when the user removes or disables the connection in AdKit,
-  under **Devices & Keys**. Reconnect to continue.
-- Removing the connection in Paperclip deletes the stored tokens. It does not
-  remove the entry in AdKit, because AdKit has no revocation endpoint.
+  under **Devices & Keys**. Reconnect to continue. This statement comes from
+  the AdKit documentation and was not exercised.
+- Removing the connection in Paperclip does not remove the entry in AdKit,
+  because AdKit has no revocation endpoint. After the live run, the entries
+  were still listed in AdKit under **Devices & Keys**.
 
 ## Redirect constraints
 
@@ -176,18 +184,23 @@ AdKit under **Devices & Keys**.
 
 ### Consent interaction
 
-The AdKit approval screen shows the client name, the redirect URL, the access
-level, the signed-in email address, and the **Authorize agent** and **Deny**
-buttons. **Authorize agent** is enabled as soon as the screen loads; there is
-no intentional delay. A signed-out user signs in first and returns to the same
-screen. This description comes from the AdKit application source.
+AdKit answers the authorize URL with HTTP 302 to its approval screen at
+`https://mcp.adkit.so/setup`. In the live run, the screen had the title
+**Connect an app to AdKit** and showed these rows: **Name provided**
+(`Paperclip localhost-3199`), **Connection** (`App on this computer`),
+**Redirect URL**, and **Access** with a **Change** link. It also showed the
+signed-in email address and the **Deny** and **Authorize agent** buttons.
+**Authorize agent** was enabled as soon as the screen loaded; there is no
+intentional delay. The user was already signed in to AdKit, so no sign-in
+step showed.
 
-On 2026-12-03 a local instance built the authorize URL, and AdKit answered it
-with HTTP 302 to the approval screen at `https://mcp.adkit.so/setup`. The
-request carried the client name `Paperclip localhost-3199`. No person signed
-in, so the screen itself was not exercised. Paperclip opens the screen in a
-new window and keeps an **Open sign-in in a new tab** link for browsers that
-block the window.
+The **Access** row reads `Default access` until the user changes it. **Change**
+opens a dialog with a **Custom access** switch and the levels Read-only,
+Draft only, and Draft + Publish. With Read-only selected, the screen says
+that the app can view campaigns and reports and cannot change anything.
+
+Paperclip opens the screen in a new window and keeps an **Open sign-in in a
+new tab** link for browsers that block the window.
 
 ## Capabilities and policy
 
@@ -227,9 +240,9 @@ Every other tool is a write, including a tool that AdKit adds later with a
 read annotation. Add it to the list after review. A provider annotation can
 raise a risk level and never lowers it.
 
-The tool list comes from the AdKit server source and the public tool table at
-<https://github.com/adkit/ads-mcp#tools>. It was not observed through
-Paperclip discovery.
+Paperclip discovery returned these 11 tools on 2026-12-03, each with the
+risk level above. The public tool table is at
+<https://github.com/adkit/ads-mcp#tools>.
 
 ## Transport and auth
 
@@ -286,26 +299,38 @@ frame.
 
 Environment: local instance in `local_trusted` mode at
 `http://127.0.0.1:3199`, embedded database, 2026-12-03, on `master` at
-`0208bbfbf` plus this definition. No AdKit account was used, so the lifecycle
-stops before consent.
+`0208bbfbf` plus this definition. A real AdKit account on the hosted service
+was used. The connection was Read-only in AdKit for every call. The agent in
+the board Test calls was a placeholder that never ran.
 
 | Scenario | `mcp-oauth` |
 | --- | --- |
-| Setup and consent | Partial. The AdKit card and both icons show in Apps in the light and dark themes. `/apps/connect?source=adkit` opened the sign-in method. Preflight reported a reachable endpoint (HTTP 401), OAuth metadata and a registration endpoint. Consent: not run. |
-| Authentication | Partial. Discovery selected the issuer `https://mcp.adkit.so`. Registration returned a public client for `http://localhost:3199/api/tools/oauth/callback`, and Paperclip saved a draft connection. The authorize URL carried PKCE `S256`, `state`, the scope `mcp` and the resource `https://mcp.adkit.so`. AdKit answered it with HTTP 302 to its approval screen. Sign-in and the token exchange: not run. |
-| Catalog and configuration | Not run. A unit test covers the reviewed tool list. |
-| Allowed execution | Not run. |
-| Denied execution | Not run. |
-| Runtime delivery | Not run. |
-| Refresh and recovery | Not run. |
-| Revoke and reconnect | Not run. |
-| Activity and secret handling | Not run. |
+| Setup and consent | Pass. The AdKit card and both icons show in Apps in the light and dark themes. `/apps/connect?source=adkit` opened the sign-in method. Preflight reported a reachable endpoint (HTTP 401), OAuth metadata and a registration endpoint. The AdKit approval screen named `Paperclip localhost-3199` and the callback `http://localhost:3199/api/tools/oauth/callback`. |
+| Authentication | Pass. Discovery selected the issuer `https://mcp.adkit.so`, registration returned a public client, and the callback stored `oauth.access_token` and `oauth.refresh_token` references on the organization grant with the scope `mcp`. The stored expiry was 30 days after sign-in. |
+| Catalog and configuration | Pass. 11 actions: 4 read, 3 write, 4 destructive; all active. Every tool carried annotations. |
+| Allowed execution | Pass for reads. `adkit_help`, `adkit_projects` with `operation: "projects.list"`, and `adkit_status` each returned in less than 1 s. All were `allow_explicit_grant`. Result values omitted. Write execution: not run. |
+| Denied execution | Pass. A call with an agent of another company got HTTP 403, and that company listed no connections. Declared blocked or quarantined actions: not applicable, none are declared. |
+| Runtime delivery | Not run. The connection adds no gateway logic, so only board Test calls were made. |
+| Refresh and recovery | Pass for health check and catalog refresh: all 11 actions were retained and the read succeeded again. Token refresh: not run. |
+| Revoke and reconnect | Pass for removal: the connection was archived and the next call returned HTTP 404 `tool_not_found`. Revocation in AdKit and reconnect after removal: not run. |
+| Activity and secret handling | Pass. The four calls wrote four `policy_decision` and four `call_completed` events. A scan of the API responses and the server log found no token value. |
 
 Limits of this evidence:
 
-- No sign-in, token exchange, tool discovery or governed call was made
-  through Paperclip. The draft connection never became active.
-- The token lifetime, the refresh grant and the approval screen are described
-  from the AdKit source, not from an observed connection.
-- Sign-in from an HTTPS instance was not exercised. Registration with an HTTPS
-  callback was probed and accepted.
+- No write or destructive tool was called. No campaign was created, changed
+  or published, and no file was uploaded. Execution of those tools is
+  unqualified.
+- Sign-in needed two approvals in this run. The first callback returned to
+  the connect screen, Paperclip started sign-in again, and the second
+  approval completed the connection. AdKit then listed two entries with the
+  same name; one was never used. The run opened the sign-in link in the tab
+  of the connect screen, not in the standard new window, so the cause was not
+  isolated.
+- Both approvals used the default access level (`Default · Draft only` for
+  the project of the test account). The entry in use was set to Read-only in
+  AdKit before the first call.
+- Registration with a Paperclip Cloud HTTPS callback was probed and accepted.
+  Sign-in, the token exchange and calls from an HTTPS instance were not
+  exercised.
+- Board Test calls only; no agent run. Token refresh, reconnect after removal
+  and revocation in AdKit were not run.
