@@ -177,6 +177,27 @@ describe("acpx identity split and launch environment", () => {
     });
   });
 
+  it("keeps local-lane provider additions out of the ACP projection", () => {
+    // These keys are inherited by local CLI adapter runs only. The ACP lane
+    // keeps its own provider map.
+    const inherited = {
+      PATH: "/usr/bin",
+      GROK_HOME: "/host/grok",
+      CURSOR_API_KEY: "cursor-host-secret",
+      DEEPSEEK_API_KEY: "deepseek-host-secret",
+      OPENROUTER_API_KEY: "openrouter-host-secret",
+      ZAI_API_KEY: "zai-host-secret",
+    };
+
+    for (const agent of ["grok", "cursor", "opencode", "hermes", "codex", "__proto__"]) {
+      expect(projectAcpxInheritedHostEnvironment(inherited, agent, true)).toEqual({ PATH: "/usr/bin" });
+    }
+    expect(projectAcpxInheritedHostEnvironment(inherited, "pi", true)).toEqual({
+      PATH: "/usr/bin",
+      OPENROUTER_API_KEY: "openrouter-host-secret",
+    });
+  });
+
   it("does not project any ambient host environment across a remote boundary", () => {
     const inherited = {
       PATH: "/host/bin",

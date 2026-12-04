@@ -129,6 +129,12 @@ export async function testEnvironment(
     if (typeof value === "string") env[key] = value;
   }
   const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env }));
+  // Probe spawns (`pi --list-models`, `pi -p`) get the adapter-built env plus
+  // PATH, as a real run does: runChildProcess adds the host context (HOME for
+  // Pi's auth.json) and the "pi" provider keys. runtimeEnv, which carries the
+  // server env, only serves command resolution.
+  const probeEnv: Record<string, string> = { ...env };
+  if (runtimeEnv.PATH) probeEnv.PATH = runtimeEnv.PATH;
 
   const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");
   if (cwdInvalid) {
@@ -174,7 +180,7 @@ export async function testEnvironment(
   // model/auth issues directly.
   if (!targetIsRemote && canRunProbe) {
     try {
-      const discovered = await discoverPiModelsCached({ command, cwd, env: runtimeEnv });
+      const discovered = await discoverPiModelsCached({ command, cwd, env: probeEnv });
       if (discovered.length > 0) {
         checks.push({
           code: "pi_models_discovered",
@@ -215,7 +221,7 @@ export async function testEnvironment(
   } else if (canRunProbe) {
     // Verify model is in the list
     try {
-      const discovered = await discoverPiModelsCached({ command, cwd, env: runtimeEnv });
+      const discovered = await discoverPiModelsCached({ command, cwd, env: probeEnv });
       const modelExists = discovered.some((m: { id: string }) => m.id === configuredModel);
       if (modelExists) {
         checks.push({
@@ -270,8 +276,9 @@ export async function testEnvironment(
         command,
         args,
         {
+          inheritedEnvProfile: "pi",
           cwd,
-          env: runtimeEnv,
+          env: probeEnv,
           timeoutSec: 60,
           graceSec: 5,
           onLog: async () => {},
@@ -311,7 +318,7 @@ export async function testEnvironment(
           level: "warn",
           message: "Pi is installed, but provider authentication is not ready.",
           ...(detail ? { detail } : {}),
-          hint: "Set provider API key environment variable (e.g., ANTHROPIC_API_KEY, XAI_API_KEY) and retry.",
+          hint: "Set the provider API key (e.g., ANTHROPIC_API_KEY, XAI_API_KEY) in the agent's adapter env and retry.",
         });
       } else {
         checks.push({

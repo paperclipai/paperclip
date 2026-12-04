@@ -401,6 +401,7 @@ export async function testEnvironment(
           probeCommand,
           args,
           {
+            inheritedEnvProfile: "claude",
             cwd,
             env: probeEnv,
             timeoutSec: helloProbeTimeoutSec,

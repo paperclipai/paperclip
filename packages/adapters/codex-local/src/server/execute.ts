@@ -1165,8 +1165,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (observabilityProfile) {
         let qualified = false;
         try {
+          // The check gets the adapter-built env plus PATH, like the run itself.
+          // runtimeEnv carries the server env and only resolves commands.
+          const versionProbeEnv: Record<string, string> = { ...env };
+          if (runtimeEnv.PATH) versionProbeEnv.PATH = runtimeEnv.PATH;
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
-            cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
+            inheritedEnvProfile: "codex",
+            cwd, env: versionProbeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
           qualified = version.exitCode === 0 && /^codex-cli 0\.170\.0\s*$/.test(version.stdout.trim());
         } catch { /* Export qualification must not block baseline work. */ }
@@ -1464,6 +1469,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         try {
           const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+            inheritedEnvProfile: "codex",
             onProcessStopped: providerStop.beginInvocation(),
             cwd,
             env,

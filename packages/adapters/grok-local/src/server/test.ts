@@ -228,6 +228,7 @@ export async function testEnvironment(
       command,
       ["models"],
       {
+        inheritedEnvProfile: "grok",
         cwd,
         env,
         timeoutSec: Math.max(1, asNumber(config.helloProbeTimeoutSec, 45)),
@@ -334,6 +335,7 @@ export async function testEnvironment(
       command,
       probeArgs,
       {
+        inheritedEnvProfile: "grok",
         cwd,
         env,
         timeoutSec: Math.max(1, asNumber(config.helloProbeTimeoutSec, 45)),

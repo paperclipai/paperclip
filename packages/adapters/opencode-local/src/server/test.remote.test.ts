@@ -71,6 +71,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
+import { buildInheritedChildProcessEnv } from "@paperclipai/adapter-utils/server-utils";
 import { testEnvironment } from "./test.js";
 import { discoverOpenCodeModels, ensureOpenCodeModelConfiguredAndAvailable } from "./models.js";
 
@@ -170,8 +171,14 @@ describe("opencode remote environment diagnostics", () => {
     vi.mocked(ensureOpenCodeModelConfiguredAndAvailable).mockResolvedValueOnce([{ id: "provider/model", label: "Model" }]);
     await testEnvironment({ companyId: "company-1", adapterType: "opencode_local",
       config: { model: "provider/model", env: { XDG_CONFIG_HOME: configHome } } });
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [unknown, unknown, unknown, unknown, { env: Record<string, string> }];
-    expect(call[4].env).toMatchObject({ HOME: "/host/user", XDG_DATA_HOME: "/host/user/.local/share" });
+    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [
+      unknown, unknown, unknown, unknown, { env: Record<string, string>; inheritedEnvProfile?: string | null },
+    ];
+    // The probe does not override the host home: the child inherits it as host
+    // context through the "opencode" profile, under the explicit env.
+    expect(call[4].inheritedEnvProfile).toBe("opencode");
+    const childEnv = { ...buildInheritedChildProcessEnv(call[4].inheritedEnvProfile ?? null), ...call[4].env };
+    expect(childEnv).toMatchObject({ HOME: "/host/user", XDG_DATA_HOME: "/host/user/.local/share" });
   });
 
   it("rejects a malformed native model before starting the probe", async () => {

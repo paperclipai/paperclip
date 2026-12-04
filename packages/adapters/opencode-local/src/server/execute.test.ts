@@ -82,6 +82,85 @@ describe("OpenCode local skill injection", () => {
     expect(prompt).not.toContain("Create child issues");
   });
 
+  it("runs the local OpenCode child with the opencode inherited env profile", async () => {
+    const commandPath = path.join(configHome, "fake-opencode");
+    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    runProcessMock.mockReset();
+    runProcessMock.mockResolvedValue(probeResult({ stdout: JSON.stringify({
+      type: "text", sessionID: "env-session", part: { text: "Reply" },
+    }) }));
+    // Fixture value only.
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    try {
+      const result = await execute({
+        runId: "env-profile-run",
+        agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: commandPath, cwd: configHome, model: "openai/gpt-5",
+          env: { OPENCODE_ALLOW_ALL_MODELS: "1", GATEWAY_API_KEY: "fake-gateway-key" },
+        },
+        context: {},
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(runProcessMock).toHaveBeenCalled();
+      for (const call of runProcessMock.mock.calls) {
+        expect(call[4]).toMatchObject({ inheritedEnvProfile: "opencode" });
+        expect(call[4].env).not.toHaveProperty("DATABASE_URL");
+      }
+      expect(runProcessMock.mock.calls.at(-1)![4].env.GATEWAY_API_KEY).toBe("fake-gateway-key");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps the server environment out of the run's local model availability probe", async () => {
+    // A fake CLI that records env key names (never values) for `opencode models`.
+    const capturePath = path.join(configHome, "models-spawns.jsonl");
+    const commandPath = path.join(configHome, "fake-opencode-models");
+    await fs.writeFile(commandPath, [
+      `#!${process.execPath}`,
+      "const fs = require(\"node:fs\");",
+      `fs.appendFileSync(${JSON.stringify(capturePath)}, JSON.stringify(Object.keys(process.env)) + "\\n");`,
+      "process.stdout.write(\"openai/gpt-5\\n\");",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    runProcessMock.mockReset();
+    runProcessMock.mockResolvedValue(probeResult({ stdout: JSON.stringify({
+      type: "text", sessionID: "models-session", part: { text: "Reply" },
+    }) }));
+    // Fixture values only. The availability probe only runs without the bypass.
+    vi.stubEnv("OPENCODE_ALLOW_ALL_MODELS", "");
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    vi.stubEnv("GH_TOKEN", "fake-gh-token");
+    try {
+      const result = await execute({
+        runId: "models-probe-env-run",
+        agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: commandPath, cwd: configHome, model: "openai/gpt-5",
+          env: { GATEWAY_API_KEY: "fake-gateway-key" },
+        },
+        context: {},
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      const spawns = (await fs.readFile(capturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
+      expect(spawns.length).toBeGreaterThan(0);
+      for (const keys of spawns) {
+        expect(keys).not.toContain("DATABASE_URL");
+        expect(keys).not.toContain("GH_TOKEN");
+        expect(keys).toContain("GATEWAY_API_KEY");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("delivers assignment context on an ordinary task turn and rebuilds it after resume fallback", async () => {
     const commandPath = path.join(configHome, "fake-opencode-context");
     await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });

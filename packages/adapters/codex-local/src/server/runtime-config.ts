@@ -1,6 +1,7 @@
 import { isOpenRouterUrl, openRouterAttributionHeaders, OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { buildInheritedChildProcessEnv } from "@paperclipai/adapter-utils/server-utils";
 
 type PreparedCodexRuntimeConfig = {
   notes: string[];
@@ -73,7 +74,8 @@ function expandEnvPlaceholders<T>(value: T, resolve: (name: string) => string | 
 // Scalar fields are emitted verbatim as TOML key = value pairs; plain-object
 // fields (query_params, http_headers, ...) are emitted as inline tables and
 // arrays of scalars as TOML arrays. String values may use {env:VAR}
-// placeholders, expanded server-side against the run env and process.env.
+// placeholders, expanded server-side against the run env and the server env
+// that a "codex" child may inherit.
 function parseCodexProvidersConfig(
   raw: unknown,
   resolveEnv: (name: string) => string | undefined,
@@ -346,7 +348,11 @@ export async function prepareCodexRuntimeConfig(input: {
   env: Record<string, string>;
   codexHome: string | null;
 }): Promise<PreparedCodexRuntimeConfig> {
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? process.env[name];
+  // A placeholder resolves from the agent's configured env, then from the
+  // server env that a "codex" child may inherit (host context and its
+  // provider keys). A server-only secret is never written into the config file.
+  const inheritedEnv = buildInheritedChildProcessEnv("codex");
+  const resolveEnv = (name: string): string | undefined => input.env[name] ?? inheritedEnv[name];
   const notes: string[] = [];
   const parsed = parseCodexProvidersConfig(
     input.env.PAPERCLIP_CODEX_PROVIDERS ?? process.env.PAPERCLIP_CODEX_PROVIDERS,

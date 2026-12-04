@@ -117,6 +117,7 @@ async function probeClaudeCommandVersion(input: {
     input.command,
     ["--version"],
     {
+      inheritedEnvProfile: "claude",
       cwd: input.cwd,
       env: input.env,
       timeoutSec: input.timeoutSec > 0 ? Math.max(1, Math.min(input.timeoutSec, 20)) : 20,
@@ -159,6 +160,7 @@ async function probeClaudeCommandSupportsEffortFlag(input: {
     input.command,
     ["--help"],
     {
+      inheritedEnvProfile: "claude",
       cwd: input.cwd,
       env: input.env,
       timeoutSec: input.timeoutSec > 0 ? Math.max(1, Math.min(input.timeoutSec, 20)) : 20,

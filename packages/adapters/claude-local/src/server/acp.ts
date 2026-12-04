@@ -772,6 +772,7 @@ export async function probeClaudeAcpSandboxLogin(input: {
   let probe: Awaited<ReturnType<typeof runAdapterExecutionTargetProcess>>;
   try {
     probe = await runAdapterExecutionTargetProcess(runId, target, command, args, {
+      inheritedEnvProfile: "claude",
       cwd,
       env,
       timeoutSec,

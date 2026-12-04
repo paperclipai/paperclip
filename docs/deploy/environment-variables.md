@@ -279,6 +279,51 @@ These are set automatically by the server when invoking agents:
 | `PAPERCLIP_APPROVAL_STATUS` | Approval decision |
 | `PAPERCLIP_LINKED_ISSUE_IDS` | Comma-separated linked issue IDs |
 
+### What local agent processes inherit from the server
+
+A local agent process does not inherit the whole server environment. The same rule applies to the environment test and to model discovery, because these probes also start the agent CLI. Each of these processes gets only:
+
+- **Host context:** `PATH`, `HOME`, the user and shell variables, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, the temporary directories, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, the certificate variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`), and the proxy variables.
+- **The provider keys of its adapter:** see the table below.
+- **Paperclip runtime values:** `PAPERCLIP_RUNTIME_API_URL`, `PAPERCLIP_LISTEN_HOST`, `PAPERCLIP_LISTEN_PORT`, and the variables in the table above.
+- **The configured env of the agent:** all values in the adapter `env` of the agent, bound secrets included. Paperclip does not filter these values.
+
+| Adapter | Provider keys inherited from the server |
+|---------|------------------------------------------|
+| `claude_local` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `ANTHROPIC_BEDROCK_BASE_URL`, and the AWS Bedrock variables (`AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`) |
+| `codex_local` | `OPENAI_API_KEY`, `CODEX_API_KEY` |
+| `opencode_local` | The API keys that the ACP provider lists name (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `KIMI_API_KEY`, `MOONSHOT_API_KEY`, `KIMI_MODEL_API_KEY`, `XAI_API_KEY`), plus `OPENROUTER_API_KEY` and `DEEPSEEK_API_KEY` |
+| `pi_local` | The credential names that the pinned Pi SDK reads, as the Paperclip runner lists them (`PI_CREDENTIAL_NAMES`): for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `DEEPSEEK_API_KEY`, `HF_TOKEN`, and `AWS_BEARER_TOKEN_BEDROCK`. `COPILOT_GITHUB_TOKEN` is not included |
+| `gemini_local` | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_GENAI_USE_GCA` |
+| `kimi_local` | `KIMI_API_KEY`, `MOONSHOT_API_KEY`, `KIMI_MODEL_NAME`, `KIMI_MODEL_API_KEY`, `KIMI_MODEL_BASE_URL`, `KIMI_MODEL_PROVIDER_TYPE`, `KIMI_CODE_HOME` |
+| `grok_local` | `XAI_API_KEY`, `GROK_HOME` |
+| `cursor` | `CURSOR_API_KEY` |
+| `hermes_local` | `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `MINIMAX_API_KEY` |
+| `process` | None |
+
+Server-only variables such as `DATABASE_URL` and `BETTER_AUTH_SECRET` do not go to agent runs or to these probes. If an agent needs another server variable, set it in the adapter `env` of that agent.
+
+GitHub credentials follow the GitHub authentication mode of the run. In host mode, Paperclip copies these server variables into the run env on purpose: `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `PAPERCLIP_GIT_TOKEN`, `GH_CONFIG_DIR`, the `GIT_CONFIG_*` variables, the Git author and committer names and emails, `GIT_ASKPASS`, `SSH_ASKPASS`, `SSH_AUTH_SOCK`, `GIT_SSH`, and `GIT_SSH_COMMAND`.
+
+The `{env:NAME}` placeholders in `PAPERCLIP_OPENCODE_PROVIDERS`, `PAPERCLIP_PI_PROVIDERS`, and `PAPERCLIP_CODEX_PROVIDERS` follow the same rule. Paperclip writes the expanded values into a config file that the agent can read. A placeholder resolves from the adapter `env` of the agent first, then from the server variables that the adapter may inherit. A placeholder that names another server variable stays unexpanded.
+
+For an SSH target, the remote agent command gets only its explicit env. The local SSH client keeps the sanitized server environment, because it can need host SSH context such as `SSH_AUTH_SOCK`. Some setup commands on a sandbox target get more than the explicit env: see the known limitations below.
+
+Some helper processes still get the whole server environment. None of them runs an agent turn with tools:
+
+- the Claude quota readers: `claude auth status`, and the `/usage` probe, which runs without tools and without the `ANTHROPIC_*` variables;
+- the Codex quota reader (`codex app-server`), which sends account-read requests only;
+- the Codex and Grok auth-merge decision scripts;
+- the Cursor model list (`agent models`) that the server reads for the adapter model list;
+- the Git context probe that runs before a local run. In GitHub host mode, it reads the GitHub variables on purpose;
+- the agent avatar worker pool. Its worker thread loads its module with `tsx`, and `tsx` starts an `esbuild` process without an explicit env.
+
+Server-side Git operations also use the server environment.
+
+**Known limitation (sandbox setup commands):** on a sandbox target, the runtime install and detect commands, the `command -v` check, and its install fallback run in the sandbox with an env that the adapter builds from the server environment. The Claude, Codex, Gemini, Kimi, OpenCode, and Pi adapters do this. These commands do not start an agent session, but the server variables reach the sandbox.
+
+**Known limitation (same OS user):** this rule controls what a child process inherits. It does not isolate the server process. An agent that runs as the same OS user as the server can still read the server environment on purpose, for example from `/proc/<server pid>/environ` on Linux. To prevent this, run agents as a different OS user or in a sandbox.
+
 ## LLM Provider Keys (for adapters)
 
 | Variable | Description |

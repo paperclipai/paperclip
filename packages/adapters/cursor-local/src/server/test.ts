@@ -238,6 +238,7 @@ export async function testEnvironment(
         command,
         ["--version"],
         {
+          inheritedEnvProfile: "cursor",
           cwd,
           env,
           timeoutSec: versionProbeTimeoutSec,
@@ -309,6 +310,7 @@ export async function testEnvironment(
         command,
         args,
         {
+          inheritedEnvProfile: "cursor",
           cwd,
           env,
           timeoutSec: helloProbeTimeoutSec,

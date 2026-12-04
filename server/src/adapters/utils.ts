@@ -89,6 +89,8 @@ export async function runChildProcess(
     graceSec: number;
     onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
     onSpawn?: (meta: { pid: number; processGroupId: number | null; startedAt: string }) => Promise<void>;
+    /** Adapter profile whose provider keys the child may inherit; host context only when unset. */
+    inheritedEnvProfile?: string | null;
   },
 ): Promise<RunProcessResult> {
   return _runChildProcess(runId, command, args, {

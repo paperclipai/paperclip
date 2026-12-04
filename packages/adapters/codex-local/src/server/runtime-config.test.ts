@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareCodexRuntimeConfig } from "./runtime-config.js";
 
 const cleanupPaths = new Set<string>();
@@ -198,9 +198,13 @@ describe("prepareCodexRuntimeConfig", () => {
     await prepared.cleanup();
   });
 
-  it("expands {env:VAR} placeholders from the run env and process.env, leaving unresolvable ones intact", async () => {
+  it("expands {env:VAR} placeholders from the run env and the inherited codex keys, leaving others intact", async () => {
     const home = await makeCodexHome();
-    process.env.PAPERCLIP_CODEX_TEST_PROCESS_KEY = "from-process-env";
+    // Fixture values only. OPENAI_API_KEY is a codex profile key; DATABASE_URL
+    // and PAPERCLIP_* server values must never expand into config.toml.
+    vi.stubEnv("OPENAI_API_KEY", "from-process-env");
+    vi.stubEnv("DATABASE_URL", "fake-db-url");
+    vi.stubEnv("PAPERCLIP_CODEX_TEST_PROCESS_KEY", "fake-paperclip-value");
     try {
       const prepared = await prepareCodexRuntimeConfig({
         env: {
@@ -210,8 +214,10 @@ describe("prepareCodexRuntimeConfig", () => {
                 base_url: "http://gw.example/v1",
                 http_headers: {
                   "X-Run": "{env:PAPERCLIP_CODEX_TEST_RUN_KEY}",
-                  "X-Process": "{env:PAPERCLIP_CODEX_TEST_PROCESS_KEY}",
+                  "X-Process": "{env:OPENAI_API_KEY}",
                   "X-Missing": "{env:DEFINITELY_UNSET_VAR_XYZ}",
+                  "X-Server": "{env:DATABASE_URL}",
+                  "X-Paperclip": "{env:PAPERCLIP_CODEX_TEST_PROCESS_KEY}",
                 },
               },
             },
@@ -226,10 +232,14 @@ describe("prepareCodexRuntimeConfig", () => {
       expect(content).toContain('X-Run = "from-run-env"');
       expect(content).toContain('X-Process = "from-process-env"');
       expect(content).toContain('X-Missing = "{env:DEFINITELY_UNSET_VAR_XYZ}"');
+      expect(content).toContain('X-Server = "{env:DATABASE_URL}"');
+      expect(content).toContain('X-Paperclip = "{env:PAPERCLIP_CODEX_TEST_PROCESS_KEY}"');
+      expect(content).not.toContain("fake-db-url");
+      expect(content).not.toContain("fake-paperclip-value");
 
       await prepared.cleanup();
     } finally {
-      delete process.env.PAPERCLIP_CODEX_TEST_PROCESS_KEY;
+      vi.unstubAllEnvs();
     }
   });
 

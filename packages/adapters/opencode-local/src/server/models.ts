@@ -3,7 +3,6 @@ import os from "node:os";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 import {
   asString,
-  ensurePathInEnv,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { isValidOpenCodeModelId } from "../index.js";
@@ -158,15 +157,16 @@ export async function discoverOpenCodeModels(
     // /etc/passwd entry (e.g. `docker run --user 1234` with a minimal
     // image). Fall back to process.env.HOME.
   }
-  // Prevent OpenCode from writing an opencode.json into the working directory.
-  const runtimeEnv = normalizeEnv(
-    ensurePathInEnv({
-      ...process.env,
-      ...env,
-      ...(resolvedHome ? { HOME: resolvedHome } : {}),
-      OPENCODE_DISABLE_PROJECT_CONFIG: "true",
-    }),
-  );
+  // `opencode models` loads operator config and plugins, so it gets the
+  // caller's env only: runChildProcess adds the host context (PATH included)
+  // and the "opencode" provider keys, never the whole server env.
+  // OPENCODE_DISABLE_PROJECT_CONFIG prevents OpenCode from writing an
+  // opencode.json into the working directory.
+  const spawnEnv: Record<string, string> = {
+    ...env,
+    ...(resolvedHome ? { HOME: resolvedHome } : {}),
+    OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+  };
 
   const maxAttempts = MODELS_DISCOVERY_RETRY_DELAYS_MS.length + 1;
   let lastError: Error | undefined;
@@ -177,8 +177,9 @@ export async function discoverOpenCodeModels(
       command,
       ["models", ...(input.refresh ? ["--refresh"] : [])],
       {
+        inheritedEnvProfile: "opencode",
         cwd,
-        env: runtimeEnv,
+        env: spawnEnv,
         timeoutSec: MODELS_DISCOVERY_TIMEOUT_MS / 1000,
         graceSec: 3,
         onLog: async () => {},

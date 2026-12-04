@@ -300,6 +300,52 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     await prepared.cleanup();
   });
 
+  it("expands an inherited provider key of the opencode profile from the server env", async () => {
+    // Fixture value only.
+    vi.stubEnv("OPENROUTER_API_KEY", "fake-openrouter-key");
+    try {
+      const configHome = await makeConfigHome({ permission: { read: "allow" } });
+      const providers = { bifrost: { options: { apiKey: "{env:OPENROUTER_API_KEY}" }, models: { "x/y": {} } } };
+      const prepared = await prepareOpenCodeRuntimeConfig({
+        env: { XDG_CONFIG_HOME: configHome, PAPERCLIP_OPENCODE_PROVIDERS: JSON.stringify(providers) },
+        config: {},
+      });
+      cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+      const runtimeConfig = JSON.parse(
+        await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+      ) as { provider: { bifrost: { options: { apiKey: string } } } };
+      expect(runtimeConfig.provider.bifrost.options.apiKey).toBe("fake-openrouter-key");
+      await prepared.cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("never expands a server-only secret from the server env into the config file", async () => {
+    // Fixture values only.
+    vi.stubEnv("DATABASE_URL", "fake-db-url");
+    vi.stubEnv("BETTER_AUTH_SECRET", "fake-auth-secret");
+    try {
+      const configHome = await makeConfigHome({ permission: { read: "allow" } });
+      const providers = {
+        bifrost: { options: { apiKey: "{env:DATABASE_URL}", headers: { "X-Auth": "{env:BETTER_AUTH_SECRET}" } }, models: { "x/y": {} } },
+      };
+      const prepared = await prepareOpenCodeRuntimeConfig({
+        env: { XDG_CONFIG_HOME: configHome, PAPERCLIP_OPENCODE_PROVIDERS: JSON.stringify(providers) },
+        config: {},
+      });
+      cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+      const raw = await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8");
+      expect(raw).not.toContain("fake-db-url");
+      expect(raw).not.toContain("fake-auth-secret");
+      const runtimeConfig = JSON.parse(raw) as { provider: { bifrost: { options: { apiKey: string } } } };
+      expect(runtimeConfig.provider.bifrost.options.apiKey).toBe("{env:DATABASE_URL}");
+      await prepared.cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("leaves an unresolvable {env:VAR} placeholder intact", async () => {
     const configHome = await makeConfigHome({ permission: { read: "allow" } });
     const providers = { bifrost: { options: { apiKey: "{env:DEFINITELY_UNSET_VAR_XYZ}" }, models: { "x/y": {} } } };

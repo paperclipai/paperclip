@@ -15,11 +15,23 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 
+import {
+  buildInheritedChildProcessEnv,
+  ensurePathInEnv,
+} from "@paperclipai/adapter-utils/server-utils";
+
 import { HERMES_CLI, DEFAULT_MODEL, ADAPTER_TYPE, VALID_PROVIDERS } from "../shared/constants.js";
 import { detectModel, resolveProvider, inferProviderFromModel } from "./detect-model.js";
 import { resolveHermesCommand } from "./execute.js";
 
 const execFileAsync = promisify(execFile);
+
+// Every probe here runs a caller-configured command, so it inherits exactly
+// what a Hermes run inherits: host context and the "hermes" provider keys,
+// never the whole server env. Configured env is merged on top, unfiltered.
+function buildProbeEnv(configured: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return ensurePathInEnv({ ...buildInheritedChildProcessEnv("hermes"), ...configured });
+}
 
 function asString(v: unknown): string | undefined {
   return typeof v === "string" ? v : undefined;
@@ -34,7 +46,7 @@ async function checkCliInstalled(
 ): Promise<AdapterEnvironmentCheck | null> {
   try {
     // Try to run the command to see if it exists
-    await execFileAsync(command, ["--version"], { timeout: 10_000 });
+    await execFileAsync(command, ["--version"], { timeout: 10_000, env: buildProbeEnv() });
     return null; // OK — it ran successfully
   } catch (err: unknown) {
     const e = err as NodeJS.ErrnoException;
@@ -58,6 +70,7 @@ async function checkCliVersion(
   try {
     const { stdout } = await execFileAsync(command, ["--version"], {
       timeout: 10_000,
+      env: buildProbeEnv(),
     });
     const version = stdout.trim();
     if (version) {
@@ -87,6 +100,7 @@ async function checkPython(): Promise<AdapterEnvironmentCheck | null> {
   try {
     const { stdout } = await execFileAsync("python3", ["--version"], {
       timeout: 5_000,
+      env: buildProbeEnv(),
     });
     const version = stdout.trim();
     const match = version.match(/(\d+)\.(\d+)/);
@@ -339,10 +353,11 @@ export async function testEnvironment(
     if (remote) {
       checks.push({ level: "error", code: "hermes_remote_probe_unsupported", message: "Hermes connection testing requires a local execution environment." });
     } else {
-      const env = { ...process.env };
+      const configuredEnv: Record<string, string> = {};
       for (const [key, value] of Object.entries((config.env ?? {}) as Record<string, unknown>)) {
-        if (typeof value === "string") env[key] = value;
+        if (typeof value === "string") configuredEnv[key] = value;
       }
+      const env = buildProbeEnv(configuredEnv);
       const args = ["chat", "-Q", "-q", "Respond with hello. Do not use tools.", "--max-turns", "1"];
       if (asString(config.model)) args.push("-m", asString(config.model)!);
       const provider = asString(config.provider);

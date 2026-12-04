@@ -318,6 +318,122 @@ describe("runAdapterExecutionTargetProcess", () => {
     expect(stopped).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { target: { kind: "local" } as const, label: "a local target" },
+    { target: null, label: "no target" },
+  ])("threads the inherited env profile into the local child for $label", async ({ target }) => {
+    // Fixture values only; the child prints key names, never values.
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    vi.stubEnv("OPENROUTER_API_KEY", "fake-openrouter");
+    try {
+      const childEnvKeys = async (inheritedEnvProfile?: string) => {
+        const result = await runAdapterExecutionTargetProcess(randomUUID(), target, process.execPath, [
+          "-e", "process.stdout.write(JSON.stringify(Object.keys(process.env)))",
+        ], {
+          cwd: process.cwd(), env: { EXPLICIT_VALUE: "visible" }, timeoutSec: 15, graceSec: 1,
+          onLog: async () => {}, ...(inheritedEnvProfile ? { inheritedEnvProfile } : {}),
+        });
+        expect(result.exitCode).toBe(0);
+        return JSON.parse(result.stdout) as string[];
+      };
+
+      const withProfile = await childEnvKeys("opencode");
+      expect(withProfile).toContain("OPENROUTER_API_KEY");
+      expect(withProfile).toContain("EXPLICIT_VALUE");
+      expect(withProfile).not.toContain("DATABASE_URL");
+
+      const withoutProfile = await childEnvKeys();
+      expect(withoutProfile).not.toContain("OPENROUTER_API_KEY");
+      expect(withoutProfile).toContain("EXPLICIT_VALUE");
+      expect(withoutProfile).not.toContain("DATABASE_URL");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    "claude", "codex", "opencode", "pi", "gemini", "kimi", "grok", "cursor", "hermes",
+    undefined, null, "unknown", "__proto__", "constructor", "toString", "hasOwnProperty",
+    "CLAUDE", "OpenCode", "Pi",
+  ])("never passes a server-only secret to a local child, but passes configured env (profile=%s)", async (profile) => {
+    // Fixture values only; the child prints key names, never values.
+    const serverOnly = {
+      DATABASE_URL: "fake-db",
+      database_url: "fake-db-lower",
+      BETTER_AUTH_SECRET: "fake-auth-secret",
+      Better_Auth_Secret: "fake-auth-secret-mixed",
+      GH_TOKEN: "fake-gh",
+      GITHUB_TOKEN: "fake-github",
+      PAPERCLIP_AGENT_JWT_SECRET: "fake-jwt-secret",
+      paperclip_agent_jwt_secret: "fake-jwt-secret-lower",
+    };
+    for (const [key, value] of Object.entries(serverOnly)) vi.stubEnv(key, value);
+    try {
+      const result = await runAdapterExecutionTargetProcess(randomUUID(), { kind: "local" }, process.execPath, [
+        "-e", "process.stdout.write(JSON.stringify(Object.keys(process.env)))",
+      ], {
+        cwd: process.cwd(), env: { GATEWAY_API_KEY: "fake-gateway-key" }, timeoutSec: 15, graceSec: 1,
+        onLog: async () => {}, inheritedEnvProfile: profile,
+      });
+      expect(result.exitCode).toBe(0);
+      const keys = JSON.parse(result.stdout) as string[];
+      for (const key of Object.keys(serverOnly)) expect(keys).not.toContain(key);
+      expect(keys).toContain("GATEWAY_API_KEY");
+      expect(keys).toContain("PATH");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps the sanitized server env for the local SSH client and sends only the explicit env to the remote side", async () => {
+    const binDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-fake-ssh-"));
+    const capturePath = path.join(binDir, "capture.json");
+    // A fake `ssh` that records its own env key names and decodes the remote
+    // script that the SSH transport sends on stdin. It records names and
+    // markers only, never values.
+    await writeFile(path.join(binDir, "ssh"), [
+      `#!${process.execPath}`,
+      "const fs = require(\"node:fs\");",
+      "let input = \"\";",
+      "process.stdin.on(\"data\", (chunk) => { input += chunk; });",
+      "process.stdin.on(\"end\", () => {",
+      "  const script = Buffer.from(input.split(\"\\n\")[0] ?? \"\", \"base64\").toString(\"utf8\");",
+      "  fs.writeFileSync(" + JSON.stringify(capturePath) + ", JSON.stringify({",
+      "    clientKeys: Object.keys(process.env),",
+      "    remoteHasExplicit: script.includes(\"EXPLICIT_VALUE=\"),",
+      "    remoteHasServerKey: [\"DATABASE_URL\", \"SSH_AUTH_SOCK\", \"OPENROUTER_API_KEY\"].filter((key) => script.includes(key)),",
+      "  }));",
+      "});",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    // Fixture values only.
+    vi.stubEnv("PATH", `${binDir}${path.delimiter}${process.env.PATH ?? ""}`);
+    vi.stubEnv("DATABASE_URL", "fake-db");
+    vi.stubEnv("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock");
+    vi.stubEnv("OPENROUTER_API_KEY", "fake-openrouter");
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "fake-jwt-secret");
+    try {
+      const result = await runAdapterExecutionTargetProcess(randomUUID(), sshExecutionTarget(), "agent-cli", ["--json"], {
+        cwd: process.cwd(), env: { EXPLICIT_VALUE: "visible" }, timeoutSec: 15, graceSec: 1,
+        onLog: async () => {}, inheritedEnvProfile: "opencode",
+      });
+      expect(result.exitCode).toBe(0);
+      const capture = JSON.parse(await readFile(capturePath, "utf8")) as {
+        clientKeys: string[]; remoteHasExplicit: boolean; remoteHasServerKey: string[];
+      };
+      // The local SSH client keeps the sanitized server env, as before.
+      expect(capture.clientKeys).toContain("SSH_AUTH_SOCK");
+      expect(capture.clientKeys).toContain("DATABASE_URL");
+      expect(capture.clientKeys).not.toContain("PAPERCLIP_AGENT_JWT_SECRET");
+      // The remote command receives only the explicit env.
+      expect(capture.remoteHasExplicit).toBe(true);
+      expect(capture.remoteHasServerKey).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+
   it("sanitizes inherited host env before SSH process execution", async () => {
     vi.stubEnv("PATH", "/host/bin:/usr/bin");
     vi.stubEnv("HOME", "/Users/local");

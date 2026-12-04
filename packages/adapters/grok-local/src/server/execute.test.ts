@@ -619,6 +619,17 @@ describe("grok_local execute", () => {
     });
   });
 
+  it("runs the local Grok child with the grok inherited env profile", async () => {
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+    await execute(await makeCtx("run-env-profile", await makeTempRoot()));
+
+    expect(runProcessMock).toHaveBeenCalled();
+    for (const call of runProcessMock.mock.calls) {
+      expect(call[4]).toMatchObject({ inheritedEnvProfile: "grok" });
+    }
+  });
+
   it("passes an explicitly configured permissionMode through to the CLI", async () => {
     let seenArgs: string[] = [];
     runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
