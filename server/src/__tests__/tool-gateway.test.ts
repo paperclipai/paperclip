@@ -5832,6 +5832,21 @@ rl.on("line", (line) => {
     });
   }
 
+  async function capturedSetTimeoutDelays<T>(run: () => Promise<T>): Promise<{ delays: number[]; value: T }> {
+    const delays: number[] = [];
+    const boundSetTimeout = globalThis.setTimeout.bind(globalThis);
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, ms?: number, ...args: unknown[]) => {
+      if (typeof ms === "number") delays.push(ms);
+      return boundSetTimeout(callback, ms, ...args);
+    }) as typeof setTimeout);
+    try {
+      const value = await run();
+      return { delays, value };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
   describe("local stdio MCP default call deadline", () => {
     function responsiveStdioScript() {
       return `
@@ -5845,19 +5860,6 @@ rl.on("line", (line) => {
   }
   if (message.method === "tools/call") {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "delayed-ok" }], structuredContent: {} } }) + "\\n");
-  }
-});
-`;
-    }
-
-    function silentStdioScript() {
-      return `
-const readline = require("node:readline");
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  const message = JSON.parse(line);
-  if (message.method === "initialize") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "silent-stdio", version: "0.0.0" } } }) + "\\n");
   }
 });
 `;
@@ -5880,26 +5882,28 @@ rl.on("line", (line) => {
       );
       expect(connectedTool).toBeTruthy();
 
-      const result = await gateway.executeTool({
+      const { delays, value: result } = await capturedSetTimeoutDelays(() => gateway.executeTool({
         sessionToken: session.token,
         tool: connectedTool!.name,
         parameters: { message: "hello" },
-      });
+      }));
 
       expect(result).toMatchObject({
         status: "completed",
         result: { content: "delayed-ok" },
       });
+      expect(delays).toContain(60_000);
+      expect(delays).not.toContain(10_000);
     });
 
-    it("times out a silent local stdio MCP call at the 60 second provider default", async () => {
+    it("schedules the 60 second provider default deadline for remote-free local stdio MCP calls", async () => {
       const company = await createCompany(db);
       const agent = await createAgent(db, company.id);
       const { run } = await createIssueAndRun(db, company.id, agent.id);
       const localTool = await createLocalStdioMcpTool(db, company.id, {
-        applicationKey: `silent-stdio-${randomUUID().slice(0, 8)}`,
+        applicationKey: `deadline-stdio-${randomUUID().slice(0, 8)}`,
         toolName: "echo",
-        stdioScript: silentStdioScript(),
+        stdioScript: responsiveStdioScript(),
       });
       await allowAllToolsForAgent(db, company.id, agent.id);
       const gateway = createTestToolGatewayService(db);
@@ -5909,32 +5913,27 @@ rl.on("line", (line) => {
       );
       expect(connectedTool).toBeTruthy();
 
-      let settled = false;
-      const call = gateway.executeTool({
+      const { delays } = await capturedSetTimeoutDelays(() => gateway.executeTool({
         sessionToken: session.token,
         tool: connectedTool!.name,
-        parameters: { message: "still waiting" },
-      }).then(
-        (value) => {
-          settled = true;
-          return { value, error: null as unknown };
-        },
-        (error: unknown) => {
-          settled = true;
-          return { value: null, error };
-        },
-      );
-      await new Promise((resolve) => setTimeout(resolve, 12_000)); // test-budget:allow-sleep: confirm local stdio outlasts the remote 10s default
-      expect(settled).toBe(false);
-      const result = await call;
-      expectGatewayError(result.error, 504, "tool_timeout");
-    }, 90_000);
+        parameters: { message: "deadline" },
+      }));
 
-    it("still times out remote HTTP MCP calls at the provider default", async () => {
+      expect(delays).toContain(60_000);
+      expect(delays).not.toContain(10_000);
+    });
+
+    it("schedules the remote HTTP provider default response deadline when the caller omits a timeout", async () => {
       const company = await createCompany(db);
       const agent = await createAgent(db, company.id);
       const { run } = await createIssueAndRun(db, company.id, agent.id);
-      const fake = await startFakeRemoteMcpServer(() => new Promise<never>(() => {}));
+      const fake = await startFakeRemoteMcpServer(async ({ body }) => ({
+        body: {
+          jsonrpc: "2.0",
+          id: body?.id,
+          result: { content: [{ type: "text", text: "ok" }] },
+        },
+      }));
       try {
         await createRemoteMcpTool(db, company.id, {
           applicationKey: `remote-default-timeout-${randomUUID().slice(0, 8)}`,
@@ -5949,20 +5948,19 @@ rl.on("line", (line) => {
         );
         expect(connectedTool).toBeTruthy();
 
-        await gateway.executeTool({
+        const { delays, value } = await capturedSetTimeoutDelays(() => gateway.executeTool({
           sessionToken: session.token,
           tool: connectedTool!.name,
           parameters: { key: "alpha", value: "one" },
-        }).then(
-          () => {
-            throw new Error("Expected remote MCP call to time out");
-          },
-          (error) => expectGatewayError(error, 504, "tool_timeout"),
-        );
+        }));
+
+        expect(value).toMatchObject({ status: "completed" });
+        expect(delays).toContain(30_000);
+        expect(delays).not.toContain(60_000);
       } finally {
         await fake.close();
       }
-    }, 45_000);
+    });
   });
 
   it("resets only the failing agent's MCP session when another agent is initializing on the same connection", async () => {

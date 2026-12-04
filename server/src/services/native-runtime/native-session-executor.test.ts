@@ -13674,7 +13674,7 @@ describe("native warm session supervision", () => {
         bearer,
         definitions: () => [assignedTool],
         has: (name: string) => name === assignedTool.name,
-        execute: vi.fn(async () => {
+        execute: vi.fn(async (_call: unknown) => {
           if (bearer === "token-a" && predecessorFinished) throw new Error("gateway_token_revoked");
           return { content: [{ type: "text", text: bearer }] };
         }),
