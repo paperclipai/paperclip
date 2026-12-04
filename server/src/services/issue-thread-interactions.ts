@@ -4884,19 +4884,27 @@ export function issueThreadInteractionService(
         .from(issues)
         .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
-      const hydrated: IssueThreadInteraction[] = [];
+      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
         try {
-          hydrated.push(hydrateInteractionForIssue(row, issue));
-        } catch {
+          const item = hydrateInteractionForIssue(row, issue);
+          const group = hydratedByIssue.get(row.issueId);
+          if (group) group.push(item);
+          else hydratedByIssue.set(row.issueId, [item]);
+        } catch (error) {
+          if (!(error instanceof z.ZodError)) throw error;
           // Skip unparseable legacy rows rather than failing the whole batch;
           // callers fall back to per-issue reads when an inline interaction is absent.
         }
       }
-      const ready = await withAcceptanceReadiness(hydrated);
-      return new Map(ready.map((item) => [item.id, item]));
+      const readyGroups = await Promise.all(
+        [...hydratedByIssue.entries()].map(([issueId, group]) =>
+          withAcceptanceReadiness(group, issueById.get(issueId)),
+        ),
+      );
+      return new Map(readyGroups.flat().map((item) => [item.id, item]));
     },
 
     recordSecretProposalExecutionResult: async (

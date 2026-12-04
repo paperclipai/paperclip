@@ -420,48 +420,9 @@ export function decisionQueueService(db: Db) {
       }
     }
 
-    const activeSeeds = DECISION_QUEUE_SEEDS.filter((seed) => (matches.get(seed.key)?.length ?? 0) > 0);
-    if (activeSeeds.length === 0) return;
-    // Fast read-only check: when the seeded queues already exist and contain
-    // every matching item (the steady state on chat/inbox reads), skip the
-    // write transaction and row lock on `decision_queues`.
-    const existingQueues = await db
-      .select({ id: decisionQueues.id, key: decisionQueues.key, seedRulesEnabled: decisionQueues.seedRulesEnabled })
-      .from(decisionQueues)
-      .where(and(
-        eq(decisionQueues.companyId, companyId),
-        inArray(decisionQueues.key, activeSeeds.map((seed) => seed.key)),
-      ));
-    const existingQueueByKey = new Map(existingQueues.map((row) => [row.key, row]));
-    const enabledExistingQueueIds = existingQueues.filter((row) => row.seedRulesEnabled).map((row) => row.id);
-    const allMatchedSourceIds = [...new Set(activeSeeds.flatMap((seed) => (matches.get(seed.key) ?? []).map((item) => item.sourceId)))];
-    const existingQueueItemKeys = new Set(
-      enabledExistingQueueIds.length > 0 && allMatchedSourceIds.length > 0
-        ? (await db
-          .select({
-            queueId: decisionQueueItems.queueId,
-            sourceKind: decisionQueueItems.sourceKind,
-            sourceId: decisionQueueItems.sourceId,
-          })
-          .from(decisionQueueItems)
-          .where(and(
-            eq(decisionQueueItems.companyId, companyId),
-            inArray(decisionQueueItems.queueId, enabledExistingQueueIds),
-            inArray(decisionQueueItems.sourceId, allMatchedSourceIds),
-          ))).map((row) => `${row.queueId}:${row.sourceKind}:${row.sourceId}`)
-        : [],
-    );
-
-    for (const seed of activeSeeds) {
+    for (const seed of DECISION_QUEUE_SEEDS) {
       const matchingItems = matches.get(seed.key) ?? [];
-      const existingQueue = existingQueueByKey.get(seed.key);
-      if (existingQueue) {
-        if (!existingQueue.seedRulesEnabled) continue;
-        const missingItems = matchingItems.filter(
-          (item) => !existingQueueItemKeys.has(`${existingQueue.id}:${item.sourceKind}:${item.sourceId}`),
-        );
-        if (missingItems.length === 0) continue;
-      }
+      if (matchingItems.length === 0) continue;
       await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const insertedQueue = await txDb.insert(decisionQueues).values({

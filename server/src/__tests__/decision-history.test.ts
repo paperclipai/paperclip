@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
+import { decisionRetentionService } from "../services/decision-retention.js";
 import { documentService } from "../services/documents.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -420,5 +421,39 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       title: "Valid question",
     });
     expect(items.find((item) => item.subject.id === legacyId)?.interaction).toBeUndefined();
+  });
+
+  it("syncItems skips the write transaction in steady state and still updates when activityAt changes", async () => {
+    const companyId = randomUUID();
+    const sourceId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "RetentionFastPath", issuePrefix: `RF${companyId.slice(0, 4).toUpperCase()}` });
+    const retention = decisionRetentionService(db);
+    const initialAt = "2026-12-04T12:00:00.000Z";
+    const first = await retention.syncItems(companyId, [
+      { sourceKind: "issue_thread_interaction", subject: { id: sourceId }, activityAt: initialAt },
+    ]);
+    const key = `issue_thread_interaction:${sourceId}`;
+    const created = first.get(key);
+    expect(created).toBeDefined();
+    expect(created?.version).toBe(1);
+
+    const txSpy = vi.spyOn(db, "transaction");
+    try {
+      const steady = await retention.syncItems(companyId, [
+        { sourceKind: "issue_thread_interaction", subject: { id: sourceId }, activityAt: initialAt },
+      ]);
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(steady.get(key)).toEqual(created);
+
+      const updatedAt = "2026-12-04T12:05:00.000Z";
+      const updated = await retention.syncItems(companyId, [
+        { sourceKind: "issue_thread_interaction", subject: { id: sourceId }, activityAt: updatedAt },
+      ]);
+      expect(txSpy).toHaveBeenCalledTimes(1);
+      expect(updated.get(key)?.version).toBe(2);
+      expect(updated.get(key)?.sourceActivityAt.toISOString()).toBe(updatedAt);
+    } finally {
+      txSpy.mockRestore();
+    }
   });
 });
