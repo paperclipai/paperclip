@@ -66,11 +66,11 @@ export function IssueAssigneePausedNotice({
 
   const title = isBudgetPause ? (
     <>
-      <span className="font-medium">{agent.name}</span> is paused (budget)
+      <span className="font-medium">{agent.name}</span> is paused (budget).
     </>
   ) : (
     <>
-      <span className="font-medium">{agent.name}</span> is paused
+      <span className="font-medium">{agent.name}</span> is paused.
     </>
   );
 
