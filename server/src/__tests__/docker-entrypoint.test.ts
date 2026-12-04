@@ -232,6 +232,32 @@ describe("docker-entrypoint.sh", () => {
     expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
   });
 
+  it("preserves operator-managed ownership while still dropping privileges", async () => {
+    installStubs({ uid: 0, gid: 0, homeMismatch: true, nodeHome: stubDir });
+
+    const { calls } = await runEntrypoint({
+      USER_UID: "1001",
+      USER_GID: "1001",
+      PAPERCLIP_HOME: stubDir,
+      PAPERCLIP_OWNERSHIP_REPAIR: "off",
+    });
+
+    expect(calls).toContain(`usermod -d /nonexistent/paperclip-uid-remap${stubDir} node`);
+    expect(calls).toContain("usermod -o -u 1001 node");
+    expect(calls).not.toContain("find-");
+    expect(calls).not.toContain("chown");
+    expect(existsSync(join(stubDir, ".paperclip-ownership-verified"))).toBe(false);
+    expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
+  });
+
+  it("rejects an unknown ownership repair mode before touching the volume", async () => {
+    installStubs({ uid: 0, gid: 0, homeMismatch: true });
+
+    await expect(runEntrypoint({ PAPERCLIP_HOME: stubDir, PAPERCLIP_OWNERSHIP_REPAIR: "invalid" }))
+      .rejects.toThrow("PAPERCLIP_OWNERSHIP_REPAIR must be on or off");
+    expect(existsSync(logFile)).toBe(false);
+  });
+
   it("repairs ownership on a GID-only remap (stale group on persisted descendants)", async () => {
     installStubs({ uid: 0, gid: 0, homeMismatch: true });
 
