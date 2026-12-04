@@ -595,8 +595,10 @@ order per person and company. Old `/inbox/*` links redirect to their Tasks view.
 
 Archive is personal. Use it from Mine, Unread, or a task-table row to
 remove a task from your Mine and Unread views. All tasks and its status views
-still include archived tasks. Press **U** to undo a recent archive in Mine or
-Unread. You can also open **Archived** from the Views menu and restore a task.
+still include archived tasks. If you archive a task directly from Mine or
+Unread, press **U** there to undo the most recent archive. To restore a task
+archived from any view, open **Archived** from the Views menu and select
+**Restore**.
 New replies from other people, mentions, and other inbox activity such as a new
 decision request can bring a task back.
 
