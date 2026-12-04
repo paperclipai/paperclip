@@ -1660,6 +1660,30 @@ async function startServerWithDatabaseTeardown(
   trackHeartbeatSchedulerWork(startupTimeline.background("github_connections",
     () => Promise.all([githubEventWorker.ready, githubContinuityWorker.ready])));
 
+  const reapStartupOrphanedRuns = async (recoveryHeartbeat: typeof accountingHeartbeat) => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const result = await timeStartupRecovery("orphan_reaping", () => recoveryHeartbeat.reapOrphanedRuns());
+        logger.info(
+          { reaped: result.reaped, runIds: result.runIds },
+          "startup reap of orphaned heartbeat runs complete",
+        );
+        return;
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) logger.warn({ err, attempt }, "startup reap failed, retrying");
+      }
+    }
+    logger.error({ err: lastError }, "startup reap of orphaned heartbeat runs failed after retry");
+    throw lastError;
+  };
+
+  if (!heartbeat) {
+    await startupTimeline.precondition("plugin_workers", () => timeStartupRecovery("plugin_workers", () => app.locals.bundledPluginsStartup));
+    await startupTimeline.precondition("orphan_reaping", () => reapStartupOrphanedRuns(accountingHeartbeat));
+  }
+
   if (heartbeat) {
     const secretProposals = createSecretProposalsService(db as any);
     const decisionExecutor = decisionService(db as any, decisionServiceOptions);
@@ -1849,9 +1873,11 @@ async function startServerWithDatabaseTeardown(
         } catch (err) {
           logger.error(
             { err },
-            "startup hot-restart adoption reconciliation failed - recovery deadlines remain registered",
+            "startup hot-restart adoption reconciliation failed - startup orphan recovery remains authoritative",
           );
         }
+
+        await reapStartupOrphanedRuns(heartbeat);
 
         const recoveredGoalActions = await timeStartupRecovery("goal_actions", () => heartbeat.recoverPendingSessionGoalActions()).catch(err => {
           logger.error({ err }, "startup session-goal action recovery failed");
