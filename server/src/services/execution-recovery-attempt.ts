@@ -5,6 +5,9 @@ import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provi
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
 import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
+export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON = "transient_failure";
+export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON = "execution_review_participant_recovery";
+
 /**
  * A preparation that a restart interrupted before any provider work started
  * (its certificate records `providerWorkStarted: false`) spent no provider

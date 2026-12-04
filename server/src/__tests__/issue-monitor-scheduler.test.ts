@@ -28,6 +28,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -525,6 +526,52 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
     expect(await db.select().from(issueRecoveryActions)).toMatchObject([{ ownerType: "board", evidence: { runId: sourceRunId } }]);
+  });
+
+  it("settles an exhausted provider-quota monitor without rearming the same run", async () => {
+    const sourceRunId = randomUUID();
+    const { companyId, issueId, agentId, nextCheckAt } = await seedFixture({
+      monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME, externalRef: sourceRunId },
+    });
+    const sourceRun = {
+      companyId,
+      agentId,
+      issueId,
+      scopeKind: "issue",
+      status: "failed",
+      errorCode: "provider_quota",
+      contextSnapshot: { issueId },
+      resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY },
+      createdAt: new Date("2026-04-11T12:00:00.000Z"),
+      finishedAt: new Date("2026-04-11T12:01:00.000Z"),
+    } satisfies typeof heartbeatRuns.$inferInsert;
+    await db.insert(heartbeatRuns).values({ ...sourceRun, id: sourceRunId, scheduledRetryAttempt: 2 });
+
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.reconcileStrandedAssignedIssues()).toMatchObject({ providerQuotaMonitored: 0 });
+    expect(await heartbeat.tickTimers(nextCheckAt)).toMatchObject({ enqueued: 0 });
+    expect((await db.select().from(activityLog)).map(({ action }) => action).sort()).toEqual([
+      "issue.monitor_escalated_to_board",
+      "issue.monitor_exhausted",
+    ]);
+    for (let scan = 0; scan < 2; scan += 1) {
+      expect(await heartbeat.reconcileStrandedAssignedIssues()).toMatchObject({ providerQuotaMonitored: 0 });
+    }
+    const [settledIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(settledIssue?.monitorNextCheckAt).toBeNull();
+    expect(parseIssueExecutionState(settledIssue?.executionState)?.monitor).toMatchObject({
+      status: "cleared",
+      clearReason: "max_attempts_exhausted",
+    });
+    expect(await db.select().from(issueComments)).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+
+    const newRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ ...sourceRun, id: newRunId, createdAt: nextCheckAt });
+    expect(await heartbeat.reconcileStrandedAssignedIssues()).toMatchObject({ providerQuotaMonitored: 1 });
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(updatedIssue?.executionPolicy).toMatchObject({ monitor: { externalRef: newRunId } });
   });
 
   it("wakes a cross-agent review participant for provider quota monitors", async () => {

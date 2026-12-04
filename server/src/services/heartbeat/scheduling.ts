@@ -49,6 +49,7 @@ import {
   buildIssueMonitorTriggeredPatch,
 } from "../issue-execution-policy.js";
 import { conflict, HttpError, notFound } from "../../errors.js";
+import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON } from "./run-state.js";
 import { parseObject } from "../../adapters/utils.js";
 import {
@@ -126,9 +127,6 @@ export function formatIssueIdentifierLink(
   if (!prefix || !/^[A-Z][A-Z0-9]*-\d+$/.test(identifier)) return identifier;
   return `[${identifier}](/${prefix}/issues/${identifier})`;
 }
-
-const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON =
-  "execution_review_participant_recovery";
 
 // Construction only binds dependencies. Scheduler calls retain the existing queue admission gates.
 export function createHeartbeatScheduling(
@@ -825,6 +823,23 @@ export function createHeartbeatScheduling(
           );
           if (scheduled.outcome === "not_scheduled")
             throw conflict(scheduled.reason);
+          if (scheduled.outcome === "retry_exhausted") {
+            return clearIssueMonitorAndRecover({
+              claimed,
+              policy,
+              scheduledAtIso,
+              nextAttemptCount: scheduled.attempt - 1,
+              clearReason: "max_attempts_exhausted",
+              recoveryPolicy: "escalate_to_board",
+              monitor,
+              now: input.now,
+              actorType: input.actorType,
+              actorId: input.actorId,
+              agentId: input.agentId,
+              runId: sourceRun.id,
+              activitySource: input.activitySource,
+            });
+          }
         }
       } else {
         let executionDeferredCause: string | null = null;

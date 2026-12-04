@@ -40,7 +40,12 @@ import { pendingExternalConversationSettlement, settleSlackConversation } from "
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
-import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import {
+  BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON,
+  EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
+  executionRetryAccounting,
+  INTERRUPTED_PREPARATION_RETRY_REASON,
+} from "../execution-recovery-attempt.js";
 import { assignedWorkSweep, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -93,6 +98,7 @@ import {
   caseHandoffs,
   companies,
   budgetPolicies,
+  heartbeatRunEvents,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
   issueAttachments,
@@ -4732,6 +4738,22 @@ export function recoveryService(
     if (!targetAgentId || input.latestRun.agentId !== targetAgentId)
       return null;
 
+    const retryReason = input.issue.status === "in_review"
+      ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON
+      : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON;
+    const [exhaustion] = await db.select({ id: heartbeatRunEvents.id })
+      .from(heartbeatRunEvents)
+      .where(and(
+        eq(heartbeatRunEvents.companyId, input.issue.companyId),
+        eq(heartbeatRunEvents.runId, input.latestRun.id),
+        eq(heartbeatRunEvents.agentId, targetAgentId),
+        eq(heartbeatRunEvents.eventType, "lifecycle"),
+        sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
+        sql`${heartbeatRunEvents.payload}->>'retryReason' = ${retryReason}`,
+      ))
+      .limit(1);
+    if (exhaustion) return null;
+
     const previousPolicy = normalizeIssueExecutionPolicy(
       input.issue.executionPolicy ?? null,
     );
@@ -4815,14 +4837,8 @@ export function recoveryService(
   function hasPendingProviderQuotaRecoveryMonitor(
     issue: RecoveryIssue,
     latestRun: LatestIssueRun,
-    now: Date,
   ) {
-    if (
-      !latestRun ||
-      !issue.monitorNextCheckAt ||
-      issue.monitorNextCheckAt.getTime() <= now.getTime()
-    )
-      return false;
+    if (!latestRun || !issue.monitorNextCheckAt) return false;
     const monitor = parseObject(parseObject(issue.executionPolicy).monitor);
     return (
       readNonEmptyString(monitor.serviceName) ===
@@ -5396,7 +5412,6 @@ export function recoveryService(
         hasPendingProviderQuotaRecoveryMonitor(
           issue,
           providerQuotaMonitorRun,
-          recoveryNow,
         )
       ) {
         result.skipped += 1;
