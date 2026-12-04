@@ -1860,7 +1860,15 @@ function invalidateActivityQueries(
             ? { refetchType: "inactive" as const }
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        const activityQueryKey = queryKeys.issues.activity(ref);
+        if (invalidationOptions) {
+          queryClient.invalidateQueries({ queryKey: activityQueryKey, exact: true, refetchType: "none" });
+          for (const suffix of ["recent", "comment-inputs"] as const) {
+            queryClient.invalidateQueries({ queryKey: [...activityQueryKey, suffix], ...invalidationOptions });
+          }
+        } else {
+          queryClient.invalidateQueries({ queryKey: activityQueryKey });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (

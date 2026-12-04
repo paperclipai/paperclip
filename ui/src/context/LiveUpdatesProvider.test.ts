@@ -15,6 +15,15 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
 import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
+
+function expectDeferredActivityInvalidations(invalidations: unknown[], issueRef: string) {
+  const activityKey = queryKeys.issues.activity(issueRef);
+  expect(invalidations).toContainEqual({ queryKey: activityKey, exact: true, refetchType: "none" });
+  for (const suffix of ["recent", "comment-inputs"] as const) {
+    expect(invalidations).toContainEqual({ queryKey: [...activityKey, suffix], refetchType: "inactive" });
+  }
+}
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
@@ -1189,10 +1198,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       queryKey: queryKeys.issues.detail("issue-1"),
       refetchType: "inactive",
     });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.issues.activity("issue-1"),
-      refetchType: "inactive",
-    });
+    expectDeferredActivityInvalidations(invalidations, "issue-1");
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
       refetchType: "inactive",
@@ -1227,14 +1233,43 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       queryKey: queryKeys.issues.detail("issue-1"),
       refetchType: "inactive",
     });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.issues.activity("issue-1"),
-      refetchType: "inactive",
-    });
+    expectDeferredActivityInvalidations(invalidations, "issue-1");
     expect(invalidations).not.toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
       refetchType: "inactive",
     });
+  });
+
+  it("does not refetch cached full activity history during deferred compact-chat invalidation", async () => {
+    const client = new QueryClient();
+    const issueRef = "PAP-16391";
+    const fullKey = queryKeys.issues.activity(issueRef);
+    const recentKey = recentIssueActivityQueryKey(issueRef);
+    const inputsKey = issueCommentInputFactsQueryKey(issueRef);
+    let fullReads = 0;
+    let inputReads = 0;
+
+    await client.fetchQuery({ queryKey: fullKey, queryFn: async () => { fullReads += 1; return []; } });
+    client.setQueryData(recentKey, []);
+    const recentObserver = new QueryObserver(client, { queryKey: recentKey, queryFn: async () => [] });
+    const unsubscribeRecent = recentObserver.subscribe(() => {});
+    await client.fetchQuery({ queryKey: inputsKey, queryFn: async () => { inputReads += 1; return []; } });
+
+    for (let update = 0; update < 5; update += 1) {
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        client,
+        "company-1",
+        { entityType: "issue", entityId: issueRef, action: "issue.comment_added", actorType: "user", actorId: "user-1" },
+        { userId: "user-1", agentId: null },
+      );
+      await vi.waitFor(() => expect(inputReads).toBe(update + 2));
+    }
+
+    expect(fullReads).toBe(1);
+    expect(client.getQueryState(recentKey)?.isInvalidated).toBe(true);
+
+    unsubscribeRecent();
+    client.clear();
   });
 
   it("keeps visible issue detail refetches inactive for downstream agent updates", () => {
@@ -1278,10 +1313,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       queryKey: queryKeys.issues.detail("issue-1"),
       refetchType: "inactive",
     });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.issues.activity("issue-1"),
-      refetchType: "inactive",
-    });
+    expectDeferredActivityInvalidations(invalidations, "issue-1");
   });
 
   it("still actively refetches visible issue detail for board-authored updates", () => {
@@ -1428,10 +1460,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       queryKey: queryKeys.issues.detail("issue-1"),
       refetchType: "inactive",
     });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.issues.activity("issue-1"),
-      refetchType: "inactive",
-    });
+    expectDeferredActivityInvalidations(invalidations, "issue-1");
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
       refetchType: "inactive",
