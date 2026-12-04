@@ -372,6 +372,33 @@ describe("Capability semantic catalog and authorization", () => {
     expect(JSON.stringify(result)).toContain("[REDACTED]");
   });
 
+  it("preserves short-lived transfer capabilities on live semantic reads while redacting authorization records", async () => {
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", exp: 1893456000 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=1`;
+    const adapter = await running([], {
+      comments: [{
+        id: "comment-transfer",
+        taskId: "task-1",
+        authorActorId: "actor-1",
+        body: `Download link: ${supabaseUrl}`,
+        createdAt: "2026-08-09T00:00:00.000Z",
+      }],
+    });
+    const dispatcher = new CapabilitySemanticDispatcher(adapter);
+    const result = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "history-transfer",
+      operationId: "get_task_history",
+      input: {},
+    });
+    expect(JSON.stringify(result)).toContain(supabaseUrl);
+    expect(JSON.stringify(dispatcher.authorizationRecords())).not.toContain(expiringJwt);
+  });
+
   it("applies always-tool commands and records authorization for every invocation", async () => {
     const adapter = await running();
     const dispatcher = new CapabilitySemanticDispatcher(adapter);

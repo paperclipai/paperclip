@@ -76,8 +76,10 @@ const NOTION_READ_TOOLS = new Set([
 
 const NOTION_WRITE_TOOLS = new Set([
   "notion-convert-page-to-skill",
+  "notion-create-attachment",
   "notion-create-comment",
   "notion-create-database",
+  "notion-create-file-upload",
   "notion-create-folder",
   "notion-create-pages",
   "notion-create-view",

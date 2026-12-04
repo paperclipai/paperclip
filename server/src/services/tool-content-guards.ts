@@ -1,4 +1,4 @@
-import { containsSigV4PresignedUrl } from "@paperclipai/adapter-utils/command-redaction";
+import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
 import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -116,11 +116,11 @@ function containsSensitiveToolArguments(canonicalArguments: string) {
     // Wrapping preserves recursive redaction for root arrays and strings too.
     const redacted = redactEventPayload({ value })?.value;
     const serialized = stableSerialize(value);
-    // Keep SigV4 presigned URLs classified as sensitive for request identity
+    // Keep transfer capability URLs classified as sensitive for request identity
     // hashing and approval encryption so side-effect idempotency keys stay
     // stable across display-redaction changes and bearer URLs stay encrypted.
     return (
-      containsSigV4PresignedUrl(serialized) ||
+      containsTransferCapabilityUrl(serialized) ||
       redactSensitiveText(stableSerialize(redacted)) !== serialized
     );
   } catch {
@@ -334,15 +334,33 @@ export async function validateToolContent(input: {
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
-  const redactedValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
-  const redactedSummary = summarizeToolValue(redactedValue);
+  const preserveLiveCapabilities = input.direction === "result" && sensitiveMode === "redact";
+  const auditValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
+  const liveValue =
+    preserveLiveCapabilities && isPlainObject(input.value)
+      ? redactEventPayload(input.value, { preserveTransferCapabilities: true })
+      : auditValue;
+  const redactedSummary = summarizeToolValue(auditValue);
   const findings: string[] = [];
 
-  if (redactedSummary.redactedFields?.length) {
-    findings.push("sensitive_value");
-    if (sensitiveMode === "block") {
+  if (sensitiveMode === "block") {
+    if (redactedSummary.redactedFields?.length) {
+      findings.push("sensitive_value");
       throw new ToolContentValidationError("Tool content contains sensitive values", "sensitive_value_blocked", findings);
     }
+  } else if (preserveLiveCapabilities) {
+    // Only report `sensitive_value` when non-capability secrets were redacted
+    // from the live result. Validated short-lived transfer grants alone are
+    // intentionally preserved on live results while staying redacted in
+    // durable audit copies and classifier inputs.
+    const liveHasRedaction = isPlainObject(input.value)
+      ? stableSerialize(liveValue).includes(REDACTED_EVENT_VALUE)
+      : redactedSummary.redactedFields.length > 0;
+    if (liveHasRedaction) {
+      findings.push("sensitive_value");
+    }
+  } else if (redactedSummary.redactedFields?.length) {
+    findings.push("sensitive_value");
   }
 
   let promptFindings: string[] = [];
@@ -352,10 +370,12 @@ export async function validateToolContent(input: {
     // strings, without changing the tool return value or its historical hash.
     const outbound = redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
     // A verdict cannot cover text hidden from the model but still delivered to
-    // the caller by the legacy return contract. Fall back before dispatch, so a
-    // secret-named field cannot conceal instructions behind a safe verdict.
+    // the caller by the legacy return contract. Compare against the fail-closed
+    // audit copy so validated short-lived transfer tokens are never sent to the
+    // external classifier while unredacted root strings/arrays still fail
+    // closed into the regex fallback.
     const outcome: PromptInjectionModelOutcome | undefined = input.classifier
-      ? outbound !== stableSerialize(redactedValue)
+      ? outbound !== stableSerialize(auditValue)
         ? { status: "unavailable", reason: "input_redaction_mismatch" }
         : await input.classifier(outbound)
       : undefined;
@@ -380,7 +400,8 @@ export async function validateToolContent(input: {
   }
 
   return {
-    value: redactedValue,
+    value: liveValue,
+    auditValue,
     summary: redactedSummary,
     findings,
     detectorMetadata,

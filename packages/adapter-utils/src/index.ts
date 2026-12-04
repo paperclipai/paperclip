@@ -70,6 +70,7 @@ export {
   REDACTED_COMMAND_TEXT_VALUE,
   redactCommandText,
   redactDiagnosticText,
+  type RedactCommandTextOptions,
 } from "./command-redaction.js";
 export { buildSandboxNpmInstallCommand } from "./sandbox-install-command.js";
 export {

@@ -7582,7 +7582,7 @@ export function createToolGatewayService(
     const meta = result && typeof result === "object" ? mcpResultMetaByResult.get(result) : undefined;
     if (!meta) return undefined;
     const validation = await validateToolContent({ value: meta, direction: "result", sensitiveMode: "redact", promptInjectionMode: "ignore" });
-    return asRecord(validation.value) ?? undefined;
+    return asRecord(validation.auditValue) ?? undefined;
   }
 
   function normalizeMcpToolResult(
@@ -10525,7 +10525,7 @@ export function createToolGatewayService(
         ...toolAuditMetadata(args.tool),
         durationMs: Date.now() - startedAt,
         argumentsSummary: args.argumentsSummary,
-        result: summarizeResult(resultValidation.value),
+        result: summarizeResult(resultValidation.auditValue),
         resultSummary: resultValidation.summary,
         promptInjection: resultValidation.detectorMetadata,
         headerSummary: connectedMcpExecution.headerSummary ?? undefined,
@@ -13567,7 +13567,7 @@ export function createToolGatewayService(
             virtualToolName: "search_tools",
             durationMs: Date.now() - startedAt,
             argumentsSummary: argumentValidation.summary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
           },
@@ -14418,7 +14418,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             argumentsSummary: effectiveArgumentsSummary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
             headerSummary: connectedMcpExecution?.headerSummary ?? undefined,
@@ -14435,7 +14435,7 @@ export function createToolGatewayService(
             tool,
             invocationId,
             toolInput: argumentValidation.value,
-            result: resultValidation.value,
+            result: resultValidation.auditValue,
             resultMeta: await redactedMcpResultMeta(connectedMcpExecution.result),
           });
         }
@@ -14794,7 +14794,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             result: summarizeResult(
-              (resultValidation.value as typeof result).result,
+              (resultValidation.auditValue as typeof result).result,
             ),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,

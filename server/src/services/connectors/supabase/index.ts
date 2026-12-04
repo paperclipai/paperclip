@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { HttpError } from "../../../errors.js";
-import { redactSensitiveText } from "../../../redaction.js";
+import { redactConnectorResponseValue } from "../../../redaction.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
 export const SUPABASE_API_URL = "https://api.supabase.com/v1";
@@ -108,10 +108,7 @@ export function supabaseClient(headers: Record<string, string>, request: Supabas
     } finally { if (timer) clearTimeout(timer); signal.removeEventListener("abort", abort); }
   }
   function sanitize(value: unknown): unknown {
-    if (typeof value === "string") return redactSensitiveText(value.split(secret).join("[REDACTED]"));
-    if (Array.isArray(value)) return value.map(sanitize);
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [redactSensitiveText(key.split(secret).join("[REDACTED]")), sanitize(item)]));
-    return value;
+    return redactConnectorResponseValue(value, secret, { stripSecretFromKeys: true, redactKeys: true });
   }
   // Auth and PostgREST responses can include secrets. Positive field selection
   // happens before the result reaches gateway/audit serialization.

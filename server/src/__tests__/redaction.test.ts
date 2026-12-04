@@ -1036,3 +1036,75 @@ describe("secret-shaped env var names and tokens", () => {
     expect(JSON.stringify(sanitized)).not.toContain(prefix);
   });
 });
+
+describe("short-lived transfer capability separation", () => {
+  const uploadToken = "ntn_upload_short_lived_0123456789abcdef";
+  const notionGrant = {
+    id: "12345678-1234-4123-8123-123456789abc",
+    upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+    upload_headers: { authorization: `Bearer ${uploadToken}` },
+  };
+  const policy = Buffer.from(JSON.stringify({
+    expiration: "2026-12-05T00:00:00Z",
+    conditions: [],
+  })).toString("base64");
+  const presignedPost = {
+    url: "https://uploads-example.s3.us-east-1.amazonaws.com/",
+    fields: {
+      "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+      "X-Amz-Credential": "ASIAEXAMPLEKEYID0001/20261204/us-east-1/s3/aws4_request",
+      "X-Amz-Date": "20261204T220000Z",
+      "X-Amz-Security-Token": "IQoJb3JpZ2luEXAMPLESESSION/token+value=",
+      Policy: policy,
+      "X-Amz-Signature": "0123456789abcdef".repeat(4),
+    },
+  };
+  const expiringJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", exp: 1893456000 })).toString("base64url"),
+    "signed_payload_signature_value_012345",
+  ].join(".");
+  const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=1`;
+
+  it("keeps default redactEventPayload and redactSensitiveText fail-closed for audit/storage paths", () => {
+    const defaultObj = redactEventPayload({
+      notionGrant,
+      presignedPost,
+      supabaseUrl,
+    });
+    const serialized = JSON.stringify(defaultObj);
+    expect(serialized).not.toContain(uploadToken);
+    expect(serialized).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    expect(serialized).not.toContain(expiringJwt);
+
+    expect(redactSensitiveText(JSON.stringify(notionGrant))).not.toContain(uploadToken);
+    expect(redactSensitiveText(JSON.stringify(presignedPost))).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    expect(redactSensitiveText(supabaseUrl)).not.toContain(expiringJwt);
+  });
+
+  it("preserves validated short-lived transfer capabilities only when explicitly opted in", () => {
+    const liveObj = redactEventPayload(
+      {
+        notionGrant,
+        presignedPost,
+        supabaseUrl,
+        siblingData: { apiKey: "sk-sibling-secret-123456" },
+      },
+      { preserveTransferCapabilities: true },
+    );
+    expect(liveObj?.notionGrant).toEqual(notionGrant);
+    expect(liveObj?.presignedPost).toEqual(presignedPost);
+    expect(liveObj?.supabaseUrl).toBe(supabaseUrl);
+    expect(liveObj?.siblingData).toEqual({ apiKey: REDACTED_EVENT_VALUE });
+
+    const liveNotionText = redactSensitiveText(JSON.stringify(notionGrant), {
+      preserveTransferCapabilities: true,
+    });
+    expect(liveNotionText).toBe(JSON.stringify(notionGrant));
+    const livePostText = redactSensitiveText(JSON.stringify(presignedPost), {
+      preserveTransferCapabilities: true,
+    });
+    expect(livePostText).toBe(JSON.stringify(presignedPost));
+    expect(redactSensitiveText(supabaseUrl, { preserveTransferCapabilities: true })).toBe(supabaseUrl);
+  });
+});

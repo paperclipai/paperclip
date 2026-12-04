@@ -2359,9 +2359,33 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             .filter(|_| !unsafe_after_provisional)
             .unwrap_or(scan_end)
     };
-    let is_redaction_marker = |start: usize| {
-        normalized[start..].starts_with("[redacted]")
-            || normalized[start..].starts_with("***redacted***")
+    let is_redaction_marker = |start: usize, quote: Option<(u8, usize)>| {
+        let marker_len = if normalized[start..].starts_with("[redacted]") {
+            "[redacted]".len()
+        } else if normalized[start..].starts_with("***redacted***") {
+            "***redacted***".len()
+        } else {
+            return false;
+        };
+        let after = start + marker_len;
+        match quote {
+            Some((delimiter, backslashes)) => {
+                let quote_pos = after.saturating_add(backslashes);
+                quote_pos < bytes.len()
+                    && bytes[after..quote_pos].iter().all(|value| *value == b'\\')
+                    && bytes[quote_pos] == delimiter
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+            None => bytes.get(after).is_none_or(|value| {
+                is_value_end(*value)
+                    || (*value == b'.'
+                        && bytes
+                            .get(after + 1)
+                            .is_none_or(|next| next.is_ascii_whitespace()))
+            }),
+        }
     };
 
     // PEM private keys are multiline values, so the ordinary assignment scanner
@@ -2471,7 +2495,7 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             value_start += 1;
         }
         let (value_start, quote) = quoted_value_start(value_start);
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = quote.map_or_else(
@@ -2669,7 +2693,7 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                 break;
             }
         }
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = if let Some(quote) = quote {
@@ -4550,6 +4574,33 @@ mod tests {
             redact_text("Missing bearer [REDACTED]"),
             "Missing bearer [REDACTED]"
         );
+        for already_redacted in [
+            r#"{"upload_headers":{"authorization":"***REDACTED***"}}"#,
+            r#"{\"upload_headers\":{\"authorization\":\"***REDACTED***\"}}"#,
+            "{\n  \"upload_headers\": {\n    \"authorization\": \"***REDACTED***\"\n  }\n}",
+            "Authorization: Bearer ***REDACTED***; retry",
+        ] {
+            assert_eq!(redact_text(already_redacted), already_redacted);
+            assert!(!redact_text(already_redacted).contains("[REDACTED]***"));
+        }
+        let smuggled = r#"{"authorization":"***REDACTED***real-secret"}"#;
+        assert_eq!(redact_text(smuggled), r#"{"authorization":"[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn durable_sanitization_keeps_short_lived_upload_grants_redacted() {
+        let upload_token = "ntn_upload_short_lived_0123456789abcdef";
+        let payload = json!({
+            "upload_url": "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+            "upload_headers": { "authorization": format!("Bearer {upload_token}") },
+            "gcs_url": "https://storage.googleapis.com/bucket/file.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=uploader%40proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Signature=0123456789abcdef",
+            "text": format!(r#"{{"upload_headers":{{"authorization":"Bearer {upload_token}"}}}}"#),
+        });
+        let sanitized = sanitize_value(&payload);
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains(upload_token));
+        assert!(!serialized.contains("uploader%40proj"));
+        assert_eq!(sanitized["upload_headers"]["authorization"], "[REDACTED]");
     }
 
     #[test]

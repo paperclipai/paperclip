@@ -415,6 +415,9 @@ export class PaperclipSemanticDispatcher {
     }
     const outputSafety = inspectPaperclipSemanticValue(executed.value);
     const safeValue = redactPaperclipSemanticValue(executed.value);
+    const liveValue = redactPaperclipSemanticValue(executed.value, {
+      preserveTransferCapabilities: true,
+    });
     const outputValidator = this.#outputValidators.get(descriptor.operationId);
     if (
       !outputSafety.withinBounds ||
@@ -422,7 +425,8 @@ export class PaperclipSemanticDispatcher {
       !validOptionalRevision(executed.stateRevision) ||
       !validOptionalStableId(executed.auditReceiptId) ||
       outputValidator === undefined ||
-      !outputValidator(safeValue)
+      !outputValidator(safeValue) ||
+      !outputValidator(liveValue)
     ) {
       decision = deniedDecision(
         decision,
@@ -515,7 +519,7 @@ export class PaperclipSemanticDispatcher {
       ok: true,
       operationId: descriptor.operationId,
       callId: call.callId,
-      value: safeValue,
+      value: liveValue,
       code,
       duplicate: false,
       ...(validRevision(executed.stateRevision)

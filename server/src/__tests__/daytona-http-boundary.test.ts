@@ -107,4 +107,34 @@ describe("Daytona production HTTP boundary", () => {
     expect(p.calls.filter(url => url === "/api/sandbox")).toHaveLength(phase === "identity" ? 0 : 1);
     expect(p.errors).toEqual([]);
   });
+
+  it("preserves short-lived upload credentials in live native REST responses while stripping the connector credential", async () => {
+    const uploadToken = "ntn_upload_short_lived_0123456789abcdef";
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "bucket/file.bin", exp: 1893456000 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/bucket/file.bin?token=${expiringJwt}&download=1`;
+    const p = await provider((_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+        upload_headers: { authorization: `Bearer ${uploadToken}` },
+        supabaseUrl,
+        leakedConnector: `Bearer ${credential}`,
+      }));
+    });
+    const result = await p.call("daytona_api_get_organization_audit_logs", {
+      path: { organizationId },
+    }) as {
+      upload_headers: { authorization: string };
+      supabaseUrl: string;
+      leakedConnector: string;
+    };
+    expect(result.upload_headers.authorization).toBe(`Bearer ${uploadToken}`);
+    expect(result.supabaseUrl).toBe(supabaseUrl);
+    expect(result.leakedConnector).not.toContain(credential);
+    expect(p.errors).toEqual([]);
+  });
 });

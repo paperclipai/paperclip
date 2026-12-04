@@ -357,4 +357,126 @@ describe("SigV4 presigned URLs", () => {
   it("still collects a SigV4 presigned URL as private in diagnostic environment secrets", () => {
     expect(collectDiagnosticEnvironmentSecrets({ PUBLIC_KEY: presignedUrl })).toEqual([presignedUrl]);
   });
+
+  it("redacts SigV4 presigned URLs fail-closed when transfer capability preservation is disabled", () => {
+    const output = redactCommandText(presignedUrl, REDACTED_COMMAND_TEXT_VALUE, {
+      preserveTransferCapabilities: false,
+    });
+    expect(output).not.toContain("X-Amz-Credential=ASIAEXAMPLEKEYID0001");
+    expect(output).not.toContain("X-Amz-Security-Token=IQoJ");
+  });
+});
+
+describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
+  const gcsSignature = "abcdef0123456789".repeat(8);
+  const gcsUrl =
+    "https://storage.googleapis.com/uploads-bucket/receipts/r-1.pdf?" +
+    [
+      "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+      "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+      "X-Goog-Date=20261204T220000Z",
+      "X-Goog-Expires=900",
+      "X-Goog-SignedHeaders=host",
+      `X-Goog-Signature=${gcsSignature}`,
+    ].join("&");
+
+  const expiringJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ url: "bucket/report.pdf", exp: 1893456000 })).toString("base64url"),
+    "signed_payload_signature_value_012345",
+  ].join(".");
+  const nonExpiringJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ sub: "static-user" })).toString("base64url"),
+    "static_payload_signature_value_012345",
+  ].join(".");
+
+  const supabaseDownloadUrl =
+    `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;
+  const supabaseUploadUrl =
+    `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/upload/sign/receipts/r-1.pdf?token=${expiringJwt}`;
+  const firebaseUrl =
+    "https://firebasestorage.googleapis.com/v0/b/my-bucket.appspot.com/o/receipts%2Fr-1.pdf?alt=media&token=12345678-1234-4123-8123-123456789abc";
+  const slackFileUrl =
+    "https://files.slack.com/files-pri/T012345-F012345/receipt.png?pub_secret=0123456789abcdef0123";
+  const boxFileUrl =
+    "https://dl.boxcloud.com/d/1/file.pdf?ticket=box_short_lived_ticket_0123456789&download=1";
+  const paperclipTransferUrl =
+    "https://app.paperclip.example/mcp/files/upload?ticket=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+
+  it("preserves complete GCS V4 signed URLs while redacting sibling secrets and failing closed on incomplete or smuggled values", () => {
+    const result = JSON.stringify({ uploadUrl: gcsUrl });
+    expect(redactCommandText(result)).toBe(result);
+    expect(redactDiagnosticText(result)).toBe(result);
+    const escaped = gcsUrl.replaceAll("&", "\\u0026");
+    expect(redactCommandText(`{"uploadUrl":"${escaped}"}`)).toBe(`{"uploadUrl":"${escaped}"}`);
+
+    const withExtraSecret = gcsUrl.replace("&X-Goog-Signature", "&api_token=extra-secret&X-Goog-Signature");
+    const redactedExtra = redactCommandText(withExtraSecret);
+    expect(redactedExtra).not.toContain("extra-secret");
+    expect(redactedExtra).toContain("X-Goog-Credential=uploader%40paperclip-proj");
+
+    const missingSignature = gcsUrl.replace(`&X-Goog-Signature=${gcsSignature}`, "");
+    expect(redactCommandText(missingSignature)).not.toContain("uploader%40paperclip-proj");
+    const badScope = gcsUrl.replace(
+      "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+      "X-Goog-Credential=not-a-gcs-scope",
+    );
+    expect(redactCommandText(badScope)).not.toContain("not-a-gcs-scope");
+    const smuggled = gcsUrl.replace(
+      "uploader%40paperclip-proj.iam.gserviceaccount.com",
+      "%73k-smuggledsecret123456",
+    );
+    expect(redactCommandText(smuggled)).not.toContain("smuggledsecret123456");
+
+    expect(redactCommandText(`UPLOAD_TOKEN=${gcsUrl}`)).not.toContain(gcsSignature);
+    expect(redactDiagnosticText(JSON.stringify({ token: gcsUrl }))).toBe(
+      `{"token":"${REDACTED_COMMAND_TEXT_VALUE}"}`,
+    );
+    expect(collectDiagnosticEnvironmentSecrets({ PUBLIC_KEY: gcsUrl })).toEqual([gcsUrl]);
+    expect(
+      redactCommandText(gcsUrl, REDACTED_COMMAND_TEXT_VALUE, { preserveTransferCapabilities: false }),
+    ).not.toContain("uploader%40paperclip-proj");
+  });
+
+  it("preserves scoped query-parameter signed upload/download URLs and their trailing query parameters", () => {
+    for (const url of [
+      supabaseDownloadUrl,
+      supabaseUploadUrl,
+      firebaseUrl,
+      slackFileUrl,
+      boxFileUrl,
+      paperclipTransferUrl,
+    ]) {
+      const json = JSON.stringify({ url });
+      expect(redactCommandText(json)).toBe(json);
+      expect(collectDiagnosticEnvironmentSecrets({ PUBLIC_KEY: url })).toEqual([url]);
+    }
+    expect(
+      redactCommandText(supabaseDownloadUrl, REDACTED_COMMAND_TEXT_VALUE, {
+        preserveTransferCapabilities: false,
+      }),
+    ).not.toContain(expiringJwt);
+  });
+
+  it("still redacts sibling secrets in signed transfer URLs and non-transfer or smuggled query-token URLs", () => {
+    const withSiblingSecret = `${supabaseDownloadUrl}&access_token=oauth-secret-12345`;
+    const output = redactCommandText(withSiblingSecret);
+    expect(output).toContain(expiringJwt);
+    expect(output).not.toContain("oauth-secret-12345");
+
+    const blockedUrls = [
+      `https://app.example.com/login?token=${expiringJwt}`,
+      `https://app.example.com/oauth/callback?token=${expiringJwt}`,
+      `https://api.example.com/v1/users?token=${expiringJwt}`,
+      `https://api.example.com/v1/users?api_key=${["sk", "secretkey1234567890"].join("-")}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${nonExpiringJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${["sk", "smuggledsecret123456"].join("-")}`,
+      `https://storage.example.com/uploads/file.pdf?key=${["AIza", "SyExampleApiKey1234567890123"].join("")}`,
+      "https://storage.example.com/uploads/file.pdf?token=static-opaque-secret-value",
+    ];
+    for (const url of blockedUrls) {
+      expect(redactCommandText(url)).toContain(REDACTED_COMMAND_TEXT_VALUE);
+    }
+  });
 });

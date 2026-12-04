@@ -1,5 +1,5 @@
 import { HttpError } from "../../../errors.js";
-import { redactSensitiveText } from "../../../redaction.js";
+import { redactConnectorResponseValue } from "../../../redaction.js";
 import { VERCEL_API_URL, vercelOperations, vercelTeamIdSchema } from "./catalog.js";
 export { VERCEL_API_URL, VERCEL_METHOD, VERCEL_TOOLS, vercelRisk, isCurrentVercelCatalogEntry, isVercelConnection } from "./catalog.js";
 
@@ -48,10 +48,7 @@ export function vercelClient(headers: Record<string, string>, request: VercelReq
     } finally { signal.removeEventListener("abort", abort); if (timer) clearTimeout(timer); }
   }
   function sanitize(value: unknown): unknown {
-    if (typeof value === "string") return redactSensitiveText(value.split(token).join("[REDACTED]"));
-    if (Array.isArray(value)) return value.map(sanitize);
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key.split(token).join("[REDACTED]"), sanitize(item)]));
-    return value;
+    return redactConnectorResponseValue(value, token, { stripSecretFromKeys: true });
   }
   async function send(path: string, method = "GET", body?: unknown, query: Record<string, unknown> = {}): Promise<unknown> {
     const url = new URL(path, VERCEL_API_URL);

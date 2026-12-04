@@ -44,6 +44,68 @@ describe("run-scoped semantic tool authority", () => {
     expect(redactPaperclipSemanticValue({ body: "Bearer opaque-credential-value" })).toEqual({ body: PAPERCLIP_SEMANTIC_REDACTED });
   });
 
+  it("keeps durable receipts fail-closed while preserving validated short-lived transfer capabilities on live semantic returns", async () => {
+    const uploadToken = "ntn_upload_short_lived_0123456789abcdef";
+    const expiringJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", exp: 1893456000 })).toString("base64url"),
+      "signed_payload_signature_value_012345",
+    ].join(".");
+    const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;
+    const gcsUrl =
+      "https://storage.googleapis.com/uploads-bucket/r-1.pdf?" +
+      [
+        "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+        "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+        "X-Goog-Date=20261204T220000Z",
+        "X-Goog-Expires=900",
+        "X-Goog-SignedHeaders=host",
+        `X-Goog-Signature=${"abcdef0123456789".repeat(8)}`,
+      ].join("&");
+    const payload = {
+      document: {
+        id: "doc-1",
+        key: "upload-grant",
+        title: "Upload Grant",
+        body: JSON.stringify({
+          upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+          upload_headers: { authorization: `Bearer ${uploadToken}` },
+          supabaseUrl,
+          gcsUrl,
+          apiKey: "sk_live_sibling_secret_0123456789",
+        }),
+      },
+    };
+    // Default redaction stays fail-closed for durable receipts/logs.
+    const durableRedacted = JSON.stringify(redactPaperclipSemanticValue(payload));
+    expect(durableRedacted).not.toContain(uploadToken);
+    expect(durableRedacted).not.toContain(expiringJwt);
+    expect(durableRedacted).not.toContain("sk_live_sibling_secret_0123456789");
+
+    const dispatcher = new PaperclipSemanticDispatcher({
+      contextProvider: () => runContext(),
+      bindings: [binding("read_document", payload)],
+    });
+    const dispatched = await dispatcher.dispatch({
+      operationId: "read_document",
+      callId: "call-transfer-live",
+      runId: correlation.runId,
+      correlation,
+      input: { key: "upload-grant" },
+    });
+    expect(dispatched.ok).toBe(true);
+    if (!dispatched.ok) throw new Error("expected success");
+    const liveBody = JSON.parse((dispatched.value as { document: { body: string } }).document.body);
+    expect(liveBody.upload_headers.authorization).toBe(`Bearer ${uploadToken}`);
+    expect(liveBody.supabaseUrl).toBe(supabaseUrl);
+    expect(liveBody.gcsUrl).toBe(gcsUrl);
+    expect(liveBody.apiKey).toBe(PAPERCLIP_SEMANTIC_REDACTED);
+    // Durable receipt must stay fail-closed redacted.
+    expect(dispatched.resultReceipt.content.redactionDisposition).toBe("redacted");
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(uploadToken);
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(expiringJwt);
+  });
+
   it("projects only bound and currently authorized actions", async () => {
     let context = runContext({
       actorClaims: ["discovery:tasks:read", "discovery:agents:read"],
