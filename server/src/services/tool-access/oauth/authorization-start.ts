@@ -474,7 +474,9 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
             ? "https://github.com"
             : managedProfile.provider === "asana"
               ? "https://app.asana.com"
-              : "https://accounts.google.com",
+              : managedProfile.provider === "linkedin"
+                ? "https://www.linkedin.com/oauth"
+                : "https://accounts.google.com",
         resource: galleryMethod.defaults?.serverUrl ?? null,
         registrationSource: null,
       };

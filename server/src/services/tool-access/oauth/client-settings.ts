@@ -2,7 +2,7 @@ import type { ActorInfo } from "../types.js";
 import { oauthConfig, isSmokeLabOAuthFixture } from "./metadata.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { stableHash } from "../../tool-catalog-hash.js";
-import { ASANA_CONNECTOR_SCOPES, isAsanaConnectorProfileId, type AsanaConnectorProfileId } from "@paperclipai/shared";
+import { ASANA_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES, isAsanaConnectorProfileId, isLinkedInConnectorProfileId, type AsanaConnectorProfileId, type LinkedInConnectorProfileId } from "@paperclipai/shared";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { GITHUB_CONNECTOR_PROFILES, GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getConnectableAppDefinition, isGitHubConnectorProfileId, isGoogleWorkspaceConnectorProfileId, type GitHubConnectorProfileId, type GoogleWorkspaceConnectorProfileId } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
@@ -187,7 +187,7 @@ export async function oauthGalleryEntryForConnection(
 }
 
 export type ManagedConnectorProfileId =
-  GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId;
+  GoogleWorkspaceConnectorProfileId | GitHubConnectorProfileId | AsanaConnectorProfileId | LinkedInConnectorProfileId;
 
 export function managedConnectorSubject(
   grant: { kind: string; subjectUserId: string | null; subjectAgentId: string | null },
@@ -208,11 +208,14 @@ export function managedConnectorConsentSubject(
 
 export function managedConnectorProfile(value: string | undefined): {
   id: ManagedConnectorProfileId;
-  provider: "google" | "github" | "asana";
+  provider: "google" | "github" | "asana" | "linkedin";
   scopes: readonly string[];
 } | null {
   if (value && isAsanaConnectorProfileId(value)) {
     return { id: value, provider: "asana", scopes: ASANA_CONNECTOR_SCOPES };
+  }
+  if (value && isLinkedInConnectorProfileId(value)) {
+    return { id: value, provider: "linkedin", scopes: LINKEDIN_CONNECTOR_SCOPES };
   }
   if (value && isGoogleWorkspaceConnectorProfileId(value)) {
     return {
