@@ -14,7 +14,7 @@ import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./co
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun, IssueWorkMode } from "@paperclipai/shared";
+import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -31,6 +31,7 @@ import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
+import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
 
 // The session lookup never answers on its own; tests set the account directly.
@@ -2788,19 +2789,26 @@ describe("TaskChatComposer", () => {
 
   it("restores the last model and effort in a fresh task composer for the same agent", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
-    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue([{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+    const availableModels = [
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+    ];
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue(availableModels);
     let client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const agent = { id: "task-agent", name: "Mira", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" } } as unknown as Agent;
     const otherAgent = { ...agent, id: "other-agent", name: "Tess" };
     const onSubmit = vi.fn().mockResolvedValue(undefined);
-    function Draft({ assignee = agent, initialSettings = null }: {
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    function Draft({ assignee = agent, initialSettings = null, overrides }: {
       assignee?: Agent;
       initialSettings?: ComposerRunSettings | null;
+      overrides?: IssueAssigneeAdapterOverrides;
     }) {
       const [settings, setSettings] = useState(initialSettings);
       const value = `agent:${assignee.id}`;
       return <TaskChatComposer companyId="task-company" workMode="standard" enableReassign
         currentAssigneeValue={value} modelAgents={new Map([[assignee.id, assignee]])}
+        assigneeAdapterOverrides={overrides}
         reassignOptions={[{ id: value, label: assignee.name }]}
         creation={{
           value: "Start a task", onChange: vi.fn(), onSubmit, submitLabel: "Create task",
@@ -2809,26 +2817,54 @@ describe("TaskChatComposer", () => {
     }
     const paint = (key: string, props?: ComponentProps<typeof Draft>) =>
       render(<QueryClientProvider client={client}><Draft key={key} {...props} /></QueryClientProvider>);
+    const paintConversation = () =>
+      render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+        <TaskChatComposer onAdd={onAdd} conversationMode companyId="task-company" workMode="standard"
+          currentAssigneeValue={`agent:${agent.id}`} modelAgents={new Map([[agent.id, agent]])}
+          reassignOptions={[{ id: `agent:${agent.id}`, label: agent.name }]} />
+      </CoordinatorPresentation.Provider></QueryClientProvider>);
     const click = async (selector: string) =>
       act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
-    try {
-      paint("first");
-      await flushAsync();
+    const chooseModel = async (label: string) => {
       await click('[aria-label="Select model and effort"]');
       await click('[aria-label="Choose exact model"]');
-      const model = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
-        .find((option) => option.textContent?.startsWith("Claude Sonnet 4.6"))!;
-      await act(async () => model.click());
-      const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(range, "3");
-        range.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-
+      const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+        .find((item) => item.textContent?.startsWith(label))!;
+      await act(async () => option.click());
+    };
+    const resetCatalog = () => {
       render(<></>);
       client.clear();
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      catalog.mockImplementation(() => new Promise(() => {}));
+    };
+    const waitForEffort = () => vi.waitFor(async () => {
+      await flushAsync();
+      expect(container.querySelector('[aria-label="Select model and effort"]')?.textContent).toContain("High");
+    });
+    try {
+      paint("first");
+      await flushAsync();
+      await chooseModel("Claude Sonnet 4.6");
+      const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(range, "3");
+        range.dispatchEvent(new Event("change", { bubbles: true }));
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      expect(getLastComposerEffort("task-company")).toBe("high");
+      resetCatalog();
+      paintConversation();
+      await waitForEffort();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("Claude Sonnet 4.5");
+      typeText("Continue the conversation");
+      await act(async () => sendButton().click());
+      expect(onAdd).toHaveBeenLastCalledWith("Continue the conversation", undefined, undefined, undefined,
+        expect.any(String), { model: null, effort: "high", fast: false });
+
+      resetCatalog();
+      let finishDiscovery!: (models: typeof availableModels) => void;
+      catalog.mockImplementation(() => new Promise((resolve) => { finishDiscovery = resolve; }));
       paint("second");
       expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
       await act(async () => sendButton().click());
@@ -2838,17 +2874,60 @@ describe("TaskChatComposer", () => {
       await act(async () => sendButton().click());
       expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
 
+      paint("back-to-first-agent");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
+      paint("inherited", { overrides: { adapterConfig: { model: "claude-sonnet-4-5" } } });
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-5");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
       const explicit = { model: "claude-sonnet-4-5", effort: "low", fast: false };
       paint("recovered", { initialSettings: explicit });
       await act(async () => sendButton().click());
       expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", explicit);
 
+      paint("pending-model-choice");
+      await chooseModel("Use agent default");
+      expect(document.querySelector('[data-testid="selected-effort"]')).toBeNull();
+      await act(async () => finishDiscovery(availableModels));
+      await vi.waitFor(async () => {
+        await flushAsync();
+        expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High");
+      });
+
+      resetCatalog();
+      catalog.mockResolvedValue(availableModels);
+      paint("after-pending-model-choice");
+      await waitForEffort();
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      await chooseModel("Claude Sonnet 4.6");
+
+      resetCatalog();
+      catalog.mockResolvedValue(availableModels.slice(1));
+      paint("limited-catalog");
+      await flushAsync();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
       paint("reset");
       await click('[aria-label="Select model and effort"]');
       await click('[aria-label="Reset to agent default"]');
+      expect(getLastComposerEffort("task-company")).toBeNull();
       paint("after-reset");
       await act(async () => sendButton().click());
       expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
+      catalog.mockResolvedValue(availableModels);
+      paintConversation();
+      await flushAsync();
+      typeText("Continue with defaults");
+      await act(async () => sendButton().click());
+      expect(onAdd.mock.calls.at(-1)?.slice(5)).toEqual([]);
     } finally {
       render(<></>);
       client.clear();

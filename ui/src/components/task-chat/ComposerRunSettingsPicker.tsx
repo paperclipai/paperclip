@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
 import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -9,7 +9,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
-import { getLastComposerEffort, rememberComposerEffort } from "@/lib/recent-composer-effort";
+import { getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -18,7 +18,6 @@ import {
   EFFORT_LABELS, readComposerRunSettings, supportsComposerModel,
   type ComposerRunSettings,
 } from "./composer-run-settings";
-import { readRecentTaskRunSettings, rememberTaskRunSettings } from "./recent-task-run-settings";
 import "./composer-run-settings.css";
 
 interface Props {
@@ -128,7 +127,11 @@ export function ComposerRunSettingsPicker({
   const preferenceScope = rememberTaskSettings && agent && modelSupported
     ? JSON.stringify([companyId, agentId, agent.adapterType, provider, acpxAgent, poolId])
     : null;
-  const remembered = preferenceScope ? readRecentTaskRunSettings(preferenceScope) : undefined;
+  const hasTaskOverrides = Boolean(rememberTaskSettings && overrides);
+  const remembered = useMemo(
+    () => preferenceScope && !hasTaskOverrides ? readRecentTaskRunSettings(preferenceScope) : undefined,
+    [preferenceScope, hasTaskOverrides, settings],
+  );
   const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
   const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
   const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
@@ -152,7 +155,7 @@ export function ComposerRunSettingsPicker({
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
-  const rememberedModel = !overrides ? remembered?.model ?? null : null;
+  const rememberedModel = remembered?.model ?? null;
   const selected = settings ?? { ...base, model: rememberedModel ?? base.model };
   const configuredModel = composerDefaultModel(agent);
   const model = selected.model ?? configuredModel;
@@ -167,14 +170,27 @@ export function ComposerRunSettingsPicker({
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : "Default";
   const fastAvailable = composerFastAvailable(agent, model);
-  const preferredEffort = remembered ? remembered.effort : getLastComposerEffort(companyId);
+  const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
   const restoredEffort = preferredEffort && choices.includes(preferredEffort) ? preferredEffort : null;
+  // Finish restoring effort after discovery only if the draft still has the
+  // same settings. A later explicit edit takes precedence.
+  const awaitingEffortForSettings = useRef<ComposerRunSettings | null>(null);
   useEffect(() => {
-    if (settings !== null || base.effort || !modelSupported || (rememberTaskSettings && overrides)) return;
-    if (rememberedModel || restoredEffort) {
-      onSettingsChange({ model: rememberedModel ?? base.model, effort: restoredEffort, fast: base.fast });
+    if (!modelSupported || hasTaskOverrides) return;
+    if (settings !== null) {
+      if (settings === awaitingEffortForSettings.current && restoredEffort) {
+        awaitingEffortForSettings.current = null;
+        onSettingsChange({ ...settings, effort: restoredEffort });
+      }
+      return;
     }
-  }, [settings, modelSupported, rememberTaskSettings, overrides, base.model, base.effort, base.fast, rememberedModel, restoredEffort, onSettingsChange]);
+    if (base.effort) return;
+    if (rememberedModel || restoredEffort) {
+      const next = { model: rememberedModel ?? base.model, effort: restoredEffort, fast: base.fast };
+      awaitingEffortForSettings.current = catalogPending && preferredEffort && !restoredEffort ? next : null;
+      onSettingsChange(next);
+    }
+  }, [settings, modelSupported, hasTaskOverrides, base.model, base.effort, base.fast, rememberedModel, restoredEffort, catalogPending, preferredEffort, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = [{ id: "", label: "No assignee", searchText: "Unassigned" }, ...options.filter((item) => item.id !== "")];
   const filteredAgents = assigneeOptions.filter((item) => {
@@ -209,20 +225,28 @@ export function ComposerRunSettingsPicker({
     setView("settings");
     setAssigneeSearch("");
   };
+  const saveSelection = (next: ComposerRunSettings, effortModel: string, effortPreference = next.effort) => {
+    if (preferenceScope) rememberTaskRunSettings(preferenceScope, next.model, effortPreference, effortModel);
+    onSettingsChange(next);
+  };
   const chooseModel = (value: string | null) => {
     const effortModel = value ?? configuredModel;
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
     const preferred = selected.effort ?? preferredEffort;
     const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
-    if (preferenceScope) rememberTaskRunSettings(preferenceScope, { ...next, effortModel });
-    onSettingsChange(next);
+    if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
+      const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
+      awaitingEffortForSettings.current = next;
+      saveSelection(next, validatedEffortModel, preferred);
+    } else {
+      saveSelection(next, effortModel);
+    }
     setView("settings");
     setModelSearch("");
   };
   const reset = () => {
-    if (preferenceScope) rememberTaskRunSettings(preferenceScope, { ...DEFAULT_COMPOSER_RUN_SETTINGS, effortModel: configuredModel });
-    else rememberComposerEffort(companyId, null);
-    onSettingsChange(DEFAULT_COMPOSER_RUN_SETTINGS);
+    rememberComposerEffort(companyId, null);
+    saveSelection(DEFAULT_COMPOSER_RUN_SETTINGS, configuredModel);
   };
   const closeButton = mobile ? <DialogClose asChild><button type="button" aria-label="Close picker" className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent"><X className="size-4" /></button></DialogClose> : null;
   const Trigger = mobile ? DialogTrigger : PopoverTrigger;
@@ -270,10 +294,8 @@ export function ComposerRunSettingsPicker({
         <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={agent?.adapterType === "pi_local" ? "Thinking" : "Effort"} aria-valuetext={effortLabel}
           onChange={(event) => {
             const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
-            const next = { ...selected, effort: nextEffort };
-            if (preferenceScope) rememberTaskRunSettings(preferenceScope, { ...next, effortModel: model });
-            else rememberComposerEffort(companyId, nextEffort);
-            onSettingsChange(next);
+            rememberComposerEffort(companyId, nextEffort);
+            saveSelection({ ...selected, effort: nextEffort }, model);
           }}
           className="composer-run-effort-range mt-3 w-full" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties} />
       </div> : null}

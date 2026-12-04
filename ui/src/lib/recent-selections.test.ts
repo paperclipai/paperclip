@@ -7,7 +7,7 @@ import {
   trackRecentAssigneeUser,
 } from "./recent-assignees";
 import { getLastProjectId, getRecentProjectIds, trackRecentProject } from "./recent-projects";
-import { getLastComposerEffort, rememberComposerEffort } from "./recent-composer-effort";
+import { getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "./recent-composer-effort";
 import { orderItemsBySelectedAndRecent } from "./recent-selections";
 
 describe("recent selection ordering", () => {
@@ -90,6 +90,20 @@ describe("recent selection ordering", () => {
     expect(getLastComposerEffort("company-2")).toBe("ultra");
     localStorage.setItem("paperclip:composer-effort:company-1", "broken json");
     expect(getLastComposerEffort("company-1")).toBeUndefined();
+  });
+
+  it("reads scoped model and effort choices and ignores incomplete or corrupt records", () => {
+    const scope = "company-1:agent-1";
+    const key = `paperclip:task-run-settings:${scope}`;
+    rememberTaskRunSettings(scope, "model-a", "high", "model-a");
+    expect(readRecentTaskRunSettings(scope)).toEqual({ model: "model-a", effort: "high", effortModel: "model-a" });
+    expect(readRecentTaskRunSettings("company-1:agent-2")).toBeUndefined();
+    rememberTaskRunSettings(scope, null, null, "model-a");
+    expect(readRecentTaskRunSettings(scope)).toEqual({ model: null, effort: null, effortModel: "model-a" });
+    localStorage.setItem(key, '{"model":"model-a","effort":"high"}');
+    expect(readRecentTaskRunSettings(scope)).toBeUndefined();
+    localStorage.setItem(key, "broken json");
+    expect(readRecentTaskRunSettings(scope)).toBeUndefined();
   });
 
   it("tracks recent user and agent assignee selections with prefixed ids", () => {
