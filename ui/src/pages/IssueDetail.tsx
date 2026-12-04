@@ -182,7 +182,6 @@ import {
   beginLocalInboxArchive,
   boundLocalInboxArchive,
   cancelInboxIssueQueries,
-  clearLocalInboxArchive,
   confirmLocalInboxArchive,
   invalidateInboxIssueQueries,
   getIssuePresenceInActiveInboxCaches,
@@ -4596,43 +4595,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
     }
   }, [queryClient, selectedCompanyId]);
-  const undoInboxArchive = useCallback(
-    async (
-      id: string,
-      companyId: string | undefined,
-      previousData: InboxIssueCacheSnapshot,
-    ) => {
-      if (companyId) {
-        await cancelInboxIssueQueries(queryClient, companyId);
-        clearLocalInboxArchive(companyId, id);
-        restoreIssueToInboxCaches(queryClient, previousData, id);
-      }
-
-      try {
-        await issuesApi.unarchiveFromInbox(id);
-        pushToast({ title: "Task restored to inbox", tone: "success" });
-      } catch (error) {
-        if (companyId) {
-          beginLocalInboxArchive(companyId, id);
-          removeIssueFromInboxCaches(queryClient, companyId, id);
-          boundLocalInboxArchive(companyId, id);
-        }
-        pushToast({
-          title: "Undo failed",
-          body:
-            error instanceof Error
-              ? error.message
-              : "Unable to restore this task to the inbox",
-          tone: "error",
-        });
-      } finally {
-        if (companyId) {
-          await invalidateInboxIssueQueries(queryClient, companyId);
-        }
-      }
-    },
-    [pushToast, queryClient],
-  );
   const upsertInteractionInCache = useCallback(
     (interaction: IssueThreadInteraction) => {
       invalidateInteractionRecordViews(queryClient, interaction.companyId, interaction);
@@ -6102,7 +6064,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       return { companyId: selectedCompanyId, previousData, account, release };
     },
-    onSuccess: (_data, id, context) => {
+    onSuccess: (_data, id) => {
       if (selectedCompanyId) {
         removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       }
@@ -6113,20 +6075,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           : "/inbox",
         { replace: true },
       );
-      pushToast({
-        title: "Task archived from inbox",
-        tone: "success",
-        action: {
-          label: "Undo",
-          onClick: () => {
-            void undoInboxArchive(
-              id,
-              context?.companyId,
-              context?.previousData ?? [],
-            );
-          },
-        },
-      });
     },
     onError: (err, id, context) => {
       context?.release?.();
