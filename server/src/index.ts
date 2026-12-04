@@ -270,6 +270,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => EmbeddedPostgresInstance;
@@ -671,6 +672,12 @@ async function startServerWithDatabaseTeardown(
           port,
           persistent: true,
           initdbFlags: ["--encoding=UTF8", "--locale=C", "--lc-messages=C"],
+          // The embedded-postgres patch hands the host environment to initdb,
+          // so a `TZ` set on the host would otherwise become the cluster
+          // default. Paperclip stores UTC instants: pin the server zone so
+          // native sessions (psql, pg_dump, any client that does not pass its
+          // own `timezone`) read and write the same wall clock as the app.
+          postgresFlags: ["-c", "timezone=UTC"],
           onLog: appendEmbeddedPostgresLog,
           onError: appendEmbeddedPostgresLog,
         });
