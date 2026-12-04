@@ -308,8 +308,9 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
       askFirstRiskLevels: ["write", "destructive"],
     };
   }
-  // GreenTick customer-messaging tools are classified destructive. Ask first
-  // so a new connection does not send, schedule, enroll, or publish as Allowed.
+  // GreenTick customer-messaging and deletion tools are classified destructive.
+  // Ask first so a new connection does not send, schedule, enroll, publish, or
+  // delete as Allowed.
   if (app.slug === "greentick") {
     return {
       access: "all_agents",

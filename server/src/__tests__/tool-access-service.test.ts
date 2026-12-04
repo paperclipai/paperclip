@@ -21682,7 +21682,13 @@ describe("classifyRisk", () => {
       "publish_flow",
       "send-message",
       "schedule-broadcast",
+      "delete_template",
+      "delete_contact",
+      "delete_webhook",
+      "discard_workflow_draft",
+      "deprecate_flow",
     ]) {
+      expect(classifyRisk({ name }, "greentick")).toBe("destructive");
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "greentick")).toBe("destructive");
     }
     for (const name of [

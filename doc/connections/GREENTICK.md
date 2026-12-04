@@ -69,7 +69,8 @@ tools are destructive and start as Ask first: `send_message`,
 `send_product_list`, `send_product_carousel`, `send_flow`,
 `schedule_broadcast`, `enroll_automation`, `send_ad_conversions`,
 `enable_ai_bot`, `publish_workflow`, `set_workflow_active`, and
-`publish_flow`.
+`publish_flow`. Deletes, `discard_workflow_draft`, and `deprecate_flow` are
+destructive too, so a new connection asks before removing saved data.
 
 Other documented mutations are writes. That includes `cancel_scheduled_message`,
 `create_template`, `create_contacts`, `upload_media`, `disable_ai_bot`, and
