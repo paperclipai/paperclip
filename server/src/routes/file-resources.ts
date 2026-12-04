@@ -900,13 +900,13 @@ export function fileResourceRoutes(db: Db, opts: {
             }),
           });
 
+          res.attachment(safeAttachmentFilename(result.resource.title));
           res.setHeader("Content-Type", result.resource.contentType ?? "application/octet-stream");
           if (result.resource.byteSize != null) {
             res.setHeader("Content-Length", String(result.resource.byteSize));
           }
           res.setHeader("Cache-Control", "private, max-age=60");
           res.setHeader("X-Content-Type-Options", "nosniff");
-          res.setHeader("Content-Disposition", `attachment; filename="${safeAttachmentFilename(result.resource.title)}"`);
           if ("stream" in result) await pipeline(result.stream, res);
           else await pipeline(createReadStream(result.realPath), res);
         } finally { if ("stream" in result) await result.cleanup(); }

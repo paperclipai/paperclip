@@ -2746,7 +2746,7 @@ it.each(["acpx-runtime-sidecar.cjs", "opencode-app-server-proxy.cjs"] as const)(
 it("requires a remote OpenCode executable before resolving controller dependencies", () => {
   expect(() => runnerdLaunchProfileInternals.resolveRunnerOpenCodeExecutable({
     runnerFilesystemRoot: "/provider-pack",
-  })).toThrow("OpenCode executable is missing from the provider pack");
+  })).toThrow("runner_remote_provider_launch_unprepared: OpenCode executable is missing from the provider pack launch inputs");
   expect(runnerdLaunchProfileInternals.resolveRunnerOpenCodeExecutable({
     runnerFilesystemRoot: "/provider-pack", opencodeCommand: "/provider-pack/opencode",
   })).toBe("/provider-pack/opencode");
@@ -2964,6 +2964,7 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
       },
       opencodeCommand: "/provider-pack/opencode",
       opencodeRuntimeDirectory: "/isolated/session/opencode",
+      harnessStateDirectory: "/durable/harness-state",
     },
     identity: {
       runnerInstanceId: "runner-1",
@@ -2980,6 +2981,7 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
   expect(environment).toMatchObject({
     PAPERCLIP_OPENCODE_PERMISSION_MODE: "deny",
     PAPERCLIP_OPENCODE_RUNTIME_DIR: "/isolated/session/opencode",
+    PAPERCLIP_RUNNER_HARNESS_STATE_DIR: "/durable/harness-state",
     PAPERCLIP_RUNNER_INSTANCE_ID: "runner-1",
     PAPERCLIP_RUN_ID: "run-1",
     PAPERCLIP_NORMALIZED_SESSION_ID: "session-1",
@@ -3019,6 +3021,7 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
   expect(defaultPermissionEnvironment.PAPERCLIP_OPENCODE_PERMISSION_MODE).toBe(
     "allow",
   );
+  expect(defaultPermissionEnvironment).not.toHaveProperty("PAPERCLIP_RUNNER_HARNESS_STATE_DIR");
 });
 
 it("passes the configured Codex API key only through the provider process environment", () => {
@@ -3252,6 +3255,24 @@ it.each([
     expect(environment.DATABASE_URL).toBeUndefined();
   },
 );
+
+it.each([
+  ["codex", undefined, null], ["grok", undefined, null], ["antigravity", undefined, null], ["antigravity", "GEMINI_API_KEY", "ambiguous"], ["claude", undefined, "require a supported ACPX profile"],
+  ["codex", "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET", "ambiguous"], ["codex", "OPENAI_API_KEY", "ambiguous"],
+  ["codex", "CODEX_API_KEY", "ambiguous"], ["grok", "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "ambiguous"], ["grok", "XAI_API_KEY", "ambiguous"],
+] as const)("checks a %s host credential file beside %s before filtering", (agent, conflicting, error) => {
+  const prepare = () => createCapabilityRunnerdProviderEnvironment({
+    provider: "acpx",
+    options: { provider: "acpx", acpxAgent: agent, environment: {
+      PATH: "/bin", PAPERCLIP_ACPX_AUTH_JSON_FILE: "/host/auth.json", ...(conflicting ? { [conflicting]: "conflicting-canary" } : {}),
+    } },
+    identity: { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1", normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+    codexHome: "/isolated/codex-home", runtimeContextPath: "/isolated/runtime-context.json", hasRuntimeContext: false,
+    acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+  });
+  if (error) expect(prepare).toThrow(error);
+  else expect(prepare().PAPERCLIP_ACPX_AUTH_JSON_FILE).toBe("/host/auth.json");
+});
 
 it("does not bind ambient candidate credentials from an inherited or caller-supplied marker", () => {
   const forged = createAcpxCredentialBinding({ CURSOR_API_KEY: "ambient-secret" }, "cursor", "session-1")!;
@@ -3810,7 +3831,7 @@ it("rejects remote OpenCode before spawn when provider-pack paths are absent", a
         baseInstructions: "Complete the task.",
         dynamicTools: [],
       }),
-    ).rejects.toThrow("runner_remote_provider_artifact_incompatible");
+    ).rejects.toThrow("runner_remote_provider_launch_unprepared");
   } finally {
     await transport.close();
     await rm(root, { recursive: true, force: true });
@@ -4283,6 +4304,35 @@ it("recovers provider readiness from an already-committed journal without replay
       },
     ]),
   ).toEqual(persistedReady);
+});
+
+it("preserves a model refusal through the native hello turn and confirms cleanup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-model-access-probe-"));
+  const command = join(root, "provider.cjs");
+  const cleanup = vi.fn(async () => {});
+  await writeFile(command, `
+    const { spawn } = require('node:child_process');
+    const child = spawn(${JSON.stringify(fakeCodex)}, ${JSON.stringify(fakeCodexArgs(root, "--fail-turn-immediately"))}, { stdio: ['pipe', 'pipe', 'pipe'] });
+    process.stdin.pipe(child.stdin);
+    child.stderr.pipe(process.stderr);
+    require('node:readline').createInterface({ input: child.stdout }).on('line', line => {
+      const event = JSON.parse(line);
+      if (event.params?.turn?.status === 'failed') event.params.turn.error = {
+        message: JSON.stringify({ error: { code: 'model_not_found', message: 'Fixture model is unavailable to this account' } })
+      };
+      process.stdout.write(JSON.stringify(event) + String.fromCharCode(10));
+    });
+    process.on('SIGTERM', () => child.kill('SIGTERM'));
+    child.on('exit', code => process.exit(code ?? 1));
+  `);
+  try {
+    await expect(probeNativeRunnerEnvironment({ runtimeDirectory: root, provider: "codex", model: "gpt-test",
+      environment: { PATH: process.env.PATH, OPENAI_API_KEY: "inert-probe-key" }, timeoutMs: 10_000,
+      transportOptions: { runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: process.execPath,
+        codexArgs: [command], sourceCodexHome: "" }, onCleanupConfirmed: cleanup,
+    })).rejects.toMatchObject({ providerFailure: { category: "model_unavailable", providerCode: "model_not_found" } });
+    expect(cleanup).toHaveBeenCalledOnce();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 it("keeps the Copilot authentication launch requirements free of Codex search policy", async () => {
@@ -5672,11 +5722,12 @@ function processAlive(pid: number | null | undefined): boolean {
 }
 
 it.each([
-  { journal: true },
+  { journal: true, foreignOrphan: false },
+  { journal: true, foreignOrphan: true },
   // A runnerd that never journalled (an older build) proves nothing: the
   // cleanup stays fail-closed, as before the journal existed.
-  { journal: false },
-])("stops a lost runnerd's provider and escaped tool job from its lineage journal (journal=$journal)", async ({ journal }) => {
+  { journal: false, foreignOrphan: false },
+])("stops a lost runnerd's provider and escaped tool job from its lineage journal (journal=$journal, foreignOrphan=$foreignOrphan)", async ({ journal, foreignOrphan }) => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-exit-stream-"));
   const jobPidFile = join(stateDirectory, "escaped-tool-job.pid");
   const diagnostics: string[] = [];
@@ -5694,6 +5745,7 @@ it.each([
   }));
   let jobPid: number | null = null;
   let providerPid: number | null = null;
+  let orphanPid: number | null = null;
   try {
     await bundle.transport.request("initialize", {});
     await bundle.transport.request("thread/start", {
@@ -5749,12 +5801,22 @@ it.each([
     // The fake provider exits when runnerd's stdin pipe closes; the tool job
     // that left its session is re-parented and keeps running.
     expect(processAlive(jobPid)).toBe(true);
+    if (foreignOrphan) {
+      orphanPid = Number(execFileSync(process.execPath, ["-e", [
+        "const { spawn } = require('node:child_process');",
+        "const orphan = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1500)'], { detached: true, stdio: 'ignore' });",
+        "orphan.unref();",
+        "process.stdout.write(String(orphan.pid));",
+      ].join("\n")], { encoding: "utf8" }).trim());
+      expect(processAlive(orphanPid)).toBe(true);
+    }
     const runnerState = () => readFile(join(stateDirectory, "runner", "runner-state.json"), "utf8")
       .then((text) => JSON.parse(text));
     if (journal) {
       await bundle.transport.close();
       expect(processAlive(providerPid)).toBe(false);
       expect(processAlive(jobPid)).toBe(false);
+      if (foreignOrphan) expect(processAlive(orphanPid)).toBe(false);
       const report = diagnostics.find((message) => message.startsWith("native_session_runner_loss_lineage "));
       expect(JSON.parse(report!.slice("native_session_runner_loss_lineage ".length))).toMatchObject({
         verified: true, journals: 1, remaining: [],
@@ -5783,7 +5845,7 @@ it.each([
       expect(processAlive(jobPid)).toBe(true);
     }
   } finally {
-    for (const pid of [jobPid, providerPid]) {
+    for (const pid of [jobPid, providerPid, orphanPid]) {
       if (pid && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
     }
     await rm(stateDirectory, { recursive: true, force: true });

@@ -5,6 +5,9 @@ const mocks = vi.hoisted(() => ({ managed: vi.fn(), discover: vi.fn(), cleanup: 
   CleanupError: class extends Error {
     constructor(readonly retired: Promise<void>) { super("cleanup pending"); }
   },
+  UnavailableError: class extends Error {
+    readonly code = "ANTIGRAVITY_RUNTIME_UNAVAILABLE";
+  },
 }));
 const spawned = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async original => {
@@ -16,6 +19,7 @@ vi.mock("../services/ai-connection-runtime.js", () => ({ prepareManagedAiRuntime
 vi.mock("../middleware/logger.js", () => ({ logger: { warn: mocks.warn } }));
 vi.mock("../vendor/paperclip-runner/index.js", () => ({
   discoverAntigravityModels: mocks.discover, AntigravityModelDiscoveryCleanupError: mocks.CleanupError,
+  AntigravityRuntimeUnavailableError: mocks.UnavailableError,
 }));
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { RetiredCredentialRecoveryError } from "../services/quota-credential-recovery.js";
@@ -45,10 +49,18 @@ it("uses the selected account lifecycle and returns only its model catalog", asy
   expect(mocks.cleanup).toHaveBeenCalledExactlyOnceWith();
 });
 
+it("reports a missing server runtime plainly and logs its reason code", async () => {
+  mocks.discover.mockRejectedValueOnce(new mocks.UnavailableError("runtime missing"));
+  await expect(antigravityConnectionModels({} as never, input)).rejects.toThrow(
+    "This server does not have the current Google Antigravity runtime, so Google account models cannot load. Use a Google API key instead, or update Paperclip on this server.");
+  expect(mocks.warn).toHaveBeenCalledWith({ companyId: "company", code: "ANTIGRAVITY_RUNTIME_UNAVAILABLE" }, "Antigravity model discovery runtime is unavailable");
+  expect(mocks.cleanup).toHaveBeenCalledExactlyOnceWith();
+});
+
 it("returns the pinned API-key catalog for a Gemini API key without preparing a credential or starting a process", async () => {
   const models = await antigravityConnectionModels({} as never, { ...input, binding: { provider: "google", method: "api_key", mode: "responsible_user" } });
   expect(models.map(model => model.id)).toEqual(antigravityApiKeyModels().map(model => model.id));
-  expect(models.slice(0, 14).map(model => model.id)).toContain("gemini-3.8-flash-high");
+  expect(models.map(model => model.id)).toContain("gemini-3.8-flash-high");
   expect(models.find(model => model.id === "gemini-4-neon-high")?.label).toBe("Gemini 4 Neon (High) · needs a paid Gemini API plan");
   expect(mocks.managed).not.toHaveBeenCalled();
   expect(mocks.discover).not.toHaveBeenCalled();

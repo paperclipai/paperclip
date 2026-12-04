@@ -22,6 +22,7 @@ import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
 import { IssuesList } from "../components/IssuesList";
 import { readIssueSortParams, type IssueSort } from "../lib/issue-sort";
+import { readIssueUpdatedParams, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
 import { TaskViewsMenu } from "../components/TaskViewsMenu";
 import { Button } from "@/components/ui/button";
 import { CircleDot, Plus } from "lucide-react";
@@ -201,29 +202,48 @@ function OrganizationIssues({
   const includeBlockedBy = sort?.sortField === "workflow";
   const serverSortField = sort?.sortField === "created" ? "created" : "updated";
   const serverSortDir = sort?.sortField === "created" || sort?.sortField === "updated" ? sort.sortDir : "desc";
-  const handleSortChange = useCallback((nextSort: IssueSort) => {
+  // React Router does not queue functional search updates, so writes made in the
+  // same event (Clear resets several URL filters) build on each other here.
+  const pendingSearchParamsRef = useRef<URLSearchParams | null>(null);
+  const writeTaskParams = useCallback((mutate: (next: URLSearchParams) => void) => {
     setSearchParams(current => {
-      const next = new URLSearchParams(current);
+      const next = new URLSearchParams(pendingSearchParamsRef.current ?? current);
       if (syncedSearch) next.set("q", syncedSearch);
       else next.delete("q");
-      next.set("sortField", nextSort.sortField);
-      next.set("sortDir", nextSort.sortDir);
+      mutate(next);
+      if (!pendingSearchParamsRef.current) queueMicrotask(() => { pendingSearchParamsRef.current = null; });
+      pendingSearchParamsRef.current = next;
       return next;
     }, { replace: true });
   }, [setSearchParams, syncedSearch]);
+  const handleSortChange = useCallback((nextSort: IssueSort) => {
+    writeTaskParams(next => {
+      next.set("sortField", nextSort.sortField);
+      next.set("sortDir", nextSort.sortDir);
+    });
+  }, [writeTaskParams]);
+  const [updatedBefore, setUpdatedBefore] = useState<string | undefined>(undefined);
+  // The Tasks URL owns the Updated filter, so a filtered link opens filtered.
+  const urlUpdated = searchParams.get("updated");
+  const urlUpdatedFrom = searchParams.get("updatedFrom");
+  const urlUpdatedTo = searchParams.get("updatedTo");
+  const updatedFilter = useMemo(() => readIssueUpdatedParams(new URLSearchParams({
+    ...(urlUpdated ? { updated: urlUpdated } : {}),
+    ...(urlUpdatedFrom ? { updatedFrom: urlUpdatedFrom } : {}),
+    ...(urlUpdatedTo ? { updatedTo: urlUpdatedTo } : {}),
+  })), [urlUpdated, urlUpdatedFrom, urlUpdatedTo]);
+  const handleUpdatedFilterChange = useCallback((filter: IssueUpdatedFilter) => {
+    writeTaskParams(next => writeIssueUpdatedParams(next, filter));
+  }, [writeTaskParams]);
   const routineTasksOnly = searchParams.get("originKind") === "routine_execution";
   const includeAgentCreatedTasks = showAgentCreatedTasks || routineTasksOnly;
   const originKind = routineTasksOnly ? "routine_execution" : undefined;
   const handleRoutineTasksOnlyChange = useCallback((checked: boolean) => {
-    setSearchParams(current => {
-      const next = new URLSearchParams(current);
-      if (syncedSearch) next.set("q", syncedSearch);
-      else next.delete("q");
+    writeTaskParams(next => {
       if (checked) next.set("originKind", "routine_execution");
       else next.delete("originKind");
-      return next;
-    }, { replace: true });
-  }, [setSearchParams, syncedSearch]);
+    });
+  }, [writeTaskParams]);
   const participantAgentId = searchParams.get("participantAgentId") ?? undefined;
   const initialWorkspaces = searchParams.getAll("workspace").filter((workspaceId) => workspaceId.length > 0);
   const workspaceIdFilter = initialWorkspaces.length === 1 ? initialWorkspaces[0] : undefined;
@@ -294,15 +314,18 @@ function OrganizationIssues({
       includeAgentCreatedTasks,
       originKind,
       "infinite",
+      syncedSearch.trim(),
       issuePageSize,
       serverSortField,
       serverSortDir,
       includeBlockedBy,
+      updatedBefore ?? "__any__",
       PERSONAL_ARCHIVE_QUERY_KEY,
       archiveQueryScope,
     ],
     queryFn: ({ pageParam, signal }) => issuesApi.listCompact(selectedCompanyId!, {
       projection: streamlinedUiEnabled ? "index" : undefined,
+      q: syncedSearch.trim() || undefined,
       participantAgentId,
       inboxArchive,
       workspaceId: workspaceIdFilter,
@@ -314,6 +337,7 @@ function OrganizationIssues({
       sortField: serverSortField,
       sortDir: serverSortDir,
       includeBlockedBy: includeBlockedBy || undefined,
+      updatedBefore,
     }, { signal }),
     initialPageParam: 0,
     getNextPageParam: (lastPage, _allPages, lastPageParam) =>
@@ -324,13 +348,12 @@ function OrganizationIssues({
   });
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
+  const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
   // The task list is loaded once its first page of rows has rendered.
   usePageContentReady(!selectedCompanyId || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"));
   const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const hasMoreServerIssues = syncedSearch.trim().length === 0
-    && hasNextPage === true;
+  const hasMoreServerIssues = hasNextPage === true;
   const loadMoreServerIssues = useCallback(() => {
     if (!hasNextPage || isFetchingNextPage || fetchNextPageInFlightRef.current) return;
     fetchNextPageInFlightRef.current = true;
@@ -365,6 +388,7 @@ function OrganizationIssues({
       issues={issues ?? []}
       getArchiveAction={getArchiveAction}
       preloadTaskChats
+      pagedIssuesProvided
       isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
       isLoadingMoreIssues={isFetchingNextPage}
       agents={agents}
@@ -385,11 +409,16 @@ function OrganizationIssues({
       onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
       sort={sort}
       onSortChange={handleSortChange}
-      hasMoreIssues={hasMoreServerIssues}
-      onLoadMoreIssues={loadMoreServerIssues}
+      onUpdatedBeforeChange={setUpdatedBefore}
+      updatedFilter={updatedFilter}
+      onUpdatedFilterChange={handleUpdatedFilterChange}
+      hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
+      onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
+      loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
+      onRetryLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive ? {
-        participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive,
+      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
+        participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
         ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
       } : undefined}
     />

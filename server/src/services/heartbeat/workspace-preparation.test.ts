@@ -1,7 +1,9 @@
+import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { preparePluginWorkspace } from "../plugin-workspaces.js";
+import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, access, rename, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile, access, rename, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -250,6 +252,138 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(resolve).toHaveBeenCalledOnce(); expect(acquire).not.toHaveBeenCalled();
     expect(await readFile(join(source, "unpublished.txt"), "utf8")).toBe("keep existing work\n");
     expect((await db.select().from(executionWorkspaces))[0]?.metadata?.remoteWorkspace).toBeUndefined();
+  });
+
+  it("names a remote-storage workspace that the agent's environment cannot use as an owner configuration gap", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId: randomUUID(),
+      source: { kind: "empty" }, location: null, writerRunId: null, dirty: false };
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Saved sandbox workspace", cwd: null, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status: "active", metadata: { remoteWorkspace } }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issue.id));
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.reusableExistingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.requestedShouldReuseExisting = true;
+    input.agent.adapterType = "paperclip_runner";
+    const computer = { ...input.environment.localEnvironment, id: randomUUID(), name: "Agent Computer",
+      driver: "plugin" as const, config: { pluginKey: "agent-computers", driverKey: "tasks", driverConfig: {} } };
+    input.environment.selectedEnvironmentId = computer.id;
+    input.environment.selectedEnvironmentForConfig = computer;
+    const resolve = vi.spyOn(input.services, "resolveWorkspaceForRun");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure",
+      code: "configuration_incomplete",
+      message: `This task's saved workspace is kept in remote workspace storage, which the environment "Agent Computer" cannot use. `
+        + "Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue it.",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "remote_workspace_environment_incompatible",
+          companyId: issue.companyId,
+          agentId: input.agent.id,
+          issueId: issue.id,
+          executionWorkspaceId: workspace.id,
+          environmentId: computer.id,
+          environmentDriver: "plugin",
+          adapterType: "paperclip_runner",
+          fingerprint: `remote_workspace_environment:${workspace.id}:${computer.id}`,
+          actionUrl: `/agents/${input.agent.id}/runtime`,
+        },
+      },
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    expect(unchanged?.metadata).toEqual(workspace.metadata);
+    expect(unchanged?.metadata?.remoteWorkspace).toEqual(remoteWorkspace);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+  });
+
+  it.each([
+    { status: "archived", storageEnabled: true },
+    { status: "cleanup_failed", storageEnabled: true },
+    { status: "archived", storageEnabled: false },
+  ] as const)("starts a new remote workspace for a task whose own saved remote workspace is $status (new-task remote storage: $storageEnabled)", async ({ status, storageEnabled }) => {
+    const { input, source, issue, envOrchestrator } = await fixture(true);
+    // The task already uses remote storage, so it stays there even when the
+    // instance no longer enrolls new tasks.
+    input.environment.resolvedInstanceSettings.experimental.remoteWorkspaceStorageEnabled = storageEnabled;
+    const [savedEnvironment] = await db.insert(environments).values({ name: `Remote ${randomUUID()}`,
+      driver: "sandbox", status: "active", config: { provider: "daytona" } }).returning();
+    await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, input.agent.id));
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(savedEnvironment.id);
+    input.environment.selectedEnvironmentId = savedEnvironment.id;
+    await db.update(projectWorkspaces).set({ cwd: null, sourceType: "git", repoUrl: "https://github.com/example/remote.git", repoRef: "main" })
+      .where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    await rm(source, { recursive: true });
+    // A task workspace archived by hand (no terminal-cleanup reason) and later
+    // imported into remote storage. Its saved snapshot must stay untouched.
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: randomUUID(),
+      source: { kind: "git", repoUrl: "https://github.com/example/remote.git", ref: "0123456789abcdef0123456789abcdef01234567",
+        branchName: "test-WSP-1" }, location: null, writerRunId: null, dirty: false };
+    const [retired] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Retired sandbox workspace", cwd: `/workspaces/${randomUUID()}`, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status, closedAt: new Date(), cleanupReason: null, metadata: { remoteWorkspace } }).returning();
+    const [boundIssue] = await db.update(issues).set({ executionWorkspaceId: retired.id, executionWorkspacePreference: "reuse_existing" })
+      .where(eq(issues.id, issue.id)).returning();
+    input.task.issueRef = boundIssue;
+    input.reuse.workspaceReuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({ issueExecutionWorkspaceId: retired.id,
+      issueExecutionWorkspacePreference: "reuse_existing", existingExecutionWorkspaceStatus: status });
+    input.reuse.requestedShouldReuseExisting = input.reuse.workspaceReuseRequest.requestedShouldReuseExisting;
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(retired);
+    input.reuse.reusableExistingExecutionWorkspace = input.reuse.workspaceReuseRequest.existingExecutionWorkspaceAvailable
+      ? toExecutionWorkspace(retired) : null;
+    let acquiredWorkspaceId: string | null = null;
+    vi.spyOn(envOrchestrator, "acquireForRun").mockImplementation(async args => {
+      acquiredWorkspaceId = args.persistedExecutionWorkspace?.id ?? null;
+      throw new Error("reached remote acquisition");
+    });
+    configureRemotePersistence();
+    process.env.PAPERCLIP_EPHEMERAL_SERVER = storageEnabled ? "true" : "false";
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("reached remote acquisition");
+
+    expect(acquiredWorkspaceId).not.toBeNull();
+    expect(acquiredWorkspaceId).not.toBe(retired.id);
+    const [replacement] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, acquiredWorkspaceId!));
+    expect(replacement).toMatchObject({ sourceIssueId: issue.id, status: "active", providerType: "cloud_sandbox", mode: "isolated_workspace" });
+    expect(replacement.metadata?.remoteWorkspace).toMatchObject({ epoch: 1, snapshotId: null, writerRunId: input.run.id,
+      source: { kind: "git", repoUrl: "https://github.com/example/remote.git", ref: "main", branchName: "test-WSP-1" } });
+    expect(await readIssue(issue.id)).toMatchObject({ executionWorkspaceId: replacement.id,
+      workspaceBindingRevision: boundIssue.workspaceBindingRevision + 1 });
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retired.id));
+    expect(unchanged).toMatchObject({ status, cleanupReason: null, metadata: retired.metadata });
+  });
+
+  it("keeps refusing a native recovery bound to a task workspace that was archived", async () => {
+    const { input, issue } = await fixture(true);
+    const [savedEnvironment] = await db.insert(environments).values({ name: `Remote ${randomUUID()}`,
+      driver: "sandbox", status: "active", config: { provider: "daytona" } }).returning();
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(savedEnvironment.id);
+    input.environment.selectedEnvironmentId = savedEnvironment.id;
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: randomUUID(),
+      source: { kind: "empty" }, location: null, writerRunId: null, dirty: false };
+    const [retired] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Retired sandbox workspace", cwd: `/workspaces/${randomUUID()}`, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status: "archived", closedAt: new Date(), metadata: { remoteWorkspace } }).returning();
+    await db.update(issues).set({ executionWorkspaceId: retired.id, executionWorkspacePreference: "reuse_existing" })
+      .where(eq(issues.id, issue.id));
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(retired);
+    input.reuse.nativeRecoveryExecutionWorkspaceId = retired.id;
+    configureRemotePersistence();
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ status: 409,
+      details: { code: "remote_workspace_retired" } });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(retired.id);
+    expect(await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .where(eq(executionWorkspaces.sourceIssueId, issue.id))).toHaveLength(1);
   });
 
   it.each([
@@ -1512,6 +1646,132 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect((await readIssue(issue.id)).executionWorkspaceId).toBe(prepared.persistedExecutionWorkspace!.id);
   });
 
+  it("prepares a repository-free local task directory without a Git worktree", async () => {
+    const { input, issue } = await fixture();
+    await db.update(issues).set({ projectId: null, projectWorkspaceId: null }).where(eq(issues.id, issue.id));
+    input.task.issueRef = await readIssue(issue.id);
+    input.task.context = { issueId: issue.id };
+    input.policy.useIsolatedTaskDirectory = true;
+    input.policy.effectiveExecutionWorkspaceMode = "isolated_workspace";
+    input.policy.requestedExecutionWorkspaceMode = "isolated_workspace";
+    input.config.mergedConfig = { workspaceStrategy: { type: "git_worktree" } };
+    const prepared = await prepareHeartbeatWorkspace(db, input);
+    expect(await realpath(prepared.executionWorkspace.cwd)).toBe(
+      join(await realpath(resolvePaperclipInstanceRoot()), "isolated-workspaces", input.agent.companyId, issue.id),
+    );
+    expect(prepared.persistedExecutionWorkspace).toMatchObject({
+      mode: "isolated_workspace",
+      strategyType: "project_primary",
+      sourceIssueId: issue.id,
+    });
+  });
+
+  it("reuses a bound ordinary repository-free plugin task directory across turns without requiring a Git worktree", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    await db.update(issues).set({ projectId: null, projectWorkspaceId: null }).where(eq(issues.id, issue.id));
+    await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, input.agent.id));
+    const pluginEnvironment = await environmentService(db).create(input.agent.companyId, {
+      name: `Plugin task dir ${issue.id}`,
+      driver: "plugin",
+      status: "active",
+      envVars: {},
+      config: { pluginKey: "test.tasks", driverKey: "tasks" },
+    });
+    await db.update(agents).set({ defaultEnvironmentId: pluginEnvironment.id }).where(eq(agents.id, input.agent.id));
+    input.agent = { ...input.agent, adapterType: "paperclip_runner", defaultEnvironmentId: pluginEnvironment.id };
+    input.task.context = { issueId: issue.id };
+    input.policy.requestedExecutionWorkspaceMode = "isolated_workspace";
+    input.policy.effectiveExecutionWorkspaceMode = "isolated_workspace";
+
+    const selectForTurn = async (issueExecutionWorkspaceSettings: typeof input.policy.issueExecutionWorkspaceSettings) => {
+      const currentIssue = await readIssue(issue.id);
+      return selectHeartbeatEnvironment(db, {
+        run: input.run,
+        agent: input.agent,
+        task: {
+          issueRef: currentIssue,
+          issueContext: currentIssue,
+          issueId: issue.id,
+          context: input.task.context,
+          executionProjectId: null,
+          workspaceProjectContext: { hasWorkspace: false },
+          boundSourceWorkspace: null,
+          hasSelectedWorkspaceSource: false,
+          taskWorkspaceIntent: null,
+          responsibleUserId: null,
+        },
+        policy: {
+          ...input.policy,
+          issueExecutionWorkspaceSettings,
+        },
+        config: {
+          config: input.agent.adapterConfig,
+          sourceWorkspaceConfig: input.agent.adapterConfig,
+          issueAssigneeOverrides: null,
+        },
+        services: {
+          environmentsSvc: environmentService(db),
+          executionWorkspacesSvc: executionWorkspaceService(db),
+          instanceSettings: instanceSettingsService(db),
+          findSharedWorkspaceHolder: async () => null,
+          findExecutionWorkspaceHolder: async () => null,
+        },
+      });
+    };
+
+    const stopped = new Error("Plugin task directory acquisition boundary");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(stopped);
+
+    const turn1 = await selectForTurn({ mode: "isolated_workspace" });
+    expect(turn1.useIsolatedTaskDirectory).toBe(true);
+    input.task.issueRef = await readIssue(issue.id);
+    input.policy.useIsolatedTaskDirectory = turn1.useIsolatedTaskDirectory;
+    input.environment = {
+      ...input.environment,
+      selectedEnvironmentId: turn1.selectedEnvironmentId,
+      selectedEnvironmentForConfig: turn1.selectedEnvironmentForConfig,
+      environmentResolution: turn1.environmentResolution,
+      resolvedInstanceSettings: turn1.resolvedInstanceSettings,
+    };
+    input.config.mergedConfig = { workspaceStrategy: { type: "git_worktree" } };
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+
+    const boundId = (await readIssue(issue.id)).executionWorkspaceId!;
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, boundId));
+    expect(workspace).toMatchObject({
+      cwd: `/workspaces/${issue.id}`,
+      mode: "isolated_workspace",
+      strategyType: "project_primary",
+      providerType: "adapter_managed",
+      projectWorkspaceId: null,
+      sourceIssueId: issue.id,
+    });
+
+    const turn2 = await selectForTurn({ mode: "isolated_workspace" });
+    expect(turn2.useIsolatedTaskDirectory).toBe(true);
+    input.task.issueRef = await readIssue(issue.id);
+    input.policy.useIsolatedTaskDirectory = turn2.useIsolatedTaskDirectory;
+    input.reuse.existingExecutionWorkspace = turn2.existingExecutionWorkspace;
+    input.reuse.reusableExistingExecutionWorkspace = turn2.reusableExistingExecutionWorkspace;
+    input.reuse.requestedShouldReuseExisting = turn2.requestedShouldReuseExisting;
+    input.reuse.workspaceReuseRequest = turn2.workspaceReuseRequest;
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(boundId);
+    expect(acquire).toHaveBeenCalledTimes(2);
+
+    const turn2ExplicitGit = await selectForTurn({
+      mode: "isolated_workspace",
+      workspaceStrategy: { type: "git_worktree" },
+    });
+    expect(turn2ExplicitGit.useIsolatedTaskDirectory).toBe(false);
+    input.policy.useIsolatedTaskDirectory = turn2ExplicitGit.useIsolatedTaskDirectory;
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      code: "workspace_validation_failed",
+      resultJson: { reason: "plugin_workspace_strategy_unsupported" },
+    });
+    expect(acquire).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["reuse", "explicit_git", "foreign_path", "missing_path", "symlink_path", "binding_changed", "canonical_retry", "canonical_warning", "canonical_unknown_warning", "canonical_provider_warning", "canonical_fresh", "canonical_lease", "canonical_result", "canonical_controller", "canonical_output", "canonical_measurement", "canonical_repaired_git"] as const)("recomputes ordinary-turn policy for a saved source-free fresh directory: %s", async scenario => {
     const { input, issue } = await fixture();
     const userId = `directory-owner-${randomUUID()}`;
@@ -1974,6 +2234,79 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await readFile(join(source, "README.md"), "utf8")).toBe("source content\n");
   });
 
+  it("provisions a separate plugin workspace when a task is reassigned or reviewed by another agent on the same plugin environment", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    input.agent.adapterType = "paperclip_runner";
+    const pluginEnvironment = { ...input.environment.localEnvironment, driver: "plugin" as const, config: { pluginKey: "test.computer", driverKey: "tasks" } };
+    input.environment.selectedEnvironmentForConfig = pluginEnvironment;
+    const stopped = new Error("Plugin realization boundary");
+    const realize = vi.spyOn(envOrchestrator, "realizeForRun").mockRejectedValue(stopped);
+
+    // Agent A runs first and binds workspace W_A owned by Agent A.
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    const firstId = (await readIssue(issue.id)).executionWorkspaceId!;
+    const [workspaceA] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, firstId));
+    expect(workspaceA.metadata?.runnerTaskWorkspaceOwner).toMatchObject({ agentId: input.agent.id, environmentId: pluginEnvironment.id });
+
+    // Create Agent B in the same company on the same plugin environment.
+    const [agentB] = await db.insert(agents).values({
+      companyId: issue.companyId, name: "Agent B", adapterType: "paperclip_runner", status: "active",
+    }).returning();
+    const [runB] = await db.insert(heartbeatRuns).values({
+      companyId: issue.companyId, agentId: agentB.id, invocationSource: "on_demand", status: "running",
+    }).returning();
+
+    // Reviewer case: Agent B reviews Agent A's task (wasIssueAssignee = false).
+    await reuse(input, toExecutionWorkspace(workspaceA));
+    const reviewerInput: HeartbeatWorkspacePreparationInput = {
+      ...input,
+      agent: agentB,
+      run: runB,
+      task: { ...input.task, wasIssueAssignee: false },
+    };
+    await expect(prepareHeartbeatWorkspace(db, reviewerInput)).rejects.toBe(stopped);
+    // Issue stays bound to Agent A's workspace so Agent A's follow-up turns are undisturbed.
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(firstId);
+    const afterReview = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.companyId, issue.companyId));
+    const reviewerWorkspace = afterReview.find(w => w.id !== firstId);
+    expect(reviewerWorkspace).toBeDefined();
+    expect(reviewerWorkspace!.providerType).toBe("adapter_managed");
+    expect(reviewerWorkspace!.metadata?.runnerTaskWorkspaceOwner).toMatchObject({ agentId: agentB.id, environmentId: pluginEnvironment.id });
+    await expect(inspectPluginWorkspaceForFinalization(db, undefined, reviewerWorkspace!, agentB.id, runB.id)).resolves.toMatchObject({
+      providerType: "adapter_managed", owner: { agentId: agentB.id },
+    });
+
+    // Reassignment case: task is reassigned to Agent B (wasIssueAssignee = true).
+    await db.update(issues).set({ assigneeAgentId: agentB.id }).where(eq(issues.id, issue.id));
+    await reuse(input, toExecutionWorkspace(workspaceA));
+    const [runC] = await db.insert(heartbeatRuns).values({
+      companyId: issue.companyId, agentId: agentB.id, invocationSource: "assignment", status: "running",
+    }).returning();
+    const reassignedInput: HeartbeatWorkspacePreparationInput = {
+      ...input,
+      agent: agentB,
+      run: runC,
+      task: { ...input.task, wasIssueAssignee: true },
+    };
+    await expect(prepareHeartbeatWorkspace(db, reassignedInput)).rejects.toBe(stopped);
+    const reassignedId = (await readIssue(issue.id)).executionWorkspaceId!;
+    expect(reassignedId).not.toBe(firstId);
+    const [workspaceB] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, reassignedId));
+    expect(workspaceB.providerType).toBe("adapter_managed");
+    expect(workspaceB.metadata?.runnerTaskWorkspaceOwner).toMatchObject({ agentId: agentB.id, environmentId: pluginEnvironment.id });
+    await expect(inspectPluginWorkspaceForFinalization(db, undefined, workspaceB, agentB.id, runC.id)).resolves.toMatchObject({
+      providerType: "adapter_managed", owner: { agentId: agentB.id },
+    });
+    // Agent A's original workspace record keeps its original owner untouched.
+    const [workspaceAAfter] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, firstId));
+    expect(workspaceAAfter.metadata?.runnerTaskWorkspaceOwner).toMatchObject({ agentId: input.agent.id });
+    // Subsequent run for Agent B reuses Agent B's newly bound workspace cleanly.
+    await reuse(reassignedInput, toExecutionWorkspace(workspaceB));
+    await expect(prepareHeartbeatWorkspace(db, reassignedInput)).rejects.toBe(stopped);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(reassignedId);
+    expect(realize).toHaveBeenCalledTimes(4);
+  });
+
   it.each(["services", "fresh"] as const)("rejects unsupported %s before plugin workspace preparation or acquisition", async mode => {
     const { input, envOrchestrator } = await fixture();
     input.agent.adapterType = "paperclip_runner";
@@ -2090,6 +2423,61 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     });
     expect(acquire).not.toHaveBeenCalled();
   });
+
+  it.each(["fresh_retry", "project_primary"] as const)(
+    "refuses a %s run for a Core-storage project on a storage-plugin environment without reserving an empty workspace",
+    async scenario => {
+      const { input, issue, envOrchestrator } = await fixture(scenario === "fresh_retry");
+      const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
+      const [plugin] = await db.select().from(plugins).where(eq(plugins.id, storage.pluginId));
+      await db.update(plugins).set({
+        manifestJson: {
+          ...plugin.manifestJson,
+          capabilities: [...plugin.manifestJson.capabilities, "environment.drivers.register"],
+          environmentDrivers: [{
+            driverKey: "tasks", supportsTasks: true, freshWorkspaceVersion: 1,
+            displayName: "Agent Computer", configSchema: { type: "object", properties: {} },
+          }],
+        },
+      }).where(eq(plugins.id, storage.pluginId));
+      input.agent.adapterType = "paperclip_runner";
+      const pluginEnvironment = {
+        ...input.environment.localEnvironment,
+        id: randomUUID(),
+        name: "Agent Computer",
+        driver: "plugin" as const,
+        config: { pluginKey: plugin.pluginKey, driverKey: "tasks", driverConfig: {} },
+      };
+      input.environment.selectedEnvironmentId = pluginEnvironment.id;
+      input.environment.selectedEnvironmentForConfig = pluginEnvironment;
+      if (scenario === "fresh_retry") {
+        input.task.freshWorkspace = {
+          mode: "fresh_isolated_workspace", retryIntentId: input.run.id, sourceRunId: input.run.id, retainedSourceIds: [],
+        };
+      } else {
+        input.policy.requestedExecutionWorkspaceMode = "shared_workspace";
+        input.policy.effectiveExecutionWorkspaceMode = "shared_workspace";
+        input.config.mergedConfig = { workspaceStrategy: { type: "project_primary" } };
+      }
+      const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+
+      await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+        name: "ConfigurationIncompleteFailure",
+        code: "configuration_incomplete",
+        resultJson: {
+          configurationIncomplete: {
+            reason: "project_storage_environment_incompatible",
+            projectId: issue.projectId,
+            storageProviderPluginId: null,
+            environmentId: pluginEnvironment.id,
+          },
+        },
+      });
+      expect(acquire).not.toHaveBeenCalled();
+      expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.companyId, input.agent.companyId))).toHaveLength(0);
+      expect((await readIssue(issue.id)).executionWorkspaceId).toBeNull();
+    },
+  );
 
   it.each([true, false])("forwards only authorized plugin project IDs without staging (remote enabled: %s)", async enabled => {
     const { input, issue, envOrchestrator } = await fixture();
