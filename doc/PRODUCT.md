@@ -193,6 +193,10 @@ the latest agent that assigned it to them. If no assignment is available, it use
 the latest other commenter, or leaves the recipient empty. A manual recipient
 choice stays selected while task data refreshes.
 
+The composer assignee picker shows up to five recent choices for the company,
+most recent first. Remaining agents appear before the remaining people. Use
+**No assignee** at the end of the list or find it with search.
+
 Task reply and new-task composers submit with Enter by default; Shift+Enter
 adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
 restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
