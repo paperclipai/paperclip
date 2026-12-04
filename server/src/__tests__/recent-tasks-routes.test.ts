@@ -84,6 +84,18 @@ describeEmbeddedPostgres("server-side Recents", () => {
     expect(foreign.status).toBe(404);
     expect((await request(app(f.actor)).get(url(other.companyId))).status).toBe(403);
 
+    // A read-only viewer still keeps their own Recents.
+    const viewerId = `user-${randomUUID()}`;
+    await ctx.db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "user", principalId: viewerId, status: "active", membershipRole: "viewer", updatedAt: new Date(),
+    });
+    const viewer: BoardActor = { ...f.actor, userId: viewerId, memberships: [{ companyId: f.companyId, membershipRole: "viewer", status: "active" }] };
+    expect((await request(app(viewer)).post(url(f.companyId)).send({ issueId: one!.id })).status).toBe(200);
+    expect((await request(app(viewer)).get(url(f.companyId))).body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([one!.id]);
+    // A suspended member cannot change Recents.
+    const suspended: BoardActor = { ...f.actor, memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "suspended" }] };
+    expect((await request(app(suspended)).post(url(f.companyId)).send({ issueId: one!.id })).status).toBe(403);
+
     // Agents have no personal Recents.
     const agentApp = routeApp(ctx.db, { type: "agent", agentId: randomUUID(), companyId: f.companyId } as never, recentTaskRoutes);
     expect((await request(agentApp).get(url(f.companyId))).status).toBe(403);
