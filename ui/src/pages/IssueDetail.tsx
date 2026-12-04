@@ -16,6 +16,11 @@ import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
+import {
+  readIssueRunStateFromCache,
+  resolveInterruptibleIssueRun,
+  useStopStartingRun,
+} from "../hooks/useStopStartingRun";
 import { grokBotApi } from "@/api/grokBot";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
 import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
@@ -559,22 +564,6 @@ function summarizeLiveRuns(
   };
 }
 
-function resolveInterruptibleIssueRun(
-  activeRun: ActiveRunForIssue | null | undefined,
-  liveRuns: readonly LiveRunForIssue[] | undefined,
-) {
-  const issueLiveRun =
-    (liveRuns ?? []).find((run) => run.status === "running") ??
-    (liveRuns ?? []).find((run) => run.status === "queued") ??
-    null;
-  return (
-    issueLiveRun ??
-    (activeRun?.status === "running" || activeRun?.status === "queued"
-      ? activeRun
-      : null)
-  );
-}
-
 function dedupeLiveRunsById(liveRuns: readonly LiveRunForIssue[]) {
   const seen = new Set<string>();
   return liveRuns.filter((run) => {
@@ -582,35 +571,6 @@ function dedupeLiveRunsById(liveRuns: readonly LiveRunForIssue[]) {
     seen.add(run.id);
     return true;
   });
-}
-
-function readIssueRunStateFromCache(
-  queryClient: QueryClient,
-  issueId: string,
-  issue: Pick<Issue, "executionRunId"> | null | undefined,
-) {
-  const liveRuns = queryClient.getQueryData<LiveRunForIssue[]>(
-    queryKeys.issues.liveRuns(issueId),
-  );
-  const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(
-    queryKeys.issues.activeRun(issueId),
-  );
-  const activeRunIsLive = Boolean(
-    activeRun && liveRuns?.some((run) => run.id === activeRun.id),
-  );
-  const activeRunMatchesIssueLock = Boolean(
-    activeRun && issue?.executionRunId && activeRun.id === issue.executionRunId,
-  );
-  const resolvedActiveRun =
-    activeRunIsLive || activeRunMatchesIssueLock ? activeRun : null;
-  return {
-    liveRuns,
-    activeRun: resolvedActiveRun,
-    interruptibleIssueRun: resolveInterruptibleIssueRun(
-      resolvedActiveRun,
-      liveRuns,
-    ),
-  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -4955,42 +4915,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
   const pendingCommentSubmissionRef = useRef<Promise<unknown> | null>(null);
   const pendingCommentIssueIdRef = useRef<string | null>(null);
-  const stopStartingResponse = useCallback(async () => {
-    const pendingSubmission = pendingCommentSubmissionRef.current;
-    if (pendingSubmission) {
-      await pendingSubmission.catch(() => undefined);
-    }
-    const targetIssueId = issue?.id ?? issueId ?? pendingCommentIssueIdRef.current;
-    if (!targetIssueId) return;
-    const findLiveRun = async () => {
-      for (const ref of new Set([targetIssueId, ...issueCacheRefs])) {
-        const cached = readIssueRunStateFromCache(queryClient, ref, issue).interruptibleIssueRun;
-        if (cached) return cached;
-      }
-      const live = await heartbeatsApi.liveRunsForIssue(targetIssueId);
-      const liveMatch = resolveInterruptibleIssueRun(null, live);
-      if (liveMatch) return liveMatch;
-      const active = await heartbeatsApi.activeRunForIssue(targetIssueId);
-      return resolveInterruptibleIssueRun(active, live);
-    };
-    let targetRun = await findLiveRun();
-    const deadline = Date.now() + 5_000;
-    while (!targetRun && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      targetRun = await findLiveRun();
-    }
-    if (!targetRun) {
-      invalidateIssueRunState();
-      return;
-    }
-    const targetAgent = agentMap.get(targetRun.agentId);
-    if (targetAgent?.adapterType === "paperclip_runner" && targetAgent.adapterConfig.provider === "grok_bot") {
-      await grokBotApi.stop(targetAgent.companyId, targetRun.agentId, targetRun.id);
-      invalidateIssueRunState();
-      return;
-    }
-    await stopResponse.mutateAsync(targetRun.id);
-  }, [agentMap, invalidateIssueRunState, issue, issueCacheRefs, issueId, queryClient, stopResponse]);
+  const stopStartingResponse = useStopStartingRun({
+    queryClient,
+    issue,
+    issueId,
+    issueCacheRefs,
+    agentMap,
+    pendingCommentSubmissionRef,
+    pendingCommentIssueIdRef,
+    stopRun: stopResponse.mutateAsync,
+    invalidateIssueRunState,
+  });
   const cancelTask = useTaskCancellation();
   const stopAndFinalizeRun = useMutation({
     mutationFn: async ({

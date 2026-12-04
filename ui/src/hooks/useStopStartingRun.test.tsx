@@ -1,0 +1,189 @@
+// @vitest-environment jsdom
+import { act, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Agent, Issue } from "@paperclipai/shared";
+import { grokBotApi } from "@/api/grokBot";
+import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
+import {
+  STARTING_RUN_NOT_FOUND_MESSAGE,
+  useStopStartingRun,
+} from "./useStopStartingRun";
+
+function makeLiveRun(overrides: Partial<LiveRunForIssue> = {}): LiveRunForIssue {
+  return {
+    id: "run-1",
+    status: "queued",
+    invocationSource: "on_demand",
+    triggerDetail: "manual",
+    startedAt: null,
+    finishedAt: null,
+    createdAt: new Date().toISOString(),
+    agentId: "agent-1",
+    agentName: "Codie",
+    adapterType: "paperclip_runner",
+    issueId: "real-issue-uuid",
+    ...overrides,
+  };
+}
+
+describe("useStopStartingRun", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("ignores draft chat:<agentId> issue ids and cancels the real persisted issue id returned by resolveWritableIssueId", async () => {
+    const queryClient = new QueryClient();
+    const stopRun = vi.fn(async () => undefined);
+    const invalidateIssueRunState = vi.fn();
+    const liveRunsSpy = vi
+      .spyOn(heartbeatsApi, "liveRunsForIssue")
+      .mockResolvedValue([makeLiveRun({ id: "run-draft-1", issueId: "real-issue-uuid" })]);
+    const activeRunSpy = vi
+      .spyOn(heartbeatsApi, "activeRunForIssue")
+      .mockResolvedValue(null);
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    let stopStarting!: () => Promise<void>;
+    let pendingSubRef!: React.MutableRefObject<Promise<unknown> | null>;
+    let pendingIssueIdRef!: React.MutableRefObject<string | null>;
+
+    function Harness() {
+      pendingSubRef = useRef<Promise<unknown> | null>(null);
+      pendingIssueIdRef = useRef<string | null>(null);
+      stopStarting = useStopStartingRun({
+        queryClient,
+        issue: { id: "chat:agent-1", executionRunId: null } as Pick<Issue, "id" | "executionRunId">,
+        issueId: "chat:agent-1",
+        issueCacheRefs: ["chat:agent-1"],
+        agentMap: new Map(),
+        pendingCommentSubmissionRef: pendingSubRef,
+        pendingCommentIssueIdRef: pendingIssueIdRef,
+        stopRun,
+        invalidateIssueRunState,
+        pollIntervalMs: 10,
+        timeoutMs: 100,
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      let finishEnsure!: () => void;
+      pendingSubRef.current = new Promise<void>((resolve) => {
+        finishEnsure = () => {
+          pendingIssueIdRef.current = "real-issue-uuid";
+          resolve();
+        };
+      });
+      const stopPromise = stopStarting();
+      finishEnsure();
+      await stopPromise;
+
+      expect(liveRunsSpy).toHaveBeenCalledWith("real-issue-uuid");
+      expect(liveRunsSpy).not.toHaveBeenCalledWith("chat:agent-1");
+      expect(activeRunSpy).not.toHaveBeenCalledWith("chat:agent-1");
+      expect(stopRun).toHaveBeenCalledWith("run-draft-1");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("throws instead of resolving silently when no starting run appears before the deadline", async () => {
+    const queryClient = new QueryClient();
+    const stopRun = vi.fn(async () => undefined);
+    const invalidateIssueRunState = vi.fn();
+    vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockResolvedValue([]);
+    vi.spyOn(heartbeatsApi, "activeRunForIssue").mockResolvedValue(null);
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    let stopStarting!: () => Promise<void>;
+
+    function Harness() {
+      const pendingSubRef = useRef<Promise<unknown> | null>(null);
+      const pendingIssueIdRef = useRef<string | null>("real-issue-uuid");
+      stopStarting = useStopStartingRun({
+        queryClient,
+        issue: { id: "real-issue-uuid", executionRunId: null },
+        issueId: "real-issue-uuid",
+        issueCacheRefs: ["real-issue-uuid"],
+        agentMap: new Map(),
+        pendingCommentSubmissionRef: pendingSubRef,
+        pendingCommentIssueIdRef: pendingIssueIdRef,
+        stopRun,
+        invalidateIssueRunState,
+        pollIntervalMs: 10,
+        timeoutMs: 35,
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await expect(stopStarting()).rejects.toThrow(STARTING_RUN_NOT_FOUND_MESSAGE);
+      expect(stopRun).not.toHaveBeenCalled();
+      expect(invalidateIssueRunState).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("routes Grok Bot runs discovered during startup to grokBotApi.stop", async () => {
+    const queryClient = new QueryClient();
+    const stopRun = vi.fn(async () => undefined);
+    const invalidateIssueRunState = vi.fn();
+    const grokStopSpy = vi.spyOn(grokBotApi, "stop").mockResolvedValue(undefined as never);
+    vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockResolvedValue([
+      makeLiveRun({ id: "run-grok-1", agentId: "grok-agent" }),
+    ]);
+
+    const grokAgent = {
+      id: "grok-agent",
+      companyId: "company-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "grok_bot" },
+    } as unknown as Agent;
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    let stopStarting!: () => Promise<void>;
+
+    function Harness() {
+      const pendingSubRef = useRef<Promise<unknown> | null>(null);
+      const pendingIssueIdRef = useRef<string | null>(null);
+      stopStarting = useStopStartingRun({
+        queryClient,
+        issue: { id: "real-issue-uuid", executionRunId: null },
+        issueId: "real-issue-uuid",
+        issueCacheRefs: ["real-issue-uuid"],
+        agentMap: new Map([["grok-agent", grokAgent]]),
+        pendingCommentSubmissionRef: pendingSubRef,
+        pendingCommentIssueIdRef: pendingIssueIdRef,
+        stopRun,
+        invalidateIssueRunState,
+        pollIntervalMs: 10,
+        timeoutMs: 100,
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await stopStarting();
+      expect(grokStopSpy).toHaveBeenCalledWith("company-1", "grok-agent", "run-grok-1");
+      expect(stopRun).not.toHaveBeenCalled();
+      expect(invalidateIssueRunState).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+});

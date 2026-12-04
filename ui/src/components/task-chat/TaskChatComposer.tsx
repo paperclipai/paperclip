@@ -1,6 +1,7 @@
 import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
+import { ComposerStopButton } from "./ComposerStopButton";
 import { AgentAvatar } from "../AgentAvatar";
 import {
   useEffect,
@@ -1719,22 +1720,13 @@ export function TaskChatComposer({
               </button>
             ) : null}
             {showSecondaryStop ? (
-              <button
-                type="button"
-                onClick={() => void stopControl.stop()}
-                disabled={disabled || stopControl.stopping}
-                title={stopControl.stopping ? "Stopping…" : "Stop response"}
-                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-                className="flex size-8 min-h-8 min-w-8 shrink-0 aspect-square items-center justify-center rounded-full border border-border bg-secondary text-secondary-foreground transition-transform hover:scale-105 hover:bg-accent disabled:scale-100 disabled:opacity-50"
-                data-testid="task-chat-composer-stop"
-                data-slot="icon-button"
-              >
-                {stopControl.stopping ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                ) : (
-                  <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
-                )}
-              </button>
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                disabled={disabled}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+                testId="task-chat-composer-stop"
+              />
             ) : null}
             <button
               type="button"

@@ -515,4 +515,55 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(testState.cancelledRunIds).toEqual(["run-booting-1"]);
     expect(container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')?.value).toBe("it's your job");
   });
+
+  it("stops the first message of an unsaved draft agent chat using the persisted issue id rather than chat:<agentId>", async () => {
+    let releaseCommentPost!: () => void;
+    testState.issue = CHAT_ISSUE;
+    testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
+    const requestedUrls: string[] = [];
+    const wrappedFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requestedUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      return wrappedFetch(input, init);
+    }) as typeof fetch;
+
+    // Render an unsaved draft conversation (issue=null => agentChatDraft with id="chat:<agentId>").
+    await renderChat(null);
+    const setEditorValue = async (value: string) => {
+      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      await act(async () => {
+        setter.call(editor, value);
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await setEditorValue("Half-finished first message");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    expect(container.textContent).toContain("Getting ready");
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => {
+      stop!.click();
+    });
+    testState.liveRuns = [{
+      id: "run-draft-booting-1",
+      status: "queued",
+      runtimeMode: "legacy",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      agentId: AGENT.id,
+      agentName: AGENT.name,
+      adapterType: AGENT.adapterType,
+    }];
+    await act(async () => { releaseCommentPost(); });
+    await flush();
+    expect(testState.cancelledRunIds).toEqual(["run-draft-booting-1"]);
+    expect(requestedUrls.some((url) => url.includes(`/api/issues/${CHAT_ISSUE.id}/live-runs`))).toBe(true);
+    expect(requestedUrls.some((url) => url.includes("/api/issues/chat:"))).toBe(false);
+  });
 });

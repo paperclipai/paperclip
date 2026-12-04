@@ -6357,6 +6357,67 @@ describe("TaskChatThread composer execution controls", () => {
     expect(onStop).toHaveBeenCalledOnce();
     expect(container.textContent).not.toContain("Getting ready");
   });
+  it("keeps Getting ready visible and shows an error if startup Stop fails before cancelling a run", async () => {
+    const onStop = vi.fn(async () => {
+      throw new Error("Could not find a starting run to stop yet. Try Stop again if the agent starts.");
+    });
+    const agentMap = new Map([["agent-1", { id: "agent-1", name: "Codie", status: "idle" as const, adapterType: "paperclip_runner" }]]);
+    render(
+      <TaskChatThread
+        comments={[]}
+        onAdd={async () => {}}
+        issueId="issue-1"
+        issueStatus="todo"
+        issueAssigneeAgentId="agent-1"
+        agentMap={agentMap as never}
+        onCancelRun={onStop}
+      />,
+    );
+    await act(async () => { editorCallbacks.change("half-finished message"); });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    expect(container.textContent).toContain("Getting ready");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click();
+    });
+    expect(onStop).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain("Getting ready");
+    expect(container.textContent).toContain("Could not find a starting run to stop yet.");
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+  });
+  it("does not clear a newer message's Getting ready state when an earlier Stop finishes", async () => {
+    let resolveStop!: () => void;
+    const onStop = vi.fn(() => new Promise<void>((resolve) => { resolveStop = resolve; }));
+    const agentMap = new Map([["agent-1", { id: "agent-1", name: "Codie", status: "idle" as const, adapterType: "paperclip_runner" }]]);
+    render(
+      <TaskChatThread
+        comments={[]}
+        onAdd={async () => {}}
+        issueId="issue-1"
+        issueStatus="todo"
+        issueAssigneeAgentId="agent-1"
+        agentMap={agentMap as never}
+        onCancelRun={onStop}
+      />,
+    );
+    await act(async () => { editorCallbacks.change("first message"); });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    expect(container.textContent).toContain("Getting ready");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click();
+    });
+    // Send a second message while the earlier Stop is still in flight.
+    await act(async () => { editorCallbacks.change("second message"); });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    await act(async () => { resolveStop(); });
+    expect(container.textContent).toContain("Getting ready");
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).not.toBeNull();
+  });
   it("keeps Stop available alongside Send while a run is booting and the user types a draft", async () => {
     const onStop = vi.fn(async () => {});
     const booting = {

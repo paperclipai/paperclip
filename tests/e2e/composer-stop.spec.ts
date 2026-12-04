@@ -284,8 +284,12 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
       await expect(stop).toBeVisible({ timeout: 30_000 });
       const editor = page.getByRole("textbox", { name: "editable markdown" });
       await editor.fill("Please check mobile too.");
-      await expect(stop).toHaveCount(0);
-      await page.getByRole("button", { name: "Send", exact: true }).click();
+      // Stop remains available beside Send while typing a draft so the user can
+      // stop a booting or active run without losing their draft text.
+      await expect(stop).toBeVisible();
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await expect(send).toBeVisible();
+      await send.click();
       await expect(stop).toBeVisible();
       const comments = await json(
         await request.get(`/api/issues/${parent.id}/comments`),

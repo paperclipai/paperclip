@@ -10,6 +10,7 @@ import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
+import { ComposerStopButton } from "./task-chat/ComposerStopButton";
 import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
 import { useEmailComment } from "./EmailMessageCard";
@@ -5840,36 +5841,19 @@ const IssueChatComposer = forwardRef<
         ) : null}
 
         {showStop ? (
-          <Button
-            size="icon-sm"
-            disabled={stopControl.stopping}
-            onClick={() => void stopControl.stop()}
-            aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-            title="Stop response"
-          >
-            {stopControl.stopping ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            ) : (
-              <Square className="h-4 w-4 fill-current" aria-hidden />
-            )}
-          </Button>
+          <ComposerStopButton
+            stopping={stopControl.stopping}
+            onStop={() => void stopControl.stop()}
+            variant="primary"
+          />
         ) : (
           <>
             {showSecondaryStop ? (
-              <Button
-                variant="outline"
-                size="icon-sm"
-                disabled={stopControl.stopping}
-                onClick={() => void stopControl.stop()}
-                aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-                title="Stop response"
-              >
-                {stopControl.stopping ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                ) : (
-                  <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
-                )}
-              </Button>
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+              />
             ) : null}
             <Button
               size="sm"
@@ -6276,6 +6260,7 @@ export function IssueChatThread({
 
   const {
     pending: submissionPending,
+    attemptId: submissionAttemptId,
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
     reject: rejectSubmission,
@@ -6999,8 +6984,9 @@ export function IssueChatThread({
                 onStop={
                   (activeRunIds.size > 0 || (submissionPending && !startupBlocked)) && onCancelRun
                     ? async () => {
+                        const targetedAttemptId = submissionAttemptId;
                         await onCancelRun();
-                        cancelSubmission();
+                        cancelSubmission(targetedAttemptId);
                       }
                     : undefined
                 }
