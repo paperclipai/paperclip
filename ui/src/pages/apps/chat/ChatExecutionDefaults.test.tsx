@@ -220,4 +220,65 @@ describe("ChatExecutionDefaults", () => {
     await submitForm();
     expect(mocks.save).toHaveBeenCalledWith(null);
   });
+
+  it("handles hundreds of projects in resource mode with search and recent ordering within a linear read budget", async () => {
+    const TOTAL = 400;
+    const MAX_READS = TOTAL * 24;
+    let reads = 0;
+
+    localStorage.setItem("paperclip:recent-projects", JSON.stringify(["proj-0350", "proj-0120"]));
+
+    const manyProjects = Array.from({ length: TOTAL }, (_, index) => {
+      const padded = String(index).padStart(4, "0");
+      const raw = {
+        id: `proj-${padded}`,
+        name: `Project ${padded}`,
+        description: index === 399 ? "Needle target service" : `Workspace project ${padded}`,
+        color: index % 2 === 0 ? "var(--project-seed)" : null,
+        visibility: index % 5 === 0 ? "private" : "company",
+        archivedAt: null,
+        workspaces: [],
+      };
+      return new Proxy(raw, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string") {
+            reads += 1;
+            if (reads > MAX_READS) {
+              throw new Error(`ChatExecutionDefaults exceeded project read budget (${reads} > ${MAX_READS})`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+    mocks.projects.mockResolvedValue(manyProjects);
+
+    await renderEditor({
+      value: null,
+      resource: true,
+      allowWorkspace: false,
+    });
+
+    await openProjectPicker();
+    const initialButtons = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')];
+    expect(initialButtons).toHaveLength(TOTAL + 2);
+    expect(initialButtons.slice(0, 3).map((btn) => btn.textContent?.trim())).toEqual([
+      "Use connection defaults",
+      "Project 0350",
+      "Project 0120",
+    ]);
+
+    await typeSearch("needle target");
+    const filteredLabels = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].map(
+      (btn) => btn.textContent?.trim(),
+    );
+    expect(filteredLabels).toEqual(["Use connection defaults", "Project 0399"]);
+
+    await clickOption("Project 0399");
+    expect(projectTrigger()!.textContent).toContain("Project 0399");
+
+    await submitForm();
+    expect(mocks.save).toHaveBeenCalledWith({ projectId: "proj-0399" });
+    expect(reads).toBeLessThanOrEqual(MAX_READS);
+  });
 });

@@ -63,9 +63,10 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
   const projectValue = resource
     ? (current.projectId === undefined ? "" : current.projectId ?? NO_PROJECT_OPTION_ID)
     : (current.projectId ?? "");
-  const hasUnavailableSavedProject = Boolean(
-    current.projectId && !projects.isPending && !projectsById.has(current.projectId),
-  );
+  const unavailableProjectId =
+    current.projectId && !projects.isPending && !projectsById.has(current.projectId)
+      ? current.projectId
+      : null;
   const projectOptions = useMemo<InlineEntityOption[]>(() => {
     const options: InlineEntityOption[] = [];
     if (resource) {
@@ -75,9 +76,9 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
         searchText: "no project none clear",
       });
     }
-    if (hasUnavailableSavedProject && current.projectId) {
+    if (unavailableProjectId) {
       options.push({
-        id: current.projectId,
+        id: unavailableProjectId,
         label: "Saved project (unavailable)",
         searchText: "saved project unavailable",
       });
@@ -90,7 +91,7 @@ export function ChatExecutionDefaults({ companyId, value, resource = false, allo
       });
     }
     return options;
-  }, [current.projectId, hasUnavailableSavedProject, projectList, resource]);
+  }, [projectList, resource, unavailableProjectId]);
   const workspaceValue = selectionKey(current.workspace);
   const choices = useMemo(() => {
     const map = new Map<string, TaskWorkspaceSelection>();
