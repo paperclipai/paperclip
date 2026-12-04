@@ -2,7 +2,7 @@
 
 Efekto makes Facebook and Instagram lead ads from a business website, publishes them on the business's ad account and reports spend, inquiries and cost per inquiry. This document describes the curated Track A connector for Efekto's provider-hosted MCP server.
 
-Status: curated remote MCP definition, `catalogVisible: false`. Public discovery verified. Account-bound live proof is not run yet (see [Live proof status](#live-proof-status)).
+Status: curated remote MCP definition, `catalogVisible: false`. Public discovery verified. Account-bound live proof recorded on 2026-12-04 for setup, sign-in, catalog and read calls (see [Live proof status](#live-proof-status)).
 
 ## Vendor
 
@@ -94,11 +94,11 @@ The two-step confirmation is enforced by Efekto, independent of Paperclip action
 | Scenario | Result |
 | --- | --- |
 | Preflight (public metadata) | pass: `POST /api/mcp` returns 401 with `WWW-Authenticate` and `resource_metadata`; both metadata documents fetched on 2026-12-03 |
-| Setup & consent | not run |
-| Authentication | not run |
-| Catalog & config | not run |
-| Allowed execution | not run |
-| Denied execution | not run |
+| Setup & consent | pass (2026-12-04): loopback instance registered a public client through DCR; authorize request carried PKCE S256, `resource=https://efekto.ai/api/mcp`, `scope=efekto offline_access`; consent approved on an Efekto demo account |
+| Authentication | pass: callback on `/api/tools/oauth/callback` completed, connection status `active` |
+| Catalog & config | pass: catalog lists the 12 tools in the table above (6 read, 4 write, 2 destructive) |
+| Allowed execution | pass: `get_account_status` returned readiness for a demo business (without `brand_id` on a multi-business account it returns the business list, as documented); `preview_ads_from_website` returned 3 ads and a sample inquiry |
+| Denied execution | not run (spend tools not exercised) |
 | Runtime delivery | not run |
 | Refresh & recovery | not run |
 | Revoke & reconnect | not run |
