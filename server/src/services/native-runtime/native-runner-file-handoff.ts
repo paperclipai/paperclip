@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 import {
@@ -905,18 +905,27 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   // screenshots) are part of every turn's assignment, but no wake comment
   // carries them. Stage them after the current wake's files, within the same
   // per-run limit. Unbound comment-composer uploads and system files also have
-  // no comment, so only rows marked issue-level qualify.
+  // no comment, so a row qualifies only when it is marked issue-level or the
+  // saved description links to it (files saved before the marker existed).
   const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
   if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
     const taskAttachments = await input.db
       .select({ id: issueAttachments.id })
       .from(issueAttachments)
+      .innerJoin(
+        issues,
+        and(eq(issues.id, issueAttachments.issueId), eq(issues.companyId, issueAttachments.companyId)),
+      )
       .where(
         and(
           eq(issueAttachments.companyId, input.binding.companyId),
           eq(issueAttachments.issueId, input.binding.issueId),
           isNull(issueAttachments.issueCommentId),
-          eq(issueAttachments.issueLevel, true),
+          or(
+            eq(issueAttachments.issueLevel, true),
+            sql`strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0`,
+            sql`strpos(coalesce(${issues.description}, ''), '/api/assets/' || ${issueAttachments.assetId}::text || '/content') > 0`,
+          ),
         ),
       )
       .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id))

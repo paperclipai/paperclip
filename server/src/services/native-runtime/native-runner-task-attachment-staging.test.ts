@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
-import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, issueAttachments, issues } from "@paperclipai/db";
 
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -168,6 +168,30 @@ describe("native task-description attachment staging", () => {
       expect(prompt).toContain(`"taskAttachment":true`);
     } finally {
       await staged.cleanup();
+    }
+  });
+
+  it("stages an unmarked file that the saved description links to", async () => {
+    await setWakeComments([]);
+    const legacyBody = Buffer.from("screenshot saved before the issue-level marker");
+    const legacy = await attach({ body: legacyBody, filename: "legacy.png", contentType: "image/png" });
+    await db.update(issues).set({
+      description: `Sort this list\n\n![legacy.png](/api/attachments/${legacy.id}/content)`,
+    }).where(eq(issues.id, issueId));
+    try {
+      const staged = await stage();
+      try {
+        expect(staged.attachments.map((attachment) => [attachment.id, attachment.taskAttachment])).toEqual([
+          [descriptionAttachmentId, true],
+          [legacy.id, true],
+        ]);
+      } finally {
+        await staged.cleanup();
+      }
+    } finally {
+      await db.update(issues).set({ description: "This list should be sorted alphabetically" })
+        .where(eq(issues.id, issueId));
+      await db.delete(issueAttachments).where(eq(issueAttachments.id, legacy.id));
     }
   });
 

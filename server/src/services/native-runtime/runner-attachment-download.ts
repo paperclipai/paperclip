@@ -106,8 +106,9 @@ async function authorizedSource(db: Db, claims: z.infer<typeof claimsSchema>) {
   )).where(and(
     eq(issueAttachments.companyId, claims.companyId), eq(issueAttachments.issueId, claims.issueId),
     eq(issueAttachments.id, claims.attachmentId),
+    // The wake selection above already decided which task files qualify.
     claims.sourceCommentId === null
-      ? and(isNull(issueAttachments.issueCommentId), eq(issueAttachments.issueLevel, true))
+      ? isNull(issueAttachments.issueCommentId)
       : eq(issueAttachments.issueCommentId, claims.sourceCommentId),
   )).limit(1);
   return attachment ?? null;
