@@ -37,7 +37,6 @@ export const DIRECT_NON_INVOKABLE_STATUSES = new Set<AgentStatus>([
   "paused",
   "terminated",
   "pending_approval",
-  "error",
 ]);
 
 function blocked(
