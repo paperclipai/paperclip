@@ -367,8 +367,9 @@ function isScheduledSandboxResumeRetry(run: HeartbeatRun, options: RunFailureRep
 
 /**
  * The workspace provider reported a retryable pre-dispatch storage failure
- * (`workspace_storage_pending` or `workspace_storage_incomplete`), and setup
- * scheduled the bounded retry of the same workspace. The retry owns recovery;
+ * (`workspace_storage_pending`, `workspace_storage_incomplete` or
+ * `workspace_runtime_updating`), and setup scheduled the bounded retry of the
+ * same workspace. The retry owns recovery;
  * an exhausted or unscheduled retry stays reportable.
  */
 function isScheduledWorkspaceStorageRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
