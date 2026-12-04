@@ -28,6 +28,7 @@ import {
 } from "../native-runtime/native-chat-workspace.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-runner-ownership.js";
+import { supportsSshHostAuthentication } from "../native-runtime/provider-profile.js";
 import type { environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { instanceSettingsService } from "../instance-settings.js";
@@ -47,6 +48,7 @@ function gitCacheExpirationRemovedWorkspace(workspace: Parameters<typeof readGit
 }
 
 export async function resolveSshAuthenticationBeforeRouting(input: {
+  agent: Parameters<typeof supportsSshHostAuthentication>[0];
   agentDefaultEnvironmentId: string | null;
   lowTrustIssueEnvironmentId: string | null;
   environmentsSvc: Pick<ReturnType<typeof environmentService>, "getById">;
@@ -60,7 +62,8 @@ export async function resolveSshAuthenticationBeforeRouting(input: {
   const id = input.lowTrustIssueEnvironmentId ?? input.agentDefaultEnvironmentId ?? settings.defaultEnvironmentId;
   if (!id) return null;
   const environment = await input.environmentsSvc.getById(id);
-  return environment?.driver === "ssh" ? environment.config.useHostAuth === false ? "managed" : "host" : null;
+  if (environment?.driver !== "ssh") return null;
+  return environment.config.useHostAuth !== false && supportsSshHostAuthentication(input.agent) ? "host" : "managed";
 }
 
 /** Selects policy and reuse inputs; lease acquisition and cleanup belong to the executor. */
