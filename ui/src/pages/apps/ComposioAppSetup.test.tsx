@@ -14,7 +14,13 @@ vi.mock("@/lib/router", () => ({
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
 }));
 
-async function submit(toolkit: string, inspect: (container: HTMLElement) => void) {
+async function clickButton(container: HTMLElement, label: string) {
+  const button = [...container.querySelectorAll("button")].find(button => button.textContent === label);
+  if (!button) throw new Error(`Could not find the "${label}" button`);
+  await act(async () => button.click());
+}
+
+async function submit(toolkit: string, inspect: (container: HTMLElement) => void | Promise<void>) {
   const container = document.createElement("div");
   const root = createRoot(container);
   const queries = new QueryClient();
@@ -25,11 +31,9 @@ async function submit(toolkit: string, inspect: (container: HTMLElement) => void
           connections={[{ id: "saved", name: "Composio" } as ToolConnection]} onClose={vi.fn()} onConnectNew={vi.fn()} />
       </QueryClientProvider>,
     ));
-    const button = [...container.querySelectorAll("button")].find(button => button.textContent === "Continue");
-    expect(button).toBeDefined();
-    await act(async () => button!.click());
+    await clickButton(container, "Continue");
     expect(setup).toHaveBeenLastCalledWith("saved", toolkit, { action: "start" });
-    inspect(container);
+    await inspect(container);
   } finally {
     act(() => root.unmount());
     queries.clear();
@@ -58,6 +62,36 @@ describe("Composio app setup recovery", () => {
     setup.mockResolvedValueOnce({ status: "authorization_required", authorizationUrl });
     await submit("buffer", container => {
       expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector("a")?.href).toBe(authorizationUrl);
+    });
+  });
+
+  it("removes the previous sign-in link when Composio cannot issue a replacement", async () => {
+    const authorizationUrl = "https://connect.composio.dev/link/old-buffer";
+    setup.mockResolvedValueOnce({ status: "authorization_required", authorizationUrl })
+      .mockRejectedValueOnce(missingLink);
+    await submit("buffer", async container => {
+      expect(container.querySelector("a")?.href).toBe(authorizationUrl);
+      await clickButton(container, "Get a new link");
+      expect(setup).toHaveBeenLastCalledWith("saved", "buffer", { action: "start" });
+      expect(container.querySelector('[role="status"]')).toBeNull();
+      expect([...container.querySelectorAll("a")].map(link => link.textContent))
+        .toEqual(["Connect directly to Buffer"]);
+      expect([...container.querySelectorAll("button")].map(button => button.textContent)).toContain("Continue");
+    });
+  });
+
+  it("keeps the current sign-in link when the completion check fails", async () => {
+    const authorizationUrl = "https://connect.composio.dev/link/buffer-example";
+    setup.mockResolvedValueOnce({ status: "authorization_required", authorizationUrl })
+      .mockRejectedValueOnce({
+        status: 409,
+        body: { error: "Finish connecting this app in Composio, then check again" },
+      });
+    await submit("buffer", async container => {
+      await clickButton(container, "I’ve connected it");
+      expect(setup).toHaveBeenLastCalledWith("saved", "buffer", { action: "complete" });
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
       expect(container.querySelector("a")?.href).toBe(authorizationUrl);
     });
   });

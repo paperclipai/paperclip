@@ -35,6 +35,7 @@ export function ComposioAppSetup({ name, toolkit, connections, onClose, onBack, 
     setConnectionId(connection.id);
     setBusy(true);
     setError(null);
+    if (input.action === "start") setResult(null);
     try {
       const next = await toolsApi.setupComposioApp(connection.id, toolkit, input);
       setResult(next);
