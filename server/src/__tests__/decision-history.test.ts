@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
+import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { documentService } from "../services/documents.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -373,5 +374,51 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     await db.insert(decisionTargetIssues).values({ companyId, decisionId: visual, issueId: hiddenId });
     const secured = await service.list(companyId, { ...options, limit: 100 });
     expect(secured.items.map((item) => item.sourceId)).not.toContain(visual);
+  });
+
+  it("hydrates valid pending-question interactions in one batch and skips unparseable legacy payloads", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), conversationId = randomUUID(), taskId = randomUUID();
+    const userId = "owner-user";
+    await db.insert(companies).values({ id: companyId, name: "Chat Perf", issuePrefix: "CHP" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Codie", role: "engineer", adapterType: "codex_local" });
+    await db.insert(issues).values([
+      {
+        id: conversationId, companyId, identifier: "CHP-1", title: "Chat with Codie",
+        assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId,
+        conversationState: "waiting", conversationSessionGeneration: 0, status: "in_review", createdByUserId: userId,
+      },
+      {
+        id: taskId, companyId, identifier: "CHP-2", title: "Follow up",
+        assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+      },
+    ]);
+    const validId = randomUUID(), legacyId = randomUUID();
+    await db.insert(issueThreadInteractions).values([
+      {
+        id: validId, companyId, issueId: taskId, kind: "ask_user_questions", status: "pending",
+        title: "Valid question", createdByAgentId: agentId, addresseeUserId: userId,
+        payload: {
+          version: 1,
+          questions: [{ id: "q1", prompt: "Ship now?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }],
+        },
+      },
+      {
+        id: legacyId, companyId, issueId: taskId, kind: "ask_user_questions", status: "pending",
+        title: "Legacy question", createdByAgentId: agentId, addresseeUserId: userId,
+        payload: { questions: [{ id: "q1", prompt: "Legacy shape without version" }] } as never,
+      },
+    ]);
+    const receipts = conversationDecisionReceiptsService(db);
+    const items = await receipts.listPendingQuestions(companyId, conversationId, {
+      actor: { type: "board", userId, source: "cloud_tenant", isInstanceAdmin: false },
+      userId,
+    });
+    expect(items.map((item) => item.subject.id)).toEqual(expect.arrayContaining([validId, legacyId]));
+    expect(items.find((item) => item.subject.id === validId)?.interaction).toMatchObject({
+      id: validId,
+      kind: "ask_user_questions",
+      title: "Valid question",
+    });
+    expect(items.find((item) => item.subject.id === legacyId)?.interaction).toBeUndefined();
   });
 });

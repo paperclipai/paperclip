@@ -4855,6 +4855,57 @@ export function issueThreadInteractionService(
       return row ? (await withAcceptanceReadiness([hydrateInteraction(row)]))[0] : null;
     },
 
+    listByIds: async (companyId: string, interactionIds: readonly string[]) => {
+      const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
+      if (uniqueIds.length === 0) return new Map<string, IssueThreadInteraction>();
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.id, uniqueIds),
+        ));
+      if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
+      const issueIds = [...new Set(rows.map((row) => row.issueId))];
+      const issueRows = await db
+        .select({
+          id: issues.id,
+          status: issues.status,
+          companyId: issues.companyId,
+          executionWorkspaceId: issues.executionWorkspaceId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+      const issueById = new Map(issueRows.map((row) => [row.id, row]));
+      const hydrated: IssueThreadInteraction[] = [];
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        try {
+          hydrated.push(
+            hydrateInteraction(
+              issue &&
+                isTerminalIssueStatus(issue.status) &&
+                row.status === "pending" &&
+                !staysOpenOnTerminalIssue(row, issue.status)
+                ? {
+                    ...row,
+                    status: "expired",
+                    result: buildAdministrativeOutcomeResult(row, "issue_closed"),
+                    resolvedAt: row.updatedAt,
+                  }
+                : row,
+            ),
+          );
+        } catch {
+          // Skip unparseable legacy rows rather than failing the whole batch;
+          // callers fall back to per-issue reads when an inline interaction is absent.
+        }
+      }
+      const ready = await withAcceptanceReadiness(hydrated);
+      return new Map(ready.map((item) => [item.id, item]));
+    },
+
     recordSecretProposalExecutionResult: async (
       issue: { id: string; companyId: string },
       interactionId: string,

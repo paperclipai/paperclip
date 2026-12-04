@@ -263,7 +263,12 @@ async function handledForBySource(db: Db, companyId: string, items: Array<Pick<D
     .from(activityLog)
     .where(and(
       eq(activityLog.companyId, companyId),
+      // Match the partial index predicate AND bind the 2nd B-tree key of
+      // `activity_log_company_handled_for_created_idx`; without `>= ''`,
+      // PostgreSQL estimates high selectivity for `IS NOT NULL` and falls back
+      // to a full-table Seq Scan of `activity_log`.
       sql`(${activityLog.details} ->> 'handledForUserId') IS NOT NULL`,
+      sql`(${activityLog.details} ->> 'handledForUserId') >= ''`,
       inArray(sql<string>`${activityLog.details} -> 'receipt' ->> 'sourceId'`, sourceIds),
     ))
     .orderBy(desc(activityLog.createdAt));
@@ -287,7 +292,6 @@ export function decisionHistoryService(db: Db) {
     const since = options.since ? new Date(options.since) : null;
     if (since && !Number.isFinite(since.getTime())) throw badRequest("Invalid decision history date");
     const readable = await issueReadSqlCondition(db, options.actor);
-    const readableIssues = db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), readable));
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
     if (!company) return { items: [], nextCursor: null };
     // Cursor timestamps use the JSON/Date millisecond precision. Normalize SQL
@@ -391,21 +395,24 @@ export function decisionHistoryService(db: Db) {
           options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
           ...conditions(interactionTime, interactionKey, issueThreadInteractions.title)))
         .orderBy(order(interactionTime), order(interactionKey)).limit(limit + 1),
-      db.select({ sourceId: decisions.id, issueId: issues.id, issueIdentifier: issues.identifier, issueTitle: issues.title,
-        agentId: agents.id, agentName: agents.name, projectId: projects.id, projectName: projects.name,
-        title: decisions.title, outcome: decisions.status, resolvedAt: decisionTime,
-        resolvedByUserId: decisions.decidedByUserId, chosenOptionId: decisions.chosenOptionId, options: decisions.options,
-        metadata: decisions.metadata })
-        .from(decisions).innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
-        .leftJoin(agents, and(eq(agents.id, decisions.originAgentId), eq(agents.companyId, companyId)))
-        .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-        .where(and(eq(decisions.companyId, companyId), readable, notInArray(decisions.status, ["open"]),
-          sql`not exists (select 1 from ${decisionTargetIssues} where ${decisionTargetIssues.decisionId} = ${decisions.id} and (${decisionTargetIssues.companyId} <> ${companyId} or ${decisionTargetIssues.issueId} not in (${readableIssues})))`,
-          decisionOutcome, decisionScope,
-          options.handledForMe ? handledForUserSourceCondition(companyId, options.userId, "decision", decisions.id) : undefined,
-          options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
-          ...conditions(decisionTime, decisionKey, decisions.title)))
-        .orderBy(order(decisionTime), order(decisionKey)).limit(limit + 1),
+      db.select({ id: decisions.id }).from(decisions)
+        .where(and(eq(decisions.companyId, companyId), notInArray(decisions.status, ["open"])))
+        .limit(1)
+        .then((probe) => probe.length === 0 ? [] : db.select({ sourceId: decisions.id, issueId: issues.id, issueIdentifier: issues.identifier, issueTitle: issues.title,
+          agentId: agents.id, agentName: agents.name, projectId: projects.id, projectName: projects.name,
+          title: decisions.title, outcome: decisions.status, resolvedAt: decisionTime,
+          resolvedByUserId: decisions.decidedByUserId, chosenOptionId: decisions.chosenOptionId, options: decisions.options,
+          metadata: decisions.metadata })
+          .from(decisions).innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
+          .leftJoin(agents, and(eq(agents.id, decisions.originAgentId), eq(agents.companyId, companyId)))
+          .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
+          .where(and(eq(decisions.companyId, companyId), readable, notInArray(decisions.status, ["open"]),
+            sql`not exists (select 1 from ${decisionTargetIssues} where ${decisionTargetIssues.decisionId} = ${decisions.id} and (${decisionTargetIssues.companyId} <> ${companyId} or not exists (select 1 from ${issues} where ${issues.companyId} = ${companyId} and ${issues.id} = ${decisionTargetIssues.issueId} and ${readable})))`,
+            decisionOutcome, decisionScope,
+            options.handledForMe ? handledForUserSourceCondition(companyId, options.userId, "decision", decisions.id) : undefined,
+            options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
+            ...conditions(decisionTime, decisionKey, decisions.title)))
+          .orderBy(order(decisionTime), order(decisionKey)).limit(limit + 1)),
       db.select({ sourceId: approvals.id, issueId: issues.id, issueIdentifier: issues.identifier, issueTitle: issues.title,
         agentId: agents.id, agentName: agents.name, projectId: projects.id, projectName: projects.name,
         type: approvals.type, payload: approvals.payload, outcome: approvals.status, resolvedAt: approvalTime,
