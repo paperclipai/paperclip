@@ -1,4 +1,4 @@
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -542,6 +542,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
   let sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
   let sqlClosed = false;
+  let archiveVerified = false;
   const closeSql = async () => {
     if (sqlClosed) return;
     sqlClosed = true;
@@ -585,6 +586,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         await writer.abort();
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
+        archiveVerified = true;
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
         return { backupFile, sizeBytes, prunedCount };
       }
@@ -1071,10 +1073,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     const sqlReadStream = createReadStream(sqlFile);
     const gzWriteStream = createWriteStream(backupFile);
     await pipeline(sqlReadStream, createGzip(), gzWriteStream);
-    unlinkSync(sqlFile);
 
     const sizeBytes = statSync(backupFile).size;
     await opts.verifyBeforePrune?.(backupFile);
+    archiveVerified = true;
+    // A missing raw temporary file cannot invalidate a completed archive.
+    rmSync(sqlFile, { force: true });
     const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
 
     return {
@@ -1084,7 +1088,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     };
   } catch (error) {
     await writer.abort();
-    if (existsSync(backupFile)) {
+    // Retention/cleanup failure must not erase a verified recovery point.
+    if (!archiveVerified && existsSync(backupFile)) {
       try { unlinkSync(backupFile); } catch { /* ignore */ }
     }
     if (existsSync(sqlFile)) {
