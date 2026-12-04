@@ -172,6 +172,10 @@
         "ui/src/**/*.test.tsx",
         "tests/e2e/**/*.spec.ts"
       ]
+    },
+    {
+      "path": "rules/cloud-boundaries.mdc",
+      "description": "Describe deployment-specific changes by their generic capability; never document hosted-deployment internals, URLs, workflows, or business reasons in this public repository."
     }
   ]
 }

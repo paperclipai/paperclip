@@ -1,0 +1,48 @@
+---
+description: In this public repository, describe deployment-specific changes by the generic capability they add and never document how a hosted deployment works internally.
+alwaysApply: true
+---
+
+# Keep hosted-deployment internals out of the public repository
+
+Paperclip Core is public. Hosted deployments, including Paperclip Cloud, are
+operated from separate private repositories. Code here may contain generic
+hooks that a deployment turns on, but the repository must not explain how a
+hosted deployment works or why it needs a change.
+
+This applies to source, comments, tests, docs, commit messages, pull request
+titles and descriptions, and PR or review comments.
+
+## Requirements
+
+- **Describe the capability, not the deployment's use of it.** Say what the
+  code does in Core terms, such as "direct telemetry carries the id of the task
+  an event is about". Do not explain which hosted feature, campaign, or
+  workflow consumes it.
+- **Do not name hosted internals.** Leave out hosted-service URLs, hostnames,
+  routes and query parameters, deployment or tenant identifiers and their
+  formats, internal service or job names, third-party workflow or campaign
+  names, and the configuration of analytics, email, billing, or CRM tools a
+  deployment uses.
+- **Do not state business reasons for hosted behavior.** Leave out growth,
+  activation, email, pricing, or customer-specific reasoning. A neutral reason
+  such as "lets a deployment link an event to its task" is enough.
+- **Keep names neutral.** Identifiers, test names, and fixtures describe the
+  Core concept (`TASK_SCOPED_EVENTS`), not the hosted feature that motivated
+  them.
+- **Use fake values.** Examples and tests use obvious placeholders, never real
+  stack, tenant, workspace, or user identifiers.
+
+## Exceptions
+
+- Existing public configuration names, environment variables, and documented
+  deployment modes may be named where the code reads them.
+- Deployment policy itself still belongs outside Core (AGENTS.md, "Keep
+  deployment policy out of Core").
+
+## Review criteria
+
+Flag any added line, PR description, or comment that names a hosted-service
+URL or route, a deployment identifier format, a hosted email, analytics, or
+CRM workflow, or the hosted business reason for a change. Ask for wording that
+describes only the generic capability.

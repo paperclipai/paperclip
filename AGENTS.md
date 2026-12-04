@@ -105,6 +105,10 @@ preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
    the deployment repository supplies and owns its policy. Changing a Cloud
    policy must not require a Core code change. See
    [harness availability](doc/harness-availability.md) for an example contract.
+   This repository is public: describe a deployment-specific change by the
+   generic capability it adds, and never document hosted-deployment URLs,
+   workflows, or business reasons in code, docs, commits, or PR text. See
+   [`rules/cloud-boundaries.mdc`](rules/cloud-boundaries.mdc).
 
 ## 6. Database Changes
 
