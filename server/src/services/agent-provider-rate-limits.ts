@@ -89,11 +89,33 @@ export function providerLimitAccountChangeState(observedAt: Date): Record<string
  * Records that provider-limit evidence before `observedAt` no longer applies and
  * drops the harness-reported rate-limit snapshot for this agent.
  */
+async function ensureAgentRuntimeStateRow(
+  db: Db,
+  binding: { companyId: string; agentId: string; adapterType: string },
+): Promise<void> {
+  await db
+    .insert(agentRuntimeState)
+    .values({
+      agentId: binding.agentId,
+      companyId: binding.companyId,
+      adapterType: binding.adapterType,
+      stateJson: {},
+    })
+    .onConflictDoNothing({ target: agentRuntimeState.agentId });
+}
+
 export async function markAgentProviderLimitAccountChange(
   db: Db,
   binding: { companyId: string; agentId: string },
   observedAt: Date,
 ): Promise<void> {
+  const agent = await db
+    .select({ adapterType: agents.adapterType })
+    .from(agents)
+    .where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId)))
+    .then((rows) => rows[0] ?? null);
+  if (!agent) return;
+  await ensureAgentRuntimeStateRow(db, { ...binding, adapterType: agent.adapterType });
   const patch = JSON.stringify(providerLimitAccountChangeState(observedAt));
   await db
     .update(agentRuntimeState)
@@ -124,6 +146,13 @@ export async function recordProviderLimitAdmissionProbe(
   binding: { companyId: string; agentId: string },
   probe: ProviderLimitAdmissionProbe,
 ): Promise<void> {
+  const agent = await db
+    .select({ adapterType: agents.adapterType })
+    .from(agents)
+    .where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId)))
+    .then((rows) => rows[0] ?? null);
+  if (!agent) return;
+  await ensureAgentRuntimeStateRow(db, { ...binding, adapterType: agent.adapterType });
   const patch = JSON.stringify({ [PROVIDER_LIMIT_ADMISSION_PROBE_KEY]: probe });
   await db
     .update(agentRuntimeState)

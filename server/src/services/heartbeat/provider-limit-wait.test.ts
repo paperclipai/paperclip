@@ -38,6 +38,31 @@ describe("providerLimitHoldFromUsage", () => {
     expect(providerLimitHoldFromUsage({ ...base, status: "error", limits: [] }, null, now)).toBeNull();
   });
 
+  it("does not hold a full window when the provider still allows work", () => {
+    const usage: AiConnectionUsage = {
+      ...base,
+      limits: [{
+        id: "five_hour", label: "5-hour", scope: null, windowDurationSeconds: 14_400,
+        resetsAt: "2026-11-05T18:00:00.000Z", usedPercent: 100, remainingPercent: 0,
+        used: null, limit: null, remaining: null, unit: null, limitReached: true, allowed: true,
+      }],
+    };
+    expect(providerLimitHoldFromUsage(usage, null, now)).toBeNull();
+  });
+
+  it("still holds spend control when credits cover quota windows", () => {
+    const usage: AiConnectionUsage = {
+      ...base,
+      overage: { enabled: null, available: true, unlimited: true, used: null, limit: null, remaining: null, balance: null, unit: "credits" },
+      limits: [{
+        id: "spend_control", label: "Spend", scope: null, windowDurationSeconds: null,
+        resetsAt: "2026-11-05T18:00:00.000Z", usedPercent: 100, remainingPercent: 0,
+        used: null, limit: null, remaining: null, unit: null, limitReached: true, allowed: null,
+      }],
+    };
+    expect(providerLimitHoldFromUsage(usage, null, now)?.resetReported).toBe(true);
+  });
+
   it("falls back to the default cooldown when no reset is reported", () => {
     const usage: AiConnectionUsage = {
       ...base,

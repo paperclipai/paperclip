@@ -3,7 +3,7 @@ import {
   mergeProviderRateLimitSnapshots,
   parseProviderLimitAdmissionProbe,
   parseProviderRateLimitSnapshot,
-  providerLimitAdmissionProbeSatisfied,
+  providerLimitAdmissionProbeMatches,
   providerRateLimitSnapshotFromNotice,
   summarizeProviderRateLimits,
   type ProviderRateLimitSnapshot,
@@ -96,9 +96,15 @@ describe("provider limit admission probe", () => {
       evidenceAfter: "2026-11-05T15:00:00.000Z",
       checkedAt: "2026-11-05T15:01:00.000Z",
       limited: false,
+      grantId: "grant-a",
+      quotaScope: null,
     });
     expect(probe?.limited).toBe(false);
-    expect(providerLimitAdmissionProbeSatisfied({ providerLimitAdmissionProbe: probe }, "2026-11-05T15:00:00.000Z")).toBe(true);
-    expect(providerLimitAdmissionProbeSatisfied({ providerLimitAdmissionProbe: probe }, "2026-11-05T16:00:00.000Z")).toBe(false);
+    const state = { providerLimitAdmissionProbe: probe };
+    const identity = { evidenceAfter: "2026-11-05T15:00:00.000Z", grantId: "grant-a", quotaScope: null };
+    expect(providerLimitAdmissionProbeMatches(state, identity)).toBe(true);
+    expect(providerLimitAdmissionProbeMatches(state, { ...identity, evidenceAfter: "2026-11-05T16:00:00.000Z" })).toBe(false);
+    expect(providerLimitAdmissionProbeMatches(state, { ...identity, grantId: "grant-b" })).toBe(false);
+    expect(providerLimitAdmissionProbeMatches(state, { ...identity, quotaScope: "antigravity_cli" })).toBe(false);
   });
 });

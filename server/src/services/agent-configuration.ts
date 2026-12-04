@@ -11,9 +11,15 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { agentHarnessType, normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import {
+  PROVIDER_LIMIT_ADMISSION_PROBE_KEY,
+  PROVIDER_RATE_LIMITS_STATE_KEY,
+  agentHarnessType,
+  extractAgentMentionIds,
+  normalizeAgentUrlKey,
+} from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -193,9 +199,30 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     const stateJson = harnessChanged
       ? providerLimitAccountChangeState(now)
       : preservedAccountRuntimeState(runtimeBefore?.stateJson);
-    await txDb.update(agentRuntimeState).set({
-      adapterType: updated.adapterType, sessionId: null, stateJson, updatedAt: now,
-    }).where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
+    const harnessCutoffPatch = JSON.stringify(providerLimitAccountChangeState(now));
+    await txDb
+      .insert(agentRuntimeState)
+      .values({
+        agentId: id,
+        companyId: existing.companyId,
+        adapterType: updated.adapterType,
+        sessionId: null,
+        stateJson,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: agentRuntimeState.agentId,
+        set: {
+          adapterType: updated.adapterType,
+          sessionId: null,
+          updatedAt: now,
+          ...(harnessChanged
+            ? {
+              stateJson: sql`(coalesce(${agentRuntimeState.stateJson}, '{}'::jsonb) - ${PROVIDER_RATE_LIMITS_STATE_KEY} - ${PROVIDER_LIMIT_ADMISSION_PROBE_KEY}) || ${harnessCutoffPatch}::jsonb`,
+            }
+            : { stateJson }),
+        },
+      });
     if (harnessChanged) {
       await releaseProviderLimitWaits(txDb, {
         companyId: existing.companyId, agentId: id, reason: "ai_connection_changed", publications,

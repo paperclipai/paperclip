@@ -116,16 +116,16 @@ describePostgres("provider limit admission", () => {
 
   it("holds once when a live quota probe reports a full window", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${companyId}`;
+    const connectionId = randomUUID(), grantId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Probe fixture", issuePrefix: `P${companyId.slice(0, 6)}` });
     await db.insert(agents).values({
       id: agentId, companyId, name: "Managed", adapterType: "codex_local", status: "idle",
-      runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId: randomUUID(), grantId: randomUUID() } },
+      runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId, grantId } },
       adapterConfig: {},
     });
     await db.insert(issues).values({ id: issueId, companyId, title: "Probe", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
     const cutoff = new Date();
     await setEvidenceAfter(agentId, companyId, cutoff);
-    const connectionId = randomUUID(), grantId = randomUUID();
     selectAi.mockResolvedValue({ connection: { id: connectionId }, grant: { id: grantId } });
     probeUsage.mockResolvedValue({
       status: "ok",
@@ -136,7 +136,58 @@ describePostgres("provider limit admission", () => {
     expect(deferred).toBe(true);
     expect(probeUsage).toHaveBeenCalledTimes(1);
     const row = await db.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, agentId)).then((rows) => rows[0]!);
-    expect(row.stateJson.providerLimitAdmissionProbe).toMatchObject({ limited: true, evidenceAfter: cutoff.toISOString() });
+    expect(row.stateJson.providerLimitAdmissionProbe).toMatchObject({
+      limited: true, evidenceAfter: cutoff.toISOString(), grantId, quotaScope: null,
+    });
+  });
+
+  it("reuses a saved hold until reset without probing again", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${companyId}`;
+    const connectionId = randomUUID(), grantId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Hold reuse", issuePrefix: `H${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Managed", adapterType: "codex_local", status: "idle",
+      runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId, grantId } },
+      adapterConfig: {},
+    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Hold", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
+    const cutoff = new Date();
+    await setEvidenceAfter(agentId, companyId, cutoff);
+    selectAi.mockResolvedValue({ connection: { id: connectionId }, grant: { id: grantId } });
+    probeUsage.mockResolvedValue({
+      status: "ok",
+      limits: [{ id: "five_hour", label: "5-hour", scope: null, windowDurationSeconds: 14_400, resetsAt: "2099-11-05T18:00:00.000Z", usedPercent: 100, remainingPercent: 0, used: null, limit: null, remaining: null, unit: null, limitReached: true, allowed: null }],
+      overage: null,
+    });
+    expect((await defer({ companyId, agentId, issueId })).deferred).toBe(true);
+    expect(probeUsage).toHaveBeenCalledTimes(1);
+    probeUsage.mockClear();
+    selectAi.mockClear();
+    expect((await defer({ companyId, agentId, issueId })).deferred).toBe(true);
+    expect(probeUsage).not.toHaveBeenCalled();
+    expect(selectAi).not.toHaveBeenCalled();
+  });
+
+  it("probes again when responsible_user selects a different grant", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${companyId}`;
+    const grantA = randomUUID(), grantB = randomUUID(), connectionId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Grant identity", issuePrefix: `G${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Personal", adapterType: "codex_local", status: "idle",
+      runtimeConfig: { aiConnection: { mode: "responsible_user", provider: "openai", method: "subscription" } },
+      adapterConfig: {},
+    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Grant", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
+    const cutoff = new Date();
+    await setEvidenceAfter(agentId, companyId, cutoff);
+    selectAi.mockResolvedValue({ connection: { id: connectionId }, grant: { id: grantA } });
+    probeUsage.mockResolvedValue({ status: "unsupported", limits: [], overage: null });
+    await defer({ companyId, agentId, issueId });
+    expect(probeUsage).toHaveBeenCalledTimes(1);
+    probeUsage.mockClear();
+    selectAi.mockResolvedValue({ connection: { id: connectionId }, grant: { id: grantB } });
+    await defer({ companyId, agentId, issueId });
+    expect(probeUsage).toHaveBeenCalledTimes(1);
   });
 
   it("probes again after credential-epoch evidence advances", async () => {

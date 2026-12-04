@@ -173,6 +173,16 @@ export interface ProviderLimitAdmissionProbe {
   checkedAt: string;
   limited: boolean;
   resetsAt?: string | null;
+  /** Grant the live probe checked; omitted on legacy records. */
+  grantId?: string | null;
+  /** Quota scope checked; null is the credential default. */
+  quotaScope?: string | null;
+}
+
+export interface ProviderLimitAdmissionProbeIdentity {
+  evidenceAfter: string;
+  grantId: string | null;
+  quotaScope: string | null;
 }
 
 export function parseProviderLimitAdmissionProbe(value: unknown): ProviderLimitAdmissionProbe | null {
@@ -180,18 +190,26 @@ export function parseProviderLimitAdmissionProbe(value: unknown): ProviderLimitA
   if (!raw || typeof raw.evidenceAfter !== "string" || typeof raw.checkedAt !== "string" || typeof raw.limited !== "boolean") return null;
   if (!Number.isFinite(Date.parse(raw.evidenceAfter)) || !Number.isFinite(Date.parse(raw.checkedAt))) return null;
   const resetsAt = typeof raw.resetsAt === "string" && Number.isFinite(Date.parse(raw.resetsAt)) ? raw.resetsAt : null;
-  return { evidenceAfter: raw.evidenceAfter, checkedAt: raw.checkedAt, limited: raw.limited, resetsAt };
+  const grantId = raw.grantId === undefined ? undefined
+    : (typeof raw.grantId === "string" && raw.grantId.length > 0 ? raw.grantId : null);
+  const quotaScope = raw.quotaScope === undefined ? undefined
+    : (typeof raw.quotaScope === "string" && raw.quotaScope.length > 0 ? raw.quotaScope : null);
+  return { evidenceAfter: raw.evidenceAfter, checkedAt: raw.checkedAt, limited: raw.limited, resetsAt, grantId, quotaScope };
 }
 
 export function readProviderLimitAdmissionProbe(stateJson: Record<string, unknown> | null | undefined): ProviderLimitAdmissionProbe | null {
   return parseProviderLimitAdmissionProbe(stateJson?.[PROVIDER_LIMIT_ADMISSION_PROBE_KEY]);
 }
 
-export function providerLimitAdmissionProbeSatisfied(
+/** True when a stored probe covers this cutoff, grant, and quota scope. */
+export function providerLimitAdmissionProbeMatches(
   stateJson: Record<string, unknown> | null | undefined,
-  evidenceAfter: string,
+  identity: ProviderLimitAdmissionProbeIdentity,
 ): boolean {
-  return readProviderLimitAdmissionProbe(stateJson)?.evidenceAfter === evidenceAfter;
+  const probe = readProviderLimitAdmissionProbe(stateJson);
+  if (!probe || probe.evidenceAfter !== identity.evidenceAfter) return false;
+  if (probe.grantId === undefined) return false;
+  return (probe.grantId ?? null) === identity.grantId && (probe.quotaScope ?? null) === identity.quotaScope;
 }
 
 export interface ProviderRateLimitSummary {

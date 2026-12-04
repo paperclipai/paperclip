@@ -78,6 +78,51 @@ describePostgres("provider limit configuration change", () => {
     return row?.stateJson ?? null;
   }
 
+  it("writes a harness cutoff when no runtime row existed yet", async () => {
+    const companyId = await seedCompany();
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Fresh harness", adapterType: "claude_local", status: "idle", adapterConfig: {},
+    });
+    await createAgentLifecycle(db).updateConfiguration(agentId, { adapterType: "codex_local" });
+    expect(readProviderLimitEvidenceAfter(await runtimeState(agentId))).toBeTruthy();
+  });
+
+  it("writes a grant cutoff when no runtime row existed yet", async () => {
+    const companyId = await seedCompany();
+    const agentId = randomUUID();
+    const connectionId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Fresh grant",
+      adapterType: "codex_local",
+      status: "idle",
+      adapterConfig: {},
+      runtimeConfig: {
+        aiConnection: {
+          mode: "shared",
+          provider: "openai",
+          method: "api_key",
+          connectionId,
+          grantId: randomUUID(),
+        },
+      },
+    });
+    await createAgentLifecycle(db).updateConfiguration(agentId, {
+      runtimeConfig: {
+        aiConnection: {
+          mode: "shared",
+          provider: "openai",
+          method: "api_key",
+          connectionId,
+          grantId: randomUUID(),
+        },
+      },
+    });
+    expect(readProviderLimitEvidenceAfter(await runtimeState(agentId))).toBeTruthy();
+  });
+
   it("clears stale host evidence after a harness switch from Claude to Codex", async () => {
     const companyId = await seedCompany();
     const agentId = randomUUID();
