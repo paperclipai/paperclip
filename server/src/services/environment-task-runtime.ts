@@ -623,7 +623,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const parsed = parseEnvironmentTaskResult(operation, taskId, result);
     if (operation.kind === "submit" && parsed.kind === "admission_rejected") {
       const recorded = await db.update(environmentLeases).set({
-        metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity') || ${JSON.stringify({
+        metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity' - 'runnerTaskResumeFrom') || ${JSON.stringify({
           runnerTaskAdmissionRejection: { taskId, reason: parsed.reason },
           runnerTaskDispatched: false, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: false,
         })}::jsonb`,
