@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "slug": "efekto",
+  "name": "Efekto",
+  "description": "Preview, approve and publish Facebook and Instagram lead ads for a business, then report spend, inquiries and cost per inquiry.",
+  "categories": [
+    "commerce"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/efekto.png"
+  },
+  "urlPatterns": [
+    "https://efekto.ai/api/mcp*"
+  ],
+  "docsUrl": "https://efekto.ai/docs/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Efekto",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Connect to the provider-hosted Efekto MCP server with browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://efekto.ai/api/mcp",
+        "scopesHint": [
+          "efekto",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in with the Efekto account of the business. Agents can check what is missing before a campaign starts, preview ads for a website, approve or reject ads, read leads and results, and request campaign changes. Publishing ads, resuming a campaign and changing the daily budget are two-step actions: the first call returns a summary and a one-time confirmation token, the second call with that token applies the change.",
+      "riskTier": "S4",
+      "consoleLinks": {
+        "docs": "https://efekto.ai/docs/mcp"
+      },
+      "warnings": [
+        "Publishing ads, resuming a campaign and raising the daily budget spend money on the business's ad account. Keep these actions on Ask first until reviewed.",
+        "Lead results include personal contact data (names, phone numbers, email addresses) of people who answered the business's ads.",
+        "Publishing ads requires an active Efekto plan. Budget and spend actions are limited to the account owner or an admin."
+      ]
+    }
+  ]
+}
