@@ -123,6 +123,18 @@ describe("update command", () => {
     expect(detectInstallMode(bin, paths)).toBe(mode);
   });
 
+  it("detects a managed install through a bin symlink beneath an unrelated checkout", () => {
+    const paths = resolveInstallStorePaths(); initializeInstallStore(paths);
+    const payload = payloadPathFor(paths, "npm", "1.0.0"); const entrypoint = createPayload(payload, "1.0.0");
+    flipCurrentAtomic(payload, paths);
+    writeInstallManifestAtomic({ schemaVersion: 1, ...record(payload, "1.0.0"), previous: [] }, paths);
+    const bin = path.join(root, "unrelated", "bin", "paperclipai");
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.mkdirSync(path.join(root, "unrelated", ".git"));
+    fs.symlinkSync(entrypoint, bin);
+    expect(detectInstallMode(bin, paths)).toBe("managed");
+  });
+
   it.each([
     ["lib/node_modules/paperclipai/dist/index.js", "global-npm"],
     [".npm/_npx/abc/node_modules/paperclipai/dist/index.js", "npx"],

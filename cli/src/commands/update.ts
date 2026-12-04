@@ -77,10 +77,10 @@ async function restartActiveManagedService(expectedVersion: string): Promise<boo
 
 export function detectInstallMode(executablePath = process.argv[1] ?? "", paths = resolveInstallStorePaths()): InstallMode {
   const resolved = path.resolve(executablePath || ".");
-  const manifest = readInstallManifest(paths);
-  if (manifest && isManagedExecutable(resolved, manifest, paths)) return "managed";
   let realPath = resolved;
   try { realPath = fs.realpathSync(resolved); } catch {}
+  const manifest = readInstallManifest(paths);
+  if (manifest && isManagedExecutable(realPath, manifest, paths)) return "managed";
   const normalizedPaths = [resolved, realPath].map((value) => value.split(path.sep).join("/"));
   if (normalizedPaths.some((value) => value.includes("/.npm/_npx/") || value.includes("/node_modules/.cache/npx/"))) return "npx";
   if (normalizedPaths.some((value) => value.includes("/node_modules/paperclipai/"))) return "global-npm";
