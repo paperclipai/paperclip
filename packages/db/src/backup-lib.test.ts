@@ -195,7 +195,6 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
         backupEngine: "javascript",
         retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
       });
-      // No psql at this path, so the restore uses the JavaScript statement reader.
       process.env.PAPERCLIP_PSQL_PATH = path.join(backupDir, "missing-psql");
       await runDatabaseRestore({ connectionString: target, backupFile: backup.backupFile });
       expect([...await targetSql`SELECT id, j::text AS j, body FROM public.line_ending_records ORDER BY id`])

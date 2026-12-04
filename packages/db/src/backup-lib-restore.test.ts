@@ -29,7 +29,6 @@ describe("JavaScript restore statements", () => {
 
   beforeEach(async () => {
     directory = await mkdtemp(path.join(os.tmpdir(), "backup-restore-statements-"));
-    // No psql at this path, so the restore falls back to the JavaScript path.
     process.env.PAPERCLIP_PSQL_PATH = path.join(directory, "missing-psql");
     transport.executed = [];
   });

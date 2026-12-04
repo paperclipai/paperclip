@@ -409,9 +409,6 @@ async function hasStatementBreakpoints(backupFile: string): Promise<boolean> {
   }
 }
 
-// Splits a backup into statements at breakpoint lines. Lines are split on
-// "\n" only and keep their own line endings, so "\r\n" or a lone "\r" inside
-// a literal reaches the database unchanged.
 async function* readRestoreStatements(backupFile: string): AsyncGenerator<string> {
   const raw = createReadStream(backupFile);
   const stream = backupFile.endsWith(".gz") ? raw.pipe(createGunzip()) : raw;
