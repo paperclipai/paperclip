@@ -389,7 +389,7 @@
     "packages/shared/src/sdk/sdk.test.ts": "4421224d6125b6cad0e47e912de7a8bfa1af78aa",
     "packages/shared/src/sdk/sse.ts": "cb1284b6acd556f0b8ffb4ce5c6f3b4456415e08",
     "packages/shared/src/sdk/types.ts": "a755d3e0cd0e5a80e72841cdc6aac58c485e3938",
-    "packages/shared/src/self-serve-mcp-research.json": "deff2c16cfbf1837886f4974802aa6d6e8db240b",
+    "packages/shared/src/self-serve-mcp-research.json": "d7fc5111ea135907f8322640b955327389ecef2b",
     "packages/shared/src/self-serve-mcp-research.ts": "312abfecb0dbac8a0e5bf80fb8e3467ca94f500f",
     "packages/shared/src/setting-defaults.test.ts": "f5554686f7bf9cc34f14cdd4505257dcc562d410",
     "packages/shared/src/setting-defaults.ts": "672726c2ea0c9608829a1514d7ae3567b53d88aa",
