@@ -1074,7 +1074,9 @@ describe("startServer feedback export wiring", () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
     await startServer(); await settleStartupHousekeeping();
     expect(heartbeatServiceMock.registerIssueStateRecoveryWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    // Residual crash recovery owns durable environment-release deferrals and
+    // remains active even when periodic heartbeat scheduling is disabled.
+    expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerRunDispatchWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerDeferredReceiptWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
@@ -2035,6 +2037,10 @@ describe("startServer feedback export wiring", () => {
     expect(getStartupRecoveryState().phase).toBe("ready");
     expect(getStartupRecoveryState().orphanRecovery).toEqual({ status: "complete" });
     expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
+    expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledOnce();
+    expect(heartbeatServiceMock.registerResidualRecoveryWork.mock.calls[0]?.[0])
+      .toBe((await createAppMock.mock.results.at(-1)!.value).locals.deliveryWork);
+    expect(heartbeatServiceMock.registerResidualRecoveryWork.mock.calls[0]?.[1]()).toBe(true);
     expect(logger.info).toHaveBeenCalledWith(
       { reaped: 1, runIds: [orphanedRunId] },
       "startup reap of orphaned heartbeat runs complete",

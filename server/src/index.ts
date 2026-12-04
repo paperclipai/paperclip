@@ -2157,10 +2157,14 @@ async function startServerWithDatabaseTeardown(
         if (!heartbeatSchedulerStopped) startHeartbeatScheduler();
       }));
   } else {
-    // The heartbeat scheduler is disabled, but the orphan-sandbox cleanup sweep
-    // is still required. A failed acquire can leak a paid provider sandbox, so
-    // this path registers the same startup recovery and pending-work deadlines
-    // as the enabled path.
+    // Disabling periodic heartbeat scheduling does not disable crash recovery.
+    // Startup fencing persists active environment leases as release deferrals;
+    // residual recovery is their durable, notification-driven consumer.
+    trackHeartbeatSchedulerWork(startupTimeline.background("residual_recovery", () =>
+      accountingHeartbeat.registerResidualRecoveryWork(deliveryWork,
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready));
+    // A failed acquire can also leak a paid provider sandbox, so keep the
+    // pending_cleanup worker and its deadlines independent of the scheduler.
     trackHeartbeatSchedulerWork(startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup));
   }
   
