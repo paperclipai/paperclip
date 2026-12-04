@@ -96,8 +96,6 @@ describe("createCoordinatedShutdown", () => {
     });
 
     try {
-      // A deadline shorter than the test timeout, so the cleanup below always
-      // runs, even when the child hangs.
       const outcome = await Promise.race([
         exited,
         new Promise<"child did not exit">((resolve) => {
