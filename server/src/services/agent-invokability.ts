@@ -125,6 +125,28 @@ export async function evaluateAgentInvokabilityFromDb(
   return evaluateAgentInvokability(agent, await readAgentReportingChain(db, agent));
 }
 
+/**
+ * Invokability for the person-requested recovery path on an errored agent.
+ * The waiver lifts only the agent's own `error` status: a missing agent or a
+ * reporting chain that went invalid while the run sat queued still blocks
+ * dispatch, because the chain carries current execution authority.
+ */
+export function evaluateErroredAgentRecoveryInvokability(
+  agent: AgentOrgRow | null | undefined,
+  companyAgents: AgentOrgRow[],
+): AgentInvokability {
+  if (!agent || agent.status !== "error") return evaluateAgentInvokability(agent, companyAgents);
+  return evaluateAgentInvokability({ ...agent, status: "idle" }, companyAgents);
+}
+
+export async function evaluateErroredAgentRecoveryInvokabilityFromDb(
+  db: Db,
+  agent: AgentOrgRow | null | undefined,
+): Promise<AgentInvokability> {
+  if (!agent || agent.status !== "error") return evaluateAgentInvokabilityFromDb(db, agent);
+  return evaluateAgentInvokability({ ...agent, status: "idle" }, await readAgentReportingChain(db, agent));
+}
+
 export function listInvalidOrgChainDescendantIds(
   terminatedAgentId: string,
   companyAgents: AgentOrgRow[],

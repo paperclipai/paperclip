@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { agents, companies } from "@paperclipai/db";
 import { getAgentWorkEligibility } from "@paperclipai/shared";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
-import { evaluateAgentInvokability, evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../services/agent-invokability.js";
+import { evaluateAgentInvokability, evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb, type AgentOrgRow } from "../services/agent-invokability.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 const STATUSES = ["active", "idle", "running", "error", "paused", "terminated", "pending_approval", "retired"];
@@ -99,5 +99,32 @@ describeEmbeddedPostgres("agent reporting chain", () => {
     expect(await evaluateAgentInvokabilityFromDb(counted, { ...deep!, status: "paused" })).toMatchObject({ reason: "paused" });
     expect(statements).toBe(0);
     expect(evaluateAgentInvokability(deep!, [])).toMatchObject({ reason: "manager_missing" });
+  });
+
+  it("rechecks the reporting chain for a person-requested recovery on an errored agent", async () => {
+    const home = await company("Errored recovery");
+    const managerId = randomUUID();
+    const coderId = randomUUID();
+    const healthyCoderId = randomUUID();
+    await ctx.db.insert(agents).values([
+      { id: managerId, companyId: home, name: "manager", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "terminated", reportsTo: null },
+      { id: coderId, companyId: home, name: "coder", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "error", reportsTo: managerId },
+      { id: healthyCoderId, companyId: home, name: "healthy-coder", role: "engineer", adapterType: "process",
+        adapterConfig: {}, status: "error", reportsTo: null },
+    ]);
+    const [coder] = await ctx.db.select().from(agents).where(eq(agents.id, coderId));
+    const [healthyCoder] = await ctx.db.select().from(agents).where(eq(agents.id, healthyCoderId));
+
+    // The advisory evaluation reports the agent's own error first; the
+    // recovery evaluation looks past it and finds the broken chain.
+    expect(await evaluateAgentInvokabilityFromDb(ctx.db, coder!)).toMatchObject({ invokable: false, reason: "error" });
+    expect(await evaluateErroredAgentRecoveryInvokabilityFromDb(ctx.db, coder!)).toMatchObject({
+      invokable: false,
+      reason: "manager_terminated",
+      invalidOrgChain: true,
+    });
+    expect(await evaluateErroredAgentRecoveryInvokabilityFromDb(ctx.db, healthyCoder!)).toEqual({ invokable: true });
   });
 });

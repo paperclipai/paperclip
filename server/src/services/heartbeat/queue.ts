@@ -202,6 +202,8 @@ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
+  evaluateErroredAgentRecoveryInvokability,
+  evaluateErroredAgentRecoveryInvokabilityFromDb,
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
@@ -1136,15 +1138,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!invokability.invokable) {
       // A person's own wake still runs on an errored agent: retry and
       // connection recovery are how the error clears. Automatic starts stay
-      // refused, which is what stops a stuck agent looping on new runs.
+      // refused, which is what stops a stuck agent looping on new runs. The
+      // waiver lifts only the agent's own error status; a reporting chain
+      // that went invalid while the run sat queued still stops dispatch.
       const personRequested = invokability.reason === "error" && run.wakeupRequestId
         ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
           .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null)) === "user"
         : false;
-      if (!personRequested) {
+      const runInvokability = personRequested
+        ? (companyAgents
+          ? evaluateErroredAgentRecoveryInvokability(toAgentOrgRow(agent), companyAgents)
+          : await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent))
+        : invokability;
+      if (!runInvokability.invokable) {
         await cancelRunInternal(
           run.id,
-          `Cancelled because the agent is not invokable: ${invokability.reason}`,
+          `Cancelled because the agent is not invokable: ${runInvokability.reason}`,
         );
         return null;
       }
@@ -2578,8 +2587,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!agent) return [];
       const invokability = await getAgentInvokability(agent);
       // An errored agent still claims the runs a person asked for (retry and
-      // connection recovery); automatic queued work stays parked.
-      const personRecoveryClaimsOnly = !invokability.invokable && invokability.reason === "error";
+      // connection recovery); automatic queued work stays parked. The waiver
+      // lifts only the agent's own error status, so a reporting chain that
+      // went invalid while runs sat queued keeps every run parked.
+      const personRecoveryClaimsOnly = !invokability.invokable && invokability.reason === "error"
+        && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable;
       if (!invokability.invokable && !personRecoveryClaimsOnly) {
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
@@ -3384,8 +3396,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
     // A person's own wake still reaches an errored agent: retry and
     // connection recovery are how the error clears. Automatic wakes stay
-    // refused, which is what stops a stuck agent looping on new runs.
-    if (!invokability.invokable && !(invokability.reason === "error" && opts.requestedByActorType === "user")) {
+    // refused, which is what stops a stuck agent looping on new runs. The
+    // waiver lifts only the agent's own error status; an invalid reporting
+    // chain still refuses the wake.
+    if (!invokability.invokable && !(invokability.reason === "error" && opts.requestedByActorType === "user"
+      && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable)) {
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
       if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
