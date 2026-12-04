@@ -3,6 +3,7 @@ import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { isTerminalIssueStatus } from "@/lib/liveIssueIds";
 import type { TaskChatItem } from "./task-chat-model";
 import { isStatusNotice } from "./status-notice-presentation";
+import { isConversationSessionStartComment } from "./task-chat-adapter";
 
 interface StatusRun {
   id: string;
@@ -70,7 +71,7 @@ export function taskChatStatusRelevance(
 
   const isHistoricalNotice = (comment: IssueChatComment): boolean => {
     // Session resets are durable conversation boundaries, not execution status.
-    if (comment.conversationSessionGeneration != null) return false;
+    if (isConversationSessionStartComment(comment)) return false;
     if (comment.authorType !== "system" && comment.presentation?.kind !== "system_notice") return false;
     const sourceRunId = comment.metadata?.sourceRunId ?? comment.createdByRunId
       ?? comment.runId ?? comment.derivedCreatedByRunId;
