@@ -7,6 +7,7 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
+import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -44,20 +45,59 @@ export function AgentChat() {
       && !rosterAgent && isUuidLike(agentRef),
   });
   const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
+  // Start resolving the chat by route ref immediately in parallel with the
+  // agent roster and session reads so cold opens avoid a serial waterfall.
+  const prefetchedChat = useQuery({
+    queryKey: ["agent-chats", "by-ref", selectedCompanyId, agentRef],
+    queryFn: () => agentChatsApi.get(selectedCompanyId!, agentRef),
+    enabled: enabled && !!selectedCompanyId && !!agentRef && (!agent || !session.isFetched),
+    retry: false,
+  });
   const chatKey = queryKeys.agentChats.detail(selectedCompanyId, userId, agent?.id);
   const chat = useQuery({
     queryKey: chatKey,
     queryFn: () => agentChatsApi.get(selectedCompanyId!, agent!.id),
-    initialData: () => enabled && agent && session.isSuccess
-      ? client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))
-        ?.find(issue => issue.companyId === selectedCompanyId && issue.conversationAgentId === agent?.id)
-      : undefined,
+    initialData: () => {
+      if (!enabled || !agent || !session.isSuccess) return undefined;
+      const listed = client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))
+        ?.find(issue => issue.companyId === selectedCompanyId && issue.conversationAgentId === agent?.id);
+      if (listed) return listed;
+      const prefetched = prefetchedChat.data;
+      if (
+        prefetched !== undefined &&
+        (prefetched === null ||
+          (prefetched.companyId === selectedCompanyId &&
+            prefetched.conversationAgentId === agent.id &&
+            (!userId || prefetched.conversationUserId === userId)))
+      ) {
+        return prefetched;
+      }
+      return undefined;
+    },
     initialDataUpdatedAt: () => {
-      const state = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
-      return state?.isInvalidated ? 0 : state?.dataUpdatedAt;
+      const listState = client.getQueryState(queryKeys.agentChats.list(selectedCompanyId, userId));
+      if (listState?.data !== undefined) {
+        return listState.isInvalidated ? 0 : listState.dataUpdatedAt;
+      }
+      return prefetchedChat.dataUpdatedAt || undefined;
     },
     enabled: enabled && !!agent && session.isFetched,
   });
+  // As soon as the conversation issue id is known (even before agents/session
+  // settle), start the single chat-bootstrap request so TaskDetailSurface's
+  // first-frame reads share it instead of fanning out individually.
+  const bootstrapChatIssue = chat.data ?? prefetchedChat.data ?? null;
+  if (
+    enabled &&
+    selectedCompanyId &&
+    bootstrapChatIssue?.id &&
+    bootstrapChatIssue.companyId === selectedCompanyId
+  ) {
+    startIssueChatBootstrap(client, selectedCompanyId, bootstrapChatIssue.id, [
+      bootstrapChatIssue.id,
+      bootstrapChatIssue.identifier,
+    ]);
+  }
   const sessionView = useQueryView(session);
   const historyView = useQueryView(historyAgent);
   const chatView = useQueryView(chat);

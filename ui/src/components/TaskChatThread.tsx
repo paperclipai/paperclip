@@ -1014,10 +1014,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const slowTranscriptRunIds = slowTranscriptsForIssue?.ids ?? EMPTY_RUN_IDS;
   const slowSettledTranscriptRunIds = slowTranscriptsForIssue?.deferred ?? EMPTY_RUN_IDS;
   const compactTranscriptDeferral = Boolean(props.compactHistory && !conversationMode && props.onExpandHistory && !scrollNavigation.hash);
+  // Persistent agent chats also open with a bounded comment window whose older
+  // completed turns already have saved replies; skip fetching their historical
+  // run transcripts on open just like compact task opens do.
+  const deferSavedCompletedTranscripts = Boolean(
+    props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
+  );
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
-    if (!compactTranscriptDeferral) return deferred;
-    for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
+    if (!deferSavedCompletedTranscripts) return deferred;
+    if (compactTranscriptDeferral) {
+      for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
+    }
     for (const run of runs) {
       if (requestedTranscripts.current.ids.has(run.id) || run.status !== "succeeded" ||
         !run.createdAt || toMs(run.createdAt) > openedAt) continue;
@@ -1027,12 +1035,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (hasVisibleRunAnswer(projectedComments, run.id, meta?.resultJson)) deferred.add(run.id);
     }
     return deferred;
-  }, [issueId, runs, projectedComments, linkedRunMetaById, interactions, compactTranscriptDeferral, slowSettledTranscriptRunIds, openedAt]);
+  }, [issueId, runs, projectedComments, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
   const transcriptRuns = useMemo(() => runs.filter(run =>
     !deferredTranscriptRunIds.has(run.id) &&
-    !(props.compactHistory && !conversationMode && props.onExpandHistory && !scrollNavigation.hash &&
+    !(deferSavedCompletedTranscripts &&
       initialHistoryPending && isTerminalRunStatus(run.status) && !requestedTranscripts.current.ids.has(run.id)),
-  ), [issueId, runs, deferredTranscriptRunIds, props.compactHistory, conversationMode, props.onExpandHistory, scrollNavigation.hash, initialHistoryPending]);
+  ), [issueId, runs, deferredTranscriptRunIds, deferSavedCompletedTranscripts, initialHistoryPending]);
   useLayoutEffect(() => {
     for (const run of transcriptRuns) requestedTranscripts.current.ids.add(run.id);
   }, [transcriptRuns]);
