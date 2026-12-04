@@ -180,7 +180,7 @@ const {
       blockedRunIds: [],
     })),
     reconcileHotRestartAdoption: vi.fn(async () => ({ mode: "none" })),
-    reapOrphanedRuns: vi.fn(async () => ({ reaped: 0, runIds: [] })),
+    reapOrphanedRuns: vi.fn(async (): Promise<{ reaped: number; runIds: string[] }> => ({ reaped: 0, runIds: [] })),
     registerResidualRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerActiveRunSilenceWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerIssueStateRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(),

@@ -20,6 +20,8 @@ const READINESS_PRECONDITIONS: Record<string, string> = {
   native_recovery: "adoption of old runs and the gates that can refuse a start finish before taking over",
   external_adapters: "adapter type validation rejects valid external adapters until they are loaded",
   cloud_configuration: "an image whose saved configuration is not eligible must not take over",
+  plugin_workers: "bundled plugin startup must settle before scheduler-disabled orphan recovery can safely take over",
+  orphan_reaping: "one bounded startup pass must release runs orphaned by the previous process before serving work",
 };
 
 type Node = { type: string; start: number; end: number; [key: string]: unknown };
