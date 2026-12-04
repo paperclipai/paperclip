@@ -191,8 +191,12 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     if (isAwsMcpConnection(connection)) return resolveAwsMcpHeaders(connection, actor, options);
     let grant: typeof connectionGrants.$inferSelect | null = null;
     try {
-      grant =
-        connection.credentialPolicy === "shared"
+      const usesConnectionCredentialRefs =
+        ["arcade", "executor"].includes(String(asRecord(connection.config)?.sourceTemplateKey)) &&
+        connection.authKind !== "oauth";
+      grant = usesConnectionCredentialRefs
+        ? null
+        : connection.credentialPolicy === "shared"
           ? await defaultOrganizationGrant(connection)
           : await vaultGrantForConnection(connection, actor);
       if (connection.authKind === "oauth" && grant) {
