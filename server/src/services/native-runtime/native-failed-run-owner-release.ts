@@ -110,7 +110,7 @@ const supersededForeignOwner = () => sql`${heartbeatRuns.processPid} is null and
     and (newer.created_at, newer.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}))`;
 
 async function supersedingRunId(tx: Db, run: Run, coordinator: Coordinator, executionRunId: string | null, now: Date): Promise<string | null> {
-  if (executionRunId === run.id || run.processPid !== null || run.processGroupId !== null || !coordinator.leaseExpiresAt
+  if (executionRunId === run.id || run.nativeIssueId !== coordinator.issueId || run.processPid !== null || run.processGroupId !== null || !coordinator.leaseExpiresAt
     || now.getTime() - coordinator.leaseExpiresAt.getTime() < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) return null;
   const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.id, run.id),
