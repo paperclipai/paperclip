@@ -18,9 +18,11 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  * and transport logic.
  */
 
+import { randomUUID } from "node:crypto";
 import { environmentLeases, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
-import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
+import { and, eq, or, sql } from "drizzle-orm";
+import { remoteExecutionHasReleased, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { EnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
@@ -353,6 +355,54 @@ export function environmentRunOrchestrator(
           lease.metadata?.agentId !== input.agentId)) throw new Error("native_plugin_recovery_lease_mismatch");
       const errors: unknown[] = [];
       await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); });
+      if (!errors.length) {
+        for (const pending of prior.filter(lease => lease.status === "pending_cleanup")) {
+          const attemptId = randomUUID();
+          const nowMs = Date.now();
+          const [claimed] = await db.update(environmentLeases).set({
+            metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+              pendingCleanupAttemptId: attemptId,
+              pendingCleanupInFlight: true,
+              pendingCleanupLeaseExpiresAtMs: nowMs + 15 * 60_000,
+            })}::jsonb`,
+            updatedAt: new Date(nowMs),
+          }).where(and(
+            eq(environmentLeases.id, pending.id),
+            eq(environmentLeases.companyId, input.companyId),
+            eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+            eq(environmentLeases.status, "pending_cleanup"),
+            or(
+              sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+              sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+                then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= ${nowMs}
+                else true end`,
+            ),
+          )).returning();
+          if (!claimed) continue;
+          try {
+            const receipt = await environmentRuntime.retryPendingSandboxTeardown({
+              environment,
+              lease: toEnvironmentLease(claimed),
+            });
+            await environmentsSvc.releaseLease(claimed.id, "released", {
+              expectedPendingCleanupAttemptId: attemptId,
+              cleanupStatus: "success",
+              remoteExecutionTermination: remoteTerminationReceipt(claimed, receipt),
+            });
+          } catch (error) {
+            errors.push(error);
+            await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+              cleanupStatus: "failed",
+              metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"pendingCleanupInFlight":false,"pendingCleanupLeaseExpiresAtMs":0}'::jsonb`,
+              updatedAt: new Date(),
+            }).where(and(
+              eq(environmentLeases.id, claimed.id),
+              eq(environmentLeases.status, "pending_cleanup"),
+              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`,
+            )), { companyId: input.companyId, runId: input.heartbeatRunId });
+          }
+        }
+      }
       // Same-run task resume requires every prior lease released with its receipt;
       // a stop recorded before a held release is not enough here.
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
