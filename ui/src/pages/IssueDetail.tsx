@@ -32,6 +32,7 @@ import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
+import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
@@ -6424,6 +6425,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
 
   useLayoutEffect(() => {
+    // An unsaved chat has no issue to edit, so its panel lists tasks only.
+    if (taskInterfaceSettingsLoaded && conversation && !conversation.issue && taskChatShellEnabled && !isMobile) {
+      openPanel(
+        <AgentChatDraftTasksPanel
+          companyId={conversation.agent.companyId}
+          agentId={conversation.agent.id}
+          conversationScoped={coordinatorWorkspaceEnabled}
+        />,
+      );
+      return () => closePanel();
+    }
     if (!taskInterfaceSettingsLoaded || !panelIssue || suppressPanelUntilPlan || (conversation && !conversation.issue) || (taskChatShellEnabled && isMobile)) {
       closePanel();
       return;
@@ -6536,6 +6548,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     artifactsOpenRequest,
     handleArtifactsOpened,
     isMobile,
+    conversation?.issue,
+    conversation?.agent.companyId,
+    conversation?.agent.id,
   ]);
 
   const goToInboxShortcutArmedRef = useRef(false);
