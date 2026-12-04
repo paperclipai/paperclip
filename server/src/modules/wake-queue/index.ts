@@ -10,6 +10,7 @@ import {
   type IssueAdmissionTarget,
   type IssueWakeContinuationInput,
   type IssueWakeContinuationResult,
+  type WakeQueuePostgresAdapterDeps,
 } from "./adapters/postgres.js";
 import { createQueuedCommentIssueLockWriter } from "./adapters/queued-comment-postgres.js";
 import { createQueuedCommentSteeringAdapter, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
@@ -30,7 +31,6 @@ import type {
   RecoveryEscalationPort,
   RunSnapshot,
   WakeAdmissionHeartbeatHelpers,
-  WakeQueueHost,
 } from "./application/ports.js";
 
 export type {
@@ -73,12 +73,12 @@ export type {
 export type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 
 export type WakeQueueDeps = {
-  /** Stays in `heartbeat.ts`; resolves the responsible user for a promoted or recovery run seed. */
-  resolveResponsibleUserId: WakeQueueHost["resolveResponsibleUserId"];
-  /** Stays in `heartbeat.ts`; reads the routine environment context for an execution issue. */
-  getRoutineEnv: WakeQueueHost["getRoutineEnv"];
-  /** Stays in `heartbeat.ts`; resolves the session-before display id for a wakeup. */
-  resolveSessionBeforeForWakeup: WakeQueueHost["resolveSessionBeforeForWakeup"];
+  /** Stays in `heartbeat.ts`; resolves the responsible user for a promoted or recovery run seed. Reads on `reader`. */
+  resolveResponsibleUserId: WakeQueuePostgresAdapterDeps["resolveResponsibleUserId"];
+  /** Stays in `heartbeat.ts`; reads the routine environment context for an execution issue. Reads on `reader`. */
+  getRoutineEnv: WakeQueuePostgresAdapterDeps["getRoutineEnv"];
+  /** Stays in `heartbeat.ts`; resolves the session-before display id for a wakeup. Reads on `reader`. */
+  resolveSessionBeforeForWakeup: WakeQueuePostgresAdapterDeps["resolveSessionBeforeForWakeup"];
   /**
    * The four wake-admission decision helpers stay in `heartbeat.ts` today;
    * the module receives them here so it never imports the service it is
