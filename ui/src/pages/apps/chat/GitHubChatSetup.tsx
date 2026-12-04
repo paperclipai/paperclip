@@ -3,7 +3,12 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AlertCircle, ExternalLink, Loader2 } from "lucide-react";
-import type { GitHubAppWizardState, GitHubVerificationCheck } from "@paperclipai/shared";
+import {
+  safeGitHubAppInstallUrl,
+  safeGitHubInstallationManagementUrl,
+  type GitHubAppWizardState,
+  type GitHubVerificationCheck,
+} from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { githubChatApi } from "@/api/githubChat";
@@ -44,29 +49,6 @@ export function gitHubAppManifestAction(
   )
     throw new Error("GitHub returned an invalid registration address");
   return url.toString();
-}
-
-function safeGitHubAppUrl(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  try {
-    const url = new URL(value);
-    if (
-      url.origin !== "https://github.com" ||
-      url.username ||
-      url.password ||
-      url.hash ||
-      !(
-        /^\/(?:settings|organizations\/[A-Za-z0-9-]+?\/settings)\/installations\/[1-9][0-9]*$/.test(
-          url.pathname,
-        ) || /^\/apps\/[a-z0-9-]+\/installations\/new$/.test(url.pathname)
-      )
-    ) {
-      return undefined;
-    }
-    return url.toString();
-  } catch {
-    return undefined;
-  }
 }
 
 function verifyIssueHeading(checks: GitHubVerificationCheck[]): string {
@@ -261,12 +243,13 @@ export function GitHubChatSetup() {
   const checkingVerify =
     state?.state === "verify" &&
     (busy || (progress.isFetching && !waitingForWebhook));
-  const verifyGitHubManagementUrl = safeGitHubAppUrl(
-    state?.managementUrl ?? bot?.setup?.github?.managementUrl,
-  );
-  const verifyGitHubInstallUrl = safeGitHubAppUrl(
-    state?.installationUrl ?? bot?.setup?.github?.installationUrl,
-  );
+  const verifyGitHubManagementUrl =
+    safeGitHubInstallationManagementUrl(state?.managementUrl) ??
+    safeGitHubInstallationManagementUrl(bot?.setup?.github?.managementUrl);
+  const verifyGitHubInstallUrl =
+    safeGitHubAppInstallUrl(state?.installationUrl) ??
+    safeGitHubAppInstallUrl(bot?.setup?.github?.installationUrl);
+  const installStateGitHubUrl = safeGitHubAppInstallUrl(state?.installationUrl);
   const needsInstallationOnly = failedVerifyChecks.some(
     (check) => check.code === "installation_missing",
   );
@@ -627,10 +610,10 @@ export function GitHubChatSetup() {
           <p role="status" className="text-sm text-muted-foreground">
             Waiting for GitHub installation or administrator approval…
           </p>
-          {state.installationUrl && (
+          {installStateGitHubUrl && (
             <a
               className="inline-flex items-center gap-1 text-sm underline"
-              href={state.installationUrl} target="_blank" rel="noopener noreferrer"
+              href={installStateGitHubUrl} target="_blank" rel="noopener noreferrer"
             >
               Continue installation on GitHub
               <ExternalLink className="size-3" />

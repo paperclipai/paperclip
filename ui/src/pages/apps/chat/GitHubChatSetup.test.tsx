@@ -309,7 +309,7 @@ describe("GitHubChatSetup verify UX", () => {
         ...baseEndpoint.setup,
         github: {
           ...baseEndpoint.setup.github,
-          managementUrl: "https://evil.example/settings/installations/12345",
+          managementUrl: "https://github.com/organizations/acme/settings/installations/12345?next=https://evil.example",
         },
       },
     });

@@ -3461,6 +3461,12 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     expect(afterFirst.setup.github?.initialRepositoryImportPending).toBe(true);
     expect(afterFirst.setup.github?.repositorySelectionSaved).not.toBe(true);
 
+    // A direct empty initialGitHubImport call must not prematurely close initial import.
+    await service.replaceResources(endpoint.id, [], "owner-user", { initialGitHubImport: true });
+    const afterEmptyImport = await service.get(endpoint.id);
+    expect(afterEmptyImport.setup.github?.initialRepositoryImportPending).toBe(true);
+    expect(afterEmptyImport.setup.github?.repositorySelectionSaved).not.toBe(true);
+
     // User grants one repository on GitHub and clicks Try again (advance).
     repositories = [{
       id: 97531,
@@ -3753,6 +3759,123 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
         availability: "available",
       }),
     ]);
+
+    await service.shutdown();
+  });
+
+  it("returns installation_missing with sanitized URLs when a verifying installation was removed on GitHub (HTTP 404)", async () => {
+    const fixture = await seedCompany();
+    const appRegistrationId = Number.parseInt(
+      fixture.companyId.replaceAll("-", "").slice(0, 8),
+      16,
+    );
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const installationId = 78901;
+    let installationRemoved = false;
+    const providerFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://api.github.com/app") {
+        return Response.json({
+          id: appRegistrationId,
+          slug: `maya-404-${fixture.companyId.slice(0, 8)}`,
+          name: "Maya Removed Install",
+          owner: { login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          events: ["pull_request", "github_app_authorization", "installation", "installation_repositories", "issue_comment", "pull_request_review_comment"],
+        });
+      }
+      if (url === "https://api.github.com/app/installations?per_page=100") {
+        return Response.json(
+          installationRemoved
+            ? []
+            : [{
+                id: installationId,
+                html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+                account: { id: 1357, login: "paperclipai", type: "Organization" },
+                permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+                suspended_at: null,
+              }],
+        );
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}`) {
+        if (installationRemoved) {
+          return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        return Response.json({
+          id: installationId,
+          html_url: `https://github.com/organizations/paperclipai/settings/installations/${installationId}`,
+          account: { id: 1357, login: "paperclipai", type: "Organization" },
+          permissions: { contents: "read", checks: "write", issues: "write", metadata: "read", pull_requests: "write" },
+          suspended_at: null,
+        });
+      }
+      if (url === `https://api.github.com/app/installations/${installationId}/access_tokens`) {
+        if (installationRemoved) {
+          return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        return Response.json({ token: "installation-token" }, { status: 201 });
+      }
+      if (url === "https://api.github.com/installation/repositories?per_page=100&page=1") {
+        return Response.json({ repositories: [] });
+      }
+      if (url === "https://api.github.com/app/hook/deliveries?per_page=20") {
+        return Response.json([]);
+      }
+      throw new Error(`Unexpected provider request: ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const { service } = createService(new FakeChatSdkRuntime(), providerFetch);
+    const endpoint = await service.create(
+      fixture.companyId,
+      { provider: "github", assignedAgentId: fixture.assignedAgentId, name: "Maya Removed Install" },
+      "owner-user",
+    );
+    const { webhookSecret } = await service.generateSetupSecret(endpoint.id, "owner-user");
+    await service.storeGitHubApp(
+      endpoint.id,
+      "owner-user",
+      { appId: String(appRegistrationId), privateKey, webhookSecret },
+      "existing_app",
+    );
+    await recordGitHubWebhookVerification(service, endpoint.publicId, webhookSecret);
+    const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
+    await management.linkObservedIdentity(endpoint.id, "owner-user", {
+      githubUserId: "42",
+      login: "octocat",
+      avatarUrl: null,
+    });
+    // Complete initial refresh and move to verifying (0 repositories).
+    const beforeRemove = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(beforeRemove.state).toBe("verify");
+
+    // Simulate an unsafe stored managementUrl alongside a removed installation on GitHub.
+    installationRemoved = true;
+    await db
+      .update(chatEndpoints)
+      .set({
+        setup: sql`jsonb_set(${chatEndpoints.setup}, '{github}', coalesce(${chatEndpoints.setup}->'github', '{}'::jsonb) || '{"managementUrl":"https://evil.example/settings/installations/78901"}'::jsonb)`,
+      })
+      .where(eq(chatEndpoints.id, endpoint.id));
+
+    const result = await service.githubWizard.advance(endpoint.id, "owner-user");
+    expect(result.state).toBe("verify");
+    expect(result.installationUrl).toBe(
+      `https://github.com/apps/maya-404-${fixture.companyId.slice(0, 8)}/installations/new`,
+    );
+    // Unsafe stored managementUrl is rejected server-side; derived GitHub URL is returned instead.
+    expect(result.managementUrl).toBe(
+      `https://github.com/settings/installations/${installationId}`,
+    );
+    expect(result.verification?.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "installation_missing",
+    });
+    expect(result.verification?.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
 
     await service.shutdown();
   });

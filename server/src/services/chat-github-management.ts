@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import {
   defaultGitHubReviewPolicy,
+  safeGitHubInstallationManagementUrl,
   updateGitHubChatConfigurationSchema,
   type GitHubChatConfiguration,
   type GitHubVerificationCheck,
@@ -34,26 +35,10 @@ import { resolveExecutionWorkspaceEnvironmentId } from "./execution-workspace-po
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-function safeGitHubInstallationUrl(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined;
-  try {
-    const url = new URL(value);
-    if (
-      url.origin !== "https://github.com" ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      !/^\/(?:settings|organizations\/[A-Za-z0-9-]+?\/settings)\/installations\/[1-9][0-9]*$/.test(
-        url.pathname,
-      )
-    ) {
-      return undefined;
-    }
-    return url.toString();
-  } catch {
-    return undefined;
-  }
+function isGitHubNotFoundError(error: unknown): boolean {
+  if (!(error instanceof HttpError)) return false;
+  if (!error.details || typeof error.details !== "object") return false;
+  return (error.details as { providerStatus?: unknown }).providerStatus === 404;
 }
 
 export function githubChatManagementService(db: Db, fetchImpl = fetch) {
@@ -431,8 +416,15 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           : "The vaulted credentials identify a different GitHub App.",
       });
       const installationId = credentials.credentials.installationId;
-      const installation = installationId
-        ? await githubBotRequest<{
+      let installation: {
+        permissions?: Record<string, string>;
+        suspended_at?: string | null;
+        html_url?: string;
+        account?: { login?: string; type?: string };
+      } | null = null;
+      if (installationId) {
+        try {
+          installation = await githubBotRequest<{
             permissions?: Record<string, string>;
             suspended_at?: string | null;
             html_url?: string;
@@ -441,8 +433,16 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
             fetchImpl,
             credentials.appJwt,
             `/app/installations/${installationId}`,
-          )
-        : null;
+          );
+        } catch (error) {
+          // A saved installation removed on GitHub returns HTTP 404. Map that
+          // missing installation to installation_missing so verification returns
+          // reinstall guidance and managementUrl, while keeping auth/server/
+          // transient failures separate.
+          if (!isGitHubNotFoundError(error)) throw error;
+          installation = null;
+        }
+      }
       const derivedManagementUrl =
         installationId && /^[1-9][0-9]*$/.test(installationId)
           ? installation?.account?.type === "Organization" &&
@@ -452,9 +452,9 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
             : `https://github.com/settings/installations/${installationId}`
           : undefined;
       const managementUrl =
-        safeGitHubInstallationUrl(installation?.html_url) ??
-        safeGitHubInstallationUrl(bot.setup.github?.managementUrl) ??
-        safeGitHubInstallationUrl(derivedManagementUrl);
+        safeGitHubInstallationManagementUrl(installation?.html_url) ??
+        safeGitHubInstallationManagementUrl(bot.setup.github?.managementUrl) ??
+        safeGitHubInstallationManagementUrl(derivedManagementUrl);
       const permissions = installation?.permissions ?? {};
       const installationSuspended = !!installation?.suspended_at;
       const permissionsOk =
@@ -554,7 +554,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         permissionsOk && resources.length > 0 && inaccessible.length === 0;
       const repositoriesCode = repositoriesOk
         ? undefined
-        : !permissionsOk && resources.length > 0
+        : !permissionsOk
           ? ("permissions_required" as const)
           : resources.length === 0
             ? availableResources.length > 0
@@ -564,11 +564,13 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
       const repositoriesDetail = repositoriesOk
         ? `GitHub confirmed review access to ${resources.length === 1 ? "1 enabled repository" : `all ${resources.length} enabled repositories`}.`
         : repositoriesCode === "permissions_required"
-          ? installationSuspended
-            ? "Unsuspend the GitHub App installation before verifying repository access."
-            : "Approve the required GitHub App installation permissions before verifying repository access."
+          ? !installation
+            ? "Install the GitHub App on GitHub before verifying repository access."
+            : installationSuspended
+              ? "Unsuspend the GitHub App installation before verifying repository access."
+              : "Approve the required GitHub App installation permissions before verifying repository access."
           : repositoriesCode === "no_enabled_repositories"
-            ? `GitHub granted access to ${availableResources.length} ${availableResources.length === 1 ? "repository" : "repositories"}, but none are enabled in Paperclip. Enable at least one repository in Access settings, then try again.`
+            ? `${availableResources.length} ${availableResources.length === 1 ? "repository is" : "repositories are"} synced from GitHub, but none are enabled in Paperclip. Enable at least one repository in Access settings, then try again.`
             : repositoriesCode === "no_installation_repositories"
               ? "No repositories are accessible to this GitHub App installation. Grant access to at least one repository on GitHub, then try again."
               : `GitHub could not authorize access to: ${inaccessible.join(", ")}. Restore installation access on GitHub, then try again.`;

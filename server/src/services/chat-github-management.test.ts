@@ -191,6 +191,10 @@ describe("GitHub verification check diagnostics and installation links", () => {
       suspended_at?: string | null;
       html_url?: string;
     };
+    installationStatus?: number;
+    installationError?: Error;
+    savedManagementUrl?: string;
+    installationId?: string;
     tokenStatus?: number;
   }) {
     const endpointRow = {
@@ -202,10 +206,20 @@ describe("GitHub verification check diagnostics and installation links", () => {
         webhookVerifiedAt: "2026-10-10T00:00:00Z",
         github: {
           installationUrl: "https://github.com/apps/maya-reviews/installations/new",
-          managementUrl: "https://github.com/organizations/acme/settings/installations/12345",
+          managementUrl:
+            options.savedManagementUrl ??
+            "https://github.com/organizations/acme/settings/installations/12345",
         },
       },
     };
+    if (options.installationId !== undefined) {
+      vi.mocked(githubBotCredentials).mockResolvedValue({
+        ...credentials,
+        endpoint: endpointRow,
+        credentials: { installationId: options.installationId },
+        connection: { enabled: true, status: "active", applicationId: "app-1" },
+      } as never);
+    }
     const selectResults = [
       [endpointRow],
       options.resources,
@@ -230,7 +244,16 @@ describe("GitHub verification check diagnostics and installation links", () => {
           events: ["pull_request"],
         });
       }
-      if (url === "https://api.github.com/app/installations/12345") {
+      if (url === `https://api.github.com/app/installations/${options.installationId ?? "12345"}`) {
+        if (options.installationError) {
+          throw options.installationError;
+        }
+        if ((options.installationStatus ?? 200) >= 400) {
+          return Response.json(
+            { message: "Installation lookup failed" },
+            { status: options.installationStatus },
+          );
+        }
         return Response.json(
           options.installation ?? {
             permissions: { contents: "read", pull_requests: "write", checks: "write" },
@@ -239,7 +262,7 @@ describe("GitHub verification check diagnostics and installation links", () => {
           },
         );
       }
-      if (url === "https://api.github.com/app/installations/12345/access_tokens") {
+      if (url === `https://api.github.com/app/installations/${options.installationId ?? "12345"}/access_tokens`) {
         if ((options.tokenStatus ?? 201) >= 400) {
           return Response.json({ message: "Forbidden" }, { status: options.tokenStatus });
         }
@@ -327,5 +350,159 @@ describe("GitHub verification check diagnostics and installation links", () => {
     });
     const result = await service.verification(endpoint.id);
     expect(result.managementUrl).toBe("https://github.com/organizations/acme/settings/installations/12345");
+  });
+
+  it("maps a removed GitHub installation (HTTP 404) to installation_missing with managementUrl instead of throwing", async () => {
+    const { service } = verificationFixture({
+      resources: [],
+      installationStatus: 404,
+    });
+    const result = await service.verification(endpoint.id);
+    expect(result.ready).toBe(false);
+    expect(result.connectionReady).toBe(false);
+    expect(result.managementUrl).toBe("https://github.com/organizations/acme/settings/installations/12345");
+    expect(result.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "installation_missing",
+    });
+    expect(result.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+    expect(result.checks.find((check) => check.key === "repositories")?.detail).toContain(
+      "Install the GitHub App",
+    );
+  });
+
+  it.each([401, 403, 500])(
+    "keeps non-404 installation lookup failures (HTTP %s) separate from installation_missing",
+    async (status) => {
+      vi.useFakeTimers();
+      try {
+        const { service } = verificationFixture({
+          resources: [],
+          installationStatus: status,
+        });
+        const pending = service.verification(endpoint.id);
+        const assertion = expect(pending).rejects.toMatchObject({
+          status: 422,
+          details: { providerStatus: status },
+        });
+        await vi.runAllTimersAsync();
+        await assertion;
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps transient network errors during installation lookup separate from installation_missing", async () => {
+    vi.useFakeTimers();
+    try {
+      const { service } = verificationFixture({
+        resources: [],
+        installationError: new TypeError("fetch failed"),
+      });
+      const pending = service.verification(endpoint.id);
+      const assertion = expect(pending).rejects.toMatchObject({
+        status: 422,
+        details: { code: "github_bot_temporarily_unavailable", retryable: true },
+      });
+      await vi.runAllTimersAsync();
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports permissions_required rather than no_installation_repositories when a suspended installation has zero enabled repositories", async () => {
+    const { service } = verificationFixture({
+      resources: [],
+      installation: {
+        permissions: { contents: "read", pull_requests: "write", checks: "write" },
+        suspended_at: "2026-10-10T01:00:00Z",
+        html_url: "https://github.com/organizations/acme/settings/installations/12345",
+      },
+    });
+    const result = await service.verification(endpoint.id);
+    expect(result.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "installation_suspended",
+    });
+    expect(result.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+  });
+
+  it("reports permissions_required rather than no_enabled_repositories when permissions are missing and cached repositories are disabled", async () => {
+    const { service } = verificationFixture({
+      resources: [
+        {
+          id: "repo-1",
+          type: "repository",
+          enabled: false,
+          availability: "available",
+          label: "acme/web",
+          providerResourceId: "acme/web",
+          metadata: { providerRepositoryId: "101" },
+        },
+      ],
+      installation: {
+        permissions: { contents: "read", pull_requests: "write" },
+        suspended_at: null,
+        html_url: "https://github.com/organizations/acme/settings/installations/12345",
+      },
+    });
+    const result = await service.verification(endpoint.id);
+    expect(result.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "permissions_missing",
+    });
+    expect(result.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+  });
+
+  it("validates shared GitHub App and installation management URLs strictly", async () => {
+    const {
+      safeGitHubAppInstallUrl,
+      safeGitHubAppUrl,
+      safeGitHubInstallationManagementUrl,
+    } = await import("@paperclipai/shared");
+
+    expect(
+      safeGitHubInstallationManagementUrl(
+        "https://github.com/organizations/acme/settings/installations/12345",
+      ),
+    ).toBe("https://github.com/organizations/acme/settings/installations/12345");
+    expect(
+      safeGitHubInstallationManagementUrl("https://github.com/settings/installations/12345"),
+    ).toBe("https://github.com/settings/installations/12345");
+    expect(
+      safeGitHubInstallationManagementUrl(
+        "https://github.com/apps/maya-reviews/installations/new",
+      ),
+    ).toBeUndefined();
+    expect(
+      safeGitHubInstallationManagementUrl(
+        "https://github.com/settings/installations/12345?next=https://evil.example",
+      ),
+    ).toBeUndefined();
+    expect(
+      safeGitHubAppInstallUrl("https://github.com/apps/maya-reviews/installations/new"),
+    ).toBe("https://github.com/apps/maya-reviews/installations/new");
+    expect(
+      safeGitHubAppInstallUrl(
+        "https://github.com/apps/maya-reviews/installations/new?suggested_target_id=1",
+      ),
+    ).toBeUndefined();
+    expect(
+      safeGitHubAppUrl("https://evil.example/apps/maya-reviews/installations/new"),
+    ).toBeUndefined();
+    expect(
+      safeGitHubAppUrl("https://github.com/apps/maya-reviews/installations/new#frag"),
+    ).toBeUndefined();
   });
 });

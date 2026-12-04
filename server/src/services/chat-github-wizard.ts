@@ -14,10 +14,12 @@ import {
   toolConnections,
   type Db,
 } from "@paperclipai/db";
-import type {
-  GitHubAppRegistrationInput,
-  GitHubAppWizardState,
-  GitHubAppCloudState,
+import {
+  safeGitHubAppInstallUrl,
+  safeGitHubInstallationManagementUrl,
+  type GitHubAppRegistrationInput,
+  type GitHubAppWizardState,
+  type GitHubAppCloudState,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
@@ -25,6 +27,11 @@ import {
   githubBotCredentials,
   githubBotRequest,
 } from "./chat-github-client.js";
+import {
+  deriveGitHubInitialRepositoryImport,
+  isGitHubInitialInstallRequired,
+  planGitHubAdvanceRepositoryRefresh,
+} from "./chat-github-initial-import.js";
 import {
   resyncGitHubAppWebhook,
   listGitHubAppWebhookDeliveries,
@@ -879,22 +886,10 @@ export function githubChatWizardService(
         };
       }
     }
-    const needsInitialInstall =
-      !bot.providerAccountId ||
-      bot.setup.github?.stage === "install";
-    const pendingInitialRepositoryImport =
-      bot.status !== "active" &&
-      bot.setup.github?.initialRepositoryImportPending === true &&
-      !bot.setup.github?.repositorySelectionSaved;
-    const needsInitialImport =
-      bot.status !== "active" &&
-      (!bot.setup.github?.initialRepositoriesImported ||
-        pendingInitialRepositoryImport);
-    let shouldRefreshRepositories =
-      needsInitialInstall ||
-      needsInitialImport ||
-      bot.setup.github?.initialSetupPending === true;
-    if (!shouldRefreshRepositories && bot.status !== "active") {
+    const needsInitialInstall = isGitHubInitialInstallRequired(bot);
+    const refreshPlan = planGitHubAdvanceRepositoryRefresh(bot);
+    let shouldRefreshRepositories = refreshPlan === "refresh";
+    if (refreshPlan === "refresh_if_no_enabled_available") {
       const existingResources = await options.resources(id);
       shouldRefreshRepositories = !existingResources.some(
         (resource) => resource.enabled && resource.availability === "available",
@@ -905,10 +900,13 @@ export function githubChatWizardService(
         await options.refreshRepositories(id, userId, managementContext);
       } catch (error) {
         if (needsInitialInstall || bot.status !== "verifying") {
+          const installationUrl = safeGitHubAppInstallUrl(
+            bot.setup.github?.installationUrl,
+          );
           return {
             endpointId: id,
             state: "install",
-            installationUrl: bot.setup.github?.installationUrl,
+            ...(installationUrl ? { installationUrl } : {}),
             message:
               error instanceof Error
                 ? error.message
@@ -921,67 +919,7 @@ export function githubChatWizardService(
       }
     }
     bot = await endpoint(id, userId);
-    const saved = await management.configuration(id, userId);
-    const importPendingAfterRefresh =
-      bot.status !== "active" &&
-      bot.setup.github?.initialRepositoryImportPending === true &&
-      !bot.setup.github?.repositorySelectionSaved;
-    if (
-      !bot.setup.github?.initialRepositoriesImported ||
-      importPendingAfterRefresh
-    ) {
-      const resources = await options.resources(id);
-      const availableResources = resources.filter(
-        (resource) => resource.availability === "available",
-      );
-      // Fresh manifest and manual Apps import GitHub's initial choices. Saved
-      // repository selections and review configuration still belong to the user
-      // on recovery, while pre-saved review configuration before App install
-      // must not block importing the App installation's repositories.
-      const initializeApp =
-        !!session ||
-        bot.setup.github?.initialSetupPending === true ||
-        importPendingAfterRefresh;
-      const awaitingInitialRepositories =
-        initializeApp &&
-        importPendingAfterRefresh &&
-        !resources.some((resource) => resource.enabled);
-      if (awaitingInitialRepositories && availableResources.length > 0) {
-        await options.replaceResources(
-          id,
-          availableResources.map((resource) => ({ id: resource.id, enabled: true })),
-          userId,
-          { initialGitHubImport: true, managementContext },
-        );
-      }
-      // Keep initial import pending when GitHub returns zero repositories so
-      // granting a repository on GitHub and retrying still imports it cleanly.
-      if (!awaitingInitialRepositories || availableResources.length > 0) {
-        if (initializeApp && saved.revision === 0 && bot.status !== "active")
-          await management.saveConfiguration(
-            id,
-            {
-              expectedRevision: 0,
-              configuration: {
-                ...saved.configuration,
-                toolsEnabled: true,
-                defaults: {
-                  ...saved.configuration.defaults,
-                  invocation: "mentions_only",
-                  events: [],
-                },
-              },
-            },
-            userId,
-            managementContext,
-          );
-        await managementContext?.reauthorize();
-        await setup(bot, {
-          initialRepositoriesImported: true,
-          initialSetupPending: false,
-        });
-      }
-    }
+    await importInitialRepositories(bot, userId, !!session, managementContext);
     // Installation callbacks can precede the separately delivered signed ping.
     // Keep the same vaulted App in the wizard instead of throwing JSON from
     // the browser callback or relaxing the configure action's signature gate.
@@ -990,16 +928,18 @@ export function githubChatWizardService(
       await pollGitHubBotCloudSetupEvents(db);
       bot = await endpoint(id, userId);
     }
+    const installationUrl = safeGitHubAppInstallUrl(
+      bot.setup.github?.installationUrl,
+    );
+    const storedManagementUrl = safeGitHubInstallationManagementUrl(
+      bot.setup.github?.managementUrl,
+    );
     if (!bot.setup.webhookVerifiedAt)
       return {
         endpointId: id,
         state: "verify",
-        ...(bot.setup.github?.installationUrl
-          ? { installationUrl: bot.setup.github.installationUrl }
-          : {}),
-        ...(bot.setup.github?.managementUrl
-          ? { managementUrl: bot.setup.github.managementUrl }
-          : {}),
+        ...(installationUrl ? { installationUrl } : {}),
+        ...(storedManagementUrl ? { managementUrl: storedManagementUrl } : {}),
         message: "Waiting for GitHub to verify webhook delivery…",
         verification: {
           ready: false,
@@ -1077,18 +1017,74 @@ export function githubChatWizardService(
     if (connectionReady && bot.status !== "active")
       await options.finish(id, userId, ...(managementContext ? [managementContext] : []));
     const managementUrl =
-      verification.managementUrl ?? bot.setup.github?.managementUrl;
+      safeGitHubInstallationManagementUrl(verification.managementUrl) ??
+      safeGitHubInstallationManagementUrl(bot.setup.github?.managementUrl);
+    const verifiedInstallationUrl = safeGitHubAppInstallUrl(
+      bot.setup.github?.installationUrl,
+    );
     return {
       endpointId: id,
       state: connectionReady ? "connected" : "verify",
       identityLinked: true,
-      ...(bot.setup.github?.installationUrl
-        ? { installationUrl: bot.setup.github.installationUrl }
+      ...(verifiedInstallationUrl
+        ? { installationUrl: verifiedInstallationUrl }
         : {}),
       ...(managementUrl ? { managementUrl } : {}),
       verification: { ready: connectionReady, checks: connectionChecks },
       runtimeChecks,
     };
+  }
+  async function importInitialRepositories(
+    bot: Endpoint,
+    userId: string,
+    hasRegistrationSession: boolean,
+    managementContext?: ConnectionManagementContext,
+  ) {
+    const resources = await options.resources(bot.id);
+    const decision = deriveGitHubInitialRepositoryImport(bot, resources, {
+      hasRegistrationSession,
+    });
+    if (decision.mode === "skip" || decision.mode === "await_repositories") {
+      return;
+    }
+    if (decision.mode === "import_and_complete") {
+      await options.replaceResources(
+        bot.id,
+        decision.resourceIdsToEnable.map((resourceId) => ({
+          id: resourceId,
+          enabled: true,
+        })),
+        userId,
+        { initialGitHubImport: true, managementContext },
+      );
+    }
+    if (decision.initializeDefaultConfig) {
+      const saved = await management.configuration(bot.id, userId);
+      if (saved.revision === 0) {
+        await management.saveConfiguration(
+          bot.id,
+          {
+            expectedRevision: 0,
+            configuration: {
+              ...saved.configuration,
+              toolsEnabled: true,
+              defaults: {
+                ...saved.configuration.defaults,
+                invocation: "mentions_only",
+                events: [],
+              },
+            },
+          },
+          userId,
+          managementContext,
+        );
+      }
+    }
+    await managementContext?.reauthorize();
+    await setup(bot, {
+      initialRepositoriesImported: true,
+      initialSetupPending: false,
+    });
   }
   async function linkedIdentity(bot: Endpoint, userId: string) {
     const [link] = await db
