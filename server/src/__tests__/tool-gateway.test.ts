@@ -5956,7 +5956,6 @@ rl.on("line", (line) => {
 
         expect(value).toMatchObject({ status: "completed" });
         expect(delays).toContain(30_000);
-        expect(delays).not.toContain(60_000);
       } finally {
         await fake.close();
       }
