@@ -172,15 +172,7 @@ describe.skipIf(!support.supported)("heartbeat Stop during active workspace prep
       });
       expect(run).not.toBeNull();
 
-      const entered = await Promise.race([
-        realizeEntered,
-        new Promise<never>((_, reject) =>
-          setTimeout(async () => {
-            const [r] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
-            reject(new Error(`Timed out waiting for realizeForRun; run=${JSON.stringify({ status: r?.status, error: r?.error, errorCode: r?.errorCode, stage: r?.executionStage })}`));
-          }, 15_000),
-        ),
-      ]);
+      const entered = await realizeEntered;
       expect(entered.runId).toBe(run!.id);
       expect(entered.signal).toBeDefined();
       expect(entered.signal?.aborted).toBe(false);
@@ -193,14 +185,9 @@ describe.skipIf(!support.supported)("heartbeat Stop during active workspace prep
       expect(activeLease?.status).toBe("active");
 
       const stopStartedAt = Date.now();
-      const cancelled = await Promise.race([
-        heartbeat.cancelRun(run!.id, "Cancelled during workspace boot", {
-          resultJson: { cancelledByActorType: "user", cancelledByUserId: userId },
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Timed out waiting for heartbeat.cancelRun")), 15_000),
-        ),
-      ]);
+      const cancelled = await heartbeat.cancelRun(run!.id, "Cancelled during workspace boot", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: userId },
+      });
       expect(cancelled).toMatchObject({ id: run!.id, status: "cancelled" });
 
       // Preparation must receive the abort signal immediately without waiting for the 10s lease poll.

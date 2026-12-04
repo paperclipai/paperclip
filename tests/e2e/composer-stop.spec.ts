@@ -290,11 +290,15 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
       const send = page.getByRole("button", { name: "Send", exact: true });
       await expect(send).toBeVisible();
       await send.click();
+      await expect(send).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Posting...", exact: true })).toHaveCount(0);
       await expect(stop).toBeVisible();
-      const comments = await json(
-        await request.get(`/api/issues/${parent.id}/comments`),
-      );
-      expect(JSON.stringify(comments)).toContain("Please check mobile too.");
+      await expect.poll(async () => {
+        const comments = await json(
+          await request.get(`/api/issues/${parent.id}/comments`),
+        );
+        return JSON.stringify(comments);
+      }).toContain("Please check mobile too.");
       await expect.poll(async () => {
         const queue = await json(
           await request.get(`/api/issues/${parent.id}/queued-comments`),
