@@ -31,6 +31,7 @@ import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
+import type { ComposerRunSettings } from "./composer-run-settings";
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -2782,6 +2783,77 @@ describe("TaskChatComposer", () => {
       expect(onAdd).toHaveBeenCalledWith("Please outline the launch.", undefined, undefined, undefined, expect.any(String), { model: "gpt-6-astra", effort: "high", fast: false });
     } finally {
       render(<></>); client.clear(); catalog.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores the last model and effort in a fresh task composer for the same agent", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue([{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+    let client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "task-agent", name: "Mira", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" } } as unknown as Agent;
+    const otherAgent = { ...agent, id: "other-agent", name: "Tess" };
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    function Draft({ assignee = agent, initialSettings = null }: {
+      assignee?: Agent;
+      initialSettings?: ComposerRunSettings | null;
+    }) {
+      const [settings, setSettings] = useState(initialSettings);
+      const value = `agent:${assignee.id}`;
+      return <TaskChatComposer companyId="task-company" workMode="standard" enableReassign
+        currentAssigneeValue={value} modelAgents={new Map([[assignee.id, assignee]])}
+        reassignOptions={[{ id: value, label: assignee.name }]}
+        creation={{
+          value: "Start a task", onChange: vi.fn(), onSubmit, submitLabel: "Create task",
+          onSelectFiles: vi.fn(), runSettings: settings, onRunSettingsChange: setSettings,
+        }} />;
+    }
+    const paint = (key: string, props?: ComponentProps<typeof Draft>) =>
+      render(<QueryClientProvider client={client}><Draft key={key} {...props} /></QueryClientProvider>);
+    const click = async (selector: string) =>
+      act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+    try {
+      paint("first");
+      await flushAsync();
+      await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Choose exact model"]');
+      const model = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+        .find((option) => option.textContent?.startsWith("Claude Sonnet 4.6"))!;
+      await act(async () => model.click());
+      const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(range, "3");
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      render(<></>);
+      client.clear();
+      client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      catalog.mockImplementation(() => new Promise(() => {}));
+      paint("second");
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
+      paint("other", { assignee: otherAgent });
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
+      const explicit = { model: "claude-sonnet-4-5", effort: "low", fast: false };
+      paint("recovered", { initialSettings: explicit });
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", explicit);
+
+      paint("reset");
+      await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Reset to agent default"]');
+      paint("after-reset");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+    } finally {
+      render(<></>);
+      client.clear();
+      catalog.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 
