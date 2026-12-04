@@ -213,6 +213,12 @@ export function recordStartedRoutineRunTask(
   writeRecentTasks(storageKey, [entry, ...current.filter((candidate) => candidate.id !== issueId)]);
 }
 
+// Entries pruned in this tab, kept so a read that confirms a visit later can
+// restore them. Opening a task records the visit before its read is saved, so
+// a summary read can race ahead of the read state that makes it eligible.
+const prunedThisSession = new Map<string, RecentTaskEntry>();
+const prunedKey = (storageKey: string, issueId: string) => `${storageKey}\n${issueId}`;
+
 export function pruneRecentTasks(
   storageKey: string,
   companyId: string,
@@ -221,7 +227,26 @@ export function pruneRecentTasks(
   if (removeIds.size === 0) return;
   const current = readRecentTasks(storageKey, companyId);
   const next = current.filter((entry) => !removeIds.has(entry.id));
-  if (next.length !== current.length) writeRecentTasks(storageKey, next);
+  if (next.length === current.length) return;
+  for (const entry of current) {
+    if (removeIds.has(entry.id)) prunedThisSession.set(prunedKey(storageKey, entry.id), entry);
+  }
+  writeRecentTasks(storageKey, next);
+}
+
+/**
+ * Restores a visit that was pruned before its read state was saved. The next
+ * navigation summary still decides whether the entry is shown or pruned again.
+ */
+export function restoreRecentTaskVisit(companyId: string, issueId: string, userId: string | null | undefined) {
+  const storageKey = getRecentTasksStorageKey(companyId, userId);
+  const key = prunedKey(storageKey, issueId);
+  const pruned = prunedThisSession.get(key);
+  if (!pruned) return;
+  prunedThisSession.delete(key);
+  const current = readRecentTasks(storageKey, companyId);
+  if (current.some((entry) => entry.id === issueId)) return;
+  writeRecentTasks(storageKey, [pruned, ...current]);
 }
 
 export function updateRecentTaskSnapshots(

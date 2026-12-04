@@ -12,6 +12,7 @@ import {
   readRecentTasks,
   recordRecentTask,
   recordStartedRoutineRunTask,
+  restoreRecentTaskVisit,
   RECENT_TASKS_UPDATED_EVENT,
 } from "@/lib/recent-tasks";
 import { RECENT_TASK_SUMMARY_CONCURRENCY, useRecentTasks } from "./useRecentTasks";
@@ -383,6 +384,24 @@ describe("recent task synchronization", () => {
     recordStartedRoutineRunTask("company-1", "older", "user-1", 200);
     expect(readRecentTasks(storageKey, "company-1").map(entry => [entry.id, entry.title, entry.recordedAt]))
       .toEqual([["older", "Older", 200], ["existing", "Existing", 60]]);
+  });
+
+  it("restores an opened automatic task when its read is saved after a summary pruned it", async () => {
+    const opened = { ...task(10, "Routine result"), id: "opened", isParticipantForMe: false };
+    recordRecentTask(opened, "user-1", 100);
+    summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: false }]);
+    const cache = client();
+    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="race" /></QueryClientProvider>));
+    await flush();
+    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+    summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: true }]);
+    await act(async () => { restoreRecentTaskVisit("company-1", "opened", "user-1"); });
+    await flush();
+    expect(container.textContent).toBe("Routine result:todo");
+    expect(readRecentTasks(storageKey, "company-1")[0]?.recordedAt).toBe(100);
+    // A restore applies once; an unrelated later read does not resurrect it.
+    await act(async () => { restoreRecentTaskVisit("company-1", "opened", "user-1"); });
+    expect(readRecentTasks(storageKey, "company-1")).toHaveLength(1);
   });
 
   it("fetches a 25-task history in one request", async () => {
