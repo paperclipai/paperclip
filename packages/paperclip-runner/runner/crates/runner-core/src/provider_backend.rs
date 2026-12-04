@@ -3408,13 +3408,13 @@ impl CodexCommandExecutor {
     }
 
     // Only the authenticated controller can rebind these run-scoped launch
-    // settings: per-run filesystem and shell-environment entries, the login
-    // shell setting, and Codex feature toggles (`--enable`/`--disable`). The
-    // controller recomputes them for every launch, so a saved thread must
-    // follow a release that changes them rather than become impossible to
-    // resume. Executable, model, instructions, approval mode, sandbox,
-    // permission profile, subcommand, and all other flags remain part of the
-    // immutable durable provider profile.
+    // settings: per-run filesystem and shell-environment entries, and Codex
+    // feature toggles (`--enable`/`--disable`). The controller recomputes the
+    // toggles from Paperclip policy for every launch, so a saved thread must
+    // follow a release that turns a feature on or off rather than become
+    // impossible to resume. Executable, model, instructions, approval mode,
+    // sandbox, permission profile, subcommand, and all other flags remain part
+    // of the immutable durable provider profile.
     fn stable_launch_args(args: &[String]) -> Vec<String> {
         let mut stable = Vec::new();
         let mut index = 0;
