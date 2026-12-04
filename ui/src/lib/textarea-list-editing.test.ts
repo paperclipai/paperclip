@@ -246,6 +246,76 @@ describe("textarea list editing", () => {
       selectionStart: 10,
       selectionEnd: 10,
     });
+
+    // When Shift+Tab renumbers a parent across a digit boundary ("1." -> "10."),
+    // its child's indentation adjusts by +1 space so CommonMark keeps it nested.
+    const digitBoundaryInput = "9. root\n   1. parent\n      - child";
+    const digitBoundary = applyTextareaListKeyDown(
+      { value: digitBoundaryInput, selectionStart: 14, selectionEnd: 14 },
+      keyEvent("Tab", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(digitBoundary).toEqual({
+      value: "9. root\n10. parent\n    - child",
+      selectionStart: 12,
+      selectionEnd: 12,
+    });
+    const digitBoundaryAst = fromMarkdown(digitBoundary!.value);
+    expect(digitBoundaryAst.children).toHaveLength(1);
+    if (digitBoundaryAst.children[0]?.type === "list") {
+      expect(digitBoundaryAst.children[0].children).toHaveLength(2);
+      const tenthItem = digitBoundaryAst.children[0].children[1]!;
+      expect(tenthItem.children.some((child) => child.type === "list")).toBe(true);
+    }
+  });
+
+  it("supports Tab indent and Shift+Tab dedent across loose lists and continuation lines", () => {
+    // Loose list with a blank line between siblings.
+    const looseIndent = applyTextareaListKeyDown(
+      { value: "- a\n\n- b", selectionStart: 8, selectionEnd: 8 },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(looseIndent).toEqual({
+      value: "- a\n\n  - b",
+      selectionStart: 10,
+      selectionEnd: 10,
+    });
+    const looseDedent = applyTextareaListKeyDown(
+      looseIndent!,
+      keyEvent("Tab", { shiftKey: true }),
+      { submitKey: "enter" },
+    );
+    expect(looseDedent).toEqual({
+      value: "- a\n\n- b",
+      selectionStart: 8,
+      selectionEnd: 8,
+    });
+
+    // Multi-line item with an indented continuation line.
+    const wrappedIndent = applyTextareaListKeyDown(
+      { value: "- a\n  continued\n- b", selectionStart: 19, selectionEnd: 19 },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(wrappedIndent).toEqual({
+      value: "- a\n  continued\n  - b",
+      selectionStart: 21,
+      selectionEnd: 21,
+    });
+
+    // A dedented paragraph between lists still separates them (no cross-paragraph nesting).
+    const separated = "- a\n\nBetween lists.\n\n- b";
+    const separatedTab = applyTextareaListKeyDown(
+      { value: separated, selectionStart: separated.length, selectionEnd: separated.length },
+      keyEvent("Tab"),
+      { submitKey: "enter" },
+    );
+    expect(separatedTab).toEqual({
+      value: separated,
+      selectionStart: separated.length,
+      selectionEnd: separated.length,
+    });
   });
 
   it("skips list shortcuts inside fenced and indented code blocks", () => {
@@ -292,6 +362,33 @@ describe("textarea list editing", () => {
         { submitKey: "enter" },
       ),
     ).toBeNull();
+
+    // An unclosed fence inside a list item ends when the containing list item ends,
+    // so subsequent sibling list items still get list shortcuts.
+    const unclosedNestedFence = "- parent\n  ~~~\n  - code\n\n- next";
+    expect(isTextareaSelectionInList(unclosedNestedFence, 20, 20)).toBe(false);
+    expect(
+      isTextareaSelectionInList(
+        unclosedNestedFence,
+        unclosedNestedFence.length,
+        unclosedNestedFence.length,
+      ),
+    ).toBe(true);
+    expect(
+      applyTextareaListKeyDown(
+        {
+          value: unclosedNestedFence,
+          selectionStart: unclosedNestedFence.length,
+          selectionEnd: unclosedNestedFence.length,
+        },
+        keyEvent("Enter", { shiftKey: true }),
+        { submitKey: "enter" },
+      ),
+    ).toEqual({
+      value: `${unclosedNestedFence}\n- `,
+      selectionStart: unclosedNestedFence.length + 3,
+      selectionEnd: unclosedNestedFence.length + 3,
+    });
   });
 
   it("removes or dedents list markers cleanly on Backspace right after the marker", () => {
