@@ -125,6 +125,21 @@ describe("storage outage waits", () => {
   });
 });
 
+describe("runtime update waits", () => {
+  it("keep their count through an intervening workspace wait", () => {
+    const afterUpdateWait = { scheduledRetryReason: "runtime_update_wait", scheduledRetryAttempt: 29,
+      contextSnapshot: { executionRetryAccounting: { version: 1, failureRetries: 1, maxTurnContinuations: 0 } } };
+    const ledger = accountingForScheduledRetry(afterUpdateWait, "workspace_busy", 1);
+    expect(ledger).toMatchObject({ runtimeUpdateWaits: 29, failureRetries: 1 });
+    const afterWorkspaceWait = { scheduledRetryReason: "workspace_busy", scheduledRetryAttempt: 1,
+      contextSnapshot: { executionRetryAccounting: ledger } };
+    // The update-wait limit does not restart after another lane's retry.
+    expect(executionRetryAttemptCount(afterWorkspaceWait, "runtime_update_wait")).toBe(29);
+    expect(accountingForScheduledRetry(afterWorkspaceWait, "runtime_update_wait", 30)).toMatchObject({ runtimeUpdateWaits: 30, failureRetries: 1 });
+    expect(executionFailureRetryCount(afterWorkspaceWait)).toBe(1);
+  });
+});
+
 describe("agent directory waits", () => {
   it("keep their count through alternating workspace waits and stop at the bound", () => {
     let run: { scheduledRetryReason: string; scheduledRetryAttempt: number; contextSnapshot: Record<string, unknown> } = {
