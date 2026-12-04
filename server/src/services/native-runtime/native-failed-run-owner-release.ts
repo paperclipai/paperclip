@@ -98,27 +98,29 @@ async function localOwnerSpaceCondition() {
   )!;
 }
 
-const supersededForeignOwner = () => sql`${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
-  and (${heartbeatRuns.controllerLeaseExpiresAt} is null or ${heartbeatRuns.controllerLeaseExpiresAt} <= now())
+const newerRunOfTask = sql`select newer.id from ${heartbeatRuns} newer
+  where newer.company_id = ${heartbeatRuns.companyId} and newer.id <> ${heartbeatRuns.id}
+    and (newer.native_issue_id = ${nativeRunFinalizations.issueId} or newer.issue_id = ${nativeRunFinalizations.issueId}
+      or newer.context_snapshot->>'issueId' = ${nativeRunFinalizations.issueId}::text)
+    and (newer.created_at, newer.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id})
+  order by newer.created_at, newer.id limit 1`;
+
+const supersededForeignOwner = (now: Date) => sql`${heartbeatRuns.nativeIssueId} = ${nativeRunFinalizations.issueId}
+  and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
+  and (${heartbeatRuns.controllerLeaseExpiresAt} is null or ${heartbeatRuns.controllerLeaseExpiresAt} <= ${now.toISOString()}::timestamptz)
   and ${nativeRunFinalizations.leaseOwner} not like 'native-finalizer:%'
   and ${nativeRunFinalizations.leaseOwner} not like 'native-cleanup:%'
   and exists (select 1 from ${issues} source_task where source_task.company_id = ${nativeRunFinalizations.companyId}
     and source_task.id = ${nativeRunFinalizations.issueId} and source_task.execution_run_id is distinct from ${heartbeatRuns.id})
-  and exists (select 1 from ${heartbeatRuns} newer where newer.company_id = ${heartbeatRuns.companyId} and newer.id <> ${heartbeatRuns.id}
-    and (newer.native_issue_id = ${nativeRunFinalizations.issueId} or newer.issue_id = ${nativeRunFinalizations.issueId}
-      or newer.context_snapshot->>'issueId' = ${nativeRunFinalizations.issueId}::text)
-    and (newer.created_at, newer.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}))`;
+  and exists (${newerRunOfTask})`;
 
-async function supersedingRunId(tx: Db, run: Run, coordinator: Coordinator, executionRunId: string | null, now: Date): Promise<string | null> {
-  if (executionRunId === run.id || run.nativeIssueId !== coordinator.issueId || run.processPid !== null || run.processGroupId !== null || !coordinator.leaseExpiresAt
-    || now.getTime() - coordinator.leaseExpiresAt.getTime() < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) return null;
-  const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.id, run.id),
-    or(eq(heartbeatRuns.nativeIssueId, coordinator.issueId), eq(heartbeatRuns.issueId, coordinator.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${coordinator.issueId}`),
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`,
-  )).orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(1);
-  return newer?.id ?? null;
+async function supersedingRunId(tx: Db, runId: string, now: Date): Promise<string | null> {
+  const [row] = await tx.select({ id: sql<string | null>`(${newerRunOfTask})` }).from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+    .where(and(eq(nativeRunFinalizations.runId, runId), supersededForeignOwner(now),
+      lte(nativeRunFinalizations.leaseExpiresAt, new Date(now.getTime() - NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS)))).limit(1);
+  return row?.id ?? null;
 }
 
 export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | null> {
@@ -150,7 +152,7 @@ export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | 
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(abandonedOwnerCondition(), sql`not coalesce(${local}, false)`, sql`not ${quietNamespaceOwner()}`,
-      supersededForeignOwner())).orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
+      supersededForeignOwner(new Date()))).orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
   const dates = [unattended?.at, row?.at,
     superseded?.at ? new Date(superseded.at.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) : null]
     .filter((at): at is Date => at instanceof Date);
@@ -287,7 +289,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
           || coordinator.leaseOwner?.startsWith("native-cleanup:");
         if ((current === "unknown" || coordinator.controllerHostHash !== current) && !nonExecutionOwner && task
           && !["done", "cancelled"].includes(task.status)) {
-          supersededBy = await supersedingRunId(tx, run, coordinator, task.executionRunId, now);
+          supersededBy = await supersedingRunId(tx, run.id, now);
         }
         if ((current === "unknown" || coordinator.controllerHostHash !== current) && !supersededBy) {
           if (!coordinator.leaseOwner?.startsWith("native-finalizer:") && !coordinator.leaseOwner?.startsWith("native-cleanup:")
