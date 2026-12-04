@@ -150,7 +150,7 @@ vi.mock("@mdxeditor/editor", async () => {
     listsPlugin: () => ({}),
     markdownShortcutPlugin: () => ({}),
     quotePlugin: () => ({}),
-    realmPlugin: (plugin: unknown) => plugin,
+    realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
   };
@@ -1431,6 +1431,45 @@ describe("TaskChatComposer", () => {
     await flushAsync();
     expect(container.querySelector('[data-testid="task-chat-composer-mode"]')?.getAttribute("data-pending-work-mode"))
       .toBe("ask");
+  });
+
+  it("does not hijack Shift+Tab for work mode cycling when the caret is inside a list item", () => {
+    const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+    renderComposer({
+      onAdd: vi.fn(),
+      workMode: "standard",
+      onWorkModeChange,
+    });
+
+    const editEl = editable();
+    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    item.textContent = "nested bullet";
+    list.appendChild(item);
+    editEl.appendChild(list);
+
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(item.firstChild!, 4);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    const shiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => {
+      item.dispatchEvent(shiftTab);
+    });
+
+    // Wrapper must let Shift+Tab pass through to the editor's list dedent handler
+    // instead of toggling Plan mode.
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-mode"]')).toBeNull();
+    selection.removeAllRanges();
   });
 
   it("cycles Auto, Plan, and Ask modes with Cmd+Period while focused", () => {
