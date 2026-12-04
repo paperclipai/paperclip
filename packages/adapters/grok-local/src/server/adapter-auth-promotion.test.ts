@@ -122,9 +122,19 @@ describe("grok device-login credential promotion", () => {
       expect(() => assertUsableGrokAuthShape(bytes)).toThrow(/single/);
     });
 
-    it("rejects a key that does not match the <issuer>::<uuid> shape", () => {
+    it("rejects a key that does not match the <issuer>::<id> shape", () => {
       const bytes = Buffer.from(JSON.stringify({ some_fixed_key: { key: "k", refresh_token: "r" } }));
       expect(() => assertUsableGrokAuthShape(bytes)).toThrow(/single/);
+    });
+
+    it("accepts a Grok CLI 2.x Cursor session key such as cursor::session", () => {
+      const bytes = Buffer.from(
+        JSON.stringify({
+          "cursor::session": { key: "k", refresh_token: "r", auth_mode: "oidc", oidc_issuer: "https://oidc.cursor.com" },
+        }),
+      );
+      const payload = assertUsableGrokAuthShape(bytes);
+      expect(payload.identityKey).toBe("cursor::session");
     });
 
     it("rejects a value with no usable key or refresh_token", () => {

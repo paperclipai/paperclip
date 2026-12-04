@@ -3,7 +3,27 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { GROK_SYNC_ALLOWLIST, grokHomeHasSession, stageGrokHomeForSync } from "./grok-home.js";
+import { GROK_SYNC_ALLOWLIST, grokHomeHasSession, isXaiIssuedGrokAuth, parseGrokAuthPayload, stageGrokHomeForSync } from "./grok-home.js";
+
+describe("parseGrokAuthPayload", () => {
+  it("accepts <issuer>::<uuid> and Grok CLI 2.x session identities", () => {
+    expect(parseGrokAuthPayload({ "https://issuer.x.ai::11111111-1111-4111-8111-111111111111": { key: "k" } })?.identityKey).toBe("https://issuer.x.ai::11111111-1111-4111-8111-111111111111");
+    expect(parseGrokAuthPayload({ "cursor::session": { key: "k" } })?.identityKey).toBe("cursor::session");
+  });
+
+  it("rejects keys without a composite issuer", () => {
+    expect(parseGrokAuthPayload({ some_fixed_key: { key: "k" } })).toBeNull();
+    expect(parseGrokAuthPayload({ "cursor::": { key: "k" } })).toBeNull();
+  });
+});
+
+describe("isXaiIssuedGrokAuth", () => {
+  it("scopes the api.x.ai probe to xAI-issued sessions", () => {
+    expect(isXaiIssuedGrokAuth({ identityKey: "https://issuer.x.ai::11111111-1111-4111-8111-111111111111", value: {} })).toBe(true);
+    expect(isXaiIssuedGrokAuth({ identityKey: "cursor::session", value: { oidc_issuer: "https://oidc.cursor.com" } })).toBe(false);
+    expect(isXaiIssuedGrokAuth({ identityKey: "cursor::session", value: {} })).toBe(false);
+  });
+});
 
 describe("GROK_SYNC_ALLOWLIST", () => {
   it("holds exactly one name: auth.json", () => {

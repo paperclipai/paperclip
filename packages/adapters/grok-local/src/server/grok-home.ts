@@ -45,13 +45,14 @@ export async function grokHomeHasSession(home: string, sessionId: string): Promi
  */
 export const GROK_SYNC_ALLOWLIST = ["auth.json"] as const;
 
-// Matches the composite `<issuer>::<uuid>` top-level key. The issuer is a
+// Matches the composite `<issuer>::<id>` top-level key. The issuer is a
 // non-empty string — an OIDC issuer URL such as `https://issuer.x.ai` holds
-// colons of its own — so this anchors on the LAST `::` before a standard
-// 8-4-4-4-12 hex UUID at the end of the string (the greedy `.+` backtracks
-// to that last separator).
-const GROK_IDENTITY_KEY_RE =
-  /^.+::[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+// colons of its own — so this anchors on the LAST `::` before the identity
+// segment (the greedy `.+` backtracks to that last separator). Grok CLI 1.x
+// writes a standard 8-4-4-4-12 UUID there; Grok CLI 2.x Cursor sign-in writes
+// a named session id such as `cursor::session`, so the segment accepts any
+// non-empty identifier.
+const GROK_IDENTITY_KEY_RE = /^.+::[0-9A-Za-z][0-9A-Za-z._-]*$/;
 
 function nonEmpty(value: string | undefined): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -66,7 +67,7 @@ export interface GrokAuthPayload {
 /**
  * Parses a decoded JSON value into a {@link GrokAuthPayload}. Returns null when
  * the value is not an object, holds zero or more than one top-level key, or the
- * single key does not match the `<issuer>::<uuid>` shape, or its value is not an
+ * single key does not match the `<issuer>::<id>` shape, or its value is not an
  * object. Never assumes a fixed key name.
  */
 export function parseGrokAuthPayload(raw: unknown): GrokAuthPayload | null {
@@ -92,8 +93,22 @@ export function hasUsableGrokAuthValue(value: Record<string, unknown>): boolean 
   );
 }
 
+export function grokAuthIssuer(payload: GrokAuthPayload): string | null {
+  const oidcIssuer = payload.value.oidc_issuer;
+  if (typeof oidcIssuer === "string" && oidcIssuer.trim().length > 0) return oidcIssuer.trim();
+  const separator = payload.identityKey.lastIndexOf("::");
+  return separator > 0 ? payload.identityKey.slice(0, separator) : null;
+}
+
+export function isXaiIssuedGrokAuth(payload: GrokAuthPayload): boolean {
+  const issuer = grokAuthIssuer(payload);
+  if (!issuer) return true;
+  const host = URL.canParse(issuer) ? new URL(issuer).hostname : issuer;
+  return host.toLowerCase() === "x.ai" || host.toLowerCase().endsWith(".x.ai");
+}
+
 /**
- * True when `home` has a usable `auth.json`: a single `<issuer>::<uuid>`
+ * True when `home` has a usable `auth.json`: a single `<issuer>::<id>`
  * top-level key whose value holds a non-empty `key` and `refresh_token`. A
  * missing file, invalid JSON, or an unusable shape all resolve false.
  */
