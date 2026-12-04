@@ -43,6 +43,7 @@ export { createAutomaticGoalCommentSteering } from "./application/automatic-goal
 export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON } from "./domain/policy.js";
+export { QUEUED_MESSAGE_DISCARD_REASON } from "./domain/values.js";
 export type {
   IssueSnapshot,
   RunSnapshot,
