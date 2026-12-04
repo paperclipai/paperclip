@@ -900,13 +900,16 @@ export function fileResourceRoutes(db: Db, opts: {
             }),
           });
 
+          // res.attachment() encodes non-Latin-1 names (RFC 6266 filename*);
+          // Node rejects them in a raw header. Set it before Content-Type,
+          // which it would otherwise replace with an extension guess.
+          res.attachment(safeAttachmentFilename(result.resource.title));
           res.setHeader("Content-Type", result.resource.contentType ?? "application/octet-stream");
           if (result.resource.byteSize != null) {
             res.setHeader("Content-Length", String(result.resource.byteSize));
           }
           res.setHeader("Cache-Control", "private, max-age=60");
           res.setHeader("X-Content-Type-Options", "nosniff");
-          res.setHeader("Content-Disposition", `attachment; filename="${safeAttachmentFilename(result.resource.title)}"`);
           if ("stream" in result) await pipeline(result.stream, res);
           else await pipeline(createReadStream(result.realPath), res);
         } finally { if ("stream" in result) await result.cleanup(); }
