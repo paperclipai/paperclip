@@ -2,7 +2,11 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { usePinnedNavigation } from "./usePinnedNavigation";
+import { pluginPagePinKey, usePinnedNavigation } from "./usePinnedNavigation";
+
+it("namespaces plugin page pins independently from built-in routes", () => {
+  expect(pluginPagePinKey("example.release", "overview")).toBe("plugin-page:example.release:overview");
+});
 
 it("reorders hundreds of pins without nested scans and preserves hidden-company slots", async () => {
   const key = "paperclip.coordinator.pinned-nav.v1:pin-review";
