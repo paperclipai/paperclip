@@ -115,6 +115,16 @@ export async function removeProjectManagedFiles(input: {
 
 type ProjectRow = typeof projects.$inferSelect;
 
+function toPublicProjectRow(row: ProjectRow) {
+  const {
+    legacyEnvironmentId: _legacyEnvironmentId,
+    deletionClaimToken: _deletionClaimToken,
+    deletionClaimExpiresAt: _deletionClaimExpiresAt,
+    ...project
+  } = row;
+  return project;
+}
+
 function legacyProjectEnvironmentId(policy: Record<string, unknown> | null | undefined) {
   const id = policy?.environmentId;
   return typeof id === "string" || id === null ? id : undefined;
@@ -210,7 +220,7 @@ export async function ensurePersonalPrivateProject(dbOrTx: any, companyId: strin
   return project;
 }
 
-interface ProjectWithGoals extends Omit<ProjectRow, "executionWorkspacePolicy" | "legacyEnvironmentId"> {
+interface ProjectWithGoals extends Omit<ReturnType<typeof toPublicProjectRow>, "executionWorkspacePolicy"> {
   urlKey: string;
   goalIds: string[];
   goals: ProjectGoalRef[];
@@ -262,9 +272,8 @@ async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals
 
   return rows.map((r) => {
     const g = map.get(r.id) ?? [];
-    const { legacyEnvironmentId: _legacyEnvironmentId, ...project } = r;
     return {
-      ...project,
+      ...toPublicProjectRow(r),
       urlKey: deriveProjectUrlKey(r.name, r.id),
       goalIds: g.map((x) => x.id),
       goals: g,
@@ -1255,9 +1264,8 @@ export function projectService(
         }
       }
 
-      const { legacyEnvironmentId: _legacyEnvironmentId, ...publicProject } = result.row;
       return {
-        ...publicProject,
+        ...toPublicProjectRow(result.row),
         urlKey: deriveProjectUrlKey(result.row.name, result.row.id),
         fileCleanup,
       };

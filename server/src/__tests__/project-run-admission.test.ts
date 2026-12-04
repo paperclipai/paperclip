@@ -42,29 +42,31 @@ describeEmbeddedPostgres("project run admission", () => {
   });
 
   async function seed(status = "backlog") {
-    companyId = randomUUID();
+    const fixtureCompanyId = randomUUID();
+    companyId = fixtureCompanyId;
     projectId = randomUUID();
     await db.insert(companies).values({
-      id: companyId,
+      id: fixtureCompanyId,
       name: "Paperclip",
-      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      issuePrefix: `T${fixtureCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false,
     });
-    await db.insert(projects).values({ id: projectId, companyId, name: "Project", status });
+    await db.insert(projects).values({ id: projectId, companyId: fixtureCompanyId, name: "Project", status });
+    return fixtureCompanyId;
   }
 
   it("rejects project-scoped admissions after deletion is marked", async () => {
-    await seed("deleting");
+    const fixtureCompanyId = await seed("deleting");
 
     await expect(
       db.transaction((tx) =>
-        assertProjectRunAdmissionOpen(tx as unknown as typeof db, companyId!, projectId),
+        assertProjectRunAdmissionOpen(tx as unknown as typeof db, fixtureCompanyId, projectId),
       ),
     ).rejects.toMatchObject({ status: 409, details: { code: "project_deleting" } });
   });
 
   it("serializes deletion marking after an admission that already holds the project lock", async () => {
-    await seed();
+    const fixtureCompanyId = await seed();
     let releaseAdmission!: () => void;
     let admissionLocked!: () => void;
     const admissionLockedPromise = new Promise<void>((resolve) => {
@@ -75,7 +77,7 @@ describeEmbeddedPostgres("project run admission", () => {
     });
 
     const admission = db.transaction(async (tx) => {
-      await assertProjectRunAdmissionOpen(tx as unknown as typeof db, companyId, projectId);
+      await assertProjectRunAdmissionOpen(tx as unknown as typeof db, fixtureCompanyId, projectId);
       admissionLocked();
       await releaseAdmissionPromise;
     });
@@ -96,7 +98,7 @@ describeEmbeddedPostgres("project run admission", () => {
     await Promise.all([admission, marker]);
     await expect(
       db.transaction((tx) =>
-        assertProjectRunAdmissionOpen(tx as unknown as typeof db, companyId!, projectId),
+        assertProjectRunAdmissionOpen(tx as unknown as typeof db, fixtureCompanyId, projectId),
       ),
     ).rejects.toMatchObject({ status: 409, details: { code: "project_deleting" } });
   });
