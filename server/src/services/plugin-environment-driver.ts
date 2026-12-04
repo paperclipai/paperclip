@@ -23,12 +23,15 @@ import type {
   PluginEnvironmentRealizeWorkspaceResult,
 } from "@paperclipai/plugin-sdk";
 import { unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
 import {
   collectSecretRefPaths,
   parseSecretRefBindingObject,
   readConfigValueAtPath,
   writeConfigValueAtPath,
 } from "./json-schema-secret-refs.js";
+import { pluginManifestRevision } from "./plugin-manifest-revision.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -56,17 +59,38 @@ export async function pluginForAgentEnvironment(db: Db, environment: AgentEnviro
   return plugin && pluginServesAgentEnvironment(plugin, environment) ? plugin : null;
 }
 
+export async function agentSetupTarget(db: Db, environment: AgentEnvironmentRef | null | undefined) {
+  const plugin = environment ? await pluginForAgentEnvironment(db, environment) : null;
+  return plugin ? { pluginId: plugin.id, driverKey: environment!.config?.driverKey } : null;
+}
+
+export function sameAgentSetupTarget(a: { pluginId: string; driverKey: unknown } | null, b: { pluginId: string; driverKey: unknown } | null) {
+  return a !== null && b !== null && a.pluginId === b.pluginId && a.driverKey === b.driverKey;
+}
+
+export async function environmentChangeRequiresAgentSetup(db: Db, before: AgentEnvironmentRef | null | undefined,
+  after: AgentEnvironmentRef | null | undefined, selectedPluginIds: string[] | null) {
+  const target = await agentSetupTarget(db, after);
+  if (!target) return false;
+  if (!selectedPluginIds?.includes(target.pluginId)) return true;
+  return !sameAgentSetupTarget(await agentSetupTarget(db, before), target);
+}
+
 /** Whether a saved environment change would give active agents a plugin that has not prepared them. */
 export async function agentsNeedSetupForEnvironmentChange(db: Db, before: AgentEnvironmentRef | null | undefined,
   after: AgentEnvironmentRef | null | undefined, users: { environmentId?: string; inheritsDefault: boolean }) {
-  const plugin = after ? await pluginForAgentEnvironment(db, after) : null;
-  if (!plugin || (before && (await pluginForAgentEnvironment(db, before))?.id === plugin.id)) return false;
+  const target = await agentSetupTarget(db, after);
+  if (!target) return false;
+  const previous = await agentSetupTarget(db, before);
+  if (sameAgentSetupTarget(previous, target)) return false;
   const usesEnvironment = or(users.environmentId ? eq(agents.defaultEnvironmentId, users.environmentId) : undefined,
     users.inheritsDefault ? isNull(agents.defaultEnvironmentId) : undefined);
   if (!usesEnvironment) return false;
+  const changesDriver = previous?.pluginId === target.pluginId;
+  const unprepared = changesDriver ? undefined
+    : sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([target.pluginId])}::jsonb`;
   const [waiting] = await db.select({ id: agents.id }).from(agents).where(and(usesEnvironment,
-    inArray(agents.lifecycleState, ["ready", "verifying"]),
-    sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([plugin.id])}::jsonb`)).limit(1);
+    inArray(agents.lifecycleState, changesDriver ? ["ready", "preparing", "verifying"] : ["ready", "verifying"]), unprepared)).limit(1);
   return Boolean(waiting);
 }
 
@@ -146,6 +170,49 @@ export function pluginSupportsLoginPty(
   ].every(method => methods.includes(method));
 }
 
+const TASK_WORKER_METHODS = ["environmentTask", "environmentAcquireLease", "environmentReleaseLease"] as const;
+
+type AdapterSupportDeclaration = Pick<PluginEnvironmentDriverDeclaration,
+  "supportedAdapters" | "supportsTasks" | "supportsLoginPty" | "creationOperationVersion">;
+
+export function pluginDriverSupportedAdapters(driver: AdapterSupportDeclaration, methods: readonly string[]): string[] | undefined {
+  if (!driver.supportedAdapters) return undefined;
+  if (driver.supportsTasks !== true || !TASK_WORKER_METHODS.every((method) => methods.includes(method))) return [];
+  return driver.supportedAdapters.filter((adapter) => {
+    const key = adapterLoginCommandKey(adapter);
+    return !key || pluginSupportsLoginPty(driver, methods, ADAPTER_LOGIN_CREDENTIAL_SOURCE[key] === "file");
+  });
+}
+
+export function pluginDriverLoginAdapters(driver: AdapterSupportDeclaration, methods: readonly string[]): string[] {
+  const supported = pluginDriverSupportedAdapters(driver, methods);
+  if (supported) return supported.filter((adapter) => adapterLoginCommandKey(adapter) !== undefined);
+  if (!pluginSupportsLoginPty(driver, methods)) return [];
+  return ["claude_local", ...(pluginSupportsLoginPty(driver, methods, true) ? ["codex_local"] : [])];
+}
+
+function supportedAdapterFields(pluginKey: string, driver: AdapterSupportDeclaration & { driverKey: string; kind?: string }, methods: readonly string[]) {
+  if (driver.kind !== "environment_driver") return { loginAdapters: [] };
+  const supportedAdapters = pluginDriverSupportedAdapters(driver, methods);
+  if (supportedAdapters) reportUnsupportedAdapters(pluginKey, driver, supportedAdapters);
+  return { ...(supportedAdapters ? { supportedAdapters } : {}), loginAdapters: pluginDriverLoginAdapters(driver, methods) };
+}
+
+const reportedUnsupportedAdapters = new Set<string>();
+function reportUnsupportedAdapters(pluginKey: string, driver: AdapterSupportDeclaration & { driverKey: string }, supported: readonly string[]) {
+  for (const adapter of driver.supportedAdapters ?? []) {
+    const key = `${pluginKey}:${driver.driverKey}:${adapter}`;
+    if (supported.includes(adapter) || reportedUnsupportedAdapters.has(key)) continue;
+    reportedUnsupportedAdapters.add(key);
+    logger.warn({ pluginKey, driverKey: driver.driverKey, adapter },
+      "Plugin environment driver lists an adapter its worker cannot fully support; the adapter is unavailable");
+  }
+}
+
+export function sandboxProviderSupportsLoginPty(driver: Pick<PluginEnvironmentDriverDeclaration, "supportsLoginPty">): boolean {
+  return driver.supportsLoginPty === true;
+}
+
 export interface ReadyPluginEnvironmentDriver {
   pluginId: string;
   pluginKey: string;
@@ -163,7 +230,10 @@ export interface ReadyPluginEnvironmentDriver {
    * matches the acquisition guard, which also verifies the same methods live.
    */
   reusableLeaseMethodsVerified: boolean;
-  supportsCodexLogin?: boolean;
+  supportedAdapters?: string[];
+  loginAdapters: string[];
+  supportsAgentlessLogin?: boolean;
+  loginDriverPreference?: string[];
   supportsInteractiveSetup?: PluginEnvironmentDriverDeclaration["supportsInteractiveSetup"];
   interactiveSetupConnectionTypes?: PluginEnvironmentDriverDeclaration["interactiveSetupConnectionTypes"];
   supportsTemplateCapture?: PluginEnvironmentDriverDeclaration["supportsTemplateCapture"];
@@ -229,10 +299,15 @@ export async function resolvePluginEnvironmentDriverByKey(input: {
   });
 }
 
-type CachedProviderSchema = { pluginId: string; revision: string; schema: Record<string, unknown> | null };
+type CachedProviderSchema = {
+  pluginId: string; revision: string; schema: Record<string, unknown> | null;
+  checkedAt: number; manifestRevision: number; lookup: number;
+};
 const providerSchemas = new WeakMap<Db, Map<string, CachedProviderSchema>>();
 const MAX_CACHED_PROVIDER_SCHEMAS = 32;
 const MAX_CACHED_PROVIDER_SCHEMA_BYTES = 64 * 1024;
+export const PROVIDER_SCHEMA_REUSE_MS = 5_000;
+let providerSchemaLookups = 0;
 
 export async function resolvePluginSandboxProviderConfigSchema(input: {
   db: Db; driverKey: string;
@@ -240,6 +315,13 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
   const { db, driverKey } = input;
   let cache = providerSchemas.get(db);
   const cached = cache?.get(driverKey);
+  const manifestRevision = pluginManifestRevision();
+  const startedAt = Date.now();
+  const lookup = ++providerSchemaLookups;
+  if (cached && cached.manifestRevision === manifestRevision
+    && startedAt >= cached.checkedAt && startedAt - cached.checkedAt < PROVIDER_SCHEMA_REUSE_MS) {
+    return structuredClone(cached.schema);
+  }
   const unchanged = sql`coalesce(plugin_id = ${cached?.pluginId ?? null}::uuid
     and revision = ${cached?.revision ?? null}, false)`;
   const [row] = await db.execute<{
@@ -272,15 +354,20 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
     if (!cached || cached.pluginId !== row.pluginId || cached.revision !== row.revision) {
       throw new Error("Sandbox provider schema revision did not match the retained definition");
     }
+    if (cache!.get(driverKey) === cached) cache!.set(driverKey, { ...cached, checkedAt: startedAt, manifestRevision, lookup });
     return structuredClone(cached.schema);
   }
   const schema = row.configSchema && typeof row.configSchema === "object" && !Array.isArray(row.configSchema)
     ? row.configSchema as Record<string, unknown> : null;
+  const current = cache?.get(driverKey);
+  if (current && current.lookup > lookup) return schema;
   cache?.delete(driverKey);
   if (Buffer.byteLength(JSON.stringify(schema)) <= MAX_CACHED_PROVIDER_SCHEMA_BYTES) {
     if (!cache) { cache = new Map(); providerSchemas.set(db, cache); }
     if (cache.size >= MAX_CACHED_PROVIDER_SCHEMAS) cache.delete(cache.keys().next().value!);
-    cache.set(driverKey, { pluginId: row.pluginId, revision: row.revision, schema: structuredClone(schema) });
+    cache.set(driverKey, {
+      pluginId: row.pluginId, revision: row.revision, schema: structuredClone(schema), checkedAt: startedAt, manifestRevision, lookup,
+    });
   }
   return schema;
 }
@@ -406,8 +493,10 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           templateRefKind: driver.templateRefKind,
           templateConfigBinding: driver.templateConfigBinding,
           supportsTemplateDelete: driver.supportsTemplateDelete,
-          supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : driver.supportsLoginPty,
-          supportsCodexLogin: pluginSupportsLoginPty(driver, [...workerMethods], true),
+          supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
+          ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+          ...(plugin.manifestJson.loginDriverPreference ? { loginDriverPreference: plugin.manifestJson.loginDriverPreference } : {}),
+          ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),
         })),
     );
   }

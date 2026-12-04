@@ -1,8 +1,8 @@
 import type { Issue, IssueStatus, IssueSummary } from "@paperclipai/shared";
 
 export const RECENT_TASKS_UPDATED_EVENT = "paperclip:recent-tasks-updated";
-const STORAGE_PREFIX = "paperclip.recentTasks.v2:";
-const LEGACY_STORAGE_PREFIX = "paperclip.recentTasks:";
+const STORAGE_PREFIX = "paperclip.recentTasks.v3:";
+const LEGACY_STORAGE_PREFIXES = ["paperclip.recentTasks.v2:", "paperclip.recentTasks:"];
 
 export interface RecentTaskEntry {
   id: string;
@@ -14,10 +14,28 @@ export interface RecentTaskEntry {
   externalConversationState?: Issue["externalConversationState"];
   /** Blocked tasks covered by active work render the "in queue" glyph everywhere. */
   blockerAttention?: Issue["blockerAttention"];
+  isUnreadForMe?: boolean;
   recordedAt: number;
   // Server version of the title/status snapshot, independent of comment activity.
   // Legacy entries have no version until a detail query refreshes them.
   snapshotUpdatedAt?: number;
+  /**
+   * A fresh visit whose read is not saved yet. The read state is what makes an
+   * opened automatic task eligible, so the entry is kept (but not shown) until
+   * the read finishes. Holds when the wait started, stored so every tab honors
+   * it. A wait older than AWAITING_READ_TTL_MS is abandoned (e.g. the tab
+   * closed before the read settled) and no longer protects the entry.
+   */
+  awaitingRead?: number;
+}
+
+/** Longest time a fresh visit may wait for its read before pruning can remove it. */
+export const AWAITING_READ_TTL_MS = 2 * 60 * 1000;
+
+function isAwaitingRead(entry: RecentTaskEntry, now: number) {
+  return typeof entry.awaitingRead === "number"
+    && Number.isFinite(entry.awaitingRead)
+    && now - entry.awaitingRead < AWAITING_READ_TTL_MS;
 }
 
 interface RecentTasksUpdatedDetail {
@@ -26,7 +44,7 @@ interface RecentTasksUpdatedDetail {
 }
 
 export function getRecentTasksStorageKey(companyId: string, userId: string | null | undefined) {
-  // Old tabs can still publish stale snapshots. Keep their writes out of v2.
+  // Old tabs still promote machine activity. Keep their writes out of v3.
   return `${STORAGE_PREFIX}${companyId}:${userId ?? "__local_board__"}`;
 }
 
@@ -49,10 +67,10 @@ function isRecentTaskEntry(value: unknown, companyId: string): value is RecentTa
 export function readRecentTasks(storageKey: string, companyId: string): RecentTaskEntry[] {
   if (typeof window === "undefined") return [];
   try {
-    const legacyKey = storageKey.startsWith(STORAGE_PREFIX)
-      ? LEGACY_STORAGE_PREFIX + storageKey.slice(STORAGE_PREFIX.length)
-      : storageKey;
-    const raw = window.localStorage.getItem(storageKey) ?? window.localStorage.getItem(legacyKey);
+    const keys = storageKey.startsWith(STORAGE_PREFIX)
+      ? [storageKey, ...LEGACY_STORAGE_PREFIXES.map(prefix => prefix + storageKey.slice(STORAGE_PREFIX.length))]
+      : [storageKey];
+    const raw = keys.map(key => window.localStorage.getItem(key)).find(value => value !== null);
     const parsed = JSON.parse(raw ?? "[]") as unknown;
     if (!Array.isArray(parsed)) return [];
     return normalizeRecentTasks(
@@ -134,23 +152,26 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
     snapshotUpdatedAt,
-    recordedAt: Math.max(entry.recordedAt, snapshotUpdatedAt),
   };
 }
 
 export function recordRecentTask(
-  issue: Pick<Issue, "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "updatedAt" | "conversationAgentId">,
+  issue: Pick<Issue, "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "updatedAt" | "conversationAgentId" | "archivedAt">,
   userId: string | null | undefined,
-  recordedAt = new Date(issue.updatedAt).getTime(),
+  recordedAt?: number,
+  options?: { awaitingRead?: boolean },
 ) {
-  if (issue.conversationAgentId) return;
+  if (issue.conversationAgentId || issue.archivedAt) return;
   const storageKey = getRecentTasksStorageKey(issue.companyId, userId);
   const current = readRecentTasks(storageKey, issue.companyId);
   const existing = current.find((candidate) => candidate.id === issue.id);
-  const activityAt = Number.isFinite(recordedAt)
-    ? recordedAt
-    : existing?.recordedAt ?? Date.now();
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
+  // Passive reads can seed a candidate, but only explicit local human actions
+  // advance its recency. New passive candidates go below existing history;
+  // their server update times are not personal activity.
+  const activityAt = recordedAt !== undefined && Number.isFinite(recordedAt)
+    ? recordedAt
+    : existing?.recordedAt ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
   const snapshot: RecentTaskEntry = existing ? mergeRecentTaskSnapshot(existing, issue) : {
     id: issue.id,
     companyId: issue.companyId,
@@ -167,6 +188,7 @@ export function recordRecentTask(
     ...snapshot,
     // A comment can promote activity even when its task details are stale.
     recordedAt: Math.max(activityAt, snapshot.recordedAt),
+    ...(options?.awaitingRead ? { awaitingRead: Date.now() } : {}),
   };
   if (
     existing
@@ -178,6 +200,7 @@ export function recordRecentTask(
     && sameBlockerAttention(existing.blockerAttention, entry.blockerAttention)
     && existing.recordedAt === entry.recordedAt
     && existing.snapshotUpdatedAt === entry.snapshotUpdatedAt
+    && existing.awaitingRead === entry.awaitingRead
   ) return;
 
   writeRecentTasks(
@@ -188,6 +211,28 @@ export function recordRecentTask(
   );
 }
 
+/**
+ * Puts a task the viewer just started from a manual routine run at the top of
+ * Recents before they open it. The run response has only the task ID, so the
+ * entry has no snapshot; the navigation summary supplies title and status and
+ * confirms that this viewer started the run before the row is shown.
+ */
+export function recordStartedRoutineRunTask(
+  companyId: string,
+  issueId: string,
+  userId: string | null | undefined,
+  recordedAt = Date.now(),
+) {
+  const storageKey = getRecentTasksStorageKey(companyId, userId);
+  const current = readRecentTasks(storageKey, companyId);
+  const existing = current.find((candidate) => candidate.id === issueId);
+  if (existing && existing.recordedAt >= recordedAt) return;
+  const entry: RecentTaskEntry = existing
+    ? { ...existing, recordedAt }
+    : { id: issueId, companyId, title: "", identifier: null, status: "todo", recordedAt };
+  writeRecentTasks(storageKey, [entry, ...current.filter((candidate) => candidate.id !== issueId)]);
+}
+
 export function pruneRecentTasks(
   storageKey: string,
   companyId: string,
@@ -195,8 +240,26 @@ export function pruneRecentTasks(
 ) {
   if (removeIds.size === 0) return;
   const current = readRecentTasks(storageKey, companyId);
-  const next = current.filter((entry) => !removeIds.has(entry.id));
+  // A visit waiting for its read cannot be judged yet; the read decides it.
+  // An abandoned wait expires so a deleted or inaccessible task is not kept.
+  const now = Date.now();
+  const next = current.filter((entry) => isAwaitingRead(entry, now) || !removeIds.has(entry.id));
   if (next.length !== current.length) writeRecentTasks(storageKey, next);
+}
+
+/**
+ * Ends the wait that a fresh visit started. Call it when the visit's read
+ * settles; the next navigation summary then shows or prunes the entry.
+ */
+export function settleRecentTaskVisit(companyId: string, issueId: string, userId: string | null | undefined) {
+  const storageKey = getRecentTasksStorageKey(companyId, userId);
+  const current = readRecentTasks(storageKey, companyId);
+  if (!current.some((entry) => entry.id === issueId && entry.awaitingRead !== undefined)) return;
+  writeRecentTasks(storageKey, current.map((entry) => {
+    if (entry.id !== issueId) return entry;
+    const { awaitingRead: _awaitingRead, ...settled } = entry;
+    return settled;
+  }));
 }
 
 export function updateRecentTaskSnapshots(
