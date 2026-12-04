@@ -285,10 +285,6 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
   return covering ?? null;
 }
 
-// A wake that joined another run is recorded as a coalesced receipt with the
-// joined run's id. It covers the ready state while that run is still waiting
-// or running, or after it succeeded: the same span the queued, claimed and
-// completed statuses cover for a wake with its own run.
 const COVERING_JOINED_RUN_STATUSES = new Set<string>([
   "queued",
   "scheduled_retry",

@@ -870,8 +870,6 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       expect(joined?.id).toBe(queuedRunId);
       expect(await keyedWakes()).toEqual([expect.objectContaining({ status: "coalesced", runId: queuedRunId })]);
 
-      // The joined run starts. Whether the scheduler or this update claims it,
-      // the run is running while the second emitter arrives.
       await db.update(heartbeatRuns)
         .set({ status: "running", startedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(heartbeatRuns.id, queuedRunId), eq(heartbeatRuns.status, "queued")));
