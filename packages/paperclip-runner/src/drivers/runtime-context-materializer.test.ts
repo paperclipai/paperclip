@@ -178,6 +178,49 @@ command = "untrusted-command"
     await expect(stat(join(target, "auth.json"))).rejects.toThrow();
   });
 
+  it("releases its newly published skills when configuration fails and permits a retry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-config-failure-"));
+    roots.push(root);
+    const codexHome = join(root, "codex-home");
+    const configPath = join(codexHome, "config.toml");
+    await mkdir(configPath, { recursive: true });
+    await expect(prepareIsolatedCodexHome({ context: null, codexHome })).rejects.toThrow();
+    await expect(lstat(join(codexHome, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+    await rm(configPath, { recursive: true });
+    await prepareIsolatedCodexHome({ context: null, codexHome });
+    expect((await lstat(join(codexHome, "skills"))).isDirectory()).toBe(true);
+  });
+
+  it("releases its newly published skills when managed provider validation fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-provider-failure-"));
+    roots.push(root);
+    const source = join(root, "source");
+    const codexHome = join(root, "codex-home");
+    await mkdir(source);
+    await writeFile(join(source, "config.toml"), 'model_provider = "paperclip"');
+    await expect(prepareIsolatedCodexHome({ context: null, codexHome, sourceCodexHome: source })).rejects.toThrow("Invalid managed Codex provider configuration");
+    await expect(lstat(join(codexHome, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+    await prepareIsolatedCodexHome({ context: null, codexHome });
+    expect((await lstat(join(codexHome, "skills"))).isDirectory()).toBe(true);
+  });
+
+  it("rejects overlapping preparation without changing the winning assignment", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-concurrent-"));
+    roots.push(root);
+    const assigned = join(root, "assigned");
+    const instructions = join(root, "instructions");
+    const codexHome = join(root, "codex-home");
+    await Promise.all([mkdir(assigned), mkdir(instructions)]);
+    await writeFile(join(assigned, "SKILL.md"), "# Assigned\n");
+    await writeFile(join(instructions, "AGENTS.md"), "Instructions\n");
+    const first = prepareIsolatedCodexHome({ context: context(assigned, instructions), codexHome });
+    const second = prepareIsolatedCodexHome({ context: null, codexHome });
+    await expect(second).rejects.toThrow("already in progress");
+    await first;
+    await expect(readFile(join(codexHome, "skills", "assigned", "SKILL.md"), "utf8")).resolves.toBe("# Assigned\n");
+    await expect(prepareIsolatedCodexHome({ context: null, codexHome })).rejects.toThrow("fresh destination");
+  });
+
   it("rejects repeated assignments without changing the current assignment", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-repeat-"));
     roots.push(root);
