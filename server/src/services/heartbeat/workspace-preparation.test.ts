@@ -2905,6 +2905,15 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(acquire.mock.calls[0]![0]).not.toHaveProperty("reattachRemoteLease");
   });
 
+  it("enables recoverPluginTask for same-run native resume with nativeLeaseOwner", async () => {
+    const { input, envOrchestrator } = await fixture();
+    input.reuse.runOptions = { nativeLeaseOwner: "resume-owner" };
+    const reached = new Error("Reached same-run native resume acquisition");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ recoverPluginTask: true }));
+  });
+
   it("binds a replacement workspace from realization and snapshots the restore lease", async () => {
     const { input, envOrchestrator, issue } = await fixture();
     const realize = envOrchestrator.realizeForRun;

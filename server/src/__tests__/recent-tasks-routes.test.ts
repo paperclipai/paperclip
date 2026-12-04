@@ -55,20 +55,38 @@ describeEmbeddedPostgres("server-side Recents", () => {
     expect(after.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([one!.id, two!.id]);
   });
 
-  it("adds a passive task below history and never moves an existing one", async () => {
+  it("places a passive task by its last update and never moves an existing one", async () => {
     const f = await fixture();
     const [one, two, three] = f.rows;
     const client = app(f.actor);
-    await request(client).post(url(f.companyId)).send({ issueId: one!.id });
-    await request(client).post(url(f.companyId)).send({ issueId: two!.id });
+    await request(client).post(url(f.companyId)).send({ issueId: one!.id, touch: true });
+    await request(client).post(url(f.companyId)).send({ issueId: two!.id, touch: true });
+    const list = async () => (await request(client).get(url(f.companyId))).body.entries
+      .map((entry: { issueId: string }) => entry.issueId);
+    const [twoAt, oneAt] = (await request(client).get(url(f.companyId))).body.entries
+      .map((entry: { recordedAt: string }) => new Date(entry.recordedAt).getTime());
 
+    // Last updated between the two visits: it slots in between, not at the top.
+    await ctx.db.update(issues).set({ updatedAt: new Date((oneAt + twoAt) / 2) }).where(eq(issues.id, three!.id));
     const seeded = await request(client).post(url(f.companyId)).send({ issueId: three!.id, touch: false });
     expect(seeded.body.entry.issueId).toBe(three!.id);
+    expect(await list()).toEqual([two!.id, three!.id, one!.id]);
+
+    // Opening an existing task passively keeps the order.
     const repeated = await request(client).post(url(f.companyId)).send({ issueId: one!.id, touch: false });
     expect(repeated.body.entry).toBeNull();
+    expect(await list()).toEqual([two!.id, three!.id, one!.id]);
+  });
 
+  it("adds a passive task updated before all history at the bottom", async () => {
+    const f = await fixture();
+    const [one, two] = f.rows;
+    const client = app(f.actor);
+    await ctx.db.update(issues).set({ updatedAt: new Date(1_000) }).where(eq(issues.id, two!.id));
+    await request(client).post(url(f.companyId)).send({ issueId: one!.id, touch: true });
+    await request(client).post(url(f.companyId)).send({ issueId: two!.id, touch: false });
     const list = await request(client).get(url(f.companyId));
-    expect(list.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([two!.id, one!.id, three!.id]);
+    expect(list.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([one!.id, two!.id]);
   });
 
   it("keeps Recents personal and company-scoped", async () => {

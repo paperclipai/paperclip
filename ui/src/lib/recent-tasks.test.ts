@@ -204,14 +204,41 @@ describe("recent task client mirror", () => {
     });
   });
 
-  it("seeds passive visits below existing history independently of machine update times", () => {
+  it("seeds unseen passive visits by latest activity timestamp without re-sorting on revisit", () => {
     const key = getRecentTasksStorageKey("company-1", "user-1");
-    recordRecentTask(issue("personal"), "user-1", 10);
-    recordRecentTask({ ...issue("first-visit"), updatedAt: new Date(100) }, "user-1");
-    recordRecentTask({ ...issue("second-visit"), updatedAt: new Date(1_000) }, "user-1");
-    expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual(["personal", "first-visit", "second-visit"]);
-    recordRecentTask(issue("second-visit"), "user-1", 20);
-    expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual(["second-visit", "personal", "first-visit"]);
+    recordRecentTask(issue("personal"), "user-1", 500);
+    recordRecentTask({ ...issue("older-visit"), updatedAt: new Date(100) }, "user-1");
+    recordRecentTask({ ...issue("newer-visit"), updatedAt: new Date(1_000) }, "user-1");
+    recordRecentTask({ ...issue("canonical-activity"), updatedAt: new Date(50), lastActivityAt: new Date(750) }, "user-1");
+    recordRecentTask(issue("no-timestamp"), "user-1");
+    expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual([
+      "newer-visit",
+      "canonical-activity",
+      "personal",
+      "older-visit",
+      "no-timestamp",
+    ]);
+
+    // Revisiting/clicking existing entries passively must not move them to the top.
+    recordRecentTask({ ...issue("older-visit"), updatedAt: new Date(100) }, "user-1");
+    recordRecentTask(issue("personal"), "user-1");
+    expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual([
+      "newer-visit",
+      "canonical-activity",
+      "personal",
+      "older-visit",
+      "no-timestamp",
+    ]);
+
+    // Explicit local activity (comment, edit, create, interaction) advances recency.
+    recordRecentTask(issue("older-visit"), "user-1", 2_000);
+    expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual([
+      "older-visit",
+      "newer-visit",
+      "canonical-activity",
+      "personal",
+      "no-timestamp",
+    ]);
   });
 
   it("refreshes conversation readiness when review or delivery changes without a task edit", () => {
@@ -332,4 +359,13 @@ describe("recent task client mirror", () => {
     expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({ title: "Task 1", snapshotUpdatedAt: 0 });
   });
 
+  it("ignores conversation, archived, and hidden tasks consistently", () => {
+    const storageKey = getRecentTasksStorageKey("company-1", "user-1");
+    recordRecentTask({ ...issue("chat"), conversationAgentId: "agent-1" }, "user-1", 100);
+    recordRecentTask({ ...issue("archived"), archivedAt: new Date(50) }, "user-1", 100);
+    recordRecentTask({ ...issue("hidden"), hiddenAt: new Date(50) }, "user-1", 100);
+    recordRecentTask({ ...issue("visible"), hiddenAt: null }, "user-1", 100);
+
+    expect(readRecentTasks(storageKey, "company-1").map((entry) => entry.id)).toEqual(["visible"]);
+  });
 });

@@ -33,6 +33,15 @@ export function recentTaskService(db: Db) {
     ));
   }
 
+  async function belowOldest(companyId: string, userId: string, now: Date): Promise<number> {
+    const [oldest] = await db
+      .select({ recordedAt: sql<Date | null>`MIN(${userRecentTasks.recordedAt})` })
+      .from(userRecentTasks)
+      .where(scope(companyId, userId));
+    const oldestAt = oldest?.recordedAt ? new Date(oldest.recordedAt).getTime() : NaN;
+    return Number.isFinite(oldestAt) ? Math.min(now.getTime(), oldestAt - 1) : now.getTime();
+  }
+
   return {
     async list(companyId: string, userId: string): Promise<RecentTaskList> {
       const rows = await db
@@ -46,7 +55,8 @@ export function recentTaskService(db: Db) {
 
     /**
      * Records a task. `touch` moves it to the top; otherwise a missing task is
-     * added below all existing history and an existing task does not move.
+     * placed by the task's last update (or below all history when that is
+     * unknown) and an existing task does not move.
      * Returns null when nothing changed.
      */
     async record(companyId: string, userId: string, issueId: string, touch: boolean): Promise<RecentTaskRecord | null> {
@@ -63,12 +73,16 @@ export function recentTaskService(db: Db) {
         await trim(companyId, userId);
         return row ? toRecord(row) : null;
       }
-      const [oldest] = await db
-        .select({ recordedAt: sql<Date | null>`MIN(${userRecentTasks.recordedAt})` })
-        .from(userRecentTasks)
-        .where(scope(companyId, userId));
-      const oldestAt = oldest?.recordedAt ? new Date(oldest.recordedAt) : null;
-      const recordedAt = oldestAt ? new Date(Math.min(now.getTime(), oldestAt.getTime() - 1)) : now;
+      // A passive seed never jumps to the top: it goes where the task's own
+      // last update puts it, so opening an unseen task does not re-sort Recents.
+      const [issue] = await db
+        .select({ updatedAt: issues.updatedAt })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      const activityAt = issue?.updatedAt ? new Date(issue.updatedAt).getTime() : NaN;
+      const recordedAt = new Date(Number.isFinite(activityAt) && activityAt > 0
+        ? Math.min(now.getTime(), activityAt)
+        : await belowOldest(companyId, userId, now));
       const [row] = await db
         .insert(userRecentTasks)
         .values({ companyId, userId, issueId, recordedAt, updatedAt: now })

@@ -68,9 +68,38 @@ export interface RecentTaskEntry {
   snapshotUpdatedAt?: number;
 }
 
+export type RecentTaskSource = Pick<
+  Issue,
+  | "id"
+  | "companyId"
+  | "title"
+  | "identifier"
+  | "status"
+  | "displayStatus"
+  | "externalConversationState"
+  | "blockerAttention"
+  | "updatedAt"
+  | "conversationAgentId"
+  | "archivedAt"
+> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt">>;
+
 interface RecentTasksUpdatedDetail {
   storageKey: string;
   entries: RecentTaskEntry[];
+}
+
+export function isEligibleRecentTask(
+  issue: Pick<RecentTaskSource, "conversationAgentId" | "archivedAt" | "hiddenAt">,
+): boolean {
+  return !issue.conversationAgentId && !issue.archivedAt && !issue.hiddenAt;
+}
+
+export function parseRecentActivityTimestamp(
+  value: Date | string | null | undefined,
+): number | null {
+  if (value === null || value === undefined) return null;
+  const timestamp = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null;
 }
 
 interface PendingChange {
@@ -270,21 +299,26 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
  * below existing history when it is not there yet, and its snapshot refreshes.
  */
 export function recordRecentTask(
-  issue: Pick<Issue, "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "updatedAt" | "conversationAgentId" | "archivedAt">,
+  issue: RecentTaskSource,
   userId: string | null | undefined,
   recordedAt?: number,
 ) {
-  if (issue.conversationAgentId || issue.archivedAt) return;
+  if (!isEligibleRecentTask(issue)) return;
   const storageKey = getRecentTasksStorageKey(issue.companyId, userId);
   const current = readRecentTasks(storageKey, issue.companyId);
   const existing = current.find((candidate) => candidate.id === issue.id);
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
   const touch = recordedAt !== undefined && Number.isFinite(recordedAt);
-  // Passive reads can seed a candidate, but only explicit human actions
-  // advance its recency. New passive candidates go below existing history.
+  // Passive opens never re-sort an existing entry. An unseen task seeded
+  // passively goes where its latest activity puts it (or below existing
+  // history when that is unknown); the server confirms the time it chose.
+  // Only explicit user actions advance recency via `recordedAt`.
   const activityAt = touch
     ? recordedAt
-    : existing?.recordedAt ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
+    : existing?.recordedAt
+      ?? parseRecentActivityTimestamp(issue.lastActivityAt)
+      ?? parseRecentActivityTimestamp(issue.updatedAt)
+      ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
   const snapshot: RecentTaskEntry = existing ? mergeRecentTaskSnapshot(existing, issue) : {
     id: issue.id,
     companyId: issue.companyId,

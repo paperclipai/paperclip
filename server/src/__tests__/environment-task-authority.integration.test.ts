@@ -590,4 +590,80 @@ databaseSuite("environment task lease authority", () => {
     expect(await remoteExecutionHasReleased(db, companyId, currentRunId)).toBe(false);
   });
 
+  it("clears runnerTaskResumeFrom on admission_rejected so a later retry still resolves the original predecessor lease", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("admission-rejected-resume-from");
+    const runId = randomUUID(), lease1Id = randomUUID(), lease2Id = randomUUID(), lease3Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    const priorIdentity = { runnerInstanceId: "runner", normalizedSessionId: "session", environmentLeaseId: lease1Id, runId };
+    const runner = { runnerId: "runner", leaseId: lease1Id, runId, sessionId: "session", turnId: "turn-1", itemId: "item-1", harness: "codex" as const, protocolMin: 1, protocolMax: 1 };
+    const lease1 = { id: lease1Id, companyId, environmentId, heartbeatRunId: runId, provider: "plugin:fixture:tasks", providerLeaseId: "task-1" };
+    await db.insert(environmentLeases).values([
+      {
+        ...lease1,
+        status: "released",
+        cleanupStatus: "success",
+        releasedAt: new Date(),
+        metadata: {
+          ...pin,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: true,
+          runnerTaskSessionRetained: true,
+          runnerTaskIdentity: runner,
+          remoteExecutionTermination: remoteTerminationReceipt(lease1, { providerLeaseId: "task-1", state: "stopped" }),
+        },
+      },
+      {
+        id: lease2Id, companyId, environmentId, heartbeatRunId: runId, provider: lease1.provider, providerLeaseId: "task-2",
+        status: "active", metadata: pin,
+      },
+    ]);
+
+    const call = vi.fn(async (_id: string, _method: string, params: any) => params.operation.kind === "submit"
+      ? { kind: "admission_rejected", taskId: params.taskId, reason: "session_state_unavailable" }
+      : { kind: "accepted", taskId: params.taskId });
+    const runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as unknown as PluginWorkerManager,
+    });
+
+    await expect(runtime.task({
+      companyId,
+      leaseId: lease2Id,
+      operation: {
+        kind: "submit",
+        preparedLaunchId: "fixture",
+        projectIds: [],
+        bootstrapTicket: "fixture",
+        runner,
+        resumeFrom: "task-1",
+      },
+    })).resolves.toMatchObject({ kind: "admission_rejected", reason: "session_state_unavailable" });
+
+    const [rejectedLease2] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease2Id));
+    expect(rejectedLease2?.metadata?.runnerTaskIdentity).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskResumeFrom).toBeUndefined();
+    expect(rejectedLease2?.metadata?.runnerTaskAdmissionRejection).toEqual({
+      taskId: "task-2",
+      reason: "session_state_unavailable",
+      resumeFrom: "task-1",
+    });
+
+    // Mark lease2 released with a stop receipt so lease3 can retry resuming from lease1.
+    await db.update(environmentLeases).set({
+      status: "released",
+      cleanupStatus: "success",
+      releasedAt: new Date(),
+      metadata: {
+        ...rejectedLease2!.metadata,
+        remoteExecutionTermination: remoteTerminationReceipt(rejectedLease2!, { providerLeaseId: "task-2", state: "stopped" }),
+      },
+    }).where(eq(environmentLeases.id, lease2Id));
+
+    await db.insert(environmentLeases).values({
+      id: lease3Id, companyId, environmentId, heartbeatRunId: runId, provider: lease1.provider, providerLeaseId: "task-3",
+      status: "active", metadata: pin,
+    });
+
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: lease3Id, priorIdentity })).resolves.toBe("task-1");
+  });
+
 });
