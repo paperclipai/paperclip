@@ -94,23 +94,6 @@ const SHOPIFY_DESTRUCTIVE_TOOLS = new Set([
   "complete-checkout",
 ]);
 
-const GREENTICK_CUSTOMER_MESSAGE_TOOLS = new Set([
-  "send-message",
-  "send-conversation-media",
-  "send-catalog-message",
-  "send-product-message",
-  "send-product-list",
-  "send-product-carousel",
-  "send-flow",
-  "schedule-broadcast",
-  "enroll-automation",
-  "send-ad-conversions",
-  "enable-ai-bot",
-  "publish-workflow",
-  "set-workflow-active",
-  "publish-flow",
-]);
-
 function normalizedProviderToolName(toolName: string): string {
   return toolName
     .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
@@ -200,14 +183,6 @@ export function classifyRisk(
   if (
     sourceTemplateKey === "shopify" &&
     SHOPIFY_DESTRUCTIVE_TOOLS.has(normalizedToolName)
-  )
-    return "destructive";
-  // GreenTick customer-messaging tools start as Ask first. Generic verb
-  // matching classifies send and publish as write, and it misses schedule and
-  // enroll, so these exact names are destructive.
-  if (
-    sourceTemplateKey === "greentick" &&
-    GREENTICK_CUSTOMER_MESSAGE_TOOLS.has(normalizedToolName)
   )
     return "destructive";
   // Notion's hosted MCP catalog contains mutations whose names do not use one

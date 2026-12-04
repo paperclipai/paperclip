@@ -652,7 +652,7 @@
       ],
       "reviewedAt": "2026-12-04",
       "liveProof": "not-run",
-      "evidenceLimit": "Public protected-resource and authorization-server metadata only. The authorization server advertises scopes mcp and offline_access, PKCE S256, and Client ID Metadata Documents. No Paperclip account connection, tool discovery, governed read, write, refresh, or revocation was run."
+      "evidenceLimit": "Public protected-resource and authorization-server metadata plus the documented tool catalog. The authorization server advertises scopes mcp and offline_access, PKCE S256, and Client ID Metadata Documents. The reviewed tool list classifies customer-messaging tools as destructive, other documented mutations as writes, and any unlisted name as a write. No Paperclip account connection, tool discovery, governed read, write, refresh, or revocation was run."
     },
     {
       "app": "gauge",

@@ -63,12 +63,19 @@ tools act as the GreenTick owner who signs in.
 
 ## Capabilities and policy
 
-Customer-messaging tools are classified destructive and start as Ask first:
-`send_message`, `send_conversation_media`, `send_catalog_message`,
-`send_product_message`, `send_product_list`, `send_product_carousel`,
-`send_flow`, `schedule_broadcast`, `enroll_automation`,
-`send_ad_conversions`, `enable_ai_bot`, `publish_workflow`,
-`set_workflow_active`, and `publish_flow`.
+The definition's `reviewedTools` list is the risk source. Customer-messaging
+tools are destructive and start as Ask first: `send_message`,
+`send_conversation_media`, `send_catalog_message`, `send_product_message`,
+`send_product_list`, `send_product_carousel`, `send_flow`,
+`schedule_broadcast`, `enroll_automation`, `send_ad_conversions`,
+`enable_ai_bot`, `publish_workflow`, `set_workflow_active`, and
+`publish_flow`.
+
+Other documented mutations are writes. That includes `cancel_scheduled_message`,
+`create_template`, `create_contacts`, `upload_media`, `disable_ai_bot`, and
+`assign_conversation`. A name that is not on the list is a write, including
+when the server marks it read-only. A provider hint can raise a tool's risk.
+It cannot lower it.
 
 A draft is not a send. A success with `scheduled: true` is scheduled, not
 delivered. The connector does not buy, change, pause, or cancel a plan, and

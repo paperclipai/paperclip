@@ -1420,6 +1420,11 @@ describe("AppDefinition catalog", () => {
       },
     });
     expect(greentick.redirectConstraints).toBeUndefined();
+    expect(greentick.reviewedTools).toMatchObject({
+      unlisted: "write",
+      destructive: expect.arrayContaining(["send_message", "schedule_broadcast", "enroll_automation"]),
+      write: expect.arrayContaining(["cancel_scheduled_message", "create_template", "create_contacts"]),
+    });
     expect(recommendedDefaultsForApp(greentick, "mcp-oauth")).toEqual({
       access: "all_agents",
       askFirstRiskLevels: ["destructive"],
