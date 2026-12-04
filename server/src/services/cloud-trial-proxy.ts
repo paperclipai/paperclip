@@ -1,23 +1,35 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
-import type { Db } from "@paperclipai/db";
-import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
+import { and, eq, ne } from "drizzle-orm";
+import { agents, type Db } from "@paperclipai/db";
+import {
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+  isAgentUsingCloudTrialInference,
+  type AiConnectionMetadata,
+} from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
-import { instanceSettingsService } from "./instance-settings.js";
 import {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   readJsonRecord,
   stripOpenRouterPrefix,
   type CloudTrialKeyStore,
 } from "./cloud-trial-key-store.js";
+import {
+  isCompanyOnTrialOnlyInference,
+  resolveEffectiveOnboardingConfig,
+  resolveHeldTrialIssues,
+} from "./cloud-trial-status.js";
 
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
 const RUN_TOKEN_PREFIX = "pctrial_";
+const SIGNED_TOKEN_PREFIX = "pctrial_v1.";
 
 interface RunProxyTokenRecord {
   token: string;
@@ -34,6 +46,14 @@ export interface PreparedCloudTrialRuntime {
   cleanup: () => Promise<void>;
 }
 
+export interface PreparedCloudTrialFastResponse {
+  metadata: AiConnectionMetadata;
+  credential: string;
+  model: string;
+  fetch: typeof fetch;
+  cleanup: () => Promise<void>;
+}
+
 function looksLikeOpenRouterLimitExhausted(status: number, bodyText: string): boolean {
   if (status === 402) return true;
   if (status === 403 || status === 429) {
@@ -44,30 +64,106 @@ function looksLikeOpenRouterLimitExhausted(status: number, bodyText: string): bo
   return false;
 }
 
+function deriveProxyTokenSigningKey(env: CloudTrialKeyStore["env"]): Buffer {
+  const seed =
+    env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim() ||
+    env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim() ||
+    env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
+    env.BETTER_AUTH_SECRET?.trim();
+  if (seed) {
+    return createHash("sha256")
+      .update("paperclip-cloud-trial-proxy-token-v1:")
+      .update(seed)
+      .digest();
+  }
+  return randomBytes(32);
+}
+
 /**
- * Per-run OpenRouter reverse proxy for starter-trial runs.
+ * OpenRouter reverse proxy for starter-trial runs.
  *
- * Ephemeral tokens live in this single-replica stack process for the lifetime
- * of the active run (sliding idle TTL refreshed on every proxied request, and
- * revoked immediately on run exit or budget exhaustion).
+ * Issues a stable, HMAC-signed per-(companyId, agentId, allowedModel) proxy
+ * token so warm OpenCode sessions reused across consecutive turns (or across
+ * stack restarts / sleep-wake) keep authenticating through `/api/internal/cloud-inference/v1`
+ * without failing on a deleted single-run token. Tokens fail closed immediately
+ * on `work_requires_model`, `$1` budget exhaustion, wrong model, or migration.
  */
 export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
   const { env, fetchImpl } = keyStore;
+  const signingKey = deriveProxyTokenSigningKey(env);
   const activeRunTokens = new Map<string, RunProxyTokenRecord>();
+  const revokedAgents = new Set<string>();
+
+  const agentRevocationKey = (companyId: string, agentId: string) => `${companyId}:${agentId}`;
 
   keyStore.setOnExhausted(() => {
     activeRunTokens.clear();
   });
+
+  function signProxyToken(companyId: string, agentId: string, allowedModel: string): string {
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ c: companyId, a: agentId, m: allowedModel }),
+      "utf8",
+    ).toString("base64url");
+    const sigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
+    return `${SIGNED_TOKEN_PREFIX}${payloadB64}.${sigB64}`;
+  }
+
+  function verifySignedProxyToken(presented: string): RunProxyTokenRecord | null {
+    if (!presented.startsWith(SIGNED_TOKEN_PREFIX)) return null;
+    const rest = presented.slice(SIGNED_TOKEN_PREFIX.length);
+    const dotIndex = rest.indexOf(".");
+    if (dotIndex <= 0 || dotIndex === rest.length - 1 || rest.indexOf(".", dotIndex + 1) !== -1) {
+      return null;
+    }
+    const payloadB64 = rest.slice(0, dotIndex);
+    const sigB64 = rest.slice(dotIndex + 1);
+    const expectedSigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
+    const actualBuf = Buffer.from(sigB64, "utf8");
+    const expectedBuf = Buffer.from(expectedSigB64, "utf8");
+    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      return null;
+    }
+    try {
+      const parsed = readJsonRecord(JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")));
+      const companyId = typeof parsed.c === "string" ? parsed.c.trim() : "";
+      const agentId = typeof parsed.a === "string" ? parsed.a.trim() : "";
+      const allowedModel = typeof parsed.m === "string" ? parsed.m.trim() : "";
+      if (!companyId || !agentId || !allowedModel) return null;
+      if (revokedAgents.has(agentRevocationKey(companyId, agentId))) return null;
+      return {
+        token: presented,
+        companyId,
+        agentId,
+        runId: activeRunTokens.get(presented)?.runId ?? "warm-session",
+        allowedModel,
+      };
+    } catch {
+      return null;
+    }
+  }
 
   function findActiveRunToken(presented: string): RunProxyTokenRecord | null {
     const presentedBuf = Buffer.from(presented, "utf8");
     for (const [stored, record] of activeRunTokens) {
       const storedBuf = Buffer.from(stored, "utf8");
       if (storedBuf.length === presentedBuf.length && timingSafeEqual(storedBuf, presentedBuf)) {
-        return record;
+        return revokedAgents.has(agentRevocationKey(record.companyId, record.agentId)) ? null : record;
       }
     }
-    return null;
+    return verifySignedProxyToken(presented);
+  }
+
+  function revokeAgentTokens(companyId: string, agentIds: readonly string[]): void {
+    const targets = new Set(agentIds);
+    for (const agentId of targets) {
+      revokedAgents.add(agentRevocationKey(companyId, agentId));
+    }
+    for (const [stored, record] of activeRunTokens) {
+      if (record.companyId === companyId && targets.has(record.agentId)) {
+        activeRunTokens.delete(stored);
+      }
+    }
   }
 
   /**
@@ -82,12 +178,26 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       agentId: string;
       runId: string;
       model?: string;
+      probeOnly?: boolean;
     },
   ): Promise<PreparedCloudTrialRuntime> {
-    const experimental = await instanceSettingsService(db).getExperimental();
-    if (!experimental.enableCloudTrialInference) {
+    const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
+    if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {
         code: "cloud_trial_disabled",
+      });
+    }
+
+    const heldIssues =
+      keyStore.getGateReason(input.companyId) === "work_requires_model"
+        ? keyStore.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+    if (heldIssues.length > 0) {
+      throw new CloudTrialWorkRequiresModelError(undefined, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        heldIssueIds: heldIssues.map((h) => h.id),
       });
     }
 
@@ -128,16 +238,18 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
 
     const serverOrigin = (env.PAPERCLIP_API_URL?.trim() || "http://127.0.0.1:3100").replace(/\/+$/, "");
     const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
-    const token = `${RUN_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-    keyStore.recordRunPrepared();
-
-    activeRunTokens.set(token, {
-      token,
-      companyId: input.companyId,
-      agentId: input.agentId,
-      runId: input.runId,
-      allowedModel,
-    });
+    const token = signProxyToken(input.companyId, input.agentId, allowedModel);
+    if (!input.probeOnly) {
+      revokedAgents.delete(agentRevocationKey(input.companyId, input.agentId));
+      keyStore.recordRunPrepared();
+      activeRunTokens.set(token, {
+        token,
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        allowedModel,
+      });
+    }
 
     return {
       env: {
@@ -148,7 +260,8 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       secretValues: [token, state.apiKey],
       defaultModel: state.defaultModel,
       cleanup: async () => {
-        activeRunTokens.delete(token);
+        // Keep the signed token valid for warm OpenCode session reuse across
+        // consecutive turns; revocation happens on exhaustion, work gate, or migration.
         await keyStore.probeOpenRouterUsage(input.companyId, true);
       },
     };
@@ -163,6 +276,7 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     req: IncomingMessage & { originalUrl?: string; url?: string; body?: unknown },
     res: ServerResponse,
     subpath: string,
+    db?: Db,
   ): Promise<void> {
     const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice("Bearer ".length).trim() : "";
@@ -187,6 +301,54 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       return;
     }
 
+    if (db) {
+      // Authoritative DB check so migrated/deleted agents cannot keep using old
+      // signed tokens after a server restart or sleep-wake.
+      const [agentRow] = await db
+        .select({ runtimeConfig: agents.runtimeConfig })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.id, tokenRecord.agentId),
+            eq(agents.companyId, tokenRecord.companyId),
+            ne(agents.status, "terminated"),
+          ),
+        )
+        .limit(1);
+      if (!agentRow || !isAgentUsingCloudTrialInference(agentRow.runtimeConfig)) {
+        revokeAgentTokens(tokenRecord.companyId, [tokenRecord.agentId]);
+        res.statusCode = 401;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "proxy_token_not_found_on_instance",
+              message: "Trial proxy token is no longer active for this agent",
+            },
+          }),
+        );
+        return;
+      }
+    }
+
+    const workGateActive =
+      keyStore.getGateReason(tokenRecord.companyId) === "work_requires_model" ||
+      (db ? (await resolveHeldTrialIssues(db, tokenRecord.companyId, keyStore, true)).length > 0 : false);
+    if (workGateActive) {
+      activeRunTokens.delete(tokenRecord.token);
+      res.statusCode = 402;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: {
+            code: CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+            message: "Connect a model provider to run tasks and continue chatting.",
+          },
+        }),
+      );
+      return;
+    }
+
     const state = keyStore.getCached() ?? (await keyStore.fetchKeyFromCloudOrLocal(false));
     if (state.status === "exhausted" || !state.apiKey || state.remainingUsdCents <= 0) {
       await keyStore.markExhausted({
@@ -202,6 +364,21 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
           error: {
             code: CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
             message: "You need to connect a model provider to continue.",
+          },
+        }),
+      );
+      return;
+    }
+
+    const currentAllowedModel = stripOpenRouterPrefix(state.defaultModel);
+    if (tokenRecord.allowedModel !== currentAllowedModel) {
+      res.statusCode = 403;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: {
+            code: "model_not_allowed",
+            message: `Trial inference is restricted to ${currentAllowedModel}`,
           },
         }),
       );
@@ -384,9 +561,161 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
     }
   }
 
+  /**
+   * Fast check for whether a company is currently eligible to use the Cloud
+   * starter inference key for default fast responses (active trial-only
+   * company, no llmBlocked gate, starter key not exhausted).
+   *
+   * Defaults `allowRemoteFetch` to `false` so callers inside chat-save
+   * transactions never block on a Cloud onboarding-config HTTP request.
+   */
+  async function isCloudTrialFastResponseEligible(
+    db: Db,
+    companyId: string,
+    options: { checkHeldIssues?: boolean; allowRemoteFetch?: boolean } = {},
+  ): Promise<boolean> {
+    const effective = await resolveEffectiveOnboardingConfig(db, keyStore, {
+      allowRemoteFetch: options.allowRemoteFetch === true,
+    });
+    if (!effective.trialInferenceEnabled) return false;
+    const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
+    if (!trialOnly) return false;
+    if (keyStore.getGateReason(companyId) !== null) return false;
+    const cached = keyStore.getCached();
+    if (
+      cached &&
+      (cached.status === "exhausted" ||
+        cached.status === "disabled" ||
+        cached.remainingUsdCents <= 0)
+    ) {
+      return false;
+    }
+    if (options.checkHeldIssues) {
+      const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+      if (heldIssues.length > 0) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Prepares an in-process OpenRouter credential + guarded fetch wrapper for a
+   * fast-response acknowledgement using the Cloud starter inference key.
+   *
+   * The raw `sk-or-v1-...` key stays strictly inside the server process,
+   * respects the $1 quota and `work_requires_model` / `exhausted` gates, and
+   * flips the company gate to `exhausted` immediately on HTTP 402/limit errors.
+   */
+  async function prepareCloudTrialFastResponse(
+    db: Db,
+    input: {
+      companyId: string;
+      agentId?: string | null;
+      requestId: string;
+    },
+  ): Promise<PreparedCloudTrialFastResponse> {
+    const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
+    if (!effective.trialInferenceEnabled) {
+      throw unprocessable("Cloud starter inference is not enabled on this instance.", {
+        code: "cloud_trial_disabled",
+      });
+    }
+    const { trialOnly } = await isCompanyOnTrialOnlyInference(db, input.companyId);
+    if (!trialOnly) {
+      throw unprocessable("Cloud starter inference is not active for this company.", {
+        code: "cloud_trial_disabled",
+      });
+    }
+
+    const heldIssues =
+      keyStore.getGateReason(input.companyId) === "work_requires_model"
+        ? keyStore.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+    if (heldIssues.length > 0) {
+      throw new CloudTrialWorkRequiresModelError(undefined, {
+        companyId: input.companyId,
+        agentId: input.agentId ?? undefined,
+        runId: `fast-response:${input.requestId}`,
+        heldIssueIds: heldIssues.map((h) => h.id),
+      });
+    }
+
+    const state = await keyStore.fetchKeyFromCloudOrLocal(false);
+    if (state.status === "exhausted" || (state.status === "active" && state.remainingUsdCents <= 0)) {
+      await keyStore.markExhausted({
+        companyId: input.companyId,
+        agentId: input.agentId ?? undefined,
+        runId: `fast-response:${input.requestId}`,
+        spentUsdCents: state.spentUsdCents || state.limitUsdCents,
+        reason: "budget_exhausted",
+      });
+      throw new CloudTrialExhaustedError(undefined, {
+        companyId: input.companyId,
+        agentId: input.agentId ?? undefined,
+        runId: `fast-response:${input.requestId}`,
+      });
+    }
+    if (state.status !== "active" || !state.apiKey) {
+      throw unprocessable("You need to connect a model provider to continue.", {
+        code: state.status === "disabled" ? "cloud_trial_disabled" : CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+        trialStatus: state.status,
+        reason: state.reason,
+      });
+    }
+
+    const upstreamBase = keyStore.upstreamBaseUrl();
+    const defaultOpenRouterBase = "https://openrouter.ai/api/v1";
+    const guardedFetch: typeof fetch = async (url, init) => {
+      const rawUrl =
+        typeof url === "string"
+          ? url
+          : url instanceof URL
+            ? url.toString()
+            : url.url;
+      const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
+        ? `${upstreamBase}${rawUrl.slice(defaultOpenRouterBase.length)}`
+        : url;
+      const response = await fetchImpl(targetUrl, init);
+      if (
+        !response.ok &&
+        (response.status === 402 || response.status === 403 || response.status === 429)
+      ) {
+        const clonedText = await response.clone().text().catch(() => "");
+        if (looksLikeOpenRouterLimitExhausted(response.status, clonedText)) {
+          await keyStore.markExhausted({
+            companyId: input.companyId,
+            agentId: input.agentId ?? undefined,
+            runId: `fast-response:${input.requestId}`,
+            reason: `openrouter_http_${response.status}`,
+          });
+        }
+      }
+      return response;
+    };
+
+    return {
+      metadata: {
+        provider: "openrouter",
+        method: "api_key",
+      },
+      credential: state.apiKey,
+      model: keyStore.configuredFastResponseModel(),
+      fetch: guardedFetch,
+      cleanup: async () => {
+        void keyStore.probeOpenRouterUsage(input.companyId, false);
+      },
+    };
+  }
+
   return {
     prepareCloudTrialRuntime,
+    isCloudTrialFastResponseEligible,
+    prepareCloudTrialFastResponse,
+    getFastResponseModel: keyStore.configuredFastResponseModel,
     proxyOpenRouterRequest,
-    clearTokens: () => activeRunTokens.clear(),
+    revokeAgentTokens,
+    clearTokens: () => {
+      activeRunTokens.clear();
+      revokedAgents.clear();
+    },
   };
 }

@@ -408,10 +408,14 @@ impl AcpxSidecarTransport {
                     "OPENAI_API_KEY",
                     "CODEX_API_KEY",
                 ],
+                "antigravity" => &[
+                    "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+                    "GEMINI_API_KEY",
+                ],
                 "grok" => &["PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "XAI_API_KEY"],
                 _ => {
                     return Err(LocalRunnerError::invalid(
-                        "Managed credential files require the Codex or Grok ACPX profile",
+                        "Managed credential files require a supported ACPX profile",
                     ))
                 }
             };

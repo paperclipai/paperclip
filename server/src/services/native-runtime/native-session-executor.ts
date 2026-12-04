@@ -125,8 +125,7 @@ import { prepareGrokRunnerCredentials } from "./grok-runner-credentials.js";
 import { AntigravityConnectionConfigurationError, antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityCandidateTarget, antigravityForcesSameSessionRecovery, antigravityReleasePending, antigravityUsesRunScopedState, assertAntigravityExecutionAdmissible } from "./antigravity-release.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { bindAntigravityCredentialTurn, bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials } from "./antigravity-runner-credentials.js";
-import { copyBackGrokAuth } from "@paperclipai/adapter-grok-local/server";
+import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials } from "./antigravity-runner-credentials.js";
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -143,14 +142,13 @@ import { createNativeDeliverableTextObservation } from "./native-deliverable-tex
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
-import { syncManagedAiCredentials, type ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
-import { createNativeCredentialStore } from "./native-credential-store.js";
-import { bindManagedNativeCredentialTurn, completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
+import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
+import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
+import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
-import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { hasAcknowledgedNativeLifecycleStopIntent, hasAcknowledgedNativeReassignmentStopIntent, hasAcknowledgedNativeStopIntent, hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
@@ -6321,8 +6319,11 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   if (!prior || prior.run.runtimeMode !== "native") return refuse("owner_missing");
   if (!TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.run.status)) return refuse("owner_run_not_terminal");
-  if (prior.owner.phase !== "committed") return refuse(`owner_${retirementReasonName("ownerPhase", prior.owner.phase)}`);
-  if (!prior.owner.resultId) return refuse("owner_result_missing");
+  const stoppedOwner = confirmedGonePluginTask && prior.run.status === "cancelled"
+    && prior.owner.phase === "terminal_failure" && prior.owner.failureCode === "native_retry_cancelled"
+    && !prior.owner.resultId && hasAcknowledgedNativeRunStopReceipt(prior.run);
+  if (!stoppedOwner && prior.owner.phase !== "committed") return refuse(`owner_${retirementReasonName("ownerPhase", prior.owner.phase)}`);
+  if (!stoppedOwner && !prior.owner.resultId) return refuse("owner_result_missing");
   if (prior.owner.leaseOwner) return refuse("owner_lease_held");
   if (prior.owner.recoveryState) return refuse(`owner_recovery_${retirementReasonName("recoveryState", prior.owner.recoveryState)}`);
   // A durable controller is fenced by its released database lease; a legacy
@@ -17130,13 +17131,14 @@ async function createRunnerdBackendWithinSessionClaim(
       });
       if (refusal) throw new AntigravityConnectionConfigurationError(refusal);
     }
+    const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
     const credentials = await preparePluginRunnerCredentials({
-      provider: provider.kind === "acpx" ? provider.agent : provider.kind,
+      provider: harness,
       identity: input.managedAiCredentialIdentity, accountIdentity: input.managedAiAccountIdentity,
       home: input.managedAiCredentialHome, environment: input.runnerEnvironment ?? {},
     });
-    if (credentials.needsWriteback && (!input.managedAiCredentialWriteback
-      || (credentials.credential?.type === "provider-env") !== Boolean(input.managedAiCredentialWriteback.google))) {
+    if (credentials.writeback && (!input.managedAiCredentialWriteback
+      || Boolean(credentials.writeback.requiresGoogleGeneration) !== Boolean(input.managedAiCredentialWriteback.google))) {
       throw new Error("Plugin Runner credential writeback authority unavailable");
     }
     // Same-lease recovery already has a writeback binding. A portable move creates a new lease.
@@ -17160,13 +17162,16 @@ async function createRunnerdBackendWithinSessionClaim(
         normalizedSessionId: nativeSessionKey(input.execution),
         runnerInstanceId: adoptionIdentity?.runnerInstanceId ?? prior?.runnerInstanceId ?? effectiveRunnerInstanceId,
         event,
-        synchronizeCredentials: credentials.credential?.type === "auth-file" && event.payload.provider === credentials.credential.provider ? () => syncPluginTaskCredentialHandoff(input.db, {
-          companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId!, expectedTaskId: description.taskId,
-        }, async accountIdentity => {
-          const snapshot = environmentTaskResultSchema.parse(await pluginTask({ kind: "credentials", accountIdentity }, { expectedTaskId: description.taskId }));
-          if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
-          return snapshot.credential;
-        }) : undefined,
+        liveWriteback: credentials.writeback?.mode === "live" ? {
+          provider: harness,
+          synchronize: () => syncPluginTaskCredentialHandoff(input.db, {
+            companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId!, expectedTaskId: description.taskId,
+          }, async accountIdentity => {
+            const snapshot = environmentTaskResultSchema.parse(await pluginTask({ kind: "credentials", accountIdentity }, { expectedTaskId: description.taskId }));
+            if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
+            return snapshot.credential;
+          }),
+        } : undefined,
       }),
       warmTaskVersion: description.warmTaskVersion,
       githubCredentialBrokerVersion: description.githubCredentialBrokerVersion,
@@ -17187,7 +17192,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runId: prior.runId, normalizedSessionId: prior.normalizedSessionId,
         turnId: prior.turnId ?? "", itemId: prior.itemId ?? "",
       } : undefined), projectAuthCheckVersion: description.projectAuthCheckVersion, task: pluginTask, projectIds: remoteTarget.runnerTaskProjectIds ?? [],
-      harness: provider.kind === "acpx" ? provider.agent : provider.kind, resumeFrom, priorIdentity: prior ? {
+      harness, resumeFrom, priorIdentity: prior ? {
         runnerInstanceId: prior.runnerInstanceId, environmentLeaseId: prior.environmentLeaseId,
         runId: prior.runId, normalizedSessionId: prior.normalizedSessionId,
         turnId: typeof prior.turnId === "string" ? prior.turnId : "",
@@ -19044,33 +19049,16 @@ async function createRunnerdBackendWithinSessionClaim(
     owner => logger.warn({ companyId: owner.companyId, runId: owner.runId }, "Native session diagnostic recording failed"));
   const diagnosticLease = diagnostics.activate(diagnosticOwner, input.onLog);
   input.onDiagnosticLease?.(diagnosticLease);
-  const credentialProvider = input.execution.provider.kind === "codex" ? "codex"
-    : input.execution.provider.kind === "acpx" && (input.execution.provider.agent === "codex" || input.execution.provider.agent === "grok")
-      ? input.execution.provider.agent : null;
-  const acpxCredential = input.execution.provider.kind === "acpx";
-  const credentialRelativeHome = credentialProvider && acpxCredential
-    ? `acpx/acpx/${acpxRuntimeSessionDirectoryName(nativeSessionKey(input.execution))}/${credentialProvider}-home` : "codex-home";
-  const credentialStore = credentialProvider && !preconfiguredHome ? createNativeCredentialStore({
-    provider: credentialProvider,
-    localHome: acpxCredential ? resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", credentialRelativeHome) : join(root, "codex-home"),
-    ...(remoteRunnerFilesystemRoot && remoteCommandRunner ? {
-      remoteHome: posix.join(remoteRunnerFilesystemRoot, credentialRelativeHome), runner: remoteCommandRunner,
-    } : {}),
-  }) : null;
-  const synchronizeCredentials = input.managedAiCredentialWriteback && credentialProvider && credentialStore
-    ? async () => {
-      const outcome = await syncManagedAiCredentials(input.db, input.execution.binding.companyId,
-        input.managedAiCredentialWriteback!, credentialProvider, credentialStore.read);
-      if (outcome === "no_credentials") throw new Error("Native credential snapshot unavailable");
-    } : undefined;
-  const credentialUpdates = credentialProvider ? createNativeCredentialUpdateOwner(event => appendNativeCredentialUpdate(input.db, {
+  const credentials = prepareNativeCredentialWriteback({
+    runId: input.execution.binding.runId, db: input.db, companyId: input.execution.binding.companyId, binding: input.managedAiCredentialWriteback,
+    provider: input.execution.provider, sessionId: nativeSessionKey(input.execution), root, preconfiguredHome,
+    destinationHome: grokCredential ? grokCredential.home : input.managedAiCredentialHome, antigravityCredential,
+    remote: remoteRunnerFilesystemRoot && remoteCommandRunner ? { root: remoteRunnerFilesystemRoot, runner: remoteCommandRunner } : undefined,
+  });
+  const credentialUpdates = credentials && createNativeCredentialUpdateOwner(event => appendNativeCredentialUpdate(input.db, {
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
-    normalizedSessionId: nativeSessionKey(input.execution), runnerInstanceId: effectiveRunnerInstanceId, event,
-    synchronizeCredentials: synchronizeCredentials ? async () => {
-      if (event.payload.provider !== credentialProvider) throw new Error("native_credential_update_provider_mismatch");
-      await synchronizeCredentials();
-    } : undefined,
-  })) : null;
+    normalizedSessionId: nativeSessionKey(input.execution), runnerInstanceId: effectiveRunnerInstanceId, event, liveWriteback: credentials.liveWriteback,
+  }));
   const backend = createNativeSessionBackend(runnerExecution, {
     retainedSystemInstructions,
     runnerInstanceId:
@@ -19438,36 +19426,11 @@ async function createRunnerdBackendWithinSessionClaim(
       const detach = session.detachControllerForRestart?.bind(session);
       if (detach) session.detachControllerForRestart = async () => { cursorCloudRuntime.unregister(); return detach(); };
     }
-    if (antigravityCredential?.home && antigravityCredential.credential && !boundManagedSessions.has(session)) {
+    if (credentials?.bindTurn && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);
-      const relativeHome = `acpx/acpx/${acpxRuntimeSessionDirectoryName(nativeSessionKey(input.execution))}/antigravity-home`;
-      const runtimeHome = resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", relativeHome);
-      const runtimeStore = remoteRunnerFilesystemRoot && remoteCommandRunner
-        ? createNativeCredentialStore({
-            provider: "antigravity",
-            localHome: join(runtimeHome, "antigravity-acp"),
-            remoteHome: posix.join(remoteRunnerFilesystemRoot, relativeHome, "antigravity-acp"),
-            runner: remoteCommandRunner,
-          })
-        : undefined;
-      return bindAntigravityCredentialTurn(session, {
-        managedHome: antigravityCredential.home, credential: antigravityCredential.credential, runtimeHome,
-        ...(runtimeStore ? { runtimeStore } : {}),
-      });
+      return credentials.bindTurn(session);
     }
-    const destinationHome = credentialProvider === "grok" ? grokCredential?.home : input.managedAiCredentialHome;
-    if (!credentialProvider || !credentialStore || !destinationHome || boundManagedSessions.has(session)) return session;
-    boundManagedSessions.add(session);
-    return bindManagedNativeCredentialTurn(session, {
-      copyBack: synchronizeCredentials ? async () => {} : async () => {
-        if (credentialProvider === "grok") await copyBackGrokAuth({ hostHomeDir: destinationHome,
-          readSandboxAuth: async () => Buffer.from(await credentialStore.read()), log: () => {} });
-        else await copyBackCodexAuth({ hostAuthPath: join(destinationHome, "auth.json"),
-          readSandboxAuth: async () => Buffer.from(await credentialStore.read()), log: () => {} });
-      },
-      retire: synchronizeCredentials,
-      remove: credentialStore.remove,
-    });
+    return session;
   };
   input.executionContext?.signal.throwIfAborted();
   const priorAuthorityEpoch = sessionToolAuthorityEpochs.get(sessionScopeId);

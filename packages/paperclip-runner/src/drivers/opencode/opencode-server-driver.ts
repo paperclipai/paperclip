@@ -30,6 +30,10 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import {
+  type OpenCodeProviderTrafficEvidence,
+  type OpenCodeProviderTrafficMeter,
+} from "./provider-traffic.js";
 import { startOpenCodePerformanceDiagnostics } from "./performance-diagnostics.js";
 import { PROVIDER_PERFORMANCE_ENV } from "../../contracts/provider-performance.js";
 import { annotateOmittedProviderText, parseOpenCodeSseFrames } from "./sse-frames.js";
@@ -42,6 +46,7 @@ import {
   resolveOpenCodeProviderRoute,
   startOpenCodeProviderProxy,
 } from "./provider-proxy.js";
+import { markOpenCodeConfigDependenciesInstalled } from "./config-dependencies.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -250,6 +255,7 @@ interface OpenCodeRuntime {
   permissionMode: "allow" | "ask" | "deny";
   process: ChildProcess;
   memoryKillProbe: OpenCodeMemoryKillProbe | null;
+  providerTraffic: OpenCodeProviderTrafficMeter | null;
   bridge: OpenCodeMcpBridge;
   trace: ProviderTraceFileSink | null;
   sensitiveValues: readonly string[];
@@ -990,6 +996,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#runtime,
       `/session/${encodeURIComponent(this.#providerSessionId)}/abort`,
       { method: "POST" },
+      5_000,
     );
   }
 
@@ -1755,7 +1762,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (attempts > 3) {
           await this.#completionSettlement;
           if (this.#closed) return;
-          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe);
+          const failure = await openCodeEventStreamFailure(error, this.#runtime.process, this.#runtime.memoryKillProbe, this.#runtime.providerTraffic);
           if (this.#closed) return;
           this.#emit("harness.diagnostic", {
             code: "opencode_sse_failed",
@@ -2595,6 +2602,9 @@ async function startRuntime(input: {
     mkdir(dataHome, { recursive: true, mode: 0o700 }),
     mkdir(cacheHome, { recursive: true, mode: 0o700 }),
   ]);
+  // Without this, OpenCode installs its plugin package with npm inside
+  // `opencode serve` at startup, which can fill the sandbox's memory.
+  await markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode"));
   // HOME contains a read-only skill snapshot, whose destination must be fresh.
   // Keep OpenCode's XDG data stable for provider-session recovery while giving
   // every launch (including retries and recovery) a new isolated HOME.
@@ -2653,7 +2663,6 @@ async function startRuntime(input: {
     directory: join(isolatedHome, ".paperclip-output-custody"),
     // Shared by every session of this runtime so the wrapper is written once.
     binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
-    configDirectory: join(configHome, "opencode"),
     environment: sanitizedEnvironment(input.options.environment, {}),
     secrets: configuredSecretEnvironment(input.options.environment),
   }).catch(async error => {
@@ -2866,6 +2875,8 @@ async function startRuntime(input: {
       && (memoryKillPaths !== undefined || globalThis.process.platform === "linux")
       ? startOpenCodeMemoryKillProbe(child.pid, memoryKillPaths)
       : null;
+    // The probe samples memory while OpenCode runs and keeps the last sample.
+    if (memoryKillProbe) child.once("exit", () => memoryKillProbe.stop());
     const baseUrl = `http://127.0.0.1:${port}`;
     const health = await waitForHealth(
       baseUrl,
@@ -2894,6 +2905,7 @@ async function startRuntime(input: {
       permissionMode: input.options.permissionMode ?? "allow",
       process: child,
       memoryKillProbe,
+      providerTraffic: providerProxy?.traffic ?? null,
       bridge,
       trace: input.trace,
       sensitiveValues,
@@ -3055,8 +3067,9 @@ async function api(
   runtime: OpenCodeRuntime,
   path: string,
   init: RequestInit = {},
+  timeoutMs = 20_000,
 ): Promise<unknown> {
-  const timeout = AbortSignal.timeout(20_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init.signal
     ? AbortSignal.any([init.signal, timeout])
     : timeout;
@@ -3505,7 +3518,7 @@ async function waitForExit(
 }
 
 /** Closed vocabulary for a lost OpenCode event stream. Never provider text. */
-export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence> {
+export interface OpenCodeEventStreamFailure extends Partial<OpenCodeMemoryKillEvidence>, Partial<OpenCodeProviderTrafficEvidence> {
   kind: "server_exited" | "connection_failed" | "http_error" | "stream_closed" | "stream_error";
   exitCode?: number;
   signal?: string;
@@ -3532,6 +3545,7 @@ async function openCodeEventStreamFailure(
   error: unknown,
   process: ChildProcess,
   memoryKillProbe: OpenCodeMemoryKillProbe | null = null,
+  providerTraffic: OpenCodeProviderTrafficMeter | null = null,
 ): Promise<OpenCodeEventStreamFailure> {
   const connectionError = connectionErrorCode(error);
   // A refused or reset connection usually means `opencode serve` has died.
@@ -3545,6 +3559,8 @@ async function openCodeEventStreamFailure(
       ...(connectionError ? { connectionError } : {}),
       // Only a signal death can be a kernel OOM kill; say whether it was one.
       ...(process.signalCode !== null ? memoryKillProbe?.evidence() ?? {} : {}),
+      // Model traffic through Runner's proxy, to tell a huge response or a request loop from OpenCode-side growth.
+      ...(process.signalCode !== null ? providerTraffic?.evidence() ?? {} : {}),
     };
   }
   const httpStatus = record(error).httpStatus;
@@ -3555,7 +3571,7 @@ async function openCodeEventStreamFailure(
   return { kind: "stream_error" };
 }
 
-export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure };
+export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure, startOpenCodeProviderProxy };
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #items: T[] = [];

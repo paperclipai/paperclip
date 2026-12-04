@@ -67,6 +67,11 @@ const maxFrameBytes = 1024 * 1024;
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
 const RUN_ATTACH_ENVELOPE_BYTES = 32 * 1024;
 const maxCommands = 500;
+const retirementCommandTypes = new Set([
+  "turn.stop", "runner.drain", "runner.suspend", "runner.shutdown", "session.close", "session.destroy", "run.cancel",
+]);
+const retirementCommandReserve = 64;
+const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
@@ -608,7 +613,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)));
   const commandKeys = v2 ? keys("command:") : header.commands;
   const eventKeys = v2 ? keys("event:") : header.events;
-  if (!Array.isArray(commandKeys) || commandKeys.length > maxCommands
+  if (!Array.isArray(commandKeys) || commandKeys.length > maxJournalCommands
     || !Array.isArray(eventKeys) || eventKeys.length > maxCommittedEventWindow
     || commandKeys.some(key => typeof key !== "string" || !/^command:\d+$/.test(key))
     || eventKeys.some(key => typeof key !== "string" || !/^event:\d+$/.test(key))
@@ -1209,7 +1214,7 @@ function isStoredCoreState(
     !isRecord(value.tickets) ||
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
-    commands.length > maxCommands ||
+    commands.length > maxJournalCommands ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -3160,7 +3165,8 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (this.#store.state.commands.length >= maxCommands)
+    const journalLength = this.#store.state.commands.length;
+    if (journalLength >= maxJournalCommands || (journalLength >= maxCommands && !retirementCommandTypes.has(type)))
       throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");

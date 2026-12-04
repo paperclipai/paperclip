@@ -42,11 +42,14 @@ describe("Antigravity swarm route selection", () => {
       "--gemini-dir", "/home/run/antigravity-cli", "--log-file", "/home/run/antigravity-cli/cli.log",
       "--cloud_code_endpoint", "https://cloudcode-pa.googleapis.com", "--disable-telemetry",
     ]);
+    expect(antigravitySwarmArguments("/home/run/antigravity-cli", "provider_default", { dangerouslySkipPermissions: true })).toEqual([
+      "--dangerously-skip-permissions", "--gemini-dir", "/home/run/antigravity-cli", "--log-file", "/home/run/antigravity-cli/cli.log", "--disable-telemetry",
+    ]);
     const environment = antigravitySwarmLaunchEnvironment(
       { HOME: "/private/home", GEMINI_HOME: "/private", AGY_ACP_FORCE_FILE_STORAGE: "1", PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "s", GEMINI_API_KEY: "k", PATH: "/usr/bin" },
       { agentHomeDirectory: "/private", platform: "linux" });
-    expect(environment).toEqual({ HOME: "/private/home", PATH: "/usr/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "1" });
-    expect(antigravitySwarmLaunchEnvironment({ HOME: "/private/home" }, { agentHomeDirectory: "/private", platform: "darwin", realHome: "/Users/owner" }).HOME).toBe("/Users/owner");
+    expect(environment).toEqual({ HOME: "/private/home", PATH: "/usr/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
+    expect(antigravitySwarmLaunchEnvironment({ HOME: "/private/home" }, { agentHomeDirectory: "/private", platform: "darwin", realHome: "/Users/owner" }).HOME).toBe("/private/home");
   });
 
   it("reads the channel and the connection account digest the controller bound to the credential, defaulting safely", () => {
@@ -91,6 +94,26 @@ describe("Antigravity swarm route selection", () => {
       mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:9/mcp", bearerToken: "t", runnerOwned: true }], retainFailedAdmissionCleanup: () => {},
     } as unknown as AcpxRuntimePortOpenOptions);
     expect(await runtime.identity()).toMatchObject({ mode: "swarm" });
+    await runtime.close({ reason: "done" });
+  });
+
+  it("routes an ordinary Antigravity turn to the direct CLI runtime instead of ACPX", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "agy-ordinary-route-")));
+    roots.push(root);
+    const cwd = join(root, "workspace");
+    mkdirSync(cwd);
+    const runtime = await openQualifiedAcpxRuntime({
+      command: { spawn: () => spawn(process.execPath, [FIXTURE], { cwd, detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, FAKE_AGY_SCENARIO: "success" } }), close: async () => {} },
+      profile: { agent: "antigravity", reportedModelId: "gemini-3.8-flash-low", qualificationModel: "gemini-3.8-flash-low" },
+      cwd, stateDirectory: root, providerSessionKey: "key", permissionMode: "approve-reads",
+      permissionPolicy: {}, launchEnvironment: {}, credentialFenceFds: null, activateCredentialFenceOwner: null, systemInstructions: "x",
+      mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:9/mcp", bearerToken: "t", runnerOwned: true }], retainFailedAdmissionCleanup: () => {},
+    } as unknown as AcpxRuntimePortOpenOptions, {
+      createRuntime: () => { throw new Error("ordinary Antigravity turns must not enter ACPX"); },
+    });
+    const identity = await runtime.identity();
+    expect(identity.mode).toBeUndefined();
+    expect(identity.acpxRecordId).toBe("antigravity-cli:key");
     await runtime.close({ reason: "done" });
   });
 });

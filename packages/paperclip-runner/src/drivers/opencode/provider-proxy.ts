@@ -14,6 +14,10 @@ import { getCACertificates } from "node:tls";
 
 import { isOpenRouterUrl, OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
 import { redactOpenCodeModelRequest } from "./output-custody.js";
+import {
+  createOpenCodeProviderTrafficMeter,
+  type OpenCodeProviderTrafficMeter,
+} from "./provider-traffic.js";
 import { attributeUnsupportedToolMedia } from "./tool-media-attribution.js";
 import { createUpstreamServedTap, type UpstreamServed } from "./upstream-served.js";
 
@@ -39,6 +43,7 @@ export interface OpenCodeProviderRoute {
 export interface OpenCodeProviderProxy {
   baseURL: string;
   token: string;
+  traffic: OpenCodeProviderTrafficMeter;
   close(): Promise<void>;
 }
 
@@ -384,6 +389,8 @@ export async function startOpenCodeProviderProxy(
   const normalizedBaseUrl = route.baseUrl.replace(/\/+$/, "");
   const baseOriginUrl = new URL(normalizedBaseUrl);
   const token = randomBytes(32).toString("base64url");
+  // Byte and request counts only, so a killed OpenCode can be compared with its model traffic.
+  const traffic = createOpenCodeProviderTrafficMeter();
   // Agent-local settings keep one runtime's transport configuration out of other sessions.
   const proxyEnv = {
     HTTP_PROXY: environment.http_proxy ?? environment.HTTP_PROXY ?? environment.all_proxy ?? environment.ALL_PROXY,
@@ -477,6 +484,9 @@ export async function startOpenCodeProviderProxy(
         if (redacted) body = redacted;
       }
       let served: UpstreamServed | null = null;
+      const metered = traffic.startRequest(body.length);
+      // A response OpenCode stops reading (for example, because it was killed) stays visible as interrupted.
+      let responseCompleted = false;
       try {
         const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
           const outgoing = (upstreamUrl.protocol === "https:" ? requestHttps : requestHttp)(
@@ -513,6 +523,7 @@ export async function startOpenCodeProviderProxy(
         if (onServed && status >= 200 && status < 300) {
           await pipeline(
             upstream,
+            metered.counter(),
             createUpstreamServedTap({
               contentType: headers["content-type"],
               contentEncoding: headers["content-encoding"],
@@ -523,9 +534,11 @@ export async function startOpenCodeProviderProxy(
             response,
           );
         } else {
-          await pipeline(upstream, response);
+          await pipeline(upstream, metered.counter(), response);
         }
+        responseCompleted = true;
       } finally {
+        metered.end(responseCompleted);
         try {
           onServed?.(served);
         } catch {
@@ -560,6 +573,7 @@ export async function startOpenCodeProviderProxy(
   return {
     baseURL: `http://127.0.0.1:${address.port}${route.localBasePath}`,
     token,
+    traffic,
     close: async () => {
       for (const controller of controllers) controller.abort();
       agent.destroy();

@@ -64,8 +64,14 @@ describe("plugin Runner provider credential names", () => {
   });
 
   it("keeps OpenCode and reserved provider credential lists synchronized across shared, SDK, TS Runner, and Rust Runner", () => {
+    const internalProxyEnvKeys = new Set([
+      "PAPERCLIP_AI_PROVIDER_URL",
+      "PAPERCLIP_AI_PROVIDER_KEY",
+      "PAPERCLIP_OPENROUTER_PROXY_URL",
+      "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+    ]);
     const sdkOpenCodeKeys = [...new Set(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS.opencode.flat())]
-      .filter((name) => name !== "PAPERCLIP_AI_PROVIDER_URL" && name !== "PAPERCLIP_AI_PROVIDER_KEY")
+      .filter((name) => !internalProxyEnvKeys.has(name))
       .sort();
     const sharedOpenCodeKeys = [...new Set(OPENCODE_CREDENTIAL_ENV_KEYS)].sort();
     const proxyOpenCodeKeys = [...new Set(["OPENROUTER_API_KEY", ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS])].sort();

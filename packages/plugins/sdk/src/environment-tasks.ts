@@ -62,6 +62,7 @@ export const ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS = {
   opencode: [
     ["OPENROUTER_API_KEY"],
     ["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY"],
+    ["PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN"],
     ["GEMINI_API_KEY"],
     ["GOOGLE_GENERATIVE_AI_API_KEY"],
     ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
@@ -87,7 +88,7 @@ const providerCredential = z.object({
   }
 });
 
-export const ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS = ["codex", "grok"] as const;
+export const ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS = ["codex", "grok", "antigravity"] as const;
 export type PluginEnvironmentTaskAuthFileProvider = typeof ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS[number];
 
 /** Only provider authentication is transferred. Paths and executable settings remain provider-owned. */

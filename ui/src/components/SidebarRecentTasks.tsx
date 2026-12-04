@@ -162,7 +162,6 @@ function RecentTasksList({
       await queryClient.invalidateQueries({
         queryKey: queryKeys.sidebarBadges(companyId),
       });
-      toastActions?.pushToast({ title: "Task archived from inbox", tone: "success" });
     } catch (error) {
       toastActions?.pushToast({
         title: "Task archive failed",

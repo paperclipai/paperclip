@@ -4,8 +4,11 @@ import type { AuthorizationActor } from "./authorization.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
 import {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   createCloudTrialKeyStore,
   isCloudTrialExhaustedError,
+  isCloudTrialGateError,
+  isCloudTrialWorkRequiresModelError,
 } from "./cloud-trial-key-store.js";
 import {
   migrateCloudTrialAgents,
@@ -13,19 +16,35 @@ import {
 } from "./cloud-trial-migration.js";
 import {
   createCloudTrialProxy,
+  type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 } from "./cloud-trial-proxy.js";
 import {
-  assertCloudTrialInferenceEligible,
+  assertCloudTrialInferenceEligible as assertCloudTrialInferenceEligibleWithKeyStore,
+  assertCompanyTrialLlmNotBlocked,
   getCompanyCloudTrialStatus,
+  holdIssueForCloudTrialWorkGate,
+  isCloudTrialWorkGateExecutableStatus,
+  isCloudTrialWorkGateExemptOriginKind,
+  isCompanyOnTrialOnlyInference,
+  resolveEffectiveOnboardingConfig,
 } from "./cloud-trial-status.js";
 
 export {
   CloudTrialExhaustedError,
+  CloudTrialWorkRequiresModelError,
   isCloudTrialExhaustedError,
-  assertCloudTrialInferenceEligible,
+  isCloudTrialWorkRequiresModelError,
+  isCloudTrialGateError,
+  isCloudTrialWorkGateExecutableStatus,
+  isCloudTrialWorkGateExemptOriginKind,
+  type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 };
+
+export function assertCloudTrialInferenceEligible(db: Db, companyId: string): Promise<void> {
+  return getDefaultCloudTrialInferenceController().assertEligible(db, companyId);
+}
 
 export interface CloudTrialInferenceOptions {
   env?: CloudInstanceEnv;
@@ -39,18 +58,47 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
 
   return {
     prepareCloudTrialRuntime: proxy.prepareCloudTrialRuntime,
+    isCloudTrialFastResponseEligible: proxy.isCloudTrialFastResponseEligible,
+    prepareCloudTrialFastResponse: proxy.prepareCloudTrialFastResponse,
+    getFastResponseModel: proxy.getFastResponseModel,
     proxyOpenRouterRequest: proxy.proxyOpenRouterRequest,
+    resolveOnboardingConfig: (db: Db, options: { forceRefresh?: boolean } = {}) =>
+      resolveEffectiveOnboardingConfig(db, keyStore, options),
+    assertEligible: (db: Db, companyId: string) =>
+      assertCloudTrialInferenceEligibleWithKeyStore(db, companyId, keyStore),
+    isCompanyOnTrialOnlyInference: (db: Db, companyId: string) =>
+      isCompanyOnTrialOnlyInference(db, companyId),
+    holdIssueForWorkGate: (
+      db: Db,
+      companyId: string,
+      issue: {
+        id: string;
+        identifier: string | null;
+        title: string;
+        assigneeAgentId: string | null;
+      },
+    ) => holdIssueForCloudTrialWorkGate(db, companyId, issue, keyStore),
+    assertTrialLlmNotBlocked: (db: Db, companyId: string, agentId: string) =>
+      assertCompanyTrialLlmNotBlocked(db, companyId, agentId, keyStore),
     getCompanyStatus: (
       db: Db,
       companyId: string,
       options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
     ) => getCompanyCloudTrialStatus(db, companyId, keyStore, options),
-    migrateTrialAgents: (
+    migrateTrialAgents: async (
       db: Db,
       companyId: string,
       input: MigrateCloudTrialAgentsInput,
       actor: CloudTrialMigrationActor,
-    ) => migrateCloudTrialAgents(db, companyId, input, actor, keyStore),
+    ) => {
+      const result = await migrateCloudTrialAgents(db, companyId, input, actor, keyStore);
+      const migratedAgentIds = result.agents.map((a) => a.agentId);
+      if (migratedAgentIds.length > 0) {
+        proxy.revokeAgentTokens(companyId, migratedAgentIds);
+      }
+      return result;
+    },
+    revokeAgentTokens: proxy.revokeAgentTokens,
     markExhausted: keyStore.markExhausted,
     probeOpenRouterUsage: keyStore.probeOpenRouterUsage,
     _resetForTests: () => {

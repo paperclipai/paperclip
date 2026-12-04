@@ -9,7 +9,7 @@ import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
 import { PanelProvider } from "../context/PanelContext";
 import { ThemeProvider } from "../context/ThemeContext";
-import { ToastProvider } from "../context/ToastContext";
+import { ToastProvider, useToastState } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
 import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
 
@@ -220,6 +220,9 @@ function installMockFetch() {
     if (/^\/api\/issues\/[^/]+$/.test(pathname)) {
       return json(testState.issue ?? BASE_ISSUE);
     }
+    if (pathname === `/api/issues/${BASE_ISSUE.id}/inbox-archive`) {
+      return json({ id: BASE_ISSUE.id, archivedAt: "2026-08-01T11:00:00Z" });
+    }
     if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
       return json({ comments: [], hasMore: false, latestCommentId: null });
     }
@@ -362,6 +365,40 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+  });
+
+  it("returns to the inbox without a toast after archiving from task detail", async () => {
+    function InboxAfterArchive() {
+      const toasts = useToastState();
+      return <div data-testid="archive-result">{JSON.stringify(toasts.map((toast) => toast.title))}</div>;
+    }
+
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794?from=inbox">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+            <Route path="/inbox" element={<InboxAfterArchive />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More task actions"]');
+    expect(moreButton).not.toBeNull();
+    await act(async () => {
+      moreButton!.click();
+    });
+    const archiveButton = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent?.trim() === "Archive from inbox");
+    expect(archiveButton).toBeDefined();
+    await act(async () => {
+      archiveButton!.click();
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="archive-result"]')?.textContent).toBe("[]");
   });
 
   it("opens the mobile properties Sheet when clicking Show properties on mobile AgentChat", async () => {

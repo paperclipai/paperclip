@@ -22,6 +22,7 @@ import {
   issueRelations,
   issues,
   issueThreadInteractions,
+  primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
 import {
@@ -46,7 +47,17 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { authorizationService } from "../services/authorization.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import {
+  addChannelMember,
+  dispatchManagedChannelPoolBestEffort,
+  dispatchManagedChannelPoolsForCompletedIssueBestEffort,
+  listChannelMembers,
+  removeChannelMember,
+  updateChannel,
+} from "../services/headless-channel-admin.js";
+import {
+  createActivityDetailsRedactor,
   logActivity,
   publishActivity,
   type ActivityPublication,
@@ -79,13 +90,18 @@ import {
   getLatestCompanyEventCursor,
   loadHeadlessIssueView,
   loadHeadlessIssueViews,
+  mintTimeOrderedUuid,
   publishCommittedBoardEvent,
   resolveHeadlessActor,
   resolveHeadlessIssueReadCondition,
   resolveIssueByIdOrIdentifier,
+  resolveIssueCommentTarget,
   resolveProjectReference,
   serializeCommentView,
+  touchChannelsLastActivity,
 } from "../services/headless-common.js";
+import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
   mutateIssueKvLabels,
@@ -195,10 +211,14 @@ function isRestrictedBoardKeyRequest(req: Request): boolean {
 
 export function headlessChannelsSchemasRoutes(
   db: Db,
-  opts?: { deploymentMode?: DeploymentMode },
+  opts?: {
+    deploymentMode?: DeploymentMode;
+    heartbeat?: ReturnType<typeof heartbeatService>;
+  },
 ): Router {
   const router = Router();
   const deploymentMode = opts?.deploymentMode;
+  const heartbeat = opts?.heartbeat ?? heartbeatService(db);
 
   router.get(
     "/companies/:companyId/channels",
@@ -256,6 +276,96 @@ export function headlessChannelsSchemasRoutes(
     },
   );
 
+  router.patch(
+    "/companies/:companyId/channels",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const channelRef =
+        typeof body.channel === "string" && body.channel.trim()
+          ? body.channel.trim()
+          : typeof req.query.channel === "string" && req.query.channel.trim()
+            ? req.query.channel.trim()
+            : "";
+      if (!channelRef) {
+        throw badRequest("Channel path or ID is required");
+      }
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "channels.manage",
+        requiredChannel: channelRef,
+      });
+      const updated = await updateChannel(db, companyId, channelRef, actor, body, {
+        heartbeat,
+      });
+      res.json(updated);
+    },
+  );
+
+  router.get(
+    "/companies/:companyId/channels/members",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const channelRef =
+        typeof req.query.channel === "string" ? req.query.channel.trim() : "";
+      if (!channelRef) {
+        throw badRequest("Query parameter 'channel' is required");
+      }
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "read",
+        requiredChannel: channelRef,
+      });
+      const items = await listChannelMembers(db, companyId, channelRef, actor);
+      res.json({ items });
+    },
+  );
+
+  router.post(
+    "/companies/:companyId/channels/members",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const channelRef =
+        typeof body.channel === "string" ? body.channel.trim() : "";
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "channels.manage",
+        ...(channelRef ? { requiredChannel: channelRef } : {}),
+      });
+      const member = await addChannelMember(db, companyId, actor, body);
+      res.status(201).json(member);
+    },
+  );
+
+  router.delete(
+    "/companies/:companyId/channels/members",
+    async (req: Request, res: Response) => {
+      const companyId = req.params.companyId as string;
+      const body = (req.body && typeof req.body === "object"
+        ? { ...(req.body as Record<string, unknown>) }
+        : {}) as Record<string, unknown>;
+      if (!body.channel && typeof req.query.channel === "string") {
+        body.channel = req.query.channel;
+      }
+      if (!body.agent && typeof req.query.agent === "string") {
+        body.agent = req.query.agent;
+      }
+      if (!body.userId && typeof req.query.userId === "string") {
+        body.userId = req.query.userId;
+      }
+      const channelRef =
+        typeof body.channel === "string" ? body.channel.trim() : "";
+      const actor = await resolveHeadlessActor(db, req, companyId, {
+        deploymentMode,
+        requiredAction: "channels.manage",
+        ...(channelRef ? { requiredChannel: channelRef } : {}),
+      });
+      const result = await removeChannelMember(db, companyId, actor, body);
+      res.json(result);
+    },
+  );
+
   router.post(
     "/companies/:companyId/channels/posts",
     async (req: Request, res: Response) => {
@@ -269,6 +379,18 @@ export function headlessChannelsSchemasRoutes(
       });
 
       const result = await createChannelPost(db, companyId, actor, body);
+      if (
+        result.created &&
+        result.issue.status === "todo" &&
+        !result.issue.assigneeAgentId &&
+        !result.issue.assigneeUserId &&
+        result.issue.channelId
+      ) {
+        await dispatchManagedChannelPoolBestEffort(db, companyId, result.issue.channelId, {
+          heartbeat,
+          actor,
+        });
+      }
       res.status(result.created ? 201 : 200).json(result.issue);
     },
   );
@@ -391,6 +513,21 @@ export function headlessChannelsSchemasRoutes(
         actor,
         req.body ?? {},
       );
+      if (!result.idempotentReplay) {
+        const channelIds = Array.from(
+          new Set(
+            result.tasks
+              .map((t) => t.issue.channelId)
+              .filter((id): id is string => Boolean(id)),
+          ),
+        );
+        for (const chId of channelIds) {
+          await dispatchManagedChannelPoolBestEffort(db, companyId, chId, {
+            heartbeat,
+            actor,
+          });
+        }
+      }
       res.status(result.idempotentReplay ? 200 : 201).json(result);
     },
   );
@@ -403,20 +540,38 @@ export function headlessChannelsSchemasRoutes(
         req.body && typeof req.body === "object"
           ? (req.body as Record<string, unknown>)
           : {};
+      const hasNonUuidClientRequestId =
+        typeof b.clientRequestId === "string" &&
+        b.clientRequestId.trim().length > 0 &&
+        !isUuidLike(b.clientRequestId.trim());
       const hasHeadlessBody =
-        b.kvLabels !== undefined ||
         b.labels !== undefined ||
         b.blocks !== undefined ||
         b.schema !== undefined ||
         b.after !== undefined ||
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
-        b.idempotencyKey !== undefined;
+        b.idempotencyKey !== undefined ||
+        (b.text !== undefined && b.body === undefined) ||
+        hasNonUuidClientRequestId;
+      const hasCanonicalOnlyBody =
+        b.kvLabels !== undefined ||
+        b.schemaBlocks !== undefined ||
+        b.attachmentIds !== undefined ||
+        (typeof b.clientRequestId === "string" &&
+          isUuidLike(b.clientRequestId.trim())) ||
+        b.reopen !== undefined ||
+        b.resume !== undefined ||
+        b.interrupt !== undefined ||
+        b.presentation !== undefined ||
+        b.metadata !== undefined ||
+        b.nativeCommand !== undefined;
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
+      const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
-      let targetIssue: typeof issues.$inferSelect;
+      let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
-        targetIssue = await resolveIssueByIdOrIdentifier(
+        targetIssue = await resolveIssueCommentTarget(
           db,
           req.params.id as string,
         );
@@ -426,7 +581,9 @@ export function headlessChannelsSchemasRoutes(
       }
 
       const isHeadless =
-        hasHeadlessBody || hasProfileHeader || targetIssue.channelId !== null;
+        req.actor?.source !== "mcp_oauth" &&
+        (isExplicitHeadless ||
+          (!hasCanonicalOnlyBody && targetIssue.channelId !== null));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
       if (!isHeadless && !isRestrictedKey) {
         next();
@@ -483,11 +640,14 @@ export function headlessChannelsSchemasRoutes(
           data: schemaInput.data as Record<string, unknown>,
         });
       }
-      const validatedBlocks = await validateSchemaBlocks(
-        db,
-        targetIssue.companyId,
-        combinedBlocks,
-      );
+      const validatedBlocks =
+        combinedBlocks.length > 0
+          ? await validateSchemaBlocks(
+              db,
+              targetIssue.companyId,
+              combinedBlocks,
+            )
+          : [];
 
       let bodyText =
         typeof b.body === "string" && b.body.length > 0
@@ -521,15 +681,40 @@ export function headlessChannelsSchemasRoutes(
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
+      const needsSerializedThreadCheck =
+        Boolean(clientRequestId) || afterCursor !== undefined;
+
+      if (!needsSerializedThreadCheck) {
+        const coalesced = await executeCoalescedHeadlessComment(
+          db,
+          targetIssue.companyId,
+          {
+            actor,
+            targetIssue,
+            channelPath,
+            authorUserId,
+            bodyText,
+            mergedKvLabels,
+            validatedBlocks,
+            internal: Boolean(b.internal),
+          },
+        );
+        res.status(coalesced.created ? 201 : 200).json(coalesced.comment);
+        return;
+      }
+
+      const activityRedactor = await createActivityDetailsRedactor(db);
       const publications: ActivityPublication[] = [];
       let committedEvent: BoardEventView | null = null;
 
       const txResult = await db.transaction(async (tx) => {
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(eq(issues.id, targetIssue.id))
-          .for("update");
+        if (needsSerializedThreadCheck) {
+          await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.id, targetIssue.id))
+            .for("update");
+        }
 
         if (clientRequestId) {
           const [existing] = await tx
@@ -590,6 +775,7 @@ export function headlessChannelsSchemasRoutes(
         const [inserted] = await tx
           .insert(issueComments)
           .values({
+            id: mintTimeOrderedUuid(now.getTime()),
             companyId: targetIssue.companyId,
             issueId: targetIssue.id,
             authorAgentId: actor.agentId,
@@ -604,19 +790,39 @@ export function headlessChannelsSchemasRoutes(
             createdAt: now,
             updatedAt: now,
           })
-          .returning();
+          .returning({
+            id: issueComments.id,
+            issueId: issueComments.issueId,
+            body: issueComments.body,
+            authorType: issueComments.authorType,
+            authorUserId: issueComments.authorUserId,
+            authorAgentId: issueComments.authorAgentId,
+            actorProfile: issueComments.actorProfile,
+            kvLabels: issueComments.kvLabels,
+            schemaBlocks: issueComments.schemaBlocks,
+            noSync: issueComments.noSync,
+            createdAt: issueComments.createdAt,
+            xid: sql<string>`pg_current_xact_id()::text`,
+          });
+
+        if (inserted?.xid) {
+          primeDatabaseWorkTransactionId(tx, inserted.xid);
+        }
 
         await tx
           .update(issues)
           .set({ updatedAt: now })
           .where(eq(issues.id, targetIssue.id));
 
-        if (targetIssue.channelId) {
-          await tx
-            .update(channels)
-            .set({ lastActivityAt: now, updatedAt: now })
-            .where(eq(channels.id, targetIssue.channelId));
+        if (inserted && !actor.agentId) {
+          await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+            issueId: targetIssue.id,
+            actor: { userId: authorUserId },
+            commentIds: [inserted.id],
+          });
         }
+
+        await touchChannelsLastActivity(tx, [targetIssue.channelId], now);
 
         await logActivity(
           tx as unknown as Db,
@@ -637,9 +843,12 @@ export function headlessChannelsSchemasRoutes(
               commentId: inserted!.id,
               identifier,
               internal: Boolean(b.internal),
+              source: "headless",
+              ...(actor.actorProfile ? { actorProfile: actor.actorProfile } : {}),
             },
           },
           publications,
+          { redactor: activityRedactor },
         );
 
         committedEvent = await appendBoardEvent(tx, {
@@ -691,11 +900,11 @@ export function headlessChannelsSchemasRoutes(
           ? (req.body as Record<string, unknown>)
           : {};
       const isHeadless =
-        b.kvLabels !== undefined ||
-        b.labels !== undefined ||
-        b.for !== undefined ||
-        b.resultSchema !== undefined ||
-        Boolean(req.header("x-paperclip-actor-profile"));
+        req.actor?.source !== "mcp_oauth" &&
+        (b.labels !== undefined ||
+          b.for !== undefined ||
+          b.resultSchema !== undefined ||
+          Boolean(req.header("x-paperclip-actor-profile")));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
 
       if (!isHeadless && !isRestrictedKey) {
@@ -703,9 +912,9 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
-      let targetIssue: typeof issues.$inferSelect;
+      let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
-        targetIssue = await resolveIssueByIdOrIdentifier(
+        targetIssue = await resolveIssueCommentTarget(
           db,
           req.params.id as string,
         );
@@ -1063,6 +1272,25 @@ export function headlessChannelsSchemasRoutes(
       for (const evt of committedEvents) {
         publishCommittedBoardEvent(evt);
       }
+      if (nextStatus === "done") {
+        await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
+          db,
+          targetIssue.companyId,
+          updatedView.id,
+          updatedView.channelId,
+          { heartbeat, actor },
+        );
+      } else if (
+        updatedView.channelId &&
+        (nextStatus === "todo" || nextStatus === "cancelled" || nextStatus === "blocked")
+      ) {
+        await dispatchManagedChannelPoolBestEffort(
+          db,
+          targetIssue.companyId,
+          updatedView.channelId,
+          { heartbeat, actor },
+        );
+      }
 
       res.json(updatedView);
     },
@@ -1075,13 +1303,13 @@ export function headlessChannelsSchemasRoutes(
       const labelParams = toStringArray(req.query.label);
       const explicitHeadless = req.query.headless === "1" || req.query.headless === "true";
       const isHeadless =
-        explicitHeadless ||
-        req.query.channel !== undefined ||
-        req.query.ready !== undefined ||
-        req.query.after !== undefined ||
-        req.query.assignee !== undefined ||
-        req.query.project !== undefined ||
-        labelParams.some((l) => l.includes("="));
+        req.actor?.source !== "mcp_oauth" &&
+        (explicitHeadless ||
+          req.query.ready !== undefined ||
+          req.query.after !== undefined ||
+          req.query.assignee !== undefined ||
+          req.query.project !== undefined ||
+          labelParams.some((l) => l.includes("=")));
 
       if (!isHeadless) {
         next();
@@ -1355,9 +1583,9 @@ export function headlessChannelsSchemasRoutes(
       const isBrowserRequest =
         Boolean(req.header("referer")) || Boolean(req.header("sec-fetch-mode"));
 
-      let targetIssue: typeof issues.$inferSelect;
+      let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
-        targetIssue = await resolveIssueByIdOrIdentifier(
+        targetIssue = await resolveIssueCommentTarget(
           db,
           req.params.id as string,
         );
@@ -1380,7 +1608,7 @@ export function headlessChannelsSchemasRoutes(
       await assertCanonicalIssueAccess(db, req, targetIssue, "issue:read");
       await assertIssueChannelScopeAccess(db, targetIssue, actor);
 
-      if (!explicitThreadView && isBrowserRequest) {
+      if (!explicitThreadView && (isBrowserRequest || req.actor?.source === "mcp_oauth")) {
         next();
         return;
       }

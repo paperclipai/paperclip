@@ -31,6 +31,7 @@ import {
   type MachineSignInStatus,
   configureRailwaySshSchema,
   createConnectionGrantDelegationSchema,
+  replaceDedicatedAccountAgentsSchema,
   createToolStdioCommandTemplateSchema,
   createToolApplicationSchema,
   createToolConnectionSchema,
@@ -108,6 +109,7 @@ import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.j
 import { connectionIntentService } from "../services/connection-intents.js";
 import { redactRemoteUrlCredential } from "../services/remote-url-credentials.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { createAgentGrantStore, dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
 import type { heartbeatService } from "../services/heartbeat.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
@@ -652,6 +654,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw forbidden("Viewer access is read-only");
     }
     return membership;
+  }
+
+  function canShareDedicatedAccount(req: Request, companyId: string, grant: { createdByUserId?: string | null }) {
+    if (req.actor.type !== "board") return false;
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+    const membership = req.actor.memberships?.find((item) => item.companyId === companyId);
+    if (membership?.status !== "active") return false;
+    const userId = connectionRequestUserId(req);
+    return Boolean(userId && grant.createdByUserId === userId)
+      || ["owner", "admin"].includes(String(membership.membershipRole));
   }
 
   async function isToolConnectionManager(req: Request, companyId: string) {
@@ -1975,7 +1987,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       }, { mutation: false, readContext: connectionRequestContext(req) })));
       visible = visible.filter((_, index) => allowed[index].allowed);
     }
-    res.json({ connections: visible });
+    if (req.actor.type !== "board") {
+      res.json({ connections: visible });
+      return;
+    }
+    // How many of the company's connections this response leaves out: another
+    // person's draft, or a connector whose plugin is unavailable. A board
+    // reader that must know every source (the session replay privacy check)
+    // treats any hidden row as unknown.
+    const total = await svc.countConnections(companyId);
+    res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
   });
 
   router.post("/companies/:companyId/tools/connections", managementGuard("connections:configure", "POST /companies/:companyId/tools/connections", { personal: true }), validate(createToolConnectionSchema), async (req, res) => {
@@ -2058,6 +2079,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
       members: capabilities.canConfigure
         ? await svc.listConnectionAudienceMembers(connection.companyId)
         : [],
+      dedicatedAgentIds: dedicatedIdentityAgentIds(connection, listed.grants),
+      canShareDedicatedIdentity: listed.grants.some((grant) => grant.kind === "agent" && grant.status === "active"
+        && canShareDedicatedAccount(req, connection.companyId, grant)),
     });
   });
 
@@ -2168,6 +2192,36 @@ function connectorEnrollmentPrincipal(req: Request): string {
       details: { connectionId: connection.id, delegationId: delegation.id, agentId },
     });
     res.status(201).json(delegation);
+  });
+
+  router.put("/tool-connections/:connectionId/grants/:grantId/shared-agents", managementGuard("connections:configure", "PUT /tool-connections/:connectionId/grants/:grantId/shared-agents"), validate(replaceDedicatedAccountAgentsSchema), async (req, res) => {
+    assertBoard(req);
+    const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    if (!connection) return;
+    const { grants } = await svc.listConnectionGrants(connection.id, connection.companyId);
+    const grant = grants.find((candidate) => candidate.id === req.params.grantId && candidate.kind === "agent");
+    if (!grant) throw notFound("Dedicated account not found");
+    if (!canShareDedicatedAccount(req, connection.companyId, grant)) {
+      throw forbidden("Only the person who connected this account or a company admin can share it with other agents");
+    }
+    const delegations = await createAgentGrantStore(db).replaceSharedAgents({
+      companyId: connection.companyId,
+      connectionId: connection.id,
+      grantId: grant.id,
+      agentIds: req.body.agentIds,
+      actorUserId: connectionRequestUserId(req)!,
+      actor: connectionRequestActor(req),
+      mayShare: (locked) => canShareDedicatedAccount(req, connection.companyId, locked),
+    });
+    await logActivity(db, {
+      companyId: connection.companyId,
+      ...connectionRequestActor(req),
+      action: "tool_connection.dedicated_account_shared",
+      entityType: "connection_grant",
+      entityId: grant.id,
+      details: { connectionId: connection.id, agentIds: delegations.map((row) => row.agentId) },
+    });
+    res.json({ grantId: grant.id, agentIds: delegations.map((row) => row.agentId) });
   });
 
   router.delete("/tool-connections/:connectionId/grants/:grantId/delegations/:delegationId", managementGuard("connections:profiles", "DELETE /tool-connections/:connectionId/grants/:grantId/delegations/:delegationId", { personal: true }), async (req, res) => {

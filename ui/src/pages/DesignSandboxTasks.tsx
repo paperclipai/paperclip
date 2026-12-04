@@ -8,6 +8,7 @@ import { useAccountIdentity } from "@/api/companies-query";
 import { issuesApi } from "@/api/issues";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
+import { TaskListPagination } from "@/components/TaskListPagination";
 import { TaskList, type TaskListItem } from "@/components/TaskList";
 import { TaskListToolbar } from "@/components/TaskListToolbar";
 import { TruncatedTextMarqueeProvider } from "@/components/TruncatedText";
@@ -85,7 +86,7 @@ export function DesignSandboxTasks() {
     mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) => issuesApi.update(id, data),
     onSuccess: () => { void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId!) }); },
   });
-  const error = tasks.error ?? agents.error ?? projects.error ?? directory.error ?? labels.error ?? unread.error ?? update.error;
+  const error = (tasks.isFetchNextPageError ? null : tasks.error) ?? agents.error ?? projects.error ?? directory.error ?? labels.error ?? unread.error ?? update.error;
   const empty = collection.companyItems.length === 0
     ? <EmptyState icon={ListChecks} message="No tasks in this organization" action="New Task" onAction={() => openNewIssue()} />
     : <EmptyState icon={SearchX} message="No tasks match this view" action="Clear filters" hideActionIcon onAction={collection.clear} />;
@@ -102,7 +103,9 @@ export function DesignSandboxTasks() {
       {collection.narrowed ? <p role="status" className="design-task-results">{collection.matchingItems.length} matching tasks{collection.layout === "list" && collection.visibleItems.length > collection.matchingItems.length ? " · Parent tasks included for context" : ""}</p> : null}
       <div hidden={collection.layout !== "list"} className="design-task-list-panel"><TaskList key={companyId} items={collection.visibleItems} allItems={collection.companyItems} collapsedIds={collection.collapsedIds} onCollapsedIdsChange={collection.setCollapsedIds} emptyState={empty} /></div>
       {collection.layout === "board" ? collection.matchingItems.length ? <KanbanBoard showOverflowFades issues={collection.matchingItems.map(item => item.issue)} agents={agents.data} onUpdateIssue={(id, data) => update.mutate({ id, data })} /> : empty : null}
-      {tasks.hasNextPage ? <div className="flex items-center gap-3 text-sm text-muted-foreground"><span>Search, views and filters cover the {items.length} loaded tasks.</span><Button variant="outline" size="sm" disabled={tasks.isFetchingNextPage} onClick={() => void tasks.fetchNextPage()}>{tasks.isFetchingNextPage ? "Loading…" : "Load more tasks"}</Button></div> : null}
+      <TaskListPagination hasMore={tasks.hasNextPage} isLoadingMore={tasks.isFetchingNextPage}
+        error={tasks.isFetchNextPageError ? tasks.error : null} loadMore={() => { if (!tasks.isFetching) void tasks.fetchNextPage({ cancelRefetch: false }); }}
+        autoLoad={!collection.query && collection.activeFilterCount === 0} />
     </>}
   </div></TruncatedTextMarqueeProvider>;
 }

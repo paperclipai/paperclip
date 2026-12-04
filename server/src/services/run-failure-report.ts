@@ -19,6 +19,7 @@ import { readRunFailureReportingMode, type RunFailureReportingMode } from "../se
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED } from "./plugin-runner-ai-connection.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "./project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "./remote-workspace-environment-reason.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-receipt-limit.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -180,8 +181,12 @@ function isPluginRunnerAiConnectionRequiredBlocker(run: HeartbeatRun, options: R
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
+const WORKSPACE_STORAGE_ENVIRONMENT_REASONS: ReadonlySet<unknown> = new Set([
+  PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE, REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+]);
+
 /** The source project's storage cannot serve the agent's environment, refused before dispatch; the task notice names the owner action. */
-function isProjectStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+function isWorkspaceStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   if (
     run.status !== "failed" || run.errorCode !== "configuration_incomplete" ||
     run.executionStage !== "preparing" || options.phase !== "setup" ||
@@ -189,7 +194,7 @@ function isProjectStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailu
   ) return false;
   const configuration = asRecord(run.resultJson?.configurationIncomplete);
   const recovery = asRecord(run.resultJson?.executionRecovery);
-  return configuration?.reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE &&
+  return WORKSPACE_STORAGE_ENVIRONMENT_REASONS.has(configuration?.reason) &&
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
@@ -432,7 +437,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isLocalPathWorkspaceConfigurationBlocker(run, options) ||
     isRestrictedWorkspaceSourceBlocker(run, options) ||
     isPluginRunnerAiConnectionRequiredBlocker(run, options) ||
-    isProjectStorageEnvironmentBlocker(run, options) ||
+    isWorkspaceStorageEnvironmentBlocker(run, options) ||
     isProjectAccessDenialBlocker(run, options) ||
     isGitConnectionFailure(run, options) ||
     isProviderQuotaFailure(run, options) ||

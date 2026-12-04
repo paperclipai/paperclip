@@ -1,5 +1,6 @@
 import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { OnboardingSignInMark, OnboardingSignInRetry } from "./AdapterLoginChrome";
+import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import type { AiConnectionLoginIntent } from "@paperclipai/shared";
 import { cancelAdapterLoginSession, cancelPendingAdapterLogin, matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import { useQueryView } from "@/components/QueryView";
@@ -8,7 +9,7 @@ import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualif
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { normalizeApiKeyInput } from "../lib/onboarding-login-helpers";
 import { OnboardingApiKeyField } from "./onboarding/OnboardingApiKeyField";
-import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
+import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin, useLoginAttemptHost } from "../lib/agent-computer-login";
 import { agentHarnessType, agentRunner } from "@paperclipai/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -20,7 +21,14 @@ import {
 } from "./AdapterLoginChrome";
 import { useLocalAiLogin } from "./ai-connections/useLocalAiLogin";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { authApi } from "@/api/auth";
 import { cloudInferenceApi } from "@/api/cloud-inference";
+import {
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  getCloudTrialOnboardingVariant,
+  shouldSkipEarlyOnboardingSetupDraft,
+  type CloudTrialInferenceStatusCompat,
+} from "@/lib/cloud-trial-gate";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import { useConnectionModelsState } from "./ai-connections/useConnectionModels";
 import type { AiConnectionBinding } from "@paperclipai/shared";
@@ -41,7 +49,7 @@ import type {
   Environment,
   InstanceSettings,
 } from "@paperclipai/shared";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
 import { AdapterLoginPanel, ModelDropdown } from "./AgentConfigForm";
 import {
   CONNECT_SOURCE_NAMES,
@@ -163,7 +171,7 @@ import { buildFixedClaudeOAuthBinding, CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./envi
 import { defaultCreateValues } from "./agent-config-defaults";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
-import { buildNewAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
+import { buildNewAgentRuntimeConfig, buildOnboardingAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "@paperclipai/adapter-cursor-local";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "@paperclipai/adapter-gemini-local";
@@ -197,9 +205,20 @@ import { DEFAULT_AGENT_ROLE } from "../lib/onboarding-agent-role";
 import { capsuleHeroMotion, capsuleRoomEnter, capsuleRoomExit, heroRoomArrival, heroRoomMotion, ledeMotion, stepContentMotion, titleSwapMotion } from "./onboarding/onboarding-motion";
 import { Badge } from "@/components/ui/badge";
 import {
+  captureOnboardingAdvancedToggled,
+  captureOnboardingApiKeySubmitted,
+  captureOnboardingCredentialModeSwitched,
+  captureOnboardingLaunchClicked,
+  captureOnboardingModelSourceSelected,
+  captureOnboardingOAuthProgress,
   captureOnboardingStepCompleted,
   captureOnboardingStepFailed,
+  captureOnboardingStepNavigated,
+  captureOnboardingStepSubmitted,
+  captureOnboardingTrialCtaClicked,
+  onboardingAnalyticsStepFor,
   useOnboardingAnalytics,
+  type OnboardingAnalyticsOutcome,
 } from "@/lib/analytics/onboarding-analytics";
 import {
   ArrowLeft,
@@ -658,10 +677,25 @@ function OnboardingWizardInner({
     (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && savedKeys.storedLogin.data))
       ? "subscription" : savedKeys.options.length || adapterType === "opencode_local" ? "api" : "subscription"
   );
+  const [connectAnalyticsOverride, setConnectAnalyticsOverride] = useState<{
+    outcome: OnboardingAnalyticsOutcome;
+    adapterType: string;
+    provider: string;
+  } | null>(null);
   const onboardingAnalytics = useOnboardingAnalytics({
     open: effectiveOnboardingOpen,
     step,
-    connectOutcome: credentialMode === "api" ? "api_key" : "subscription",
+    connectOutcome: connectAnalyticsOverride?.outcome ?? (credentialMode === "api" ? "api_key" : "subscription"),
+    companyId: createdCompanyId,
+    provider: connectAnalyticsOverride?.provider ?? aiProviderForAdapter(adapterType),
+    adapterType: connectAnalyticsOverride?.adapterType ?? adapterType,
+    role: agentRole,
+    connectPhase,
+    hadError: Boolean(error),
+    stepViewMeta: {
+      savedKeysCount: savedKeys.options.length,
+      hasExistingSubscription: savedKeys.subscriptions.length > 0,
+    },
   });
   const [createdCompanyPrefix, setCreatedCompanyPrefix] = useState<
     string | null
@@ -823,7 +857,21 @@ function OnboardingWizardInner({
       setEntryStep(initialStepRef.current);
     }
     if (!previousRequest?.open) {
-      onboardingAnalytics.opened(initialStepRef.current && !resumesRouteDraft ? initialStepRef.current : step, step);
+      const targetEntryStep = initialStepRef.current && !resumesRouteDraft ? initialStepRef.current : step;
+      const openSource = resumesRouteDraft
+        ? "resume_draft"
+        : !onboardingOpen
+          ? "route"
+          : routeCompanyId
+            ? "auto_open"
+            : "manual";
+      onboardingAnalytics.opened(targetEntryStep, step, {
+        companyId: routeCompanyId ?? createdCompanyIdRef.current,
+        source: openSource,
+        isMobile: mobileOnboardingViewport,
+        resumedDraft: resumesRouteDraft,
+        hasExistingCompany: Boolean(routeCompanyId || createdCompanyIdRef.current),
+      });
     }
     if (routeCompanyId) {
       // Claim ownership only when the route *introduces* a company. A route
@@ -941,12 +989,41 @@ function OnboardingWizardInner({
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: effectiveOnboardingOpen && step >= 3 && step <= 5,
   });
+  const { data: onboardingSession, isPending: onboardingSessionPending } = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    enabled: effectiveOnboardingOpen,
+  });
+  const sessionOnboardingVariant =
+    (onboardingSession as { onboardingVariant?: string; browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.onboardingVariant ??
+    (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
+    null;
   const cloudTrialInferenceEnabled = experimentalSettingsForLogin?.enableCloudTrialInference === true;
-  const { data: cloudTrialStatus } = useQuery({
+  const cloudTrialStatusQueryEnabled =
+    effectiveOnboardingOpen &&
+    step >= 3 &&
+    Boolean(createdCompanyId) &&
+    (cloudTrialInferenceEnabled ||
+      Boolean(cloudInstance) ||
+      sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
+  const { data: cloudTrialStatusRaw, isPending: cloudTrialStatusPending } = useQuery({
     queryKey: queryKeys.cloudInference.status(createdCompanyId ?? "__none__"),
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
-    enabled: effectiveOnboardingOpen && step === 4 && Boolean(createdCompanyId) && cloudTrialInferenceEnabled,
+    enabled: cloudTrialStatusQueryEnabled,
   });
+  const onboardingVariantPending =
+    (effectiveOnboardingOpen && onboardingSessionPending) ||
+    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending);
+  const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
+  const resolvedOnboardingVariant =
+    cloudTrialStatus?.onboardingVariant
+      ? getCloudTrialOnboardingVariant(cloudTrialStatus)
+      : sessionOnboardingVariant ?? "baseline";
+  const isFreeInferenceOnboarding =
+    resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
+    (!cloudTrialStatus ||
+      cloudTrialStatus.status === "not_issued" ||
+      cloudTrialStatus.status === "active");
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
     Boolean(cloudTrialStatus) &&
@@ -955,7 +1032,8 @@ function OnboardingWizardInner({
   const trackedTrialExposureCompaniesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!effectiveOnboardingOpen || step !== 4 || !createdCompanyId) return;
+    if (!effectiveOnboardingOpen || !createdCompanyId) return;
+    if (step !== 4 && !(step === 3 && isFreeInferenceOnboarding)) return;
     if (trackedTrialExposureCompaniesRef.current.has(createdCompanyId)) return;
     trackedTrialExposureCompaniesRef.current.add(createdCompanyId);
     void cloudInferenceApi
@@ -966,48 +1044,94 @@ function OnboardingWizardInner({
       .catch(() => {
         // Best-effort analytics must never interrupt onboarding.
       });
-  }, [effectiveOnboardingOpen, step, createdCompanyId]);
+  }, [effectiveOnboardingOpen, step, createdCompanyId, isFreeInferenceOnboarding]);
 
-  async function handleStartWithCloudTrial() {
+  async function handleStartWithCloudTrial(options?: { launchToChat?: boolean }) {
     if (!createdCompanyId || startingCloudTrial || loading) return;
+    captureOnboardingTrialCtaClicked({ companyId: createdCompanyId });
     setStartingCloudTrial(true);
     setError(null);
     try {
-      const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
-      const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
-      await setupSave.current.catch(() => {});
-      const hire = await agentsApi.hire(createdCompanyId, {
-        ...(setupAgentId ? { setupAgentId } : {}),
-        name: hireName,
-        appearance: agentAppearance,
-        role: agentRole,
-        ...(restoredSetup?.companyId === createdCompanyId ? { reportsTo: restoredSetup.reportsTo } : {}),
-        adapterType: "paperclip_runner",
-        adapterConfig: {
-          provider: "opencode",
-          model: trialModel,
-        },
-        onboardingFirstAgent: true,
-        ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId
-          ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
-          : {}),
-        runtimeConfig: {
-          ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
-          cloudTrialInference: true,
-        },
-      });
-      if (hire.approval) {
-        await approvalsApi.approve(
-          hire.approval.id,
-          "Approved during onboarding starter-credit setup.",
-        );
-        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(createdCompanyId) });
+      let agentId = createdAgentId;
+      if (!agentId) {
+        const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
+        const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
+        await setupSave.current.catch(() => {});
+        const hire = await agentsApi.hire(createdCompanyId, {
+          ...(setupAgentId ? { setupAgentId } : {}),
+          name: hireName,
+          appearance: agentAppearance,
+          role: agentRole,
+          ...(restoredSetup?.companyId === createdCompanyId ? { reportsTo: restoredSetup.reportsTo } : {}),
+          adapterType: "paperclip_runner",
+          adapterConfig: {
+            provider: "opencode",
+            model: trialModel,
+          },
+          onboardingFirstAgent: true,
+          ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId
+            ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
+            : {}),
+          runtimeConfig: {
+            ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
+            cloudTrialInference: true,
+          },
+        });
+        if (hire.approval) {
+          await approvalsApi.approve(
+            hire.approval.id,
+            "Approved during onboarding starter-credit setup.",
+          );
+          queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(createdCompanyId) });
+        }
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(createdCompanyId) });
+        agentId = hire.agent.id;
+        setCreatedAgentId(agentId);
       }
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(createdCompanyId) });
-      setCreatedAgentId(hire.agent.id);
-      setStep(5);
+      setConnectAnalyticsOverride({
+        outcome: "cloud_trial",
+        adapterType: "paperclip_runner",
+        provider: "opencode",
+      });
+      if (options?.launchToChat) {
+        await prepareChat(createdCompanyId, agentId).issue;
+        captureOnboardingStepCompleted("launch", "succeeded", {
+          companyId: createdCompanyId,
+          adapterType: "paperclip_runner",
+          provider: "opencode",
+        });
+        if (!stillTheSameCompany(createdCompanyId)) return;
+        onboardingAnalytics.finished();
+        const prefix = createdCompanyPrefix;
+        setSelectedCompanyId(createdCompanyId, { source: "route_sync" });
+        reset();
+        closeOnboarding();
+        navigate(`${prefix ? `/${prefix}` : ""}/chats/${agentId}`, {
+          state: { onboardingWelcome: true },
+        });
+      } else {
+        setStep(5);
+      }
     } catch (err) {
+      if (options?.launchToChat) {
+        captureOnboardingStepCompleted("launch", "failed", { companyId: createdCompanyId });
+        captureOnboardingStepFailed({
+          step: "launch",
+          reason: "launch_failed",
+          companyId: createdCompanyId,
+          provider: "opencode",
+          adapterType: "paperclip_runner",
+        });
+      } else {
+        captureOnboardingStepFailed({
+          step: "connect_model",
+          reason: "cloud_trial_failed",
+          companyId: createdCompanyId,
+          provider: "opencode",
+          adapterType: "paperclip_runner",
+        });
+      }
       setError(err instanceof Error ? err.message : "Could not start right away");
     } finally {
       setStartingCloudTrial(false);
@@ -1120,8 +1244,38 @@ function OnboardingWizardInner({
       effectiveOnboardingOpen &&
       step === 4,
   });
-  const loginProviderSupportsPty = environmentSupportsLoginPty(
-    resolvedLoginEnvironment,
+  // A newly prepared draft can host its own login before the cached company availability includes it.
+  const ownLoginCandidate = environmentLoginRequiresAgent(resolvedLoginEnvironment, loginEnvironmentCapabilities) &&
+    environmentSupportsLoginPty(resolvedLoginEnvironment, loginEnvironmentCapabilities, adapterType) &&
+    preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets,
+      { ownEnvironmentId: resolvedLoginEnvironmentId, allowAutomatic: false }) === resolvedLoginEnvironmentId;
+  const agentSettledOnChoice = (agent: Pick<Agent, "adapterType" | "adapterConfig">) =>
+    agentHarnessType(agent.adapterType, agent.adapterConfig) === adapterType
+    && (!model.trim() || agent.adapterConfig?.model === model.trim());
+  const loginAgentId = createdAgentId ?? setupAgentId;
+  const loginAgentQuery = useQuery({
+    queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
+    queryFn: () => agentsApi.get(loginAgentId!, createdCompanyId!),
+    enabled: ownLoginCandidate && Boolean(loginAgentId) && credentialMode !== "api"
+      && effectiveOnboardingOpen && step === 4,
+    refetchInterval: (query) => {
+      const agent = query.state.data;
+      if (query.state.status === "error") return false;
+      const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
+      return agent && (agent.lifecycleError || (agentSettledOnChoice(agent)
+        && (agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
+          || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)))) ? false : 500;
+    },
+  });
+  const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const loginAgentSettled = Boolean(loginAgent && agentSettledOnChoice(loginAgent));
+  const ownLoginComputerReady = loginAgent && loginAgentSettled &&
+    agentComputerHostsLogin(loginAgent, resolvedLoginEnvironmentId, instanceSettingsForLogin?.defaultEnvironmentId ?? null);
+  const candidateHostId = preferredLoginEnvironmentId(resolvedLoginEnvironment, adapterType, loginEnvironmentCapabilities?.pluginLoginTargets,
+    { ownEnvironmentId: ownLoginComputerReady ? resolvedLoginEnvironmentId : null });
+  const loginHost = loginEnvironmentList.find(env => env.id === candidateHostId);
+  const candidateSupportsPty = environmentSupportsLoginPty(
+    loginHost,
     loginEnvironmentCapabilities,
     adapterType,
   );
@@ -1159,36 +1313,32 @@ function OnboardingWizardInner({
     return () => { connectAttemptRef.current++; };
   }, [effectiveOnboardingOpen, createdCompanyId, adapterType, credentialMode, step]);
 
-  const canShowAdapterLogin = Boolean(
-    adapterCaps.login != null &&
-      resolvedLoginEnvironmentId &&
-      createdCompanyId &&
-      loginProviderSupportsPty,
-  );
-  const loginRequiresAgent = canShowAdapterLogin && environmentLoginRequiresAgent(resolvedLoginEnvironment);
-  const loginAgentId = createdAgentId ?? setupAgentId;
-  const loginAgentQuery = useQuery({
-    queryKey: queryKeys.agents.detail(loginAgentId ?? "none"),
-    queryFn: () => agentsApi.get(loginAgentId!, createdCompanyId!),
-    enabled: loginRequiresAgent && Boolean(loginAgentId) && credentialMode !== "api"
-      && effectiveOnboardingOpen && step === 4,
-    refetchInterval: (query) => {
-      const agent = query.state.data;
-      if (query.state.status === "error") return false;
-      const instanceDefault = instanceSettingsForLogin?.defaultEnvironmentId ?? null;
-      return agent && (agent.lifecycleError || agentComputerHostsLogin(agent, resolvedLoginEnvironmentId, instanceDefault)
-        || agentComputerAwaitsHire(agent, resolvedLoginEnvironmentId, instanceDefault)) ? false : 1000;
-    },
-  });
-  const loginAgent = loginAgentQuery.data?.id === loginAgentId ? loginAgentQuery.data : null;
+  const candidateRequiresAgent = environmentLoginRequiresAgent(loginHost, loginEnvironmentCapabilities);
   const loginComputer = useAgentComputerLogin({
-    required: loginRequiresAgent,
+    required: candidateRequiresAgent && candidateHostId === resolvedLoginEnvironmentId,
     agent: loginAgent,
-    environmentId: resolvedLoginEnvironmentId,
+    environmentId: candidateHostId,
     instanceDefaultEnvironmentId: instanceSettingsForLogin?.defaultEnvironmentId ?? null,
+    settled: loginAgentSettled,
+    holdKey: JSON.stringify([adapterType, model.trim()]),
   });
-  const loginComputerReady = loginComputer.ready;
-  const loginOnOwnComputer = loginRequiresAgent && loginComputer.ownComputer;
+  const inLoginStep = effectiveOnboardingOpen && step === 4 && credentialMode !== "api" && connectPhase !== "idle";
+  const host = useLoginAttemptHost(
+    JSON.stringify([createdCompanyId, adapterType, model, runner, resolvedLoginEnvironmentId]),
+    inLoginStep,
+    connectPhase !== "collapsing" && !connectPhase.startsWith("unwind"),
+    {
+      environmentId: candidateHostId,
+      requiresAgent: candidateRequiresAgent,
+      ready: loginComputer.ready,
+      canLogin: candidateSupportsPty,
+      agentId: loginComputer.ownComputer ? loginAgentId ?? undefined : undefined,
+    },
+  );
+  const loginHostId = host.environmentId;
+  const loginComputerReady = host.ready;
+  const loginRequiresAgent = host.requiresAgent;
+  const canShowAdapterLogin = Boolean(adapterCaps.login && createdCompanyId && loginHostId && host.canLogin);
   const loginComputerReadFailed = loginRequiresAgent && !loginComputerReady && loginAgentQuery.isError;
   const loginComputerError = !loginRequiresAgent || loginComputerReady ? null
     : loginComputerReadFailed ? "Could not check your agent's computer." : loginAgent?.lifecycleError ?? null;
@@ -1246,7 +1396,7 @@ function OnboardingWizardInner({
   const managedSubscriptionIntent: AiConnectionLoginIntent | undefined = managedSubscriptionProvider
     ? { provider: managedSubscriptionProvider, method: "subscription", name: `My ${CONNECT_SOURCE_NAMES[adapterType] ?? managedProvider} subscription`, ownership: "personal", agentIds: [], allAgents: true }
     : undefined;
-  const loginTarget = { environmentId: resolvedLoginEnvironmentId ?? "", aiConnection: managedSubscriptionIntent };
+  const loginTarget = { environmentId: loginHostId ?? "", aiConnection: managedSubscriptionIntent };
   const dismissedLoginResumes = useRef(new Set<string>());
   const loginResumeKey = JSON.stringify([createdCompanyId, adapterType]);
   const activeLoginSessionQuery = useQuery({
@@ -1395,7 +1545,8 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError || mobileDesktopHandoffAvailable) return;
+      || setupError || mobileDesktopHandoffAvailable
+      || shouldSkipEarlyOnboardingSetupDraft({ isFreeInferenceOnboarding, onboardingVariantPending })) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
     preparingSetup.current.add(companyId);
@@ -1423,7 +1574,7 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable]);
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
@@ -1747,6 +1898,15 @@ function OnboardingWizardInner({
 
 
   function unwindConnectStep() {
+    if (credentialMode !== "api" && connectPhase !== "idle" && connectPhase !== "unwindRow") {
+      captureOnboardingOAuthProgress({
+        stage: "abandoned",
+        provider: managedProvider ?? adapterType,
+        adapterType,
+        phase: connectPhase,
+        companyId: createdCompanyId,
+      });
+    }
     setOpenedClaudeSessionId(null);
     localLogin.cancel();
     localLoginPrimary.resetSubmitting();
@@ -1782,6 +1942,13 @@ function OnboardingWizardInner({
    */
   function openConnectAuthorization() {
     if ((connectPhase !== "ready" && connectPhase !== "waiting") || !connectAuthUrl || retryLogin) return;
+    captureOnboardingOAuthProgress({
+      stage: "auth_link_opened",
+      provider: managedProvider ?? adapterType,
+      adapterType,
+      phase: connectPhase,
+      companyId: createdCompanyId,
+    });
     window.open(connectAuthUrl, "_blank", "noreferrer,noopener");
     setConnectPhase("waiting");
   }
@@ -1790,6 +1957,13 @@ function OnboardingWizardInner({
     if (setupError) { setSetupError(false); setSetupAttempt(value => value + 1); setError(null); return; }
     if (browserSignInUnavailable) return;
     if (retryLogin) {
+      captureOnboardingOAuthProgress({
+        stage: "retried",
+        provider: managedProvider ?? adapterType,
+        adapterType,
+        phase: connectPhase,
+        companyId: createdCompanyId,
+      });
       setConnectAuthUrl(null);
       setSubmitLoginCode(null);
       setRetryLogin(null);
@@ -1808,12 +1982,38 @@ function OnboardingWizardInner({
       openConnectAuthorization();
       return;
     }
-    if (localLoginPrimary.runPrimary()) return;
+    if (localLoginPrimary.runPrimary()) {
+      const stage =
+        localLoginAction?.kind === "retry"
+          ? "retried"
+          : localLoginAction?.kind === "open_sign_in"
+            ? "auth_link_opened"
+            : null;
+      if (stage) {
+        captureOnboardingOAuthProgress({
+          stage,
+          provider: managedProvider ?? adapterType,
+          adapterType,
+          phase: connectPhase,
+          companyId: createdCompanyId,
+        });
+      }
+      return;
+    }
     // The hold owns the hire once "Connecting" is showing. That now starts at
     // the paste, before the credential exists, so Cmd+Enter here would hire
     // against a source with nothing to run on.
     if (connectPhase === "connecting") return;
     if (connectStepLoggingIn) return;
+    if (credentialMode === "api") {
+      captureOnboardingApiKeySubmitted({
+        provider: managedProvider ?? adapterType,
+        adapterType,
+        usedSavedKey: Boolean(selectedApiKey),
+        companyId: createdCompanyId,
+      });
+    }
+    setConnectAnalyticsOverride(null);
     void handleGiveHeartbeat();
   }
 
@@ -2026,6 +2226,21 @@ function OnboardingWizardInner({
     setCreatedCompanyGoalId(null);
   }
 
+  function navigateToStep(nextStep: Step, via: "back_button" | "step_indicator") {
+    const fromStep = onboardingAnalyticsStepFor(step);
+    const toStep = onboardingAnalyticsStepFor(nextStep);
+    if (fromStep && toStep && fromStep !== toStep) {
+      captureOnboardingStepNavigated({
+        fromStep,
+        toStep,
+        direction: nextStep < step ? "back" : "jump",
+        via,
+        companyId: createdCompanyId,
+      });
+    }
+    setStep(nextStep);
+  }
+
   function handleClose() {
     onboardingAnalytics.dismissed(step);
     reset();
@@ -2104,10 +2319,24 @@ function OnboardingWizardInner({
     }
     setLoading(true);
     setError(null);
-    captureOnboardingStepCompleted("review");
+    const launchAdapterType = connectAnalyticsOverride?.adapterType ?? adapterType;
+    const launchProvider = connectAnalyticsOverride?.provider ?? (managedProvider ?? adapterType);
+    const launchOutcome =
+      connectAnalyticsOverride?.outcome ?? (credentialMode === "api" ? "api_key" : "subscription");
+    captureOnboardingLaunchClicked({
+      companyId: createdCompanyId,
+      adapterType: launchAdapterType,
+      provider: launchProvider,
+      outcome: launchOutcome,
+    });
+    captureOnboardingStepCompleted("review", undefined, { companyId: createdCompanyId });
     try {
       await prepareChat(createdCompanyId, createdAgentId).issue;
-      captureOnboardingStepCompleted("launch", "succeeded");
+      captureOnboardingStepCompleted("launch", "succeeded", {
+        companyId: createdCompanyId,
+        adapterType: launchAdapterType,
+        provider: launchProvider,
+      });
       if (!stillTheSameCompany(createdCompanyId)) return;
       onboardingAnalytics.finished();
       const prefix = createdCompanyPrefix;
@@ -2118,8 +2347,14 @@ function OnboardingWizardInner({
       closeOnboarding();
       navigate(`${prefix ? `/${prefix}` : ""}/chats/${agentId}`, { state: { onboardingWelcome: true } });
     } catch (err) {
-      captureOnboardingStepCompleted("launch", "failed");
-      captureOnboardingStepFailed({ step: "launch", reason: "launch_failed" });
+      captureOnboardingStepCompleted("launch", "failed", { companyId: createdCompanyId });
+      captureOnboardingStepFailed({
+        step: "launch",
+        reason: "launch_failed",
+        companyId: createdCompanyId,
+        adapterType: launchAdapterType,
+        provider: launchProvider,
+      });
       setError(err instanceof Error ? err.message : "Failed to open your chat. Please try again.");
     } finally {
       setLoading(false);
@@ -2328,11 +2563,14 @@ function OnboardingWizardInner({
     return config;
   }
 
-  function buildSetupRuntimeConfig(heartbeatEnabled: boolean, existingAgent?: Agent) {
+  function buildSetupRuntimeConfig(existingAgent?: Agent) {
     const savedAgent = existingAgent ?? restoredSetup;
-    const { aiConnection: _savedBinding, ...runtimeConfig } = savedAgent?.companyId === createdCompanyId ? savedAgent.runtimeConfig : {};
+    const runtimeConfig = buildOnboardingAgentRuntimeConfig(
+      savedAgent?.companyId === createdCompanyId ? savedAgent.runtimeConfig : {},
+      { preserveExisting: Boolean(existingAgent) },
+    );
     const binding = managedBindingForStep();
-    return { ...runtimeConfig, ...(!existingAgent ? buildNewAgentRuntimeConfig({ heartbeatEnabled }) : {}), ...(binding ? { aiConnection: binding } : {}) };
+    return { ...runtimeConfig, ...(binding ? { aiConnection: binding } : {}) };
   }
 
   const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
@@ -2340,7 +2578,7 @@ function OnboardingWizardInner({
       ...(sourceSelected && runnerDiscoveryReady ? {
         adapterType, runner,
         adapterConfig: buildAdapterConfig(Boolean(apiKeySecretRef.current?.binding)),
-        defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(false),
+        defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(),
         metadata: { ...restoredSetup?.metadata, setupAdapterPending: false },
       } : {}),
     })
@@ -2352,7 +2590,10 @@ function OnboardingWizardInner({
     const save = () => {
       setupSave.current = setupSave.current.catch(() => {}).then(async () => {
         if (!stillTheSameCompany(companyId) || hiringAgentRef.current !== null) return;
-        await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+        const saved = await agentsApi.update(id, JSON.parse(setupSnapshot), companyId);
+        if (!stillTheSameCompany(companyId)) return;
+        await queryClient.cancelQueries({ queryKey: queryKeys.agents.detail(id) });
+        queryClient.setQueryData(queryKeys.agents.detail(id), saved);
       });
       void setupSave.current.catch(cause => {
         if (stillTheSameCompany(companyId)) setError(cause instanceof Error ? cause.message : "Could not save agent setup.");
@@ -2369,6 +2610,7 @@ function OnboardingWizardInner({
     isCurrent = () => true,
     onQualifiedConfig?: (config: Record<string, unknown>, adapters: AdapterInfo[], environmentId: string | null) => void,
     existingAgent?: Agent,
+    onTestedConfig?: (config: Record<string, unknown>) => void,
   ): Promise<AdapterEnvironmentTestResult | null> {
     if (!runnerDiscoveryReady) return null;
     if (!createdCompanyId) {
@@ -2494,18 +2736,28 @@ function OnboardingWizardInner({
           };
           onQualifiedConfig?.(testedConfig, qualified.adapters, environmentId);
         }
-        const result = await agentsApi.testEnvironment(
-          createdCompanyId,
-          adapterType,
-          {
-            adapterConfig: testedConfig,
-            ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
-            ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
-            ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}),
-            environmentId,
+        const automaticSubscription = credentialMode === "subscription"
+          && ["claude_local", "codex_local"].includes(adapterType);
+        const tested = await selectOnboardingModel({
+          explicitModel: automaticSubscription && !createdAgentId ? undefined
+            : typeof testedConfig.model === "string" ? testedConfig.model : undefined,
+          candidates: automaticSubscription ? localLoginHealth.data?.onboardingModels?.[adapterType] : undefined,
+          signal, isCurrent: testIsCurrent,
+          probe: async selectedModel => {
+            const config = selectedModel ? { ...testedConfig, model: selectedModel } : testedConfig;
+            const result = await agentsApi.testEnvironment(createdCompanyId, adapterType, {
+              adapterConfig: config,
+              ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
+              ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
+              ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}), environmentId,
+            }, { signal });
+            return result;
           },
-          { signal },
-        );
+        });
+        if (!tested || !testIsCurrent()) return null;
+        const result = tested.result;
+        if (tested.model) testedConfig = { ...testedConfig, model: tested.model };
+        if (!blocksAgentCreate(result)) onTestedConfig?.(testedConfig);
         if (!testIsCurrent()) return null;
         if (blocksAgentCreate(result)) {
           captureOnboardingStepFailed({
@@ -2571,6 +2823,10 @@ function OnboardingWizardInner({
       setSelectedCompanyId(company.id);
       setStep(3);
     } catch (err) {
+      captureOnboardingStepFailed({
+        step: "name_org",
+        reason: "company_create_failed",
+      });
       setError(err instanceof Error ? err.message : "Failed to create organization");
     } finally {
       creatingCompanyRef.current = false;
@@ -2721,7 +2977,7 @@ function OnboardingWizardInner({
         // stored login, would lock out a customer who has since fixed the
         // problem or signed in.
         const cachedUsable =
-          !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
+          credentialMode !== "subscription" && !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
           !blocksAgentCreate(adapterEnvResult)
             ? adapterEnvResult
@@ -2729,16 +2985,16 @@ function OnboardingWizardInner({
         const result =
           cachedUsable ??
           (await runAdapterEnvironmentTest(hireAdapterConfig, shouldApplyStoredClaudeLogin, isCurrent,
-            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent));
+            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent, config => { hireAdapterConfig = config; }));
         if (!result || !isCurrent()) return;
         // Block the hire on a failed environment test. Also block it on a
         // pass or a warn result that reports missing authentication — the
         // agent cannot run without one of those.
         if (blocksAgentCreate(result)) {
-          const nativeCodexError = adapterType === "codex_local" && result.adapterType === "paperclip_runner"
+          const nativeConnectionError = ["codex_local", "claude_local"].includes(adapterType) && result.adapterType === "paperclip_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
           setError(
-            nativeCodexError || (result.status === "fail"
+            nativeConnectionError || (result.status === "fail"
               ? cloudInstance
                 ? "Paperclip couldn't finish connecting this agent. Try connecting again."
                 : "The environment test failed. Fix the reported checks before you hire this agent."
@@ -2761,7 +3017,7 @@ function OnboardingWizardInner({
           adapterType,
           adapterConfig: hireAdapterConfig,
           ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
-          runtimeConfig: buildSetupRuntimeConfig(true, existingAgent),
+          runtimeConfig: buildSetupRuntimeConfig(existingAgent),
         }, createdCompanyId);
         if (!isCurrent()) return;
         rememberConnectedSelection(createdAgentId);
@@ -2819,7 +3075,7 @@ function OnboardingWizardInner({
         // The wizard no longer composes or overwrites it.
         onboardingFirstAgent: true,
         ...(restoredSetup?.companyId === createdCompanyId && restoredSetup.defaultEnvironmentId ? { defaultEnvironmentId: resolvedLoginEnvironmentId } : {}),
-        runtimeConfig: buildSetupRuntimeConfig(true)
+        runtimeConfig: buildSetupRuntimeConfig()
       });
       if (!isCurrent()) return;
       if (hire.approval) {
@@ -2938,8 +3194,17 @@ function OnboardingWizardInner({
       // handler whose guard is a piece of state the first one has not set
       // yet — two organizations for one name, two agents for one hire.
       if (loading) return;
-      if (step === 1 && companyName.trim()) void handleCreateCompany();
-      else if (step === 3 && agentName.trim()) setStep(4);
+      if (step === 1 && companyName.trim()) {
+        captureOnboardingStepSubmitted({ step: "name_org", via: "enter", companyId: createdCompanyId });
+        void handleCreateCompany();
+      } else if (step === 3 && agentName.trim()) {
+        captureOnboardingStepSubmitted({ step: "create_agent", via: "enter", companyId: createdCompanyId });
+        if (isFreeInferenceOnboarding) {
+          void handleStartWithCloudTrial({ launchToChat: true });
+        } else {
+          setStep(4);
+        }
+      }
       // `connectStepReady`, the same predicate the step's button uses. Spelling
       // the condition out here again is what let this path hire against a
       // source the tile row had never shown, after the button was gated and
@@ -2953,9 +3218,10 @@ function OnboardingWizardInner({
         agentName.trim() &&
         connectStepReady &&
         (retryLogin || submitLoginCode || Boolean(localLoginAction && !localLoginAction.disabled) || !connectStepLoggingIn)
-      )
+      ) {
+        captureOnboardingStepSubmitted({ step: "connect_model", via: "enter", companyId: createdCompanyId });
         handleConnectStepPrimary();
-      else if (step === 5) handleLaunchToChat();
+      } else if (step === 5) handleLaunchToChat();
     }
   }
 
@@ -3085,26 +3351,32 @@ function OnboardingWizardInner({
                   count would visibly skip from 1 to 3. */}
               {!showsAgentArcStepper && (
                 <Stepper
-                  step={onboardingStepPositionFor(step)}
-                  total={ONBOARDING_WIZARD_STEPS.length}
-                  labels={ONBOARDING_STEP_LABELS}
-                  canJumpToStep={(target) =>
-                    canJumpToOnboardingStep({
-                      targetStep: ONBOARDING_WIZARD_STEPS[target - 1]!,
+                  step={isFreeInferenceOnboarding ? (step === 1 ? 1 : 2) : onboardingStepPositionFor(step)}
+                  total={isFreeInferenceOnboarding ? 2 : ONBOARDING_WIZARD_STEPS.length}
+                  labels={
+                    isFreeInferenceOnboarding
+                      ? (["Name your organization", "Create your first agent"] as const)
+                      : ONBOARDING_STEP_LABELS
+                  }
+                  canJumpToStep={(target) => {
+                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    return canJumpToOnboardingStep({
+                      targetStep: targetSteps[target - 1]!,
                       currentStep: step,
                       entryStep,
-                    })
-                  }
-                  onJumpToStep={(target) =>
-                    setStep(ONBOARDING_WIZARD_STEPS[target - 1]! as Step)
-                  }
+                    });
+                  }}
+                  onJumpToStep={(target) => {
+                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    navigateToStep(targetSteps[target - 1]! as Step, "step_indicator");
+                  }}
                 />
               )}
 
               {/* The agent arc's progress strip. Numbered 1–3 over the wizard's
                   steps 3–5, because company creation already happened in Cloud
                   and the mission step is skipped when it did. */}
-              {showsAgentArcStepper && (
+              {showsAgentArcStepper && !isFreeInferenceOnboarding && (
                 <Stepper
                   step={agentArcStepFor(step)!}
                   canJumpToStep={(target) =>
@@ -3114,7 +3386,7 @@ function OnboardingWizardInner({
                       entryStep,
                     })
                   }
-                  onJumpToStep={(target) => setStep(AGENT_ARC_WIZARD_STEPS[target - 1]! as Step)}
+                  onJumpToStep={(target) => navigateToStep(AGENT_ARC_WIZARD_STEPS[target - 1]! as Step, "step_indicator")}
                 />
               )}
 
@@ -3281,7 +3553,11 @@ function OnboardingWizardInner({
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.nativeEvent.isComposing && agentName.trim()) {
                           e.preventDefault();
-                          setStep(4);
+                          if (isFreeInferenceOnboarding) {
+                            void handleStartWithCloudTrial({ launchToChat: true });
+                          } else {
+                            setStep(4);
+                          }
                         }
                       }}
                       autoFocus
@@ -3312,7 +3588,7 @@ function OnboardingWizardInner({
                         </div>
                         <Button
                           size="sm"
-                          onClick={handleStartWithCloudTrial}
+                          onClick={() => void handleStartWithCloudTrial()}
                           disabled={startingCloudTrial || loading}
                           className="shrink-0"
                         >
@@ -3332,10 +3608,15 @@ function OnboardingWizardInner({
                     </div>
                   )}
                   {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
-                    <MobileDesktopNudge key={createdCompanyId} destination={desktopOnboardingDestination} onDismiss={() => {
-                      setDesktopNudgeDismissedFor(createdCompanyId);
-                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                    }} />
+                    <MobileDesktopNudge
+                      key={createdCompanyId}
+                      destination={desktopOnboardingDestination}
+                      companyId={createdCompanyId}
+                      onDismiss={() => {
+                        setDesktopNudgeDismissedFor(createdCompanyId);
+                        modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                      }}
+                    />
                   )}
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
@@ -3356,6 +3637,12 @@ function OnboardingWizardInner({
                       settling={connectPhase === "unwindRow"}
                       onSelect={(id) => {
                         if (connectPhase !== "idle" && connectPhase !== "unwindRow") return;
+                        captureOnboardingModelSourceSelected({
+                          adapterType: id,
+                          provider: aiProviderForAdapter(id) ?? id,
+                          credentialMode: credentialMode === "api" ? "api_key" : "subscription",
+                          companyId: createdCompanyId,
+                        });
                         autoConnectStartedRef.current = false;
                         setSourcePicked(true);
                         setAdapterType(id);
@@ -3401,7 +3688,20 @@ function OnboardingWizardInner({
                       transition={{ opacity: SOURCE_LINK_EXIT, height: MAKE_ROOM }}
                     >
                       <div className="-ml-3 mt-1">
-                        <CredentialModeLink mode={credentialMode} onChange={setCredentialMode} />
+                        <CredentialModeLink
+                          mode={credentialMode}
+                          onChange={(nextMode) => {
+                            if (nextMode !== credentialMode) {
+                              captureOnboardingCredentialModeSwitched({
+                                fromMode: credentialMode === "api" ? "api_key" : "subscription",
+                                toMode: nextMode === "api" ? "api_key" : "subscription",
+                                adapterType: sourcePicked ? adapterType : undefined,
+                                companyId: createdCompanyId,
+                              });
+                            }
+                            setCredentialMode(nextMode);
+                          }}
+                        />
                         {savedKeys.options.length > 0 && <p className="px-3 text-sm text-muted-foreground">{savedKeys.options.length} saved API {savedKeys.options.length === 1 ? "key available" : "keys available"}.</p>}
                         {credentialMode === "subscription" && authSignalStatus === "present" && <p className="px-3 text-sm text-muted-foreground">An existing provider connection is available.</p>}
                       </div>
@@ -3522,7 +3822,7 @@ function OnboardingWizardInner({
                     ) : connectStepNeedsLogin &&
                       loginComputerReady &&
                       createdCompanyId &&
-                      resolvedLoginEnvironmentId ? (
+                      loginHostId ? (
                       /* The same panel the agent configuration form shows after
                          a test — see AdapterLoginPanel in AgentConfigForm.tsx —
                          in the connect step's chrome. It owns the session; the
@@ -3531,18 +3831,27 @@ function OnboardingWizardInner({
                          No "Use saved login" control: the hire step already
                          applies a stored login on its own. */
                       <AdapterLoginPanel
-                        key={`${adapterType}:${resolvedLoginEnvironmentId}:${loginOnOwnComputer ? loginAgentId : ""}`}
+                        key={`${adapterType}:${loginHostId}:${host.agentId ?? ""}`}
                         companyId={createdCompanyId}
                         adapterType={adapterType}
-                        environmentId={resolvedLoginEnvironmentId}
+                        environmentId={loginHostId}
                         requiresAgent={loginRequiresAgent}
-                        agentId={loginOnOwnComputer ? loginAgentId ?? undefined : undefined}
+                        agentId={host.agentId}
                         chrome="onboarding"
                         aiConnection={managedSubscriptionIntent}
                         autoStart
                         active={connectCardLive}
                         onPromptReady={(url) => {
                           if (!connectCardLive) return;
+                          if (url && url !== connectAuthUrl) {
+                            captureOnboardingOAuthProgress({
+                              stage: "started",
+                              provider: managedProvider ?? adapterType,
+                              adapterType,
+                              phase: connectPhase,
+                              companyId: createdCompanyId,
+                            });
+                          }
                           setConnectAuthUrl(url);
                           // The prompt arriving is what ends the waiting beat.
                           if (url) setConnectPhase((p) => (p === "loading" ? "ready" : p));
@@ -3553,6 +3862,13 @@ function OnboardingWizardInner({
                         }}
                         onSubmitReady={submit => setSubmitLoginCode(() => submit)}
                         onCodeSubmitted={() => {
+                          captureOnboardingOAuthProgress({
+                            stage: "code_submitted",
+                            provider: managedProvider ?? adapterType,
+                            adapterType,
+                            phase: connectPhase,
+                            companyId: createdCompanyId,
+                          });
                           // The button reacts to the paste, not to the server.
                           // Waiting for the login to be stored left about a
                           // second of a button still reading "Waiting for code"
@@ -3583,11 +3899,20 @@ function OnboardingWizardInner({
                           captureOnboardingStepFailed({
                             step: "connect_model",
                             reason: "subscription_login_failed",
+                            companyId: createdCompanyId,
                             provider: managedProvider ?? adapterType,
+                            adapterType,
                             method: "subscription",
                           });
                         }}
                         onConnected={(sessionId) => {
+                          captureOnboardingOAuthProgress({
+                            stage: "connected",
+                            provider: managedProvider ?? adapterType,
+                            adapterType,
+                            phase: connectPhase,
+                            companyId: createdCompanyId,
+                          });
                           if (managedSubscriptionProvider) managedSubscriptionRef.current = { companyId: createdCompanyId, binding: { provider: managedSubscriptionProvider, method: "subscription", mode: "responsible_user" }, sessionId };
                           setConnectAuthUrl(null);
                           // Not into a card the customer has left. The panel is
@@ -3634,17 +3959,44 @@ function OnboardingWizardInner({
                           {...localLoginPrimary.instructionsProps}
                           authorizationOpened={Boolean(openedClaudeSessionId && openedClaudeSessionId === localLogin.sessionId)}
                           onOpenAuthorization={adapterType === "claude_local" ? (address) => {
+                            captureOnboardingOAuthProgress({
+                              stage: "auth_link_opened",
+                              provider: managedProvider ?? adapterType,
+                              adapterType,
+                              companyId: createdCompanyId,
+                            });
                             setOpenedClaudeSessionId(localLogin.sessionId ?? null);
                             window.open(address, "_blank", "noopener,noreferrer");
                           } : undefined}
-                          login={{ ...localLogin, retry: () => { prepareLocalLoginRetry(); localLogin.retry(); } }}
+                          login={{
+                            ...localLogin,
+                            retry: () => {
+                              captureOnboardingOAuthProgress({
+                                stage: "retried",
+                                provider: managedProvider ?? adapterType,
+                                adapterType,
+                                companyId: createdCompanyId,
+                              });
+                              prepareLocalLoginRetry();
+                              localLogin.retry();
+                            },
+                          }}
                         />
                       ) : browserSignInUnavailable ? <p role="status" className="text-xs text-muted-foreground">This environment does not support browser sign-in. Go back to use an API key or choose another model.</p> : null
                     ) : null}
                     </OnboardingSignInRetry.Provider>
                     </OnboardingSignInMark.Provider>
                     {showAdvancedSetup && (
-                      <details className="mt-2 space-y-3">
+                      <details
+                        className="mt-2 space-y-3"
+                        onToggle={(event) => {
+                          captureOnboardingAdvancedToggled({
+                            adapterType,
+                            open: event.currentTarget.open,
+                            companyId: createdCompanyId,
+                          });
+                        }}
+                      >
                         <summary className="cursor-pointer text-sm text-muted-foreground">Advanced</summary>
                         <OnboardingGatewaySetup
                           companyId={createdCompanyId} agentId={setupAgentId ?? undefined} environmentId={resolvedLoginEnvironmentId ?? undefined}
@@ -3845,7 +4197,7 @@ function OnboardingWizardInner({
                     step === 4 && connectPhase !== "idle"
                       ? unwindConnectStep
                       : canGoBackFromOnboardingStep({ currentStep: step, entryStep })
-                        ? () => setStep(backStepFrom(step))
+                        ? () => navigateToStep(backStepFrom(step), "back_button")
                         : undefined
                   }
                   // The prototype's cloud flow hires on this step and calls the
@@ -3859,15 +4211,19 @@ function OnboardingWizardInner({
                         ? "Get started"
                         : step === 4
                           ? connectCta.label
-                          : "Next"
+                          : isFreeInferenceOnboarding
+                            ? "Start chatting"
+                            : "Next"
                   }
                   primaryIcon={step === 4 ? connectCta.icon : undefined}
                   loadingLabel={
                     step === 1
                       ? "Creating..."
-                      : step === 4
-                        ? "Connecting"
-                        : "Launching..."
+                      : step === 3 && isFreeInferenceOnboarding
+                        ? "Starting..."
+                        : step === 4
+                          ? "Connecting"
+                          : "Launching..."
                   }
                   // The browser-code login is finished on this screen, so the
                   // button is genuinely busy for its duration and shows it. The
@@ -3876,24 +4232,35 @@ function OnboardingWizardInner({
                   // against work happening in another tab.
                   // Step 4 says what it is doing through `connectCta` instead:
                   // it has four faces and only two of them are the step working.
-                  loading={step === 3 || step === 4 ? false : loading}
+                  loading={step === 4 ? false : step === 3 ? (isFreeInferenceOnboarding && startingCloudTrial) : loading}
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim()
+                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || loading))
                         : step === 4
                           ? connectCta.disabled || loading
                           : loading || launchStateIncomplete
                   }
                   onPrimary={() => {
-                    if (step === 1) void handleCreateCompany();
-                    else if (step === 3) setStep(4);
+                    if (step === 1) {
+                      captureOnboardingStepSubmitted({ step: "name_org", via: "button", companyId: createdCompanyId });
+                      void handleCreateCompany();
+                    } else if (step === 3) {
+                      captureOnboardingStepSubmitted({ step: "create_agent", via: "button", companyId: createdCompanyId });
+                      if (isFreeInferenceOnboarding) {
+                        void handleStartWithCloudTrial({ launchToChat: true });
+                      } else {
+                        setStep(4);
+                      }
+                    }
                     // One button, two jobs — start the sign-in, or hire — and
                     // Cmd+Enter has to do the same thing. See
                     // `handleConnectStepPrimary`.
-                    else if (step === 4) handleConnectStepPrimary();
-                    else handleLaunchToChat();
+                    else if (step === 4) {
+                      captureOnboardingStepSubmitted({ step: "connect_model", via: "button", companyId: createdCompanyId });
+                      handleConnectStepPrimary();
+                    } else handleLaunchToChat();
                   }}
                 />
               )}
