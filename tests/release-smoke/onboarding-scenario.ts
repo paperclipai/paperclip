@@ -16,7 +16,7 @@ async function openOnboarding(page: Page) {
   }, ONBOARDING_DRAFT_STORAGE_KEY);
   await page.goto("/onboarding");
 
-  const orgNameField = page.getByRole("textbox");
+  const orgNameField = page.locator("#onboarding-company-name");
   await expect(orgNameField).toBeVisible({ timeout: 20_000 });
   return orgNameField;
 }
