@@ -18,6 +18,11 @@ requires the database migration that creates `agent_file_roots` and the existing
 S3 application-storage configuration. Postgres holds the current manifest; S3
 holds immutable file bytes. Saves publish their bytes before committing the
 manifest, and the local `instructions/` directory becomes a disposable projection.
+Cold projections download at most eight files concurrently, verifying every size
+and digest before replacing the previous directory. A failed download cancels
+and awaits its sibling transfers before temporary-file cleanup. The existing
+30-second restore deadline and separate file-transfer database pool still apply.
+
 An existing durable head remains authoritative when the opt-in is disabled.
 Disabling S3 or rolling back to a binary unaware of durable heads is unsupported.
 
@@ -146,6 +151,12 @@ provider; restart recovery preserves files until retirement is proven.
    the host. Retry an unstable checkpoint up to three times; if it cannot be
    validated, close the owned provider and perform the stopped collector. Other
    execution paths retain their stopped-provider collection boundary.
+
+   File preparation uses the same admitted lifecycle policy as native execution.
+   An inherited environment policy can use the agent's warm default. For a new
+   admission, an explicit per-turn environment policy still wins. A persisted
+   admission keeps its pinned policy. A policy change does not mark an old
+   pending copy saved or grant access to a stopped or replaced lease.
 4. Recheck the responsible user's current authorization. Under the same agent
    lock used by editor writes, apply only files changed or deleted relative to
    the last acknowledged baseline. For a competing edit or deletion of the same
@@ -328,12 +339,12 @@ unit or matcher results; a passing matcher does not prove a live run.
 
 Run `server/src/maintenance/agent-files.ts` with the instance's database,
 storage, secrets and original `PAPERCLIP_HOME`. The default migration phase is
-read-only. Before applying, stop ingress and execution writers on that instance
-and set `PAPERCLIP_DURABLE_AGENT_FILES=true`:
+read-only. Set `PAPERCLIP_DURABLE_AGENT_FILES=true` before applying on the original
+host. Migration uses the same agent row lock as file edits and admission:
 
 ```sh
 pnpm exec tsx server/src/maintenance/agent-files.ts --phase=migration
-pnpm exec tsx server/src/maintenance/agent-files.ts --phase=migration --apply --writers-stopped
+pnpm exec tsx server/src/maintenance/agent-files.ts --phase=migration --apply
 ```
 
 The production runtime build includes the same command without a TypeScript
@@ -344,8 +355,11 @@ Eligibility is a point-in-time check; keep writers stopped through volume remova
 
 Follow each returned `next` cursor with `--after=<cursor>`. All pages must report
 `pageReady: true` before removing the volume. A missing legacy directory, external
-instructions or active execution prevents migration; resolve that condition on
-the original host. Repeating apply verifies/restores the committed projection.
+instructions, active execution without a durable head, or an unsettled private
+local working copy prevents first adoption. An existing durable head needs no
+local rewrite while its agent is active. Migration keeps copy recovery states
+and retained provider references. The live eligibility gate separately refuses
+unsettled local instruction copies, even after canonical agent files are durable.
 This migrates agent files only; other storage families have their own eligibility
 checks. Keep the original volume until the deployment migration is qualified.
 
@@ -362,3 +376,46 @@ protects interrupted one-time imports. Deleted-agent objects become eligible
 after the same grace. Deletion checks the current head under the agent lock and
 removes all versions. There is no automatic idle scan; operators own scheduling
 this maintenance during the bounded rollout.
+
+
+### Existing-volume Cloud enrollment
+
+The runtime bundle also contains `node server/dist-runtime/ephemeral-migration.mjs`.
+Cloud starts this dedicated process on the original volume after confirming that
+all application deployments have stopped. It never starts app routes, queues or
+agent execution. Set `PAPERCLIP_EPHEMERAL_MIGRATION=true`, a UUID attempt ID in
+`PAPERCLIP_EPHEMERAL_MIGRATION_ID`, and a fresh 32-byte base64url token in
+`PAPERCLIP_EPHEMERAL_MIGRATION_TOKEN`. Use the original home and instance ID,
+external database, shared S3 configuration and existing stable secrets. Durable
+agent files and shared UI assets must be enabled; ephemeral-server mode stays
+false until adoption completes.
+
+The process uses the existing agent-file, run-evidence and skill maintenance
+owners, follows all pages, verifies stored agent bytes and skill versions, and
+checks whole-database eligibility. The trace owner expires all due retention
+pages before the final check. Active execution, unresolved local working copies,
+missing local bytes, local workspaces and external instructions block enrollment. Those conditions must be
+resolved by their owning migration paths before detaching the volume.
+
+`GET /health` is a public maintenance liveness check. `GET /status` and
+`POST /export` require the attempt token as Bearer authorization. Status includes
+only the attempt, stamped Core commit, phase, counts and safe error code. Export
+is available only after all checks succeed; it also returns the original decision
+signing key for transfer into the stack vault. The process never generates a
+replacement key. Every response disables caching. Never log or retain the export
+body outside the vault. A 25-minute deadline blocks export even after migration
+has succeeded; SIGTERM stops the
+process, with a ten-second exit deadline.
+
+Cloud must verify the attempt and image commit, preserve the exact key, and
+confirm this process is stopped before detaching the volume and starting the
+normal ephemeral server. Keep tenant routing closed throughout this one-time
+maintenance. Retain the old volume for recovery evidence; it must not become
+writable authority again after shared state advances.
+
+The opt-in `ephemeral-migration.test.ts` uses disposable PostgreSQL and an
+S3-compatible endpoint. Set `PAPERCLIP_TEST_POSTGRES_ADMIN_URL`,
+`PAPERCLIP_TEST_S3_ENDPOINT` and normal AWS credentials to run it. It verifies
+multi-page adoption, filesystem destruction, fresh reads, corrupt object rejection,
+and missing-byte/active-execution refusals. The default suite does not contact
+external storage.

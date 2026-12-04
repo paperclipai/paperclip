@@ -19,14 +19,14 @@ import { errorHandler } from "../../../middleware/error-handler.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, approvals, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
+import { agents, approvals, caseAccessSources, caseHandoffs, cases, costEvents, financeEvents, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { projectCompanyHolds } from "../adapters/company-policy.js";
 import { createLifecycleStore as createStore } from "../adapters/postgres.js";
 import { transition } from "../domain/policy.js";
-import type { LifecycleAgent } from "../application/ports.js";
+import type { LifecycleAgent, LifecycleDriver } from "../application/ports.js";
 import { budgetService } from "../../../services/budgets.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 
@@ -53,7 +53,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Lifecycle test", issuePrefix: `L${companyId.slice(0, 7)}` });
   });
-  function worker(runHost: (agent: LifecycleAgent) => Promise<"complete" | "pending"> = async () => "complete") {
+  function worker(runHost: LifecycleDriver["runHost"] = async () => "complete") {
     const value = configureAgentLifecycle(db, { requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost });
     workers.push(value); return value;
   }
@@ -130,7 +130,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.updated")))).toHaveLength(1);
     await request(board).patch(`/api/agents/${agent.id}`).send({ name: "Stale", expectedConfigurationRevision: response.body.configurationRevision }).expect(409);
     const foreign = app({ type: "board", source: "session", userId: "outsider", companyIds: [], memberships: [] });
-    await request(foreign).get(`/api/agents/${agent.id}/configuration`).expect(403);
+    await request(foreign).get(`/api/agents/${agent.id}/configuration`).expect(404);
     await request(foreign).patch(`/api/agents/${agent.id}`).send({ title: "Denied", expectedConfigurationRevision: saved.body.configurationRevision }).expect(404);
   });
 
@@ -357,6 +357,49 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(setupId)).lifecycleHolds).toContain("setup");
   });
 
+  it("saves the immediate hire budget and actual operator audit in its transaction", async () => {
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Capped hire", adapterType: "process", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" });
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toMatchObject([{ amount: 5000 }]);
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")));
+    expect(audit).toMatchObject([{ actorType: "user", actorId: "operator-user", agentId: null }]);
+  });
+
+  it("preserves trusted no-user provisioning without inventing initial board authority", async () => {
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Internal declared budget", budgetMonthlyCents: 5000 });
+    expect(agent.budgetMonthlyCents).toBe(5000);
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")))).toHaveLength(0);
+  });
+
+  it("credits only the approving operator for a positive-budget approval without a precreated agent", async () => {
+    const approval = await approvalService(db).create(companyId, { type: "hire_agent", requestedByUserId: "requester", payload: { name: "Approved cap", role: "engineer", budgetMonthlyCents: 5000 } });
+    await approvalService(db).approve(approval.id, "approver");
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId))).toMatchObject([{ amount: 5000, createdByUserId: "approver" }]);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")))).toMatchObject([{ actorType: "user", actorId: "approver" }]);
+  });
+
+  it("does not activate a proposed hire budget before human approval", async () => {
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Proposed cap", status: "pending_approval", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" });
+    expect(agent.budgetMonthlyCents).toBe(5000);
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toHaveLength(0);
+  });
+
+  it("rolls back the hire, grants, policy and audit together when its initial budget write fails", async () => {
+    const effects = createAgentLifecycleEffects();
+    const setAgentBudget = vi.fn(async (...args: Parameters<typeof effects.setAgentBudget>) => {
+      await effects.setAgentBudget(...args);
+      throw new Error("Initial budget failed");
+    });
+    const lifecycle = createLifecycleCommands(db, { ...effects, setAgentBudget });
+    await expect(lifecycle.requestHire(companyId, { name: "Budget rollback", adapterType: "process", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" }))
+      .rejects.toThrow("Initial budget failed");
+    expect(setAgentBudget).toHaveBeenCalledWith(expect.anything(), expect.any(Array), companyId, expect.any(String), 5000, "operator-user");
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
+  });
+
   it("rolls back a hire and its grants when hire initialization fails", async () => {
     const effects = createAgentLifecycleEffects();
     const lifecycle = createLifecycleCommands(db, { ...effects,
@@ -369,6 +412,59 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       .rejects.toThrow("Hire initialization failed");
     expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
     expect(await db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId))).toHaveLength(0);
+  });
+
+  // H1 review: a budget resume continues only work its own budget stopped. The
+  // pause records the holds and the company's pause reason on each run it stops.
+  it("records what a pause stopped each active run for", async () => {
+    const agent = await hire();
+    await db.update(companies).set({ status: "paused", pauseReason: "budget" }).where(eq(companies.id, companyId));
+    await db.update(agents).set({ lifecycleState: "pausing", lifecycleHolds: ["company_paused"] }).where(eq(agents.id, agent.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" }).returning();
+    await createLifecycleDriver(db, {} as never).runHost(await current(agent.id) as never);
+    const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(stopped.status).toBe("cancelled");
+    expect(stopped.resultJson).toMatchObject({ pauseStop: { holds: ["company_paused"], companyPauseReason: "budget" } });
+  });
+
+  // H1 review: a resume that removed the holds before the pause's Stop ran must
+  // not erase why the pause stopped the run (the Stop itself stays owed).
+  it("records the pause's original cause on runs it stops after a resume removed the holds", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "pausing", lifecycleHolds: [],
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0,
+        pauseCause: { holds: ["budget"], companyPauseReason: null } } }).where(eq(agents.id, agent.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" }).returning();
+    await createLifecycleDriver(db, {} as never).runHost(await current(agent.id) as never);
+    const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(stopped.status).toBe("cancelled");
+    expect(stopped.resultJson).toMatchObject({ pauseStop: { holds: ["budget"], companyPauseReason: null } });
+  });
+
+  it("keeps a budget pause's cause when the budget is resumed before the pause's Stop runs", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" }).returning();
+    const { applyAgentBudgetHoldInTransaction } = await import("../../../services/agent-lifecycle.js");
+    // The budget hold pauses the agent, then the raise removes it before the
+    // lifecycle worker has run the pause's Stop.
+    await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, companyId, agent.id, true));
+    await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, companyId, agent.id, false));
+    const paused = await current(agent.id);
+    expect(paused).toMatchObject({ lifecycleState: "pausing", lifecycleHolds: [] });
+    await createLifecycleDriver(db, {} as never).runHost(paused as never);
+    const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(stopped.resultJson).toMatchObject({ pauseStop: { holds: ["budget"] } });
+  });
+
+  it("records why a budget pause started on its lifecycle operation", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id));
+    await db.update(companies).set({ status: "paused", pauseReason: "budget" }).where(eq(companies.id, companyId));
+    const { applyAgentBudgetHoldInTransaction } = await import("../../../services/agent-lifecycle.js");
+    await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, companyId, agent.id, true));
+    expect((await current(agent.id)).lifecycleOperation).toMatchObject({
+      pauseCause: { holds: ["budget"], companyPauseReason: "budget" } });
   });
 
   it("runs the saved harness test and keeps a failed configuration out of ready", async () => {
@@ -410,6 +506,21 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(nativeRunFinalizations.runId, run.id));
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
     await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
+  });
+
+  it("releases an expired native owner whose renewed lease expiry has microsecond precision", async () => {
+    const agent = await hire();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Renewed native run" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, nativeIssueId: issue.id,
+      status: "cancelled", invocationSource: "on_demand", runtimeMode: "native",
+      startedAt: new Date(), finishedAt: new Date(), processPid: 2_000_000_000 }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: issue.id, runId: run.id,
+      phase: "executing", leaseOwner: "stopped-server", leaseExpiresAt: new Date(0) });
+    await db.update(nativeRunFinalizations)
+      .set({ leaseExpiresAt: sql`'2020-01-01T00:00:00.123456Z'::timestamptz` })
+      .where(eq(nativeRunFinalizations.runId, run.id));
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
   });
@@ -502,6 +613,107 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await expect(lifecycle.purgeAgent(agent.id)).rejects.toThrow("Dependency cleanup failed");
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "terminated" });
     expect(await db.select().from(agentApiKeys).where(eq(agentApiKeys.id, key.id))).toHaveLength(1);
+  });
+
+  describe("agent purge with retained cost history", () => {
+    async function costFixture() {
+      const companyId = randomUUID(), agentId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Cost deletion", issuePrefix: `C${companyId.slice(0, 6)}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Billed worker", status: "terminated", lifecycleState: "terminated" });
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded" }).returning();
+      return { companyId, agentId, run: run! };
+    }
+    const cost = (companyId: string, values: Partial<typeof costEvents.$inferInsert>) => db.insert(costEvents).values({
+      companyId, usageKind: "decision", provider: "anthropic", model: "claude", costCents: 1, occurredAt: new Date(), ...values,
+    }).returning();
+
+    async function expectRetained(f: Awaited<ReturnType<typeof costFixture>>) {
+      await expect(createAgentLifecycle(db).purgeAgent(f.agentId)).rejects.toMatchObject({ status: 409,
+        details: { code: "agent_cost_history_retained" } });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id))).toHaveLength(1);
+      expect(await db.select().from(agents).where(eq(agents.id, f.agentId))).toMatchObject([{ lifecycleState: "terminated" }]);
+    }
+
+    it("refuses before cleanup when a cost event references one of the agent's runs", async () => {
+      const f = await costFixture();
+      const [event] = await cost(f.companyId, { heartbeatRunId: f.run.id });
+      await expectRetained(f);
+      expect(await db.select().from(costEvents).where(eq(costEvents.id, event!.id))).toEqual([event]);
+    });
+
+    it("refuses when a cost event is attributed to the agent", async () => {
+      const f = await costFixture();
+      await cost(f.companyId, { usageKind: "agent", agentId: f.agentId });
+      await expectRetained(f);
+    });
+
+    it("refuses when a finance event references one of the agent's runs", async () => {
+      const f = await costFixture();
+      const [event] = await db.insert(financeEvents).values({ companyId: f.companyId, heartbeatRunId: f.run.id,
+        eventKind: "usage", biller: "anthropic", amountCents: 1, occurredAt: new Date() }).returning();
+      await expectRetained(f);
+      expect(await db.select().from(financeEvents).where(eq(financeEvents.id, event!.id))).toEqual([event]);
+    });
+
+    it("still purges an agent whose runs have no cost history", async () => {
+      const f = await costFixture();
+      expect(await createAgentLifecycle(db).purgeAgent(f.agentId)).toMatchObject({ id: f.agentId });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id))).toHaveLength(0);
+    });
+  });
+
+  describe("deletion with retained case handoffs", () => {
+    async function caseFixture(state: "delivered" | "cancelled" | "pending_dispatch" = "delivered") {
+      const companyId = randomUUID(), sourceId = randomUUID(), targetId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Case deletion", issuePrefix: `D${companyId.slice(0, 6)}` });
+      await db.insert(agents).values([sourceId, targetId].map(id => ({ id, companyId,
+        name: "Retained worker", status: "terminated", lifecycleState: "terminated" as const })));
+      const [issue] = await db.insert(issues).values({ companyId, title: "Workflow task", status: "todo",
+        assigneeAgentId: targetId }).returning();
+      const [record] = await db.insert(cases).values({ companyId, caseNumber: 1, identifier: `D${companyId}-C1`,
+        caseType: "deletion", title: "Workflow record", workIssueId: issue!.id }).returning();
+      await db.insert(caseAccessSources).values({ companyId, caseId: record!.id, sourceKind: "issue", sourceId: issue!.id });
+      const [handoff] = await db.insert(caseHandoffs).values({ companyId, caseId: record!.id, issueId: issue!.id,
+        version: 1, fromAgentId: sourceId, toAgentId: targetId, phase: "verification", instructions: "Retain this history",
+        actorType: "user", actorId: "board", wakeupRequestId: randomUUID(), idempotencyKey: randomUUID(),
+        inputFingerprint: "fixture", state }).returning();
+      return { companyId, sourceId, targetId, issue: issue!, record: record!, handoff: handoff! };
+    }
+
+    it.each(["delivered", "cancelled", "pending_dispatch"] as const)("deletes the whole company with a %s handoff", async state => {
+      const f = await caseFixture(state), other = await caseFixture();
+
+      expect(await deleteCompany(db, f.companyId)).toMatchObject({ id: f.companyId });
+
+      expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toHaveLength(0);
+      expect(await db.select().from(cases).where(eq(cases.id, f.record.id))).toHaveLength(0);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toHaveLength(0);
+      expect(await db.select().from(caseAccessSources).where(eq(caseAccessSources.caseId, f.record.id))).toHaveLength(0);
+      expect(await db.select().from(issues).where(eq(issues.id, f.issue.id))).toHaveLength(0);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, other.handoff.id))).toEqual([other.handoff]);
+    });
+
+    it.each(["sourceId", "targetId"] as const)("preserves history and explains why its %s cannot be purged", async role => {
+      const f = await caseFixture();
+
+      await expect(createAgentLifecycle(db).purgeAgent(f[role])).rejects.toMatchObject({ status: 409,
+        details: { code: "agent_case_history_retained" } });
+
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toEqual([f.handoff]);
+      expect(await db.select().from(issues).where(eq(issues.id, f.issue.id))).toEqual([f.issue]);
+      expect(await db.select().from(agents).where(eq(agents.id, f[role]))).toMatchObject([{ lifecycleState: "terminated" }]);
+    });
+
+    it("still purges an unrelated terminated agent without deleting case history", async () => {
+      const f = await caseFixture();
+      const [unrelated] = await db.insert(agents).values({ companyId: f.companyId, name: "Unrelated worker",
+        status: "terminated", lifecycleState: "terminated" }).returning();
+
+      expect(await createAgentLifecycle(db).purgeAgent(unrelated!.id)).toMatchObject({ id: unrelated!.id });
+
+      expect(await db.select().from(agents).where(eq(agents.id, unrelated!.id))).toHaveLength(0);
+      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toEqual([f.handoff]);
+    });
   });
 
   it("deletes terminated and rejected agents only in the requested company", async () => {
@@ -919,6 +1131,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("fences verification when the saved configuration changes", async () => {
     const lifecycle = createAgentLifecycle(db); const store = createLifecycleStore(db);
     const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, agent.id));
     const claimed = (await store.claim(agent.id, "configuration-test", new Date()))!;
     await store.setRequiredPlugins(claimed, "configuration-test", []);
     await agentConfiguration(db).update(agent.id, { adapterConfig: { command: "echo" } });
@@ -929,11 +1142,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("invalidates only changed execution configuration during setup", async () => {
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
+    const preparing = await current(agent.id);
+    await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "true" } });
+    expect(await current(agent.id)).toMatchObject({ lifecycleVersion: preparing.lifecycleVersion, lifecycleOperation: preparing.lifecycleOperation });
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, agent.id));
     const before = await current(agent.id);
     await lifecycle.updateConfiguration(agent.id, { name: "Profile only" });
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: before.adapterConfig });
     expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion);
-    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { enabled: false } } });
+    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { enabled: false, intervalSec: 60 } } });
+    expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion + 1);
+    await lifecycle.updateConfiguration(agent.id, { runtimeConfig: { heartbeat: { intervalSec: 60, enabled: false } } });
     expect((await current(agent.id)).lifecycleVersion).toBe(before.lifecycleVersion + 1);
     const work = worker();
     await work.process(agent.id);
@@ -998,6 +1217,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("rolls back configuration and verification invalidation in the binding transaction", async () => {
     const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "verifying" }).where(eq(agents.id, agent.id));
     const before = await current(agent.id);
     await expect(updateAgentConfigurationInTransaction(db, agent.id, { name: "Uncommitted" }))
       .rejects.toThrow("requires a database transaction");
