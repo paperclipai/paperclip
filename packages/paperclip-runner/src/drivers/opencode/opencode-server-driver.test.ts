@@ -147,6 +147,14 @@ async function makeWritable(root: string): Promise<void> {
   }
 }
 
+/** The fake OpenCode server's data directory, found by the session it wrote. */
+async function findFixtureDataHome(root: string): Promise<string> {
+  const found = (await readdir(root, { recursive: true }))
+    .find((entry) => basename(entry) === "fake-session.json");
+  if (!found) throw new Error("Fake OpenCode data directory not found");
+  return dirname(join(root, found));
+}
+
 afterEach(async () => {
   await Promise.all(
     roots.splice(0).map(async (root) => {
@@ -2864,46 +2872,74 @@ describe("OpenCodeServerDriver", () => {
     await recovered!.session!.close({ reason: "recovery-test" });
   });
 
-  it("proves from a resumed session's stored messages whether a cut-off prompt reached OpenCode", async () => {
-    await chmod(fixture, 0o755);
-    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-"));
-    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-workspace-"));
-    roots.push(root, workspace);
-    const prompts: Array<Record<string, unknown>> = [];
-    const driver = new OpenCodeServerDriver({
-      model: "openrouter/deepseek/deepseek-v4-flash-0731",
-      runtimeDirectory: root,
-      command: fixture,
-      systemInstructions: "system context",
-      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
-      fetch: async (input, init) => {
-        if (String(input).endsWith("/prompt_async")) prompts.push(JSON.parse(String(init?.body)));
-        return fetch(input, init);
-      },
-    });
-    // The first prompt of a session timed out before OpenCode stored it, and
-    // the provider process was lost. The resumed session holds no message.
-    const seed = await driver.openSession({
-      runId: "run-history-probe", normalizedSessionId: "history-probe", workingDirectory: workspace,
-    });
-    const snapshot = await seed.snapshot();
-    await seed.close({ reason: "provider lost" });
-    const recovered = (await driver.recoverSession?.(snapshot))!.session!;
-    await expect(openCodeSessionNewestTurnPage(recovered)).resolves.toEqual({ data: [], nextCursor: null });
-    // The prompt OpenCode never saw is the session's first: it carries the task context.
-    await recovered.startTurn({ message: { role: "user", text: "Write the brief." } });
-    for await (const event of recovered.events()) {
-      if (event.eventType === "turn.completed") break;
-    }
-    expect(JSON.parse(String((prompts.at(-1)!.parts as Array<{ text: string }>)[0]!.text))).toMatchObject({
-      message: "Write the brief.",
-    });
-    // Once OpenCode stored a prompt, the history never proves a start absent.
-    await expect(openCodeSessionNewestTurnPage(recovered)).resolves.toEqual({
-      data: [{ id: "msg-user-1", status: "unsettled" }], nextCursor: null,
-    });
-    await recovered.close({ reason: "history-probe-test" });
-  });
+  it.each(["hang_before_store", "hang_after_store"] as const)(
+    "settles a first prompt whose prompt_async timed out (%s) from the restarted session's stored messages",
+    async (fault) => {
+      await chmod(fixture, 0o755);
+      const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-"));
+      const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-workspace-"));
+      roots.push(root, workspace);
+      const prompts: Array<Record<string, unknown>> = [];
+      let promptTimeoutMs: number | null = null;
+      const driver = new OpenCodeServerDriver({
+        model: "openrouter/deepseek/deepseek-v4-flash-0731",
+        runtimeDirectory: root,
+        command: fixture,
+        systemInstructions: "system context",
+        environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+        fetch: async (input, init) => {
+          if (!String(input).endsWith("/prompt_async")) return fetch(input, init);
+          prompts.push(JSON.parse(String(init?.body)));
+          // A short stand-in for the driver's own request timeout.
+          const timeout = promptTimeoutMs === null ? null : AbortSignal.timeout(promptTimeoutMs);
+          return fetch(input, { ...init, signal: timeout && init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout ?? init?.signal });
+        },
+      });
+      const first = await driver.openSession({
+        runId: "run-history-probe", normalizedSessionId: "history-probe", workingDirectory: workspace,
+      });
+      const dataHome = await findFixtureDataHome(root);
+      // OpenCode receives the first prompt and stops answering, before or
+      // after it stores the user message. The request times out.
+      await writeFile(join(dataHome, "fake-prompt-fault"), fault);
+      promptTimeoutMs = 500;
+      await expect(first.startTurn({ message: { role: "user", text: "Write the brief." } })).rejects.toThrow(/timeout|aborted/i);
+      promptTimeoutMs = null;
+      expect(prompts).toHaveLength(1);
+      // The provider restarts. As in the OpenCode proxy, the resumed session
+      // has no saved turn of its own.
+      const snapshot = { ...(await first.snapshot()), activeTurnId: null, lastSourceSequence: 0 };
+      await first.close({ reason: "provider lost", force: true });
+      const recovered = (await driver.recoverSession?.(snapshot))!.session!;
+      try {
+        const page = await openCodeSessionNewestTurnPage(recovered);
+        if (fault === "hang_before_store") {
+          // Received but never stored: OpenCode did not run it. The start
+          // never created a turn, so recovery sends it exactly once, with the
+          // full task context of a first prompt.
+          expect(page).toEqual({ data: [], nextCursor: null });
+          await recovered.startTurn({ message: { role: "user", text: "Write the brief." } });
+          for await (const event of recovered.events()) {
+            if (event.eventType === "turn.completed") break;
+          }
+          expect(prompts).toHaveLength(2);
+          expect(JSON.parse(String((prompts[1]!.parts as Array<{ text: string }>)[0]!.text))).toMatchObject({
+            message: "Write the brief.",
+          });
+          expect(JSON.parse(String((prompts[1]!.parts as Array<{ text: string }>)[0]!.text))).toHaveProperty("task");
+        } else {
+          // Stored before the timeout: OpenCode may have run it. The page
+          // names a message that is never a settled Paperclip turn, so
+          // runnerd keeps the start ambiguous and fails closed. Nothing is
+          // sent again.
+          expect(page).toEqual({ data: [{ id: "msg-user-1", status: "unsettled" }], nextCursor: null });
+          expect(prompts).toHaveLength(1);
+        }
+      } finally {
+        await recovered.close({ reason: "history-probe-test", force: true });
+      }
+    },
+  );
 
   it("preserves omitted native custom defaults and replies with ordered OpenCode answer arrays", async () => {
     await chmod(fixture, 0o755);

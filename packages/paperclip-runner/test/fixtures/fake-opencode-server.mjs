@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -355,6 +355,13 @@ async function callTerminalTool(promptBody, signal) {
   return first;
 }
 
+// Like OpenCode, the fixture stores a prompt's user message before it runs it.
+const storedMessagesPath = () => join(process.env.XDG_DATA_HOME, "fake-stored-messages.ndjson");
+async function storeUserMessage() {
+  const count = (await readFile(storedMessagesPath(), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  await appendFile(storedMessagesPath(), `msg-user-${count + 1}\n`);
+}
+
 const server = createServer(async (request, response) => {
   if (request.headers.authorization !== expectedAuth)
     return json(response, 401, { error: "unauthorized" });
@@ -398,11 +405,11 @@ const server = createServer(async (request, response) => {
     request.method === "GET" &&
     request.url === `/session/${session.id}/message?limit=1`
   ) {
-    // Like OpenCode, a prompt is stored as a user message before it runs.
-    const prompts = (await readFile(join(process.env.XDG_DATA_HOME, "fake-prompt-requests.ndjson"), "utf8").catch(() => ""))
-      .split("\n").filter(Boolean);
-    return json(response, 200, prompts.length === 0 ? []
-      : [{ info: { id: `msg-user-${prompts.length}`, sessionID: session.id, role: "user" }, parts: [] }]);
+    // The stored history, not the request log: a prompt can be received
+    // without being stored.
+    const stored = (await readFile(storedMessagesPath(), "utf8").catch(() => "")).split("\n").filter(Boolean);
+    return json(response, 200, stored.length === 0 ? []
+      : [{ info: { id: stored.at(-1), sessionID: session.id, role: "user" }, parts: [] }]);
   }
   if (
     request.method === "GET" &&
@@ -539,6 +546,13 @@ const server = createServer(async (request, response) => {
           error: "OpenCode 1.18 prompt model fields must be top-level",
         });
       }
+      // A one-shot controlled fault: OpenCode received the prompt and stopped
+      // answering, either before or after it stored the user message.
+      const faultPath = join(process.env.XDG_DATA_HOME, "fake-prompt-fault");
+      const fault = (await readFile(faultPath, "utf8").catch(() => "")).trim();
+      if (fault) await rm(faultPath, { force: true });
+      if (fault !== "hang_before_store") await storeUserMessage();
+      if (fault === "hang_before_store" || fault === "hang_after_store") return;
       promptTurnSeq += 1;
       json(response, 204, null);
       if (lateStragglerRemaining > 0) {
