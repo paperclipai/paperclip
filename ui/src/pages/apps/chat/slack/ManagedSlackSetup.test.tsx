@@ -137,7 +137,7 @@ describe("ManagedSlackSetup popup handling", () => {
 
   it("still reserves an authorization window when explicitly authorizing a new Slack workspace", async () => {
     await renderSetup(makeEndpoint());
-    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Connect another Slack workspace"));
+    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Pick another workspace"));
     expect(connectAnother).toBeTruthy();
 
     await act(async () => { connectAnother!.click(); });
@@ -151,8 +151,11 @@ describe("ManagedSlackSetup popup handling", () => {
 
     expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
     expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Add Codie to Dotta.");
-    expect(container.textContent).toContain("Connect another Slack workspace");
+    expect(container.textContent).toContain("Add Codie to Dotta");
+    expect(container.textContent).toContain("Not what you want?");
+    expect(container.textContent).toContain("Pick another workspace");
+    expect(container.querySelector('[data-slot="agent-avatar"]')).toBeTruthy();
+    expect(container.querySelector('img[src="/brands/apps/slack.svg"]')).toBeTruthy();
   });
 
   it("still auto-starts Slack workspace authorization when no workspace is connected yet", async () => {
