@@ -1,3 +1,4 @@
+import { isTerminalProviderRefusal } from "../terminal-provider-refusal.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -514,6 +515,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       forceFreshSession?: boolean;
     },
   ) {
+    if (isTerminalProviderRefusal(run)) {
+      return { outcome: "not_scheduled" as const,
+        reason: "Terminal provider refusal; no automatic retry, rephrasing or provider fallback.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
