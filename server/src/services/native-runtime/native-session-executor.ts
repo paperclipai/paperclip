@@ -10148,9 +10148,9 @@ export function cancelNativeSession(
     cancellationRequestId?: string;
     /** Internal: the startup owner fenced this Stop before any provider turn. */
     beforeProviderTurn?: boolean;
-    /** Internal: this process's executor for the run already exited, so it is
-     * not an unsettled owner whose acknowledgement this Stop should await. */
-    localExecutorExited?: boolean;
+    /** Internal: this process's fresh executor for the run exited before
+     * dispatch, so no owner exists whose acknowledgement this Stop could await. */
+    localExecutorExitedBeforeDispatch?: boolean;
   },
 ): Promise<{
   dispatched: boolean;
@@ -10168,9 +10168,9 @@ export async function cancelNativeSession(
     cancellationRequestId?: string;
     /** Internal: the startup owner fenced this Stop before any provider turn. */
     beforeProviderTurn?: boolean;
-    /** Internal: this process's executor for the run already exited, so it is
-     * not an unsettled owner whose acknowledgement this Stop should await. */
-    localExecutorExited?: boolean;
+    /** Internal: this process's fresh executor for the run exited before
+     * dispatch, so no owner exists whose acknowledgement this Stop could await. */
+    localExecutorExitedBeforeDispatch?: boolean;
   },
 ): Promise<
   | boolean
@@ -10197,7 +10197,7 @@ async function performNativeCancellation(
   runId: string,
   reason: string,
   options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExited?: boolean },
+    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean },
 ) {
   const runStop = (options?.scope ?? "run") === "run";
   let decision: NativeStatusDecision | null = null;
@@ -10495,8 +10495,9 @@ async function performNativeCancellation(
     recoveringCancellationIntent = intent.existing;
     priorCoordinatorDecisionIdAtIntent = intent.priorCoordinatorDecisionId;
     // The unsettled owner is another server, or this one after a restart
-    // detach. An executor that already exited here cannot acknowledge itself.
-    if (!options.localExecutorExited && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
+    // detach. A fresh executor that exited here before dispatch cannot
+    // acknowledge itself, and no provider work exists to stop.
+    if (!options.localExecutorExitedBeforeDispatch && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
       && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,

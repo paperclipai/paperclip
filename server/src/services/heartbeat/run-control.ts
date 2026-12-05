@@ -267,12 +267,12 @@ export async function cancelHeartbeatNativeRun(input: {
   reason: string;
   runtimeMode: string | null;
   cancellationRequestId?: string;
-  /** This process's executor for the run already exited; see CancelRunOptions. */
-  localExecutorExited?: boolean;
+  /** See CancelRunOptions.nativeExitedBeforeDispatch. */
+  localExecutorExitedBeforeDispatch?: boolean;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExited?: boolean },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -282,7 +282,7 @@ export async function cancelHeartbeatNativeRun(input: {
     db: input.db,
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
-    ...(input.localExecutorExited ? { localExecutorExited: true } : {}),
+    ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
   };
   const cancellation = input.cancel
     ? await input.cancel(input.runId, input.reason, options)
@@ -312,10 +312,11 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
-    /** Internal: this process's own executor for the native run has exited
-     * (it found a recorded Stop before provider work). No other controller can
-     * acknowledge this Stop, so it settles here instead of waiting for one. */
-    nativeLocalExecutorExited?: boolean;
+    /** Internal: this process's own fresh executor for the native run exited
+     * before it entered dispatch (no restart recovery, no provider work). No
+     * other controller can acknowledge this Stop, so it settles here instead
+     * of waiting for one. */
+    nativeExitedBeforeDispatch?: boolean;
   };
 
 /** The same durable fence protects both individual Stop and budget fan-out.
@@ -1618,7 +1619,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   reason,
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
-                  ...(options.nativeLocalExecutorExited ? { localExecutorExited: true } : {}),
+                  ...(options.nativeExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native
