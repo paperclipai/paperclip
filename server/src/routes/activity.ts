@@ -6,7 +6,7 @@ import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { accessService, heartbeatService, issueService } from "../services/index.js";
-import { sanitizeRecord } from "../redaction.js";
+import { redactRunNextAction, sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { logActivity } from "../services/activity-log.js";
@@ -392,13 +392,18 @@ export function activityRoutes(db: Db) {
         typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
       );
       if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
-      res.json(await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data));
+      const selected = await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data);
+      res.json(selected.map((run) => run.nextAction
+        ? { ...run, nextAction: redactRunNextAction(run.nextAction) }
+        : run));
       return;
     }
     const result = await (req.query.view === "recent"
       ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2)
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
-    res.json(result);
+    res.json(result.map((run) => run.nextAction
+      ? { ...run, nextAction: redactRunNextAction(run.nextAction) }
+      : run));
   });
 
   router.get("/issues/:id/context-usage", async (req, res) => {

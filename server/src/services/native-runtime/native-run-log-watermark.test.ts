@@ -168,7 +168,7 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     const store = f.store();
     const output = createHeartbeatRunOutput(db, {
       run: row!, runId: row!.id, issueId: null, runLogStore: store,
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: value => value },
       secretKeys: new Set(), appendRunEvent: async () => undefined,
       getCurrentUserRedactionOptions: options.redaction ?? (async () => ({ enabled: false })),
     });
@@ -482,7 +482,7 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     const store = f.store();
     const output = createHeartbeatRunOutput(db, {
       run, runId: run.id, issueId: null, runLogStore: store,
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: (value) => value },
+      identityRedactor: { finish: () => "", chunk: (_stream, chunk) => chunk, redact: (value) => value },
       secretKeys: new Set(), appendRunEvent: async () => undefined,
       getCurrentUserRedactionOptions: async () => ({ enabled: false }),
     });

@@ -10,6 +10,7 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
+import { redactHistoricalRunLogPage } from "./run-log-postgres-redaction.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
@@ -33,6 +34,8 @@ export interface RunLogReadOptions {
   /** Include the start of the first NDJSON record when reading a log tail. */
   alignStartToRecord?: boolean;
   signal?: AbortSignal;
+  /** Recheck historical run logs before serving company-readable byte ranges. */
+  redactPostgresCredentials?: boolean;
   priority?: ObjectJournalIOPriority;
 }
 
@@ -474,7 +477,10 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         ?? await readS3Range(handle.logRef, start, length, opts?.signal);
       const result = await readRange(offset, limitBytes);
       if (!opts?.alignStartToRecord || offset === 0 || result.bytes.length === 0) {
-        return { content: result.bytes.toString("utf8"), nextOffset: result.nextOffset };
+        const page = opts?.redactPostgresCredentials
+          ? await redactHistoricalRunLogPage(result.bytes, offset, readRange)
+          : result.bytes;
+        return { content: page.toString("utf8"), nextOffset: result.nextOffset };
       }
       // Walk back only to the preceding record boundary. Keep bytes intact
       // until decoding so a tail beginning inside UTF-8 text is not corrupted.
@@ -489,8 +495,12 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         if (boundary >= 0) break;
         before = start;
       }
+      const aligned = Buffer.concat(parts);
+      const page = opts?.redactPostgresCredentials
+        ? await redactHistoricalRunLogPage(aligned, offset + result.bytes.length - aligned.length, readRange)
+        : aligned;
       return {
-        content: Buffer.concat(parts).toString("utf8"),
+        content: page.toString("utf8"),
         nextOffset: result.nextOffset ?? offset + result.bytes.length,
       };
     },

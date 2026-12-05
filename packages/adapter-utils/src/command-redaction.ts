@@ -54,6 +54,205 @@ const STANDALONE_SECRET_TOKEN_RE = new RegExp(
 );
 const COMMAND_JWT_RE =
   /\b(?<![A-Za-z0-9_]-*)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2}(?:\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})?\b/g;
+const POSTGRES_URL_WITH_USERINFO_RE =
+  /(postgres(?:ql)?:\/\/)[^@/\s"`\\?#]+@/gi;
+const POSTGRES_URL_TOKEN_RE = /[^\s"`<>\\]+/g;
+const POSTGRES_URL_SCHEME_RE = /postgres(?:ql)?:\/\//gi;
+const POSTGRES_URL_SCHEMES = ["postgres://", "postgresql://"];
+const MAX_PENDING_POSTGRES_USERINFO_CHARS = 8192;
+
+function trailingPostgresSchemePrefixLength(text: string): number {
+  let prefixLength = 0;
+  for (const scheme of POSTGRES_URL_SCHEMES) {
+    for (let length = 1; length < Math.min(text.length + 1, scheme.length); length += 1) {
+      if (text.slice(-length).toLowerCase() === scheme.slice(0, length)) {
+        prefixLength = Math.max(prefixLength, length);
+      }
+    }
+  }
+  return prefixLength;
+}
+
+function isConfirmedPostgresHost(value: string): boolean {
+  // A path ends the authority. A dotted hostname (or localhost) followed by
+  // whitespace is also a complete credential-free URL. Keep ambiguous
+  // `user:password` prefixes hidden if a stream ends before its final @.
+  return value.includes("/") ||
+    (!value.includes(":") && (value.includes(".") || value === "localhost"));
+}
+
+/** Keep the URI scheme and host useful in diagnostics, but never expose userinfo. */
+export function redactPostgresUrlUserinfo(
+  text: string,
+  redactedValue = REDACTED_COMMAND_TEXT_VALUE,
+): string {
+  return text.replace(
+    POSTGRES_URL_WITH_USERINFO_RE,
+    (_match, scheme: string) => `${scheme}${redactedValue}@`,
+  );
+}
+
+/** Query values may contain credentials under arbitrary parameter names. */
+export function redactPostgresUrlQuery(
+  text: string,
+  redactedValue = REDACTED_COMMAND_TEXT_VALUE,
+): string {
+  // A regex anchored at each scheme would scan the rest of an unspaced token
+  // again for every URL that has no query. Visit each token once instead.
+  return text.replace(POSTGRES_URL_TOKEN_RE, (token) => {
+    let nextQuery = token.indexOf("?");
+    let nextFragment = token.indexOf("#");
+    POSTGRES_URL_SCHEME_RE.lastIndex = 0;
+    for (const match of token.matchAll(POSTGRES_URL_SCHEME_RE)) {
+      const authorityStart = match.index + match[0].length;
+      while (nextQuery >= 0 && nextQuery <= authorityStart)
+        nextQuery = token.indexOf("?", nextQuery + 1);
+      while (nextFragment >= 0 && nextFragment < authorityStart)
+        nextFragment = token.indexOf("#", nextFragment + 1);
+      if (nextQuery >= 0 && (nextFragment < 0 || nextQuery < nextFragment))
+        return token.slice(0, nextQuery + 1) + redactedValue;
+    }
+    return token;
+  });
+}
+
+/** Hold possible URI userinfo until its final `@`, even when output is split. */
+export function createPostgresUrlStreamRedactor(
+  redactedValue = REDACTED_COMMAND_TEXT_VALUE,
+) {
+  type State = { prefix: string; userinfo: string | null; overflow: boolean; urlTail: boolean; query: boolean };
+  const streams = new Map<string, State>();
+  const getState = (stream: string) => {
+    let state = streams.get(stream);
+    if (!state) {
+      state = { prefix: "", userinfo: null, overflow: false, urlTail: false, query: false };
+      streams.set(stream, state);
+    }
+    return state;
+  };
+
+  return {
+    chunk(stream: string, chunk: string): string {
+      const state = getState(stream);
+      const input = state.prefix + chunk;
+      state.prefix = "";
+      let output = "";
+      let index = 0;
+      let urlTailBoundary = -1;
+      let nextQuery = -1;
+      let nextUrl = -1;
+      while (index < input.length) {
+        if (state.query) {
+          let boundary = index;
+          while (boundary < input.length && !/[\s"`<>\\]/.test(input[boundary])) boundary += 1;
+          if (boundary === input.length) break;
+          output += input[boundary];
+          state.query = false;
+          index = boundary + 1;
+          continue;
+        }
+        if (state.urlTail) {
+          // These cursors only advance through the current chunk. Repeated
+          // adjacent URLs cannot rescan the same remaining suffix.
+          if (urlTailBoundary < index) {
+            urlTailBoundary = index;
+            while (urlTailBoundary < input.length &&
+              !/[\s"`<>\\]/.test(input[urlTailBoundary])) urlTailBoundary += 1;
+          }
+          if (nextQuery < index) {
+            const found = input.indexOf("?", index);
+            nextQuery = found < 0 ? Number.POSITIVE_INFINITY : found;
+          }
+          if (nextUrl < index) {
+            POSTGRES_URL_SCHEME_RE.lastIndex = index;
+            nextUrl = POSTGRES_URL_SCHEME_RE.exec(input)?.index ?? Number.POSITIVE_INFINITY;
+          }
+          const boundary = urlTailBoundary;
+          const queryStart = nextQuery;
+          // A second URL can follow the first without whitespace. Resume the
+          // userinfo scanner before any part of its authority is emitted.
+          if (nextUrl < boundary && nextUrl < queryStart) {
+            output += input.slice(index, nextUrl);
+            state.urlTail = false;
+            index = nextUrl;
+            continue;
+          }
+          if (queryStart >= 0 && queryStart < boundary) {
+            output += input.slice(index, queryStart) + "?" + redactedValue;
+            state.urlTail = false;
+            state.query = true;
+            index = queryStart + 1;
+            continue;
+          }
+          if (boundary === input.length) {
+            const tail = input.slice(index, boundary);
+            const prefixLength = trailingPostgresSchemePrefixLength(tail);
+            output += tail.slice(0, tail.length - prefixLength);
+            state.prefix = tail.slice(tail.length - prefixLength);
+            break;
+          }
+          output += input.slice(index, boundary);
+          output += input[boundary];
+          state.urlTail = false;
+          index = boundary + 1;
+          continue;
+        }
+        if (state.userinfo !== null) {
+          let boundary = index;
+          while (boundary < input.length && !/[@?\s"`<>\\]/.test(input[boundary])) boundary += 1;
+          if (!state.overflow) {
+            state.userinfo += input.slice(index, boundary);
+            if (state.userinfo.length > MAX_PENDING_POSTGRES_USERINFO_CHARS) {
+              state.userinfo = "";
+              state.overflow = true;
+            }
+          }
+          if (boundary === input.length) break;
+          // A path before @ proves that this authority had no userinfo.
+          // Keep ordinary host/database URLs useful in diagnostics.
+          output += !state.overflow && input[boundary] !== "@" && isConfirmedPostgresHost(state.userinfo)
+            ? state.userinfo
+            : redactedValue;
+          if (input[boundary] === "@") {
+            output += "@";
+            state.urlTail = true;
+          } else if (input[boundary] === "?") {
+            output += "?" + redactedValue;
+            state.query = true;
+          } else output += input[boundary];
+          state.userinfo = null;
+          state.overflow = false;
+          index = boundary + 1;
+          continue;
+        }
+
+        POSTGRES_URL_SCHEME_RE.lastIndex = index;
+        const match = POSTGRES_URL_SCHEME_RE.exec(input);
+        if (match) {
+          output += input.slice(index, match.index) + match[0];
+          index = POSTGRES_URL_SCHEME_RE.lastIndex;
+          state.userinfo = "";
+          continue;
+        }
+        const rest = input.slice(index);
+        const prefixLength = trailingPostgresSchemePrefixLength(rest);
+        output += rest.slice(0, rest.length - prefixLength);
+        state.prefix = rest.slice(rest.length - prefixLength);
+        break;
+      }
+      return output;
+    },
+    finish(stream: string): string {
+      const state = streams.get(stream);
+      streams.delete(stream);
+      if (!state) return "";
+      return state.prefix + (state.userinfo === null ? "" :
+        !state.overflow && isConfirmedPostgresHost(state.userinfo) && state.userinfo.includes("/")
+          ? state.userinfo
+          : redactedValue);
+    },
+  };
+}
 /** Recognize encoded JSON headers, without treating dotted identifiers as tokens. */
 export function looksLikeCredentialJwt(value: string): boolean {
   const segments = value.split(".");
@@ -111,6 +310,8 @@ function maybeContainsSecretText(command: string) {
   const lower = command.toLowerCase();
   return (
     COMMAND_SECRET_HINTS.some((hint) => lower.includes(hint)) ||
+    lower.includes("postgres://") ||
+    lower.includes("postgresql://") ||
     command.includes(".")
   );
 }
@@ -130,7 +331,10 @@ export function redactCommandText(
     command,
     containsStandaloneSecretToken,
   );
-  return restore(redactSetAsideCommandText(text, redactedValue));
+  // Restore protected S3 query parameters first; PostgreSQL URLs must still
+  // lose every query value even when it looks like a presigned URL.
+  return redactPostgresUrlQuery(redactPostgresUrlUserinfo(
+    restore(redactSetAsideCommandText(text, redactedValue)), redactedValue), redactedValue);
 }
 
 function redactSetAsideCommandText(command: string, redactedValue: string): string {

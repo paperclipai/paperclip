@@ -28,6 +28,8 @@ import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATIO
 import { logger } from "../middleware/logger.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { redactRunNextAction } from "../redaction.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 
 export interface ActivityFilters {
@@ -97,6 +99,7 @@ export function describeRunRetry(
 }
 
 export function activityService(db: Db) {
+  const runRedactions = createRunSecretRedactionRegistry(db);
   const scheduledLivenessBackfills = new Set<string>();
   // Issues whose last backfill pass left no missing liveness, keyed like
   // `scheduledLivenessBackfills`. Values are the time the skip window ends.
@@ -386,6 +389,10 @@ export function activityService(db: Db) {
         },
       });
 
+      const nextAction = classification.nextAction === null ? null : redactRunNextAction(
+        await runRedactions.redactForRun(companyId, run.id, classification.nextAction),
+      );
+
       await db
         .update(heartbeatRuns)
         .set({
@@ -393,7 +400,7 @@ export function activityService(db: Db) {
           livenessReason: classification.livenessReason,
           continuationAttempt: classification.continuationAttempt,
           lastUsefulActionAt: classification.lastUsefulActionAt,
-          nextAction: classification.nextAction,
+          nextAction,
           updatedAt: new Date(),
         })
         .where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.livenessState)));
@@ -624,6 +631,10 @@ export function activityService(db: Db) {
       const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
 
       if (runs.length === 0) return [];
+      const redactedActions = await runRedactions.redactForRuns(companyId,
+        runs.filter((run) => run.nextAction !== null).map((run) => ({ id: run.runId, nextAction: run.nextAction })),
+        viewerUserId);
+      const safeNextActions = new Map(redactedActions.map((run) => [run.id, redactRunNextAction(run.nextAction)]));
       const runIds = runs.map((run) => run.runId);
       if (runIds.length === 0) return [];
 
@@ -728,6 +739,7 @@ export function activityService(db: Db) {
               : null;
         return {
           ...run,
+          nextAction: safeNextActions.get(run.runId) ?? null,
           failureCause: normalizeRunFailureCause(run.failureCause),
           resultJson: run.resultJson ? {
             ...run.resultJson,

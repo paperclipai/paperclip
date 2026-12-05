@@ -1,5 +1,5 @@
 import { appendWithByteCap, MAX_EXCERPT_BYTES, parseObject } from "../../adapters/utils.js";
-import { REDACTED_EVENT_VALUE, redactSensitiveText, sanitizeRecord } from "../../redaction.js";
+import { REDACTED_EVENT_VALUE, redactPostgresUrlsInValue, redactSensitiveText, sanitizeRecord } from "../../redaction.js";
 import { redactInvitationTokens } from "../../middleware/invitation-token-redaction.js";
 import { redactCurrentUserText, redactCurrentUserValue, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 
@@ -16,9 +16,12 @@ export function appendExcerpt(prev: string, chunk: string) {
 }
 
 function truncateRunEventString(value: string) {
-  if (value.length <= MAX_RUN_EVENT_PAYLOAD_STRING_CHARS) return value;
-  const omittedChars = value.length - MAX_RUN_EVENT_PAYLOAD_STRING_CHARS;
-  return `${value.slice(0, MAX_RUN_EVENT_PAYLOAD_STRING_CHARS)}\n[truncated ${omittedChars} chars]`;
+  // A URL's closing @ can fall outside the stored prefix. Redact the full
+  // string before bounding it so the persisted event never keeps userinfo.
+  const sanitized = redactPostgresUrlsInValue(redactSensitiveText(value), { possiblyPartial: true });
+  if (sanitized.length <= MAX_RUN_EVENT_PAYLOAD_STRING_CHARS) return sanitized;
+  const omittedChars = sanitized.length - MAX_RUN_EVENT_PAYLOAD_STRING_CHARS;
+  return `${sanitized.slice(0, MAX_RUN_EVENT_PAYLOAD_STRING_CHARS)}\n[truncated ${omittedChars} chars]`;
 }
 
 function boundRunEventValue(
@@ -70,7 +73,7 @@ function boundRunEventValue(
     const bounded = {
       _truncated: true,
       type: "object",
-      keys: entries.map(([key]) => key).slice(0, 20),
+      keys: entries.slice(0, 20).map(([key]) => truncateRunEventString(key)),
     };
     seen.delete(value);
     return bounded;

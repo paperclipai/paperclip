@@ -22,3 +22,11 @@ Postgres. Local-disk instances remain local. Raw provider traces have their own
 restricted, encrypted object path. See
 [run evidence storage](run-evidence-storage.md) for batching, durability,
 configuration, migration, retention, and qualification boundaries.
+
+Stdout and stderr writers mask PostgreSQL URL userinfo and query text before
+storage. The HTTP reader protects historical local and object-storage byte-range
+pages while preserving the original log and offsets for incident forensics. A
+fragment that cannot be classified is masked. More than 1024 URL schemes or
+2 MiB of decoded chunk text in a read masks the affected chunk text to bound
+synchronous scan work. Event values and field names are redacted before
+storage or publication, and historical responses are rechecked before delivery.

@@ -2,6 +2,7 @@ import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
 import { eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { createPostgresUrlStreamRedactor } from "@paperclipai/adapter-utils/command-redaction";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -29,7 +30,7 @@ export interface HeartbeatRunOutputInput {
   runId: string;
   issueId: string | null;
   runLogStore: Pick<RunLogStore, "begin" | "append" | "enqueue" | "flush"> & Partial<Pick<RunLogStore, "read" | "recordVerifiedSourcePrefix">>;
-  identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
+  identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "finish" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
@@ -83,6 +84,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     } | null;
   } = { pending: null };
   let persistedLogBytes = Number(run.logBytes ?? 0);
+  let flushRunLogRedactors: () => Promise<void> = async () => {};
   let progressWrite: Promise<void> | null = null;
   let recordingFailureReported = false;
   let deferredLogRecovery: Promise<void> | null = null;
@@ -255,14 +257,28 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       if (waitForCommit) await recorded;
       else void recorded.catch(reportRecordingFailure);
     };
+    const postgresUrlRedactor = createPostgresUrlStreamRedactor();
     const onLog = (stream: "stdout" | "stderr", chunk: string) => {
+      const redactedChunk = postgresUrlRedactor.chunk(stream, identityRedactor.chunk(stream, chunk));
+      if (!redactedChunk) return Promise.resolve();
       const external = handle?.store === "s3_segments";
       const recorded = appendIdentityRedactedLog(
         stream,
-        identityRedactor.chunk(stream, chunk),
+        redactedChunk,
         !external,
       );
       return external ? recorded.catch(reportRecordingFailure) : recorded;
+    };
+    flushRunLogRedactors = async () => {
+      for (const stream of ["stdout", "stderr"] as const) {
+        const tail = identityRedactor.finish(stream);
+        if (tail) {
+          const redactedTail = postgresUrlRedactor.chunk(stream, tail);
+          if (redactedTail) await appendIdentityRedactedLog(stream, redactedTail);
+        }
+        const uriTail = postgresUrlRedactor.finish(stream);
+        if (uriTail) await appendIdentityRedactedLog(stream, uriTail);
+      }
     };
     let nativeExporter: Promise<ReturnType<typeof createNativeRunLogExporter>> | undefined;
     const getNativeExporter = () => nativeExporter ??= (async () => {
@@ -350,6 +366,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
 
   return {
     begin,
+    flushRunLogRedactors: () => flushRunLogRedactors(),
     get handle() {
       return handle;
     },

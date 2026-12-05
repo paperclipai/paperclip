@@ -6,6 +6,7 @@ import { createObjectByteJournal, ObjectJournalSourcePrefixProofUnavailableError
   type ObjectJournalIOPriority, type ObjectJournalWriter } from "./object-byte-journal.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
+import { redactHistoricalRunLogPage } from "./run-log-postgres-redaction.js";
 
 const MAX_SEGMENT_BYTES = 1024 * 1024;
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
@@ -372,8 +373,20 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const bytes = fetched.subarray(0, end);
       const nextOffset =
         offset + bytes.length < snapshot.head.end ? offset + bytes.length : undefined;
+      const redactPage = async (page: Buffer, pageOffset: number) =>
+        opts.redactPostgresCredentials
+          ? await redactHistoricalRunLogPage(page, pageOffset, async (start, length) => {
+              const context = await store.readRange(snapshot.head, start, length, opts.signal);
+              return {
+                bytes: context,
+                nextOffset: start + context.length < snapshot.head.end
+                  ? start + context.length
+                  : undefined,
+              };
+            })
+          : page;
       if (!opts.alignStartToRecord || offset === 0 || bytes.length === 0)
-        return { content: bytes.toString("utf8"), nextOffset };
+        return { content: (await redactPage(bytes, offset)).toString("utf8"), nextOffset };
       const parts = [bytes];
       let before = offset;
       if (lookback > 0) {
@@ -394,8 +407,9 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         if (parts.reduce((n, part) => n + part.length, 0) > MAX_PENDING_BYTES)
           throw new Error("Object log record exceeds read alignment limit");
       }
+      const aligned = Buffer.concat(parts);
       return {
-        content: Buffer.concat(parts).toString("utf8"),
+        content: (await redactPage(aligned, offset + bytes.length - aligned.length)).toString("utf8"),
         nextOffset: nextOffset ?? offset + bytes.length,
       };
     },

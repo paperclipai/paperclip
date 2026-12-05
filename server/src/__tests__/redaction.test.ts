@@ -19,6 +19,8 @@ import {
   REDACTED_EVENT_VALUE,
   redactAgentAdapterConfig,
   redactEventPayload,
+  redactPostgresUrlsInValue,
+  redactRunNextAction,
   redactSensitiveText,
   sanitizeRecord,
 } from "../redaction.js";
@@ -55,6 +57,93 @@ describe("redaction", () => {
     expect(redactEventPayload({ prpEvent: event })).toEqual({ prpEvent: event });
     expect(redactEventPayload({ prpEvent: { ...event, payload: { ...event.payload, refresh_token: "secret-sentinel" } } }))
       .toEqual({ prpEvent: { ...event, payload: { ...event.payload, refresh_token: REDACTED_EVENT_VALUE } } });
+  });
+
+  it("masks PostgreSQL credentials in historical run metadata without changing dates", () => {
+    const startedAt = new Date("2026-10-08T00:00:00.000Z");
+    const redacted = redactPostgresUrlsInValue({
+      startedAt,
+      stdoutExcerpt: "ps postgres://worker:encoded%40value@db.example.test/app done",
+    });
+    expect(redacted.startedAt).toBe(startedAt);
+    expect(redacted.stdoutExcerpt).toContain("postgres://***REDACTED***@db.example.test/app done");
+    expect(redacted.stdoutExcerpt).not.toContain("worker");
+    expect(redacted.stdoutExcerpt).not.toContain("encoded%40value");
+    expect(redactSensitiveText("postgresql://u:s@db"))
+      .toBe("postgresql://***REDACTED***@db");
+    expect(redactPostgresUrlsInValue("postgres://worker:synthetic@db.example.test/app?sslpassword=synthetic-query-secret"))
+      .toBe("postgres://***REDACTED***@db.example.test/app?***REDACTED***");
+  });
+
+  it("redacts dense run metadata without rescanning every remaining suffix", () => {
+    const input = "postgres://worker:synthetic-password@db.example.test/app ".repeat(1025);
+    const redacted = redactPostgresUrlsInValue(input, { possiblyPartial: true });
+    expect(redacted).toBe("postgres://***REDACTED***@db.example.test/app ".repeat(1025));
+    expect(redacted).not.toContain("synthetic-password");
+  });
+
+  it("masks PostgreSQL credentials in new and historical event payload keys", () => {
+    const urlKey = "postgres://worker:synthetic-password@db.example.test/app?sslpassword=synthetic-query-secret";
+    const partialKey = "postgresql://worker:synthetic-partial";
+    const payload = { normal: "ready", nested: { [urlKey]: "value", [partialKey]: "partial" } };
+    const expected = {
+      normal: "ready",
+      nested: {
+        "postgres://***REDACTED***@db.example.test/app?***REDACTED***": "value",
+        "postgresql://***REDACTED***": "partial",
+      },
+    };
+
+    expect(redactEventPayload(payload)).toEqual(expected);
+    expect(redactPostgresUrlsInValue(payload, { possiblyPartial: true })).toEqual(expected);
+    expect(JSON.stringify(redactEventPayload(payload))).not.toMatch(/synthetic-password|synthetic-query-secret|synthetic-partial|worker/);
+  });
+
+  it("masks userinfo cut off by the 500-character run-list summary limit", () => {
+    const url = "postgres://worker:fragment@db.example.test/app";
+    const prefix = "x".repeat(500 - "postgres://worker:fragment".length);
+    const storedSummary = `${prefix}${url}`;
+    const shortened = storedSummary.slice(0, 500);
+    const result = redactPostgresUrlsInValue({ resultJson: { summary: shortened } });
+    expect(result.resultJson.summary).toBe(`${prefix}postgres://${REDACTED_EVENT_VALUE}`);
+    expect(result.resultJson.summary).not.toContain("worker");
+    expect(result.resultJson.summary).not.toContain("fragment");
+    expect(redactPostgresUrlsInValue("postgres://db.example.test/app"))
+      .toBe("postgres://db.example.test/app");
+  });
+
+  it("masks an unfinished next-action URI authority", () => {
+    expect(redactRunNextAction("Inspect postgres://worker:synthetic-truncated"))
+      .toBe("Inspect postgres://***REDACTED***");
+  });
+
+  it("preserves complete run diagnostics while hiding explicitly truncated userinfo", () => {
+    const complete = {
+      summary: "Connection to postgres://db.example.test refused",
+      stdoutExcerpt: "Connection refused",
+      stderrExcerpt: "postgres://db.example.test",
+    };
+    expect(redactPostgresUrlsInValue(complete)).toEqual(complete);
+    expect(redactPostgresUrlsInValue({ message: "postgres://worker:partial\n[truncated 20 chars]" }))
+      .toEqual({ message: "postgres://***REDACTED***\n[truncated 20 chars]" });
+  });
+
+  it("masks a historical 32 KiB excerpt starting inside URL userinfo", () => {
+    const password = "q".repeat(33_000);
+    const output = `postgres://worker:${password}@db.example.test/app finished`;
+    const excerpt = Buffer.from(output).subarray(-32 * 1024).toString("utf8");
+    expect(excerpt.startsWith("q")).toBe(true);
+    const result = redactPostgresUrlsInValue({ stdoutExcerpt: excerpt, stderrExcerpt: excerpt });
+    for (const redacted of [result.stdoutExcerpt, result.stderrExcerpt]) {
+      expect(redacted).toBe("***REDACTED*** finished");
+      expect(redacted).not.toContain(password.slice(0, 32));
+    }
+    const querySecret = "q".repeat(33_000);
+    const queryOutput = `postgres://worker:synthetic@db.example.test/app?token=${querySecret}@synthetic-tail finished`;
+    const queryExcerpt = Buffer.from(queryOutput).subarray(-32 * 1024).toString("utf8");
+    const queryResult = redactPostgresUrlsInValue({ stdoutExcerpt: queryExcerpt });
+    expect(queryResult.stdoutExcerpt).toBe("***REDACTED*** finished");
+    expect(queryResult.stdoutExcerpt).not.toContain("synthetic-tail");
   });
 
   it("preserves the actual Copilot receipt producer discriminator through nested durable redaction", () => {

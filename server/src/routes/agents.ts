@@ -195,6 +195,8 @@ import {
   REDACTED_EVENT_VALUE,
   redactAgentAdapterConfig,
   redactEventPayload,
+  redactPostgresUrlsInValue,
+  redactSensitiveText,
 } from "../redaction.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
 import {
@@ -7368,9 +7370,12 @@ export function agentRoutes(
     const recentRuns = await heartbeat.list(companyId, agentId, limit, { summary, offset });
     const runs = req.query.latestFailuresOnly === "true" ? latestFailedRunsByAgent(recentRuns) : recentRuns;
     const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
-    res.json(await runRedactions.redactForRuns(companyId, runs.map((run, index) =>
-      readDecisions[index] ? run : redactHeartbeatRunListRow(run)),
-      req.actor.type === "board" ? getActorInfo(req).actorId : null));
+    // Mask incomplete URLs while capped fields still have their original
+    // length, then replace registered full URLs before changing their text.
+    const rows = redactPostgresUrlsInValue(runs.map((run, index) =>
+      readDecisions[index] ? run : redactHeartbeatRunListRow(run)), { onlyPartial: true });
+    res.json(redactPostgresUrlsInValue(await runRedactions.redactForRuns(companyId, rows,
+      req.actor.type === "board" ? getActorInfo(req).actorId : null)));
   });
 
   router.get("/companies/:companyId/provider-traces", async (req, res) => {
@@ -7523,13 +7528,13 @@ export function agentRoutes(
     const readableRuns = rows.filter((_, index) => readDecisions[index]);
     const silences = await heartbeat.buildRunOutputSilences(readableRuns);
     const silenceByRun = new Map(readableRuns.map((run, index) => [run.id, silences[index]!]));
-    res.json(await runRedactions.redactForRuns(companyId, rows.map((run, index) => !readDecisions[index] ? redactHeartbeatRunListRow(run) : ({
+    res.json(redactPostgresUrlsInValue(await runRedactions.redactForRuns(companyId, rows.map((run, index) => !readDecisions[index] ? redactHeartbeatRunListRow(run) : ({
       ...heartbeat.decorateActiveRunStatus(run),
       agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
       avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
       execution: projections.get(run.id) ?? null,
       outputSilence: silenceByRun.get(run.id)!,
-    })), req.actor.type === "board" ? getActorInfo(req).actorId : null));
+    })), req.actor.type === "board" ? getActorInfo(req).actorId : null)));
   });
 
   function readHeartbeatRunId(req: Request): string {
@@ -7549,15 +7554,19 @@ export function agentRoutes(
     if (!(await assertRunReadAllowed(req, res, run))) return;
     const retryExhaustedReason = await heartbeat.getRetryExhaustedReason(runId);
     const decoratedRun = heartbeat.decorateActiveRunStatus(run);
-    res.json(await runRedactions.redactForRun(
+    const responseRun = redactPostgresUrlsInValue({
+      ...decoratedRun,
+      execution: await executionProjectionForRun(db, run.companyId, run.id),
+      identityHistory: await listRunIdentityContexts(db, run.companyId, run.id),
+      retryExhaustedReason,
+      outputSilence: await heartbeat.buildRunOutputSilence(run),
+    }, { onlyPartial: true });
+    res.json(redactCurrentUserValue(redactPostgresUrlsInValue(await runRedactions.redactForRun(
       run.companyId,
       run.id,
-      redactCurrentUserValue(
-        { ...decoratedRun, execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
-        await getCurrentUserRedactionOptions(),
-      ),
+      responseRun,
       req.actor.type === "board" ? getActorInfo(req).actorId : null,
-    ));
+    )), await getCurrentUserRedactionOptions()));
   });
 
   router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
@@ -7595,8 +7604,8 @@ export function agentRoutes(
       }
     }
 
-    res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, run,
-      getActorInfo(req).actorId) : null);
+    res.json(run ? redactPostgresUrlsInValue(await runRedactions.redactForRun(run.companyId, run.id,
+      redactPostgresUrlsInValue(run, { onlyPartial: true }), getActorInfo(req).actorId)) : null);
   });
 
   router.post(
@@ -8055,13 +8064,21 @@ export function agentRoutes(
       ? heartbeat.listEvents(runId, cursor, pageLimit, true)
       : heartbeat.listEvents(runId, cursor, pageLimit));
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
-    const redactedEvents = events.map((event) =>
+    // Match registered full values before any URI or payload redactor changes
+    // their text; incomplete historical authorities are still hidden below.
+    const registeredRedactedEvents = await runRedactions.redactForRun(run.companyId, run.id, events);
+    const redactedEvents = registeredRedactedEvents.map((event) =>
       redactCurrentUserValue({
         ...event,
-        payload: redactEventPayload(event.payload),
+        message: typeof event.message === "string"
+          ? redactPostgresUrlsInValue(redactSensitiveText(event.message), { possiblyPartial: true })
+          : event.message,
+        // Older events may have been bounded inside URL userinfo before write
+        // redaction. Hide that undecidable authority on the read path too.
+        payload: redactPostgresUrlsInValue(redactEventPayload(event.payload), { possiblyPartial: true }),
       }, currentUserRedactionOptions),
     );
-    res.json(await runRedactions.redactForRun(run.companyId, run.id, redactedEvents));
+    res.json(redactedEvents);
   });
 
   router.get("/heartbeat-runs/:runId/log", async (req, res) => {
