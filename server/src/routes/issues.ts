@@ -13731,13 +13731,6 @@ export function issueRoutes(
         return;
       }
     }
-    await containAgentCreateProject({
-      req,
-      companyId,
-      parent: createParent,
-      effectiveParentId: effectiveParentId ?? null,
-      body: createBody,
-    });
     if (createBody.originRunId) {
       const [originRun] = await db.select().from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, createBody.originRunId), eq(heartbeatRuns.companyId, companyId)));
@@ -13762,6 +13755,13 @@ export function issueRoutes(
         return;
       }
     }
+    await containAgentCreateProject({
+      req,
+      companyId,
+      parent: createParent,
+      effectiveParentId: effectiveParentId ?? null,
+      body: createBody,
+    });
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
         parentIssueId: parentPlacement.effectiveParentId ?? null,
@@ -14167,13 +14167,6 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
-      await containAgentCreateProject({
-        req,
-        companyId: parent.companyId,
-        parent,
-        effectiveParentId: parent.id,
-        body: createBody,
-      });
       assertActorMayWriteIssueScope(req, createBody.scope);
       const {
         channelPublications: childChannelPublications,
@@ -14232,6 +14225,13 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      await containAgentCreateProject({
+        req,
+        companyId: parent.companyId,
+        parent,
+        effectiveParentId: parent.id,
+        body: createBody,
+      });
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
