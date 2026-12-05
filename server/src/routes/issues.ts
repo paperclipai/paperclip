@@ -16244,7 +16244,6 @@ export function issueRoutes(
                 lock: true,
               });
             }
-            const handoffCommentWriteStartedAtMs = Date.now();
             reassignmentHandoffComment = await svc.addComment(
               id,
               commentBody,
@@ -16273,18 +16272,11 @@ export function issueRoutes(
                   agentHandoffComment
                   ? await sourceTrustForActorWrite(existing, actor)
                   : undefined,
+                onInsert: () => {
+                  reassignmentHandoffCommentDisposable = true;
+                },
               },
             );
-            const handoffCommentCreatedAtMs = new Date(
-              reassignmentHandoffComment.createdAt,
-            ).getTime();
-            reassignmentHandoffCommentDisposable = true;
-            if (
-              !Number.isNaN(handoffCommentCreatedAtMs) &&
-              handoffCommentCreatedAtMs < handoffCommentWriteStartedAtMs - 2_000
-            ) {
-              reassignmentHandoffCommentDisposable = false;
-            }
           }
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {

@@ -3193,13 +3193,21 @@ describe("agent issue mutation checkout ownership", () => {
         ambiguous: false,
         agent: await mockAgentService.getById(id),
       }));
-      mockIssueService.addComment.mockImplementation(async (_id: string, body: string) => ({
-        id: "comment-handoff",
-        issueId,
-        companyId,
-        body,
-        createdAt: new Date().toISOString(),
-      }));
+      mockIssueService.addComment.mockImplementation(async (
+        _id: string,
+        body: string,
+        _actor: unknown,
+        options?: { onInsert?: () => void },
+      ) => {
+        options?.onInsert?.();
+        return {
+          id: "comment-handoff",
+          issueId,
+          companyId,
+          body,
+          createdAt: new Date().toISOString(),
+        };
+      });
     });
 
     it("persists body as comment before stopping the outgoing run", async () => {
@@ -3270,7 +3278,7 @@ describe("agent issue mutation checkout ownership", () => {
         issueId,
         companyId,
         body,
-        createdAt: new Date(Date.now() - 60_000).toISOString(),
+        createdAt: new Date().toISOString(),
       }));
 
       const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
