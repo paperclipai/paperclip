@@ -3,8 +3,10 @@ import {
   lstat,
   mkdtemp,
   mkdir,
+  open,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -13,7 +15,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parse } from "smol-toml";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("node:fs/promises", { spy: true });
 
 import {
   NATIVE_RUNTIME_ASSET_SCHEMA,
@@ -202,6 +206,41 @@ command = "untrusted-command"
     await expect(lstat(join(codexHome, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
     await prepareIsolatedCodexHome({ context: null, codexHome });
     expect((await lstat(join(codexHome, "skills"))).isDirectory()).toBe(true);
+  });
+
+  it("preserves a replacement skills directory when later provider preparation fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-replaced-skills-"));
+    roots.push(root);
+    const codexHome = join(root, "codex-home");
+    const sourceHome = join(root, "source");
+    const sourceConfig = join(sourceHome, "config.toml");
+    const skillsHome = join(codexHome, "skills");
+    const retiredHome = join(codexHome, "retired-skills");
+    await mkdir(sourceHome);
+    const originalError = new Error("controlled provider preparation failure");
+    const realFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let replaced = false;
+    const mock = vi.mocked(open);
+    mock.mockImplementation((async (...args: Parameters<typeof open>) => {
+      if (args[0] === sourceConfig) {
+        // This call is after the materializer has published and recorded its identity.
+        await rename(skillsHome, retiredHome);
+        await mkdir(skillsHome);
+        await writeFile(join(skillsHome, "sentinel"), "replacement owner");
+        replaced = true;
+        throw originalError;
+      }
+      return realFs.open(...args);
+    }) as typeof open);
+    try {
+      await expect(prepareIsolatedCodexHome({ context: null, codexHome, sourceCodexHome: sourceHome })).rejects.toBe(originalError);
+      expect(replaced).toBe(true);
+      await expect(readFile(join(skillsHome, "sentinel"), "utf8")).resolves.toBe("replacement owner");
+      expect((await lstat(retiredHome)).isDirectory()).toBe(true);
+      expect((await lstat(skillsHome)).ino).not.toBe((await lstat(retiredHome)).ino);
+    } finally {
+      mock.mockRestore();
+    }
   });
 
   it("rejects overlapping preparation without changing the winning assignment", async () => {
