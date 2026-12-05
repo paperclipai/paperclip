@@ -3289,6 +3289,43 @@ describe("AI connection recovery delivery", () => {
     expect(card).toMatchObject({ status: "expired", resolvedByUserId: null, result: { connectionId: f.previous.connectionId } });
   });
 
+  it("resumes a second AI repair without treating an older retired card as the recovery owner", async () => {
+    const f = await staleRepairFixture("blocked");
+    const wakeup = vi.fn(async (_agentId, opts) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: f.id, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+      return null;
+    });
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).toHaveBeenCalledOnce();
+
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: secondRunId, companyId, agentId: f.id, status: "running",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId } });
+    const second = await connectionIntentService(db).request({ sub: f.id, company_id: companyId, run_id: secondRunId,
+      responsible_user_id: f.userId }, "anthropic", { purpose: "ai" });
+    expect(second.interactionId).toBeTruthy();
+    expect(second.interactionId).not.toBe(f.interactionId);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, secondRunId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: f.issueId,
+      kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${f.issueId}:second`,
+      nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: secondRunId } });
+    await service.save(companyId, f.userId, { provider: "anthropic", method: "api_key", ownership: "personal",
+      name: "Current personal account", connectionId: f.current.connectionId, apiKey: "fixture", allAgents: true, agentIds: [] }, "fixture-repaired-again");
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await delivery.deliver(second.interactionId!);
+    expect(wakeup).toHaveBeenCalledTimes(2);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("in_progress");
+    expect((await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, second.interactionId!)))[0].deliveredAt).not.toBeNull();
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+  });
+
   it.each(["revoked", "not installed", "other responsible user", "setup request", "live source", "different failure", "inactive member", "other provider", "other company", "disabled"] as const)(
     "keeps AI repair requests pending when recovery is not established: %s", async scenario => {
       const f = await staleRepairFixture();

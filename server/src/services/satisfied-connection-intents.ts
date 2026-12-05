@@ -107,7 +107,6 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
     if (!source || source.status !== "failed" || source.responsibleUserId !== intent.addresseeUserId
       || (source.nativeIssueId ?? source.contextSnapshot?.issueId ?? source.contextSnapshot?.taskId) !== task.id
       || !isAiAuthenticationRepairable(source)) return null;
-    if (task.status === "blocked" && !await currentAiBlockedTaskRecovery(db, task, source.id)) return null;
     return connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
       agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug,
       purpose: "ai", sourceRunId: intent.sourceRunId });
@@ -128,6 +127,9 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
 export async function findSatisfiedConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
   const aiRepair = connectionIntentPayloadSchema.safeParse(intent.payload).data?.purpose === "ai";
   if (!["in_progress", "in_review"].includes(task.status) && !(aiRepair && task.status === "blocked")) return null;
+  // Only the current repair may retire a card or restore a blocked task. Older
+  // retired cards still recheck current access without owning the later block.
+  if (task.status === "blocked" && !await currentAiBlockedTaskRecovery(db, task, intent.sourceRunId)) return null;
   return findAvailableConnection(db, task, intent, policyRunId);
 }
 

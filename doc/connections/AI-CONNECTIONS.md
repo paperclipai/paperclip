@@ -84,6 +84,8 @@ configuration recovery action. Accounts that still need explicit adoption retain
 their setup request.
 If another failure or blocker takes over after retirement, the obsolete delivery
 settles without waking the task.
+Earlier retired cards recheck current account access without needing to own a
+later block. A later repair can therefore resume through its own recovery action.
 After an explicit provider change, an expired request for the old provider does
 not constrain the new selection. Pending requests and access checks for the
 current provider still block continuation when required.
