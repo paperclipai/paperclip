@@ -1,6 +1,7 @@
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
@@ -1356,6 +1357,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
           : null,
       });
+      const monitorWakeVerified = unresolvedBlockerCount > 0 && await verifyIssueMonitorWake(db, {
+        companyId: run.companyId,
+        issueId,
+        agentId: run.agentId,
+        contextSnapshot: context,
+        wakeupRequestId: run.wakeupRequestId,
+      });
       if (
         unresolvedBlockerCount > 0 &&
         !allowsDependencyBlockedWake(
@@ -1364,6 +1372,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           blockerStallVerified,
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
+          monitorWakeVerified,
         )
       ) {
         await cancelQueuedRunForBlockedDependencies(
@@ -4500,6 +4509,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A stalled child or blocker (issue_blocker_stalled, once per stall)
           // is the other exception: the assignee must be able to re-delegate,
           // escalate or block with a reason while that dependency is stuck.
+          const monitorWakeVerified = Boolean(
+            dependencyReadiness &&
+            !dependencyReadiness.isDependencyReady &&
+            await verifyIssueMonitorWake(tx as unknown as Db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId,
+              contextSnapshot: enrichedContextSnapshot,
+              issue,
+            }),
+          );
           const blockedInteractionWake =
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
@@ -4531,7 +4551,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !activeExecutionRun &&
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            !blockedInteractionWake
+            !blockedInteractionWake &&
+            !monitorWakeVerified
           ) {
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
             await recordExecutionWait(tx as unknown as Db, {

@@ -20,4 +20,25 @@ describe("healthFailureHttpStatus", () => {
     expect(failure).toMatchObject({ status: "degraded", code: "aws_unavailable" });
     expect(healthFailureHttpStatus(failure)).toBe(502);
   });
+
+  it("preserves upstream MCP and OAuth failure codes with 502 status", () => {
+    for (const code of [
+      "mcp_remote_http_error",
+      "mcp_catalog_error",
+      "mcp_catalog_invalid",
+      "mcp_catalog_pagination",
+      "mcp_skills_list_invalid",
+      "oauth_dynamic_client_registration_failed",
+      "oauth_dcr_response_invalid",
+      "oauth_metadata_failed",
+      "oauth_redirect_rejected",
+      "oauth_redirect_limit",
+      "oauth_token_exchange_failed",
+      "oauth_access_token_missing",
+    ]) {
+      const failure = sanitizeHttpFailure(new HttpError(502, "Upstream failure", { code }));
+      expect(failure).toEqual({ status: "error", message: "Upstream failure", code });
+      expect(healthFailureHttpStatus(failure)).toBe(502);
+    }
+  });
 });

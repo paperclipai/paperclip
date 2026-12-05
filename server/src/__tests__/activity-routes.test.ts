@@ -152,7 +152,7 @@ describe("activity routes", () => {
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
       action: "issue:read", resource: expect.objectContaining({ companyId: "company-1", issueId: "issue-1" }),
     }));
-    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-1", { limit: 50, before: undefined });
+    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-1", { limit: 50, before: undefined }, "company-1");
     expect(res.body).toEqual([{ action: "issue.recovery_action_resolved", actorType: "system" }]);
   });
 
@@ -388,7 +388,7 @@ describe("activity routes", () => {
       .get(`/api/issues/pc1a2-475/activity?limit=1000&before=${cursor}`));
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-uuid-1", { limit: 100, before: cursor });
+    expect(mockActivityService.forIssue).toHaveBeenCalledWith("issue-uuid-1", { limit: 100, before: cursor }, "company-1");
     expect(Array.isArray(res.body)).toBe(true);
   });
 

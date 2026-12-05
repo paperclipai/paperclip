@@ -7,8 +7,13 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import path from "node:path";
 import express from "express";
 import type { Server } from "node:http";
+import pino from "pino";
 import sharp from "sharp";
 import { AGENT_PALETTE_IDS, appearanceForPalette, PAPERCLIP_DARK_AVATAR_BACKGROUND } from "@paperclipai/shared";
+import { idleAdmissionMiddleware } from "../middleware/idle-admission.js";
+import { createHttpLogger } from "../middleware/logger.js";
+import { authorizationReadScope } from "../services/authorization-read-scope.js";
+import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createAgentAvatarService, avatarCacheKey, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import { createAgentAvatarPool } from "../services/agent-avatar-pool.js";
@@ -195,5 +200,33 @@ describe("on-demand agent avatars", () => {
     const url = await serve(createAgentAvatarService(await storage(), render));
     const first = await fetch(url); expect(first.status).toBe(503); expect(first.headers.get("cache-control")).toBe("no-store"); await first.text();
     const retry = await fetch(url); expect(retry.status).toBe(200); await retry.arrayBuffer();
+  });
+  it("streams through the global request middleware chain without emitting MaxListenersExceededWarning", async () => {
+    const service = createAgentAvatarService(await storage(), async () => Buffer.from("png-bytes"));
+    const app = express();
+    app.use(idleAdmissionMiddleware);
+    app.use(createHttpLogger(pino({ level: "silent" })));
+    app.use(postHogRequestContextMiddleware());
+    app.use(authorizationReadScope);
+    app.use("/api", agentAvatarRoutes(service).router);
+    const server = await new Promise<Server>(resolve => { const running = app.listen(0, "127.0.0.1", () => resolve(running)); });
+    cleanups.push(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error) => {
+      if (warning.name === "MaxListenersExceededWarning") warnings.push(warning);
+    };
+    process.on("warning", onWarning);
+    try {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/agent-avatars/cap-v1/arctic-blue/rest.png`);
+      expect(response.status).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from("png-bytes"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(warnings).toEqual([]);
+    } finally {
+      process.off("warning", onWarning);
+    }
   });
 });

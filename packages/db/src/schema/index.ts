@@ -137,6 +137,7 @@ export {
 } from "./decision_queues.js";
 export { feedbackExports } from "./feedback_exports.js";
 export { issueReadStates } from "./issue_read_states.js";
+export { userRecentTasks } from "./user_recent_tasks.js";
 export { assets } from "./assets.js";
 export { runnerApiResponseReservations } from "./runner_api_response_reservations.js";
 export { issueAttachments } from "./issue_attachments.js";
@@ -312,3 +313,6 @@ export {
   type AgentSetupProgressItemStatus,
   type AgentSetupProgressItemRecord,
 } from "./agent_setup_progress.js";
+export { channels, channelAccessMembers } from "./channels.js";
+export { companySchemas } from "./company_schemas.js";
+export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";

@@ -377,6 +377,11 @@ export function issueCreationRequestFilters(
     : {};
 }
 
+export function isBoardVisibleByDefault(issue: Issue): boolean {
+  if (issue.scope !== undefined) return issue.scope === "board";
+  return !isAgentCreatedIssue(issue);
+}
+
 export function applyIssueFilters(
   issues: Issue[],
   state: IssueFilterState,
@@ -403,7 +408,7 @@ export function applyIssueFilters(
     result = result.filter((issue) => issue.originKind === "routine_execution");
   }
   if (enableAgentCreatedVisibilityFilter && !state.showAgentCreatedTasks && !state.routineTasksOnly) {
-    result = result.filter((issue) => !isAgentCreatedIssue(issue));
+    result = result.filter(isBoardVisibleByDefault);
   }
   if (state.statuses.length > 0) result = result.filter((issue) => state.statuses.includes(issue.displayStatus ?? issue.status));
   if (state.priorities.length > 0) result = result.filter((issue) => state.priorities.includes(issue.priority));

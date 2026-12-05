@@ -392,7 +392,7 @@ export const extendedHarnessProfiles: readonly RunnerProfileFixture[] = [
   nativeProfile({
     id: "runner-acpx-pi", label: "Runner Pi (candidate)", provider: "acpx", acpxAgent: "pi",
     qualificationCandidate: "pi", credential: "OPENROUTER_API_KEY", model: ACPX_QUALIFICATION_MODELS.pi,
-    modelQualification: { source: "candidate_runner_profile", qualificationId: "pi:0.0.33:1.0.0:openrouter" },
+    modelQualification: { source: "candidate_runner_profile", qualificationId: "pi:0.0.33:1.7.0:openrouter" },
   }),
 ];
 

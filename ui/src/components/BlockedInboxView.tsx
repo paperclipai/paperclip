@@ -1,5 +1,5 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import type { Issue } from "@paperclipai/shared";
@@ -7,7 +7,9 @@ import { describeError } from "../api/errors";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn } from "../lib/utils";
-import { applyIssueFilters, type IssueFilterState, type IssueFilterWorkspaceContext } from "../lib/issue-filters";
+import { applyIssueFilters, countActiveIssueFilters, type IssueFilterState, type IssueFilterWorkspaceContext } from "../lib/issue-filters";
+import { useIssueListPages } from "../hooks/useIssueListPages";
+import { TaskListPagination } from "./TaskListPagination";
 import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
 import { resolveInboxIssueBlockerAttention } from "../lib/inbox-live-descendants";
 import {
@@ -29,8 +31,6 @@ import { StatusIcon } from "./StatusIcon";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
-
-const EMPTY_BLOCKED_ISSUES: Issue[] = [];
 
 interface BlockedInboxViewProps {
   companyId: string;
@@ -75,25 +75,20 @@ export function BlockedInboxView({
 }: BlockedInboxViewProps) {
   const [collapsedVariants, setCollapsedVariants] = useState<Set<string>>(() => new Set());
 
-  const blockedQuery = useQuery({
-    queryKey: [...queryKeys.issues.listBlockedAttention(companyId), "live-descendant-summary", issueFilters.showAgentCreatedTasks],
-    queryFn: () =>
-      issuesApi.list(companyId, {
-        attention: "blocked",
-        includeRoutineExecutions: true,
-        includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks,
-        includeParticipatedTasks: true,
-        includeBlockedInboxAttention: true,
-        includeBlockedBy: true,
-        includeLiveDescendantSummary: true,
-        limit: BLOCKED_LIST_LIMIT,
-      }),
-  });
-  const {
-    data: issues,
-    isLoading,
-  } = blockedQuery;
-  const blockedIssues = issues ?? EMPTY_BLOCKED_ISSUES;
+  const queryKey = useMemo(() => [...queryKeys.issues.listBlockedAttention(companyId), "live-descendant-summary", issueFilters.showAgentCreatedTasks, BLOCKED_LIST_LIMIT], [companyId, issueFilters.showAgentCreatedTasks]);
+  const fetchPage = useCallback((offset: number, signal: AbortSignal) => issuesApi.list(companyId, {
+    attention: "blocked", includeRoutineExecutions: true,
+    includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks, includeParticipatedTasks: true,
+    includeBlockedInboxAttention: true, includeBlockedBy: true, includeLiveDescendantSummary: true,
+    sortField: "updated", sortDir: "desc", limit: BLOCKED_LIST_LIMIT, offset,
+  }, { signal }), [companyId, issueFilters.showAgentCreatedTasks]);
+  const blockedQuery = useQuery({ queryKey, queryFn: ({ signal }) => fetchPage(0, signal) });
+  const pages = useIssueListPages({ queryKey, query: blockedQuery, fetchPage, pageSize: BLOCKED_LIST_LIMIT });
+  const { isLoading } = blockedQuery;
+  const blockedIssues = pages.issues;
+  const pagination = <TaskListPagination hasMore={pages.hasMore} isLoadingMore={pages.isLoadingMore}
+    error={pages.loadMoreError} loadMore={pages.loadMore}
+    autoLoad={!searchQuery.trim() && countActiveIssueFilters(issueFilters, true) === 0} />;
   const blockedView = useQueryView(blockedQuery);
 
   const allRows = useMemo(() => buildBlockedInboxRows(blockedIssues), [blockedIssues]);
@@ -192,7 +187,7 @@ export function BlockedInboxView({
 
   if (allRows.length === 0) {
     return (
-      <Card
+      <div className="space-y-3"><Card
         data-testid="blocked-inbox-empty"
         className="items-center gap-3 border-border/70 bg-card/40 px-6 py-10 text-center"
       >
@@ -205,7 +200,7 @@ export function BlockedInboxView({
             Tasks that need a decision, recovery, or external action will appear here.
           </p>
         </div>
-      </Card>
+      </Card>{pagination}</div>
     );
   }
 
@@ -218,6 +213,7 @@ export function BlockedInboxView({
         >
           No stopped items match your search.
         </Card>
+        {pagination}
       </div>
     );
   }
@@ -278,6 +274,7 @@ export function BlockedInboxView({
           })
         )}
       </div>
+      {pagination}
     </div>
   );
 }

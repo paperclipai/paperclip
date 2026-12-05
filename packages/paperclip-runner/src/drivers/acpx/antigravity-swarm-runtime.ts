@@ -3,6 +3,10 @@ import { lstat, open as openFile, readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import type { AcpRuntimeEvent, AcpRuntimeTurnResult } from "acpx/runtime";
 import { userInfo } from "node:os";
+import {
+  AntigravityAcpConnection, AntigravityAcpEventQueue as EventQueue, AntigravityRpcError as RpcError,
+  addAntigravityUsage as addUsage, jsonRecord as record, type Json,
+} from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
@@ -10,7 +14,7 @@ import { antigravityOutsideChange } from "./antigravity-swarm-paths.js";
 import { antigravityAccountDigest, antigravitySwarmChannelLabel, antigravitySwarmLogFile } from "./antigravity-swarm-route.js";
 import {
   ANTIGRAVITY_CLI_SESSION_MODE, ANTIGRAVITY_SWARM_MCP_SERVER, ANTIGRAVITY_SWARM_MODE, AntigravitySwarmError,
-  antigravitySwarmWorkspaceEscape, classifyAntigravityRefusalText, createAntigravitySwarmGuard,
+  antigravitySelections, antigravitySwarmWorkspaceEscape, classifyAntigravityRefusalText, createAntigravitySwarmGuard,
   type AntigravitySwarmReceipt,
 } from "./antigravity-swarm-guard.js";
 import { GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL, GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA, GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "./generated-sidecar-contract.js";
@@ -51,7 +55,6 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_HELPER_WAIT_TIMEOUT_MS = 20 * 60_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
 const READBACK_TIMEOUT_MS = 5_000;
-const EXIT_OUTPUT_GRACE_MS = 200;
 const RETIREMENT_ATTEMPTS = 3;
 const CLEANUP_UNPROVEN_MESSAGE = "The swarm stopped, but Paperclip could not confirm that all of its helpers stopped, so it did not continue the task on its own. Files the helpers wrote stay in the task folder. Check them before you send /swarm again.";
 const SNAPSHOT_LIMIT = 20_000;
@@ -80,10 +83,6 @@ export interface AntigravitySwarmRuntimeDependencies {
   readProcessTable?: () => Promise<ProcessTableRead>;
 }
 
-type Json = Record<string, unknown>;
-const record = (value: unknown): Json =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
-
 /**
  * A lost CLI is an interruption, not a swarm failure: Paperclip's recovery
  * continues the task on its own (bounded by the server's per-request attempt
@@ -93,130 +92,6 @@ const PROCESS_LOST_MESSAGE = "The swarm stopped unexpectedly because the Antigra
 class ProcessLostError extends Error {
   readonly code = ANTIGRAVITY_SWARM_PROCESS_LOST;
   constructor() { super(PROCESS_LOST_MESSAGE); }
-}
-
-class RpcError extends Error {
-  constructor(readonly method: string, readonly error: Json) {
-    super(`${method} failed: ${typeof error.message === "string" ? error.message.slice(0, 500) : "provider error"}`);
-  }
-}
-
-/** Newline-delimited JSON-RPC over the CLI's stdio. Lines are handled one per macrotask
- * so a response's awaiting caller observes it before the updates that follow it. */
-class Connection {
-  #next = 1;
-  #pending = new Map<number, { method: string; resolve: (value: Json) => void; reject: (error: Error) => void }>();
-  #buffer = "";
-  #queue: Promise<void> = Promise.resolve();
-  #lost: Error | null = null;
-  readonly exited: Promise<void>;
-  onNotification: (method: string, params: Json) => void = () => {};
-  onRequest: (method: string, params: Json) => Promise<unknown> = async () => { throw new Error("unsupported"); };
-  onLost: () => void = () => {};
-
-  constructor(readonly child: ChildProcessWithoutNullStreams) {
-    // Exit, not close: helpers the CLI started inherit its output pipe and can
-    // hold it open long after the CLI died. Output already written is read for
-    // a short moment after exit; the lost CLI cannot answer anything later.
-    this.exited = new Promise(resolve => child.once("exit", () => {
-      if (child.stdout.readableEnded || child.stdout.destroyed) { resolve(); return; }
-      const timer = setTimeout(resolve, EXIT_OUTPUT_GRACE_MS);
-      child.stdout.once("close", () => { clearTimeout(timer); resolve(); });
-    }));
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      this.#buffer += chunk;
-      if (this.#buffer.length > 16 * 1024 * 1024) { this.#fail(new Error("Antigravity CLI output exceeded its bound")); return; }
-      for (let index = this.#buffer.indexOf("\n"); index >= 0; index = this.#buffer.indexOf("\n")) {
-        const line = this.#buffer.slice(0, index); this.#buffer = this.#buffer.slice(index + 1);
-        if (line.trim()) this.#queue = this.#queue.then(() => new Promise<void>(resolve => setImmediate(() => {
-          // A handler failure must never escape into the event loop and end the sidecar.
-          try { this.#line(line); } catch (error) { this.#fail(error instanceof Error ? error : new Error("Antigravity CLI message could not be handled")); }
-          resolve();
-        })));
-      }
-    });
-    child.stderr.resume();
-    child.stdin.on("error", () => undefined);
-    void this.exited.then(() => { void this.#queue.then(() => this.#fail(new ProcessLostError())); });
-  }
-
-  get lost(): Error | null { return this.#lost; }
-
-  /** Settle every message already received from the CLI. */
-  async drain(): Promise<void> {
-    await new Promise(resolve => setImmediate(resolve));
-    await this.#queue;
-  }
-
-  #fail(error: Error): void {
-    if (this.#lost) return;
-    this.#lost = error;
-    for (const pending of this.#pending.values()) pending.reject(error);
-    this.#pending.clear();
-    this.onLost();
-  }
-
-  #line(line: string): void {
-    let message: Json;
-    try { message = record(JSON.parse(line)); } catch { return; }
-    const { id, method } = message;
-    if (typeof method === "string") {
-      if (id === undefined) { this.onNotification(method, record(message.params)); return; }
-      void this.onRequest(method, record(message.params)).then(
-        result => this.#write({ jsonrpc: "2.0", id, result }),
-        () => this.#write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Not supported by Paperclip" } }),
-      );
-      return;
-    }
-    if (typeof id !== "number") return;
-    const pending = this.#pending.get(id);
-    if (!pending) return;
-    this.#pending.delete(id);
-    if (message.error !== undefined) pending.reject(new RpcError(pending.method, record(message.error)));
-    else pending.resolve(record(message.result));
-  }
-
-  #write(message: Json): void {
-    if (this.#lost || this.child.stdin.destroyed) return;
-    this.child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
-
-  request(method: string, params: Json, timeoutMs: number | null): Promise<Json> {
-    if (this.#lost) return Promise.reject(this.#lost);
-    const id = this.#next++;
-    return new Promise<Json>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const settle = <T>(fn: (value: T) => void) => (value: T) => { if (timer) clearTimeout(timer); fn(value); };
-      this.#pending.set(id, { method, resolve: settle(resolve), reject: settle(reject) });
-      if (timeoutMs !== null) {
-        timer = setTimeout(() => {
-          this.#pending.delete(id);
-          reject(new AntigravitySwarmError("ANTIGRAVITY_SWARM_RECEIPT_MISMATCH", `The Antigravity CLI did not answer ${method} in time.`));
-        }, timeoutMs);
-      }
-      this.#write({ jsonrpc: "2.0", id, method, params });
-    });
-  }
-
-  notify(method: string, params: Json): void { this.#write({ jsonrpc: "2.0", method, params }); }
-}
-
-class EventQueue implements AsyncIterable<AcpRuntimeEvent> {
-  #items: AcpRuntimeEvent[] = [];
-  #waiter: (() => void) | null = null;
-  #ended = false;
-  push(event: AcpRuntimeEvent): void { if (this.#ended) return; this.#items.push(event); this.#waiter?.(); }
-  end(): void { this.#ended = true; this.#waiter?.(); }
-  async *[Symbol.asyncIterator](): AsyncIterator<AcpRuntimeEvent> {
-    for (;;) {
-      const item = this.#items.shift();
-      if (item) { yield item; continue; }
-      if (this.#ended) return;
-      await new Promise<void>(resolve => { this.#waiter = resolve; });
-      this.#waiter = null;
-    }
-  }
 }
 
 type Snapshot = { files: Map<string, string>; complete: boolean };
@@ -251,16 +126,6 @@ function changedFiles(before: Map<string, string>, after: Map<string, string>): 
   const changed = [...after].filter(([path, identity]) => before.get(path) !== identity).map(([path]) => path);
   const removed = [...before.keys()].filter(path => !after.has(path)).map(path => `${path} (removed)`);
   return [...changed, ...removed].sort();
-}
-
-function addUsage(total: Json | null, usage: unknown): Json | null {
-  const value = record(usage);
-  if (Object.keys(value).length === 0) return total;
-  const next: Json = { ...(total ?? {}) };
-  for (const key of ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"]) {
-    if (typeof value[key] === "number") next[key] = (typeof next[key] === "number" ? next[key] as number : 0) + (value[key] as number);
-  }
-  return next;
 }
 
 /** Per counter, the larger of two usage readings. */
@@ -374,13 +239,22 @@ export async function openAntigravitySwarmRuntime(
   const home = options.launchEnvironment.HOME ?? userInfo().homedir;
   const instructions = [options.systemInstructions, ANTIGRAVITY_SWARM_INSTRUCTIONS].filter(Boolean).join("\n\n");
   const channel = options.antigravitySwarm?.channel ?? GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL;
-  const guard = createAntigravitySwarmGuard({ model, instructions, workspace: options.cwd, channel });
+  const guard = createAntigravitySwarmGuard({
+    model,
+    instructions,
+    workspace: options.cwd,
+    channel,
+    allowSkipPermissionsDefaultMode: options.permissionMode === "approve-all",
+  });
 
   options.assertWorkspaceHeld?.();
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner } : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
-  const connection = new Connection(child);
+  const connection = new AntigravityAcpConnection(child, {
+    createProcessLostError: () => new ProcessLostError(),
+    createTimeoutError: method => new AntigravitySwarmError("ANTIGRAVITY_SWARM_RECEIPT_MISMATCH", `The Antigravity CLI did not answer ${method} in time.`),
+  });
   // Helpers lead their own process groups, so stopping the launcher's group is
   // not enough: everything the CLI started is recorded while it runs and is
   // stopped with it (see antigravity-process-lineage.ts).
@@ -461,7 +335,10 @@ export async function openAntigravitySwarmRuntime(
     }
     await stage("session");
     sessionId = guard.sessionResult(opened);
-    await connection.request("session/set_mode", { sessionId, modeId: ANTIGRAVITY_CLI_SESSION_MODE }, requestTimeoutMs);
+    const targetMode = guard.targetMode();
+    if (targetMode !== "default" || antigravitySelections(opened).get("mode") !== "default") {
+      await connection.request("session/set_mode", { sessionId, modeId: targetMode }, requestTimeoutMs);
+    }
     await waitForReadback(() => guard.bindMode());
     await stage("mode");
     await connection.request("session/set_model", { sessionId, modelId: model }, requestTimeoutMs);

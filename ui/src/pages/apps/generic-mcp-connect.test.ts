@@ -6,8 +6,10 @@ import {
   endpointHost,
   genericConnectGuidance,
   genericConnectPayload,
+  genericGuidanceFormPatch,
   newCustomHeaderRow,
   oauthCallbackUrlForBrowser,
+  resolveGenericDraftResumeId,
   type GenericConnectDraft,
 } from "./generic-mcp-connect";
 
@@ -86,6 +88,13 @@ describe("genericConnectGuidance", () => {
       "mcp_remote_url_invalid",
       "remote_http_private_endpoint",
       "remote_http_dns_failed",
+      "remote_http_connect_failed",
+      "remote_http_response_timeout",
+      "oauth_metadata_failed",
+      "oauth_redirect_rejected",
+      "oauth_redirect_limit",
+      "mcp_remote_http_error",
+      "mcp_catalog_error",
       "runtime_error",
     ]) {
       expect(genericConnectGuidance(code, null).focus, code).toBe("url");
@@ -96,6 +105,92 @@ describe("genericConnectGuidance", () => {
     const guidance = genericConnectGuidance("oauth_challenge", null);
     expect(guidance.focus).toBe("credentials");
     expect(guidance.body).toContain("key or headers its docs list below");
+  });
+
+  it("explains callback URL rejection during automatic sign-in setup and focuses browser sign-in client fields", () => {
+    const guidance = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server rejected Paperclip's callback URL.",
+      { providerError: "invalid_redirect_uri", upstreamStatus: 400 },
+    );
+    expect(guidance.focus).toBe("oauth_client");
+    expect(guidance.title).toContain("callback URL");
+    expect(guidance.body).toContain("allowlist");
+    expect(guidance.body).toContain("client ID");
+  });
+
+  it("handles other DCR provider errors, transient HTTP statuses, and manual client codes clearly", () => {
+    const metadataRejected = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server rejected Paperclip's registration metadata.",
+      { providerError: "invalid_client_metadata", upstreamStatus: 400 },
+    );
+    expect(metadataRejected.focus).toBe("oauth_client");
+    expect(metadataRejected.body).toContain("callback URL below");
+
+    const accessDenied = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server refused dynamic client registration.",
+      { providerError: "access_denied", upstreamStatus: 403 },
+    );
+    expect(accessDenied.focus).toBe("oauth_client");
+    expect(accessDenied.body).toContain("client ID");
+
+    const providerOutage = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server failed during client registration.",
+      { providerError: "server_error", upstreamStatus: 500 },
+    );
+    expect(providerOutage.focus).toBe("none");
+    expect(providerOutage.title).toContain("sign-in service");
+
+    const upstream5xx = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server failed during client registration.",
+      { upstreamStatus: 503 },
+    );
+    expect(upstream5xx.focus).toBe("none");
+
+    const rateLimited = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server rate-limited client registration.",
+      { upstreamStatus: 429 },
+    );
+    expect(rateLimited.focus).toBe("none");
+    expect(rateLimited.title).toContain("rate-limiting");
+    expect(rateLimited.body).toContain("Wait a moment and try again");
+
+    for (const status of [408, 425]) {
+      const transient4xx = genericConnectGuidance(
+        "oauth_dynamic_client_registration_failed",
+        "The authorization server failed during client registration.",
+        { upstreamStatus: status },
+      );
+      expect(transient4xx.focus, String(status)).toBe("none");
+      expect(transient4xx.body, String(status)).toContain("Try again shortly");
+    }
+
+    const generic4xx = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      "The authorization server rejected client registration.",
+      { upstreamStatus: 403 },
+    );
+    expect(generic4xx.focus).toBe("oauth_client");
+
+    for (const code of [
+      "oauth_dcr_response_invalid",
+      "oauth_dcr_not_supported",
+      "oauth_dcr_client_auth_unsupported",
+      "oauth_client_registration_unavailable",
+      "oauth_manual_client_required",
+      "oauth_manual_client_rebinding_required",
+    ]) {
+      expect(genericConnectGuidance(code, null).focus, code).toBe("oauth_client");
+    }
+
+    expect(genericConnectGuidance("oauth_pkce_s256_required", null).focus).toBe("credentials");
+    expect(genericConnectGuidance("oauth_token_exchange_failed", null).focus).toBe("none");
+    expect(genericConnectGuidance("oauth_access_token_missing", null).focus).toBe("none");
   });
 
   it("points at the deployment when Paperclip itself has no public HTTPS address", () => {
@@ -120,6 +215,142 @@ describe("genericConnectGuidance", () => {
   it("falls back to the server's message for an unrecognised code", () => {
     expect(genericConnectGuidance("something_new", "Upstream said no.").body).toBe("Upstream said no.");
     expect(genericConnectGuidance(null, null).body).toContain("Check it and try again");
+  });
+});
+
+describe("genericGuidanceFormPatch", () => {
+  it("expands Browser sign-in and disables bearer key mode for oauth_client guidance", () => {
+    const guidance = genericConnectGuidance(
+      "oauth_dynamic_client_registration_failed",
+      null,
+      { providerError: "invalid_redirect_uri", upstreamStatus: 400 },
+    );
+    expect(genericGuidanceFormPatch(guidance)).toEqual({
+      guidance,
+      genericOAuthPending: false,
+      authMode: "oauth",
+      needsKey: false,
+      advancedOpen: true,
+    });
+  });
+
+  it("reveals the key field for credentials guidance and leaves form controls untouched otherwise", () => {
+    const credGuidance = genericConnectGuidance("oauth_challenge", null);
+    expect(genericGuidanceFormPatch(credGuidance)).toEqual({
+      guidance: credGuidance,
+      genericOAuthPending: false,
+      needsKey: true,
+      advancedOpen: true,
+    });
+
+    const urlGuidance = genericConnectGuidance("oauth_metadata_failed", null);
+    expect(genericGuidanceFormPatch(urlGuidance)).toEqual({
+      guidance: urlGuidance,
+      genericOAuthPending: false,
+    });
+  });
+});
+
+describe("resolveGenericDraftResumeId", () => {
+  const savedDraft = {
+    connectionId: "conn-draft-1",
+    linkUrl: "https://mcp.dreamdata.io/mcp",
+    companyId: "company-1",
+    grantKind: "user" as const,
+    subjectAgentId: null,
+  };
+
+  it("resumes the saved draft when retrying the same URL, company, and access choice", () => {
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: " https://mcp.dreamdata.io/mcp ",
+      companyId: "company-1",
+      grantKind: "user",
+      subjectAgentId: null,
+    })).toBe("conn-draft-1");
+  });
+
+  it("starts a fresh draft when credential ownership or dedicated agent changes", () => {
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "organization",
+      subjectAgentId: null,
+    })).toBeNull();
+
+    const agentDraft = {
+      connectionId: "conn-agent-draft",
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "agent" as const,
+      subjectAgentId: "agent-1",
+    };
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft: agentDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "agent",
+      subjectAgentId: "agent-1",
+    })).toBe("conn-agent-draft");
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft: agentDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "agent",
+      subjectAgentId: "agent-2",
+    })).toBeNull();
+  });
+
+  it("prefers an explicit resumeConnectionId and skips draft resume during reconnects or URL/company changes", () => {
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: "conn-route-resume",
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "organization",
+      subjectAgentId: null,
+    })).toBe("conn-route-resume");
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: "conn-active-1",
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-1",
+      grantKind: "user",
+      subjectAgentId: null,
+    })).toBeNull();
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.other.io/mcp",
+      companyId: "company-1",
+      grantKind: "user",
+      subjectAgentId: null,
+    })).toBeNull();
+
+    expect(resolveGenericDraftResumeId({
+      resumeConnectionId: null,
+      reconnectConnectionId: null,
+      savedDraft,
+      linkUrl: "https://mcp.dreamdata.io/mcp",
+      companyId: "company-2",
+      grantKind: "user",
+      subjectAgentId: null,
+    })).toBeNull();
   });
 });
 

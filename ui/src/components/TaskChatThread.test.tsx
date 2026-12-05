@@ -14,6 +14,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
+import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import type {
@@ -32,6 +33,7 @@ import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { HeartbeatRun } from "@paperclipai/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
 import { ApiError } from "@/api/api-error";
+import * as runAnswerVisibility from "@/lib/run-answer-visibility";
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
@@ -604,10 +606,11 @@ it("shows activity during admission and clears it when the saved follow-up enter
   show(false);
   expect(container.textContent).toContain("Confirm the existing result.");
   expect(container.textContent).toContain("Working");
-  expect(container.textContent).toContain("Thinking");
+  expect(container.textContent).toContain("Getting ready");
   expect(container.textContent).not.toContain("Queued");
   show(true);
   expect(container.textContent).not.toContain("Thinking");
+  expect(container.textContent).not.toContain("Getting ready");
   expect(container.textContent).not.toContain("Working");
 });
 
@@ -636,7 +639,7 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     await act(async () => { send!.click(); });
     expect(onAdd).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Working");
-    expect(container.textContent).toContain("Thinking");
+    expect(container.textContent).toContain("Getting ready");
     expect(container.textContent).not.toContain("Queued");
     const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
     render(<Component {...props} composerDisabledReason="Could not load task pause state." />);
@@ -776,6 +779,7 @@ it.each((["task", "legacy"] as const).flatMap(surface => [
   expect(onAdd).toHaveBeenCalledTimes(1);
   expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
   expect(container.textContent).not.toContain("Thinking");
+  expect(container.textContent).not.toContain("Getting ready");
   expect(container.textContent).not.toContain("Taking longer than usual");
 });
 
@@ -808,7 +812,7 @@ it.each([null, "previous-agent"].flatMap(previousAgentId => ["paperclip_runner",
   await act(async () => acknowledge());
   expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
   expect(container.textContent).toContain("Working");
-  expect(container.textContent).toContain("Thinking");
+  expect(container.textContent).toContain("Getting ready");
   expect(container.textContent).not.toContain("Queued");
   // Choosing a recipient for the next draft does not change the sent request.
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
@@ -952,10 +956,77 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     expect(editor?.textContent).toBe("Keep this draft");
   });
 
-  it.each(["running", "failed", "no-reply", "placeholder", "chat", "yielded", "no-presentation", "progress"])("hydrates compact output when it is required (%s)", (scenario) => {
+  it("defers completed saved-reply runs in persistent agent chats while still hydrating required chat runs", async () => {
+    const savedProps = {
+      issueId: "saved-chat", compactHistory: true, conversationMode: true, onAdd: async () => {},
+      linkedRuns: [{ ...retryRun, runId: "saved-run", status: "succeeded", startedAt: retryRun.createdAt }],
+      comments: [{ ...createLongThreadComments()[3], id: "saved-answer", authorType: "agent" as const,
+        authorAgentId: "agent-1", body: "Saved chat reply", runId: "saved-run" }],
+    };
+    render(<TaskChatThread {...savedProps} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("Saved chat reply");
+    expect(transcriptHookRuns.native.at(-1)).toEqual([]);
+    expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
+    render(<TaskChatThread {...savedProps} linkedRuns={[{ ...retryRun, runId: "live-chat-run", status: "running", startedAt: retryRun.createdAt }]} />);
+    expect((runtimeMode === "native" ? transcriptHookRuns.native : transcriptHookRuns.legacy).at(-1)).toMatchObject([{ id: "live-chat-run" }]);
+  });
+
+  it("defers 300 completed chat runs with linear indexing and no extra work on unchanged re-render", async () => {
+    const baseComment = createLongThreadComments()[3];
+    const runCount = 300;
+    const linkedRuns = Array.from({ length: runCount }, (_, index) => {
+      const ts = new Date(Date.UTC(2026, 7, 25, 18, 0, index)).toISOString();
+      return {
+        ...retryRun,
+        runId: `bulk-run-${index}`,
+        status: "succeeded",
+        createdAt: ts,
+        startedAt: ts,
+      };
+    });
+    const comments = Array.from({ length: runCount }, (_, index) => ({
+      ...baseComment,
+      id: `bulk-answer-${index}`,
+      authorType: "agent" as const,
+      authorAgentId: "agent-1",
+      body: `Saved reply ${index}`,
+      runId: `bulk-run-${index}`,
+      createdAt: new Date(Date.UTC(2026, 7, 25, 18, 0, index)),
+      updatedAt: new Date(Date.UTC(2026, 7, 25, 18, 0, index)),
+    }));
+    const onAdd = async () => {};
+    const indexSpy = vi.spyOn(runAnswerVisibility, "indexVisibleAgentCommentIdsByRun");
+    const lookupSpy = vi.spyOn(runAnswerVisibility, "hasIndexedVisibleRunAnswer");
+    try {
+      const props = {
+        issueId: "bulk-saved-chat",
+        compactHistory: true,
+        conversationMode: true,
+        onAdd,
+        linkedRuns,
+        comments,
+      };
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      expect(transcriptHookRuns.native.at(-1)).toEqual([]);
+      expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(lookupSpy).toHaveBeenCalledTimes(runCount);
+
+      // An unchanged re-render must reuse the memoized deferral result.
+      render(<TaskChatThread {...props} />);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(lookupSpy).toHaveBeenCalledTimes(runCount);
+    } finally {
+      indexSpy.mockRestore();
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it.each(["running", "failed", "no-reply", "placeholder", "yielded", "no-presentation", "progress"])("hydrates compact output when it is required (%s)", (scenario) => {
     const props = {
       issueId: "required-output", compactHistory: true, onAdd: async () => {}, onExpandHistory: vi.fn(),
-      conversationMode: scenario === "chat",
       linkedRuns: [{ ...retryRun, runId: "saved-run", status: ["running", "failed"].includes(scenario) ? scenario : "succeeded", startedAt: retryRun.createdAt,
         resultJson: scenario === "yielded" ? { nativeResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded" } }
           : scenario === "no-presentation" ? { presentationDecision: { schema: "paperclip.run_presentation_decision.v1", commentId: null } }
@@ -1785,23 +1856,24 @@ describe("TaskChatThread runtime transcript selection", () => {
     const activity = container.querySelector('[data-testid="task-chat-current-activity-label"]');
     expect(identity?.textContent).toBe("Runner");
     expect(identity?.querySelector("svg, img")).not.toBeNull();
-    expect(activity?.textContent).toBe("Thinking");
+    expect(activity?.textContent).toBe("Getting ready");
 
     renderThread(props);
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
     expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
     expect(container.querySelector('[data-testid="task-chat-current-activity-label"]')).toBe(activity);
 
+    // The server's first stage after the claim is getting_ready, so the line does not change.
     for (const startup of [
       { ...run, runtimeMode: undefined, status: "queued", startedAt: null },
-      { ...run, runtimeMode: "legacy" as const, currentStatusMessage: "run started" },
-      run,
+      { ...run, runtimeMode: "legacy" as const, currentStatusMessage: "run started", startupStage: "getting_ready" as const },
+      { ...run, startupStage: "getting_ready" as const },
     ]) {
       renderThread({ ...props, activeRun: startup });
       expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
       expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
       expect(container.querySelector('[data-testid="task-chat-current-activity-label"]')).toBe(activity);
-      expect(activity?.textContent).toBe("Thinking");
+      expect(activity?.textContent).toBe("Getting ready");
       expect(header?.textContent).toContain("Working");
       expect(container.textContent).not.toContain("Queued");
       expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
@@ -1815,6 +1887,45 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
     expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
     expect(container.textContent).toContain("Thinking");
+  });
+
+  it("names a claimed run's startup stage in the activity slot until agent activity arrives", async () => {
+    const run = nativeRunningRun();
+    const props = {
+      comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+      currentUserId: "board", issueAssigneeAgentId: "agent-1",
+      agentMap: new Map([["agent-1", { id: "agent-1", name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent]]),
+    };
+    const activity = () => container.querySelector('[data-testid="task-chat-current-activity-label"]');
+    renderThread({ ...props, activeRun: { ...run, startupStage: "connecting_tools" } });
+    expect(activity()?.textContent).toBe("Connecting tools");
+    // The stage is the activity line; the header keeps its usual Working status.
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Working");
+
+    // A shown stage stays up long enough to read; the next one shows once it has stayed current for the show delay.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, startupLabelHoldMs("Connecting tools"))); });
+    renderThread({ ...props, activeRun: { ...run, startupStage: "starting_agent", startupSessionResumed: true } });
+    expect(activity()?.textContent).toBe("Connecting tools");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, STARTUP_LABEL_SHOW_DELAY_MS + 50)); });
+    expect(activity()?.textContent).toBe("Resuming session");
+
+    nativeTranscriptState.transcriptByRun.set(run.id, [
+      { kind: "thinking", ts: "2026-08-25T18:00:01.000Z", text: "", lifecycle: "started", itemId: "reasoning-1" },
+    ]);
+    renderThread({ ...props, activeRun: { ...run, startupStage: "starting_agent" } });
+    expect(container.textContent).not.toContain("Starting agent");
+    expect(container.textContent).not.toContain("Resuming session");
+  });
+
+  it("does not name a startup stage for a queued run", () => {
+    const run = nativeRunningRun();
+    renderThread({
+      comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+      currentUserId: "board", issueAssigneeAgentId: "agent-1",
+      agentMap: new Map([["agent-1", { id: "agent-1", name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent]]),
+      activeRun: { ...run, status: "queued", startedAt: null, startupStage: "connecting_tools" },
+    });
+    expect(container.textContent).not.toContain("Connecting tools");
   });
 
   it.each([false, true].flatMap(mobile => ["streamed", "late", "absent"].map(reply => ({ mobile, reply }))))(
@@ -4786,6 +4897,180 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
   });
 });
 
+describe("TaskChatThread pending card takeover state", () => {
+  function pendingInteraction(
+    id: string,
+    kind: "request_checkbox_confirmation" | "suggest_tasks",
+    createdAt: string,
+    payload: Record<string, unknown>,
+  ): IssueThreadInteraction {
+    return {
+      ...questionInteraction(id, id, createdAt),
+      kind,
+      payload: { version: 1, ...payload },
+    } as IssueThreadInteraction;
+  }
+
+  function takeover() {
+    const element = container.querySelector(
+      '[data-testid="task-chat-composer-takeover"]',
+    );
+    expect(element).not.toBeNull();
+    return element!;
+  }
+
+  function tickedLabels() {
+    return Array.from(
+      takeover().querySelectorAll('[role="checkbox"][aria-checked="true"]'),
+    ).map((checkbox) => checkbox.closest("label")?.textContent);
+  }
+
+  async function click(element: Element | null | undefined) {
+    expect(element).toBeTruthy();
+    await act(async () => {
+      (element as HTMLElement).click();
+    });
+  }
+
+  function button(label: string) {
+    return Array.from(takeover().querySelectorAll("button")).find(
+      (candidate) => candidate.textContent === label,
+    );
+  }
+
+  function checkbox(label: string) {
+    return Array.from(takeover().querySelectorAll("label"))
+      .find((candidate) => candidate.textContent === label)
+      ?.querySelector('[role="checkbox"]');
+  }
+
+  it("gives the next pending checkbox card its own ticks, submission and draft", async () => {
+    const first = pendingInteraction(
+      "checkbox-first",
+      "request_checkbox_confirmation",
+      "2026-08-25T18:00:02.000Z",
+      {
+        prompt: "First card",
+        options: [
+          { id: "first-a", label: "First A" },
+          { id: "first-b", label: "First B" },
+        ],
+        defaultSelectedOptionIds: ["first-a"],
+      },
+    );
+    const second = pendingInteraction(
+      "checkbox-second",
+      "request_checkbox_confirmation",
+      "2026-08-25T18:00:01.000Z",
+      {
+        prompt: "Second card",
+        options: [
+          { id: "second-a", label: "Second A" },
+          { id: "second-b", label: "Second B" },
+        ],
+        defaultSelectedOptionIds: ["second-b"],
+      },
+    );
+    const onAcceptInteraction = vi.fn(async () => {});
+    const props = {
+      issueId: "issue-1",
+      comments: [],
+      onAdd: async () => {},
+      onAcceptInteraction,
+      onRejectInteraction: async () => {},
+    };
+
+    render(<TaskChatThread {...props} interactions={[first, second]} />);
+    expect(takeover().textContent).toContain("First card");
+    await click(checkbox("First B"));
+    expect(tickedLabels()).toEqual(["First A", "First B"]);
+    await click(button("Confirm selection"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(first, undefined, [
+      "first-a",
+      "first-b",
+    ]);
+
+    render(
+      <TaskChatThread
+        {...props}
+        interactions={[{ ...first, status: "accepted" }, second]}
+      />,
+    );
+    expect(takeover().textContent).toContain("Second card");
+    expect(tickedLabels()).toEqual(["Second B"]);
+    expect(
+      JSON.parse(
+        localStorage.getItem(
+          "paperclip:task-input:issue-1:interaction:checkbox-second",
+        ) ?? "null",
+      ),
+    ).toEqual({ selected: ["second-b"], reason: "" });
+    await click(button("Confirm selection"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(second, undefined, [
+      "second-b",
+    ]);
+  });
+
+  it("gives the next pending suggested-tasks card its own selection", async () => {
+    const first = pendingInteraction(
+      "tasks-first",
+      "suggest_tasks",
+      "2026-08-25T18:00:02.000Z",
+      {
+        tasks: [
+          { clientKey: "first-a", title: "First A" },
+          { clientKey: "first-b", title: "First B" },
+        ],
+      },
+    );
+    const second = pendingInteraction(
+      "tasks-second",
+      "suggest_tasks",
+      "2026-08-25T18:00:01.000Z",
+      {
+        tasks: [
+          { clientKey: "second-a", title: "Second A" },
+          { clientKey: "second-b", title: "Second B" },
+        ],
+      },
+    );
+    const onAcceptInteraction = vi.fn(async () => {});
+    const props = {
+      issueId: "issue-1",
+      comments: [],
+      onAdd: async () => {},
+      onAcceptInteraction,
+      onRejectInteraction: async () => {},
+    };
+
+    render(<TaskChatThread {...props} interactions={[first, second]} />);
+    await click(checkbox("First B"));
+    expect(tickedLabels()).toEqual(["First A"]);
+    await click(button("Create selected"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(first, ["first-a"]);
+
+    render(
+      <TaskChatThread
+        {...props}
+        interactions={[{ ...first, status: "accepted" }, second]}
+      />,
+    );
+    expect(tickedLabels()).toEqual(["Second A", "Second B"]);
+    expect(
+      JSON.parse(
+        localStorage.getItem(
+          "paperclip:task-input:issue-1:interaction:tasks-second",
+        ) ?? "null",
+      ),
+    ).toEqual({ selected: ["second-a", "second-b"], reason: "" });
+    await click(button("Create selected"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(second, [
+      "second-a",
+      "second-b",
+    ]);
+  });
+});
+
 describe("TaskChatThread composer alignment", () => {
   it("matches the thread width at every breakpoint", () => {
     render(<TaskChatThread comments={[]} onAdd={async () => {}} />);
@@ -6306,4 +6591,112 @@ it("explains a missing provider runtime with an installation repair", () => {
   flushSync(() => toggle.click());
   expect(container.textContent).toContain("Reinstall or rebuild Paperclip");
   expect(container.textContent).toContain("test the agent's runtime");
+});
+
+it("keeps each consecutive native runner turn's progress commentary on its own reply instead of stacking onto the latest message", () => {
+  nativeTranscriptState.transcriptByRun.set("codie-run-1", [
+    assistantEntry("2026-12-04T17:18:17.000Z", "I'll check the setup task's final notes.", "progress"),
+    assistantEntry("2026-12-04T17:18:39.000Z", "PAP-7268 is complete (first update).", "final"),
+  ]);
+  nativeTranscriptState.transcriptByRun.set("codie-run-2", [
+    assistantEntry("2026-12-04T17:52:43.000Z", "I'll check the latest saved result for PAP-7268.", "progress"),
+    assistantEntry("2026-12-04T17:53:12.000Z", "PAP-7268 is Done (second update).", "final"),
+  ]);
+
+  const codie = { id: "agent-codie", name: "Codie", urlKey: "codie", icon: null } as unknown as Agent;
+  renderThread({
+    issueId: "chat-codie",
+    conversationMode: true,
+    agentMap: new Map([[codie.id, codie]]),
+    comments: [
+      {
+        id: "reply-1",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "PAP-7268 is complete (first update).",
+        presentation: null,
+        metadata: null,
+        runId: "codie-run-1",
+        createdByRunId: "codie-run-1",
+        createdAt: new Date("2026-12-04T17:18:41.000Z"),
+        updatedAt: new Date("2026-12-04T17:18:41.000Z"),
+      },
+      {
+        id: "cross-task-msg",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "- Native recovery PR #23696 merged.",
+        presentation: null,
+        metadata: {
+          version: 1,
+          sections: [],
+          chatMessage: {
+            sourceTaskId: "task-7354",
+            sourceTaskIdentifier: "PAP-7354",
+            sourceRunId: "other-task-run",
+            contentHash: "hash-1",
+          },
+        },
+        runId: "other-task-run",
+        createdByRunId: "other-task-run",
+        createdAt: new Date("2026-12-04T17:35:00.000Z"),
+        updatedAt: new Date("2026-12-04T17:35:00.000Z"),
+      },
+      {
+        id: "reply-2",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "PAP-7268 is Done (second update).",
+        presentation: null,
+        metadata: null,
+        runId: "codie-run-2",
+        createdByRunId: "codie-run-2",
+        createdAt: new Date("2026-12-04T17:53:15.000Z"),
+        updatedAt: new Date("2026-12-04T17:53:15.000Z"),
+      },
+    ],
+    onAdd: async () => {},
+    linkedRuns: [
+      {
+        runId: "codie-run-1",
+        runtimeMode: "native",
+        status: "succeeded",
+        agentId: codie.id,
+        agentName: "Codie",
+        adapterType: "paperclip_runner",
+        createdAt: "2026-12-04T17:17:24.000Z",
+        startedAt: "2026-12-04T17:17:24.000Z",
+        finishedAt: "2026-12-04T17:18:39.000Z",
+        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+      },
+      {
+        runId: "codie-run-2",
+        runtimeMode: "native",
+        status: "succeeded",
+        agentId: codie.id,
+        agentName: "Codie",
+        adapterType: "paperclip_runner",
+        createdAt: "2026-12-04T17:52:00.000Z",
+        startedAt: "2026-12-04T17:52:00.000Z",
+        finishedAt: "2026-12-04T17:53:12.000Z",
+        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+      },
+    ],
+  });
+
+  const firstCommentEl = container.querySelector("#comment-reply-1");
+  const secondCommentEl = container.querySelector("#comment-reply-2");
+  expect(firstCommentEl?.textContent).toContain("I'll check the setup task's final notes.");
+  expect(firstCommentEl?.textContent).not.toContain("I'll check the latest saved result for PAP-7268.");
+  expect(secondCommentEl?.textContent).toContain("I'll check the latest saved result for PAP-7268.");
+  expect(secondCommentEl?.textContent).not.toContain("I'll check the setup task's final notes.");
 });

@@ -45,7 +45,7 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
   }
 
   it("invalidates setup when a broker pairing is applied or revoked", async () => {
-    const f = await fixture(undefined, "preparing");
+    const f = await fixture(undefined, "verifying");
     const consent = await f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
       { decision: "approve", companyId: f.company.id, allowWrites: false });
     const tokens = await f.oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id,

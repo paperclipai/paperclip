@@ -387,7 +387,7 @@ export function activityRoutes(db: Db) {
     const result = await svc.forIssue(issue.id, {
       limit: normalizeIssueHistoryLimit(parsedQuery.data.limit ?? (req.query.view === "recent" ? 50 : undefined)),
       before: parsedQuery.data.before,
-    });
+    }, issue.companyId);
     res.json(await svc.withActorNames(result));
   });
 

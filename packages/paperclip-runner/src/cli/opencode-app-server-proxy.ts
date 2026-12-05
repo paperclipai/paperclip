@@ -124,6 +124,9 @@ async function open(
     commandFd: launchBinding.commandFd,
     commandLifecycle: launchBinding.commandLifecycle,
     runtimeDirectory: runtimeDirectory(),
+    ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+      ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+      : {}),
     environment: withoutAmbientOpenCodeCommand(process.env),
     runnerInstanceId:
       process.env.PAPERCLIP_RUNNER_INSTANCE_ID ?? "paperclip-runnerd-opencode",
@@ -165,6 +168,11 @@ async function open(
       runId: activeRunId,
       normalizedSessionId:
         process.env.PAPERCLIP_NORMALIZED_SESSION_ID ?? threadId,
+      // runnerd keeps no snapshot of its own for this proxy, so the resumed
+      // session is read from the directory runnerd launched it with.
+      ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+        ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+        : {}),
       activeTurnId: null,
       lastSourceSequence: 0,
     };

@@ -513,22 +513,38 @@ export function activityService(db: Db) {
         : row.actorType === "user" ? userNames.get(row.actorId) : undefined) ?? activityActorFallbackName(row.actorType, row.actorId) }));
     },
 
-    forIssue: (issueId: string, limitOrOptions?: IssueHistoryOptions | number) => {
+    forIssue: (issueId: string, limitOrOptions?: IssueHistoryOptions | number, companyId?: string) => {
       const options = typeof limitOrOptions === "number" ? { limit: limitOrOptions } : limitOrOptions;
       if (options?.before && !isUuid(options.before)) return Promise.resolve([]);
       const limit = options?.limit === undefined && !options?.before ? undefined : normalizeIssueHistoryLimit(options?.limit);
-      const baseCondition = and(
-        sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`,
-        or(
-          and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)),
-          and(or(eq(activityLog.action, "project.created"), eq(activityLog.action, "company.skill_created")), sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`),
+      const issueCompanyId = companyId ? sql`${companyId}` : sql`(select company_id from issues where id = ${issueId})`;
+      const companyPredicate = companyId
+        ? eq(activityLog.companyId, companyId)
+        : sql`${activityLog.companyId} = ${issueCompanyId}`;
+      const baseCondition = or(
+        and(
+          ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issueId),
+        ),
+        and(
+          companyPredicate,
+          eq(activityLog.entityType, "project"),
+          eq(activityLog.action, "project.created"),
+          sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+        ),
+        and(
+          companyPredicate,
+          eq(activityLog.entityType, "company_skill"),
+          eq(activityLog.action, "company.skill_created"),
+          sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
         ),
       );
       const beforeCondition = options?.before
         ? sql`(${activityLog.createdAt}, ${activityLog.id}) < (
             select cursor_row.created_at, cursor_row.id from ${activityLog} cursor_row
             where cursor_row.id = ${options.before}
-              and cursor_row.company_id = (select company_id from issues where id = ${issueId})
+              and cursor_row.company_id = ${issueCompanyId}
               and (
                 (cursor_row.entity_type = 'issue' and cursor_row.entity_id = ${issueId})
                 or (cursor_row.action in ('project.created', 'company.skill_created')
@@ -648,6 +664,9 @@ export function activityService(db: Db) {
           // Queued messages this run's own accepted first turn took.
           firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
           queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`,
+          triggeringChatInputId: sql<string | null>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = 'issue_commented'
+            then coalesce(${heartbeatRuns.contextSnapshot} ->> 'interactionId',
+              ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId', ${heartbeatRuns.contextSnapshot} ->> 'commentId') end`,
           wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
           contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,

@@ -23,6 +23,7 @@ import { visibleIssueCondition } from "../../../services/issue-visibility.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
+import { settledHeartbeat } from "../../../services/heartbeat/agent-status.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -521,9 +522,10 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       const runningCount = Number(runningCountRow?.count ?? 0);
       const nextAgentStatus = runningCount > 0 ? "running" : "idle";
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+      const now = new Date();
       await tx
         .update(agents)
-        .set({ status: nextAgentStatus, lastHeartbeatAt: new Date(), updatedAt: new Date() })
+        .set({ status: nextAgentStatus, lastHeartbeatAt: settledHeartbeat(now), updatedAt: now })
         .where(and(
           eq(agents.id, input.run.agentId),
           eq(agents.companyId, companyId),
