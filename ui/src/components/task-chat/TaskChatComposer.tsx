@@ -876,7 +876,7 @@ export function TaskChatComposer({
     !queuedEdit &&
     Boolean(onStop || stopControl.stopping);
   const hasDraftContent =
-    body.trim().length > 0 || attachments.length > 0;
+    editorBody.trim().length > 0 || attachments.length > 0;
   const showStop =
     canShowStop &&
     !submitting &&
