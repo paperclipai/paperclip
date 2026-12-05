@@ -4,7 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ensurePersistedExecutionWorkspaceAvailable, inspectManagedGitWorktreeBranch } from "../services/workspace-runtime.js";
+import { ensureGitWorktreeBranchCoherent, ensurePersistedExecutionWorkspaceAvailable, inspectManagedGitWorktreeBranch } from "../services/workspace-runtime.js";
+
+const realpathProbe = vi.hoisted(() => ({ inFlight: 0, maxInFlight: 0 }));
+vi.mock("node:fs/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const realpath = (async (...args: Parameters<typeof actual.realpath>) => {
+    realpathProbe.inFlight += 1;
+    realpathProbe.maxInFlight = Math.max(realpathProbe.maxInFlight, realpathProbe.inFlight);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      return await actual.realpath(...args);
+    } finally {
+      realpathProbe.inFlight -= 1;
+    }
+  }) as typeof actual.realpath;
+  return { ...actual, realpath, default: { ...actual, realpath } };
+});
 
 const exec = promisify(execFile);
 const roots: string[] = [];
@@ -81,5 +97,29 @@ describe("managed worktree registration inspection", () => {
       inspectionDiagnostic: { command: "worktree_list", failure: "nonzero_exit", exitCode: 126 },
     } } });
     expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("retained work\n");
+  });
+
+  async function replaceListWithManyRegistrations(root: string, repo: string, worktree: string) {
+    const listing = [repo, ...Array.from({ length: 200 }, (_, index) => path.join(root, "tasks", `task-${index}`)), worktree]
+      .map(entry => `worktree ${entry}\nHEAD ${"0".repeat(40)}\nbranch refs/heads/${entry === worktree ? "work" : path.basename(entry)}\n`)
+      .join("\n");
+    await replaceListProbe(root, `process.stdout.write(${JSON.stringify(listing)});`);
+    realpathProbe.maxInFlight = 0;
+  }
+
+  it("resolves a long registration list concurrently when inspecting a managed worktree", async () => {
+    const { root, repo, worktree } = await fixture();
+    await replaceListWithManyRegistrations(root, repo, worktree);
+    expect(await inspectManagedGitWorktreeBranch({ repoRoot: repo, worktreePath: worktree, expectedBranchName: "work" })).toMatchObject({ valid: true, reasonCode: null });
+    expect(realpathProbe.maxInFlight).toBeGreaterThan(1);
+  });
+
+  it("resolves a long registration list concurrently when finding the registered worktree for branch incoherence", async () => {
+    const { root, repo, worktree } = await fixture();
+    await replaceListWithManyRegistrations(root, repo, worktree);
+    await expect(ensureGitWorktreeBranchCoherent({
+      repoRoot: repo, worktreePath: worktree, expectedBranchName: "recorded", sourceIssue: null,
+    })).rejects.toMatchObject({ resultJson: { workspaceValidation: { provenance: { registeredPathFound: true } } } });
+    expect(realpathProbe.maxInFlight).toBeGreaterThan(1);
   });
 });
