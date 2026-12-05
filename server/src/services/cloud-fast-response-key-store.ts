@@ -114,6 +114,7 @@ export function createCloudFastResponseKeyStore(
   let cached: CachedCloudFastResponseKey | null = null;
   let cooldownUntilMs = 0;
   let generation = 0;
+  let pendingUsageRefresh = false;
   let inflightFetch: Promise<CachedCloudFastResponseKey | null> | null = null;
 
   // Warm-pool stacks may claim an identity after boot; drop any pre-claim state.
@@ -122,6 +123,7 @@ export function createCloudFastResponseKeyStore(
       generation += 1;
       cached = null;
       cooldownUntilMs = 0;
+      pendingUsageRefresh = false;
     });
   }
 
@@ -196,13 +198,14 @@ export function createCloudFastResponseKeyStore(
     if (inflightFetch) return inflightFetch;
 
     const requestGeneration = generation;
+    const refreshUsage = pendingUsageRefresh;
     inflightFetch = (async (): Promise<CachedCloudFastResponseKey | null> => {
       let response: Response;
       try {
         response = await fetchImpl(url, {
           method: "POST",
           headers,
-          body: JSON.stringify({}),
+          body: JSON.stringify(refreshUsage ? { refreshUsage: true } : {}),
           redirect: "error",
           signal: AbortSignal.timeout(fetchTimeoutMs),
         });
@@ -239,6 +242,7 @@ export function createCloudFastResponseKeyStore(
       const payload = readJsonRecord(rawBody);
       const status = typeof payload.status === "string" ? payload.status : "";
       if (status === "ineligible" || status === "disabled" || status === "exhausted") {
+        pendingUsageRefresh = false;
         logger.debug(
           {
             stackId: context.stackId,
@@ -267,6 +271,8 @@ export function createCloudFastResponseKeyStore(
       if (generation !== requestGeneration) {
         return null;
       }
+
+      pendingUsageRefresh = false;
 
       const limitUsdCents =
         typeof payload.limitUsdCents === "number" && Number.isFinite(payload.limitUsdCents)
@@ -340,6 +346,7 @@ export function createCloudFastResponseKeyStore(
           { status: response.status },
           "OpenRouter rejected cloud fast-response key; invalidating cache and entering cooldown",
         );
+        pendingUsageRefresh = true;
         enterCooldown(longCooldownMs, true);
       }
       return response;
@@ -364,6 +371,7 @@ export function createCloudFastResponseKeyStore(
       generation += 1;
       cached = null;
       cooldownUntilMs = 0;
+      pendingUsageRefresh = false;
       inflightFetch = null;
     },
   };

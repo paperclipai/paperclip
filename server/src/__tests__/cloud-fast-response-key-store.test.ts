@@ -219,18 +219,20 @@ describe("cloud-fast-response-key-store", () => {
   );
 
   it.each([401, 402, 403, 429] as const)(
-    "invalidates cached key and enters long cooldown silently on OpenRouter HTTP %d, then recovers after cooldown",
+    "invalidates cached key and enters long cooldown silently on OpenRouter HTTP %d, then sends refreshUsage: true on post-cooldown re-fetch",
     async (httpStatus) => {
       const { privateKeyBase64Url } = generateEd25519KeyPair();
       let currentTime = 1_765_000_000_000;
       const customUpstream = "https://openrouter-edge.example.test/api/v1";
       const observedUrls: string[] = [];
+      const cloudBodies: Array<Record<string, unknown>> = [];
 
-      const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
         const target = String(url);
         observedUrls.push(target);
         if (target.endsWith("/v1/tenant/fast-response-key")) {
-          const callNum = observedUrls.filter((u) => u.endsWith("/v1/tenant/fast-response-key")).length;
+          cloudBodies.push(JSON.parse(String(init?.body ?? "{}")));
+          const callNum = cloudBodies.length;
           return activeCloudResponse({
             apiKey: callNum === 1 ? "sk-or-v1-initial-key" : "sk-or-v1-refreshed-key",
           });
@@ -251,6 +253,7 @@ describe("cloud-fast-response-key-store", () => {
 
       const first = await store.prepareFastResponse();
       expect(first?.credential).toBe("sk-or-v1-initial-key");
+      expect(cloudBodies[0]).toEqual({});
 
       // Trigger OpenRouter rejection through guarded fetch
       const orResp = await first!.fetch("https://openrouter.ai/api/v1/chat/completions", {
@@ -267,15 +270,77 @@ describe("cloud-fast-response-key-store", () => {
       currentTime += CLOUD_FAST_RESPONSE_LONG_COOLDOWN_MS - 1_000;
       expect(await store.prepareFastResponse()).toBeNull();
 
-      // Re-fetches fresh key from paperclip-cloud once cooldown expires
+      // Re-fetches fresh key from paperclip-cloud with { refreshUsage: true } once cooldown expires
       currentTime += 2_000;
       const recovered = await store.prepareFastResponse();
       expect(recovered?.credential).toBe("sk-or-v1-refreshed-key");
-      expect(
-        observedUrls.filter((u) => u.endsWith("/v1/tenant/fast-response-key")),
-      ).toHaveLength(2);
+      expect(cloudBodies).toEqual([{}, { refreshUsage: true }]);
     },
   );
+
+  it("retains refreshUsage: true across transient cloud 503 after OpenRouter 402 and clears it once cloud returns exhausted", async () => {
+    const { privateKeyBase64Url } = generateEd25519KeyPair();
+    let currentTime = 1_765_000_000_000;
+    const cloudBodies: Array<Record<string, unknown>> = [];
+    let cloudAttempt = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith("/v1/tenant/fast-response-key")) {
+        cloudAttempt += 1;
+        cloudBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        if (cloudAttempt === 1) return activeCloudResponse();
+        if (cloudAttempt === 2) return new Response("unavailable", { status: 503 });
+        if (cloudAttempt === 3) {
+          return new Response(
+            JSON.stringify({
+              provider: "openrouter_fast_response",
+              status: "exhausted",
+              reason: "budget_exhausted",
+              limitUsdCents: 1000,
+              limitReset: "monthly",
+              spentUsdCents: 1000,
+              remainingUsdCents: 0,
+              defaultModel: FAST_RESPONSE_DEFAULT_MODEL,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return activeCloudResponse({ apiKey: "sk-or-v1-reset-month-key" });
+      }
+      return new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const store = createCloudFastResponseKeyStore({
+      env: makeHostedEnv(privateKeyBase64Url),
+      fetchImpl: fetchMock,
+      now: () => currentTime,
+    });
+
+    const first = await store.prepareFastResponse();
+    await first!.fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+
+    // After 15m cooldown: transient 503 keeps refreshUsage: true pending
+    currentTime += CLOUD_FAST_RESPONSE_LONG_COOLDOWN_MS + 1_000;
+    expect(await store.prepareFastResponse()).toBeNull();
+
+    // After 60s short backoff: retries with refreshUsage: true and Cloud marks exhausted (clearing flag)
+    currentTime += CLOUD_FAST_RESPONSE_SHORT_BACKOFF_MS + 1_000;
+    expect(await store.prepareFastResponse()).toBeNull();
+
+    // After next 15m cooldown (e.g. 1st of month reset): sends {} and recovers automatically
+    currentTime += CLOUD_FAST_RESPONSE_LONG_COOLDOWN_MS + 1_000;
+    const recovered = await store.prepareFastResponse();
+    expect(recovered?.credential).toBe("sk-or-v1-reset-month-key");
+    expect(cloudBodies).toEqual([
+      {},
+      { refreshUsage: true },
+      { refreshUsage: true },
+      {},
+    ]);
+  });
 
   it("keeps cached key valid on transient OpenRouter HTTP 500", async () => {
     const { privateKeyBase64Url } = generateEd25519KeyPair();

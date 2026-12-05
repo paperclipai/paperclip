@@ -29,11 +29,23 @@ vi.mock("../routes/ai-connections.js", () => ({
   canManageAiConnections: mockCanManageAiConnections,
 }));
 
-async function createApp(actor: Record<string, unknown>) {
-  const [{ fastResponseRoutes }, { errorHandler }] = await Promise.all([
-    import("../routes/fast-responses.js"),
-    import("../middleware/index.js"),
-  ]);
+vi.mock("../routes/costs.js", () => ({
+  parseCostDateRange: () => ({}),
+  parseCostLimit: () => undefined,
+}));
+
+vi.mock("../services/openrouter-models.js", () => ({
+  listOpenRouterModels: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock("../services/fast-response-models.js", () => ({
+  fastResponseCatalogModels: vi.fn().mockReturnValue([]),
+}));
+
+import { errorHandler } from "../middleware/error-handler.js";
+import { fastResponseRoutes } from "../routes/fast-responses.js";
+
+function createApp(actor: Record<string, unknown>) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -102,7 +114,7 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
 
   it("locks down GET, PUT, POST /test, and GET /models on cloud-managed instances", async () => {
     process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "tenant-secret";
-    const app = await createApp(boardOwner);
+    const app = createApp(boardOwner);
 
     const getRes = await request(app)
       .get(`/api/companies/${COMPANY_ID}/fast-response`)
@@ -138,7 +150,7 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
 
   it("locks down configuration routes when company.connections.fastResponses is hidden", async () => {
     process.env.PAPERCLIP_HIDDEN_SETTINGS = "company.connections.fastResponses";
-    const app = await createApp(boardOwner);
+    const app = createApp(boardOwner);
 
     const getRes = await request(app)
       .get(`/api/companies/${COMPANY_ID}/fast-response`)
@@ -171,14 +183,14 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
   it("still enforces company access and board auth before operator lockdown", async () => {
     process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "tenant-secret";
 
-    const agentApp = await createApp(agentActor);
+    const agentApp = createApp(agentActor);
     const agentPut = await request(agentApp)
       .put(`/api/companies/${COMPANY_ID}/fast-response`)
       .send({})
       .expect(403);
     expect(agentPut.body.code).not.toBe(SETTINGS_OPERATOR_MANAGED_ERROR_CODE);
 
-    const foreignBoardApp = await createApp({
+    const foreignBoardApp = createApp({
       type: "board",
       source: "session",
       userId: "outsider",
@@ -192,7 +204,7 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
   });
 
   it("preserves full self-hosted GET, PUT, and POST /test behavior", async () => {
-    const app = await createApp(boardOwner);
+    const app = createApp(boardOwner);
 
     const getRes = await request(app)
       .get(`/api/companies/${COMPANY_ID}/fast-response`)

@@ -1441,19 +1441,50 @@ describe("fast response accepted turns", () => {
         await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)),
       ).toHaveLength(0);
 
-      // 5. Hosted stack without company_fast_responses leaves responsibility summaries cleanly unavailable
-      await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
-      const summaryGenerator = responsibilitySummaryModelGenerator(db);
+      // 5. Hosted stack keeps responsibility summaries cleanly unavailable both WITH an enabled legacy
+      // company_fast_responses row (so hidden legacy BYOK keys are never billed) and without one
+      const summaryProvider = vi.fn();
+      const summaryGenerator = responsibilitySummaryModelGenerator(db, {
+        provider: summaryProvider,
+      });
+      const summaryActor = {
+        type: "board" as const,
+        userId: "alice",
+        source: "session" as const,
+        companyIds: [f.companyId],
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+      };
+      await db
+        .update(companyFastResponses)
+        .set({ enabled: true })
+        .where(eq(companyFastResponses.companyId, f.companyId));
       expect(
         await summaryGenerator.availability({
           companyId: f.companyId,
-          actor: {
-            type: "board",
-            userId: "alice",
-            source: "session",
-            companyIds: [f.companyId],
-            memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
-          },
+          actor: summaryActor,
+          feature: "responsibilities.where_things_stand",
+        }),
+      ).toBe(false);
+      expect(
+        await summaryGenerator.generate({
+          companyId: f.companyId,
+          actor: summaryActor,
+          feature: "responsibilities.where_things_stand",
+          subject: {},
+          system: "Summarize.",
+          prompt: "Status",
+          maxOutputTokens: 64,
+          promptVersion: "v1",
+          signal: AbortSignal.timeout(3_000),
+        }),
+      ).toEqual({ status: "unavailable", reason: "not_configured" });
+      expect(summaryProvider).not.toHaveBeenCalled();
+
+      await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+      expect(
+        await summaryGenerator.availability({
+          companyId: f.companyId,
+          actor: summaryActor,
           feature: "responsibilities.where_things_stand",
         }),
       ).toBe(false);
