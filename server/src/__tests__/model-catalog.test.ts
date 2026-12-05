@@ -3,6 +3,7 @@ import {
   describePricing,
   formatContextWindow,
   formatPerMillionTokens,
+  mergeModelsWithCatalogFacts,
   parseUnitPrice,
 } from "../services/model-catalog-format.js";
 import { listGatewayModels } from "../services/gateway-models.js";
@@ -78,4 +79,39 @@ it("returns null so the caller can fall back when the gateway cannot be read", a
 
   vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("ECONNREFUSED"); }));
   await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4004" })).resolves.toBeNull();
+});
+
+it("keeps a declared model's place and label, and fills its missing facts", () => {
+  const merged = mergeModelsWithCatalogFacts(
+    [{ id: "qwen/qwen4-35b-a3b", label: "qwen/qwen4-35b-a3b", provider: "openrouter" }],
+    [
+      { id: "qwen/qwen4-35b-a3b", label: "Qwen: Qwen4 35B A3B", provider: "openrouter",
+        detail: "$0.06/M in · $0.36/M out · 1M ctx" },
+      { id: "z-ai/glm-5.3", label: "Z.ai: GLM 5.3", provider: "openrouter", detail: "$0.15/M in" },
+    ],
+  );
+
+  expect(merged).toEqual([
+    { id: "qwen/qwen4-35b-a3b", label: "Qwen: Qwen4 35B A3B", provider: "openrouter",
+      detail: "$0.06/M in · $0.36/M out · 1M ctx" },
+    { id: "z-ai/glm-5.3", label: "Z.ai: GLM 5.3", provider: "openrouter", detail: "$0.15/M in" },
+  ]);
+});
+
+it("keeps a declared label and facts the catalog does not repeat", () => {
+  const merged = mergeModelsWithCatalogFacts(
+    [{ id: "m", label: "My alias", provider: "gateway", detail: "$1.00/M in" }],
+    [{ id: "m", label: "Provider name", provider: "127.0.0.1:4000" }],
+  );
+
+  expect(merged).toEqual([{ id: "m", label: "My alias", provider: "gateway", detail: "$1.00/M in" }]);
+});
+
+it("keeps a declared model the catalog does not list", () => {
+  const merged = mergeModelsWithCatalogFacts(
+    [{ id: "only-declared", label: "Only declared", provider: "gateway" }],
+    [{ id: "catalog-only", label: "Catalog only", provider: "gateway" }],
+  );
+
+  expect(merged.map((model) => model.id)).toEqual(["only-declared", "catalog-only"]);
 });

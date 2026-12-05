@@ -86,6 +86,33 @@ function AnimatedBody({ children }: { children: ReactNode }) {
   return <div className="composer-run-settings-height" style={{ height: height ?? "auto" }}><div ref={ref}>{children}</div></div>;
 }
 
+export function ModelCatalogRow({ model, showProvider, selected, configured, onSelect }: {
+  model: AdapterModel & { detail?: string };
+  showProvider: boolean;
+  selected: boolean;
+  configured: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const facts = [showProvider ? model.provider : null, model.detail].filter(Boolean).join(" · ");
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={selected}
+      onClick={() => onSelect(model.id)}
+      className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block break-words font-medium">{model.label}</span>
+        <span className="block truncate font-mono text-xs text-muted-foreground" title={model.id}>{model.id}</span>
+        {facts ? <span className="block truncate text-xs text-muted-foreground" title={facts}>{facts}</span> : null}
+      </span>
+      {!model.detail && configured ? <span className="shrink-0 text-xs text-muted-foreground">Agent default</span> : null}
+      {selected ? <Check className="composer-run-settings-accent size-4 shrink-0" /> : null}
+    </button>
+  );
+}
+
 export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
@@ -279,26 +306,14 @@ export function ComposerRunSettingsPicker({
     <div className="mt-2 min-h-0 max-h-60 overflow-y-auto overscroll-contain touch-pan-y" role="listbox" aria-label="Models">
       {!query ? <button type="button" role="option" aria-selected={selected.model === null} onClick={() => chooseModel(null)} className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-accent"><span className="min-w-0 flex-1"><span className="block text-sm font-medium">Use agent default</span><span className="block truncate text-xs text-muted-foreground">{models.find((item) => item.id === configuredModel)?.label || configuredModel || "Default"}</span></span>{selected.model === null ? <Check className="composer-run-settings-accent size-4" /> : null}</button> : null}
       {filteredModels.map((item) => (
-        <button
-          type="button"
-          role="option"
-          aria-selected={selected.model === item.id}
+        <ModelCatalogRow
           key={item.id}
-          onClick={() => chooseModel(item.id)}
-          className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
-        >
-          <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium">{item.label}</span>
-            <span className="block truncate font-mono text-xs text-muted-foreground">{item.id}</span>
-            {item.detail || (showProvider && item.provider) ? (
-              <span className="block truncate text-xs text-muted-foreground">
-                {[showProvider ? item.provider : null, item.detail].filter(Boolean).join(" · ")}
-              </span>
-            ) : null}
-          </span>
-          {!item.detail && item.id === configuredModel ? <span className="shrink-0 text-xs text-muted-foreground">Agent default</span> : null}
-          {selected.model === item.id ? <Check className="composer-run-settings-accent size-4 shrink-0" /> : null}
-        </button>
+          model={item}
+          showProvider={showProvider}
+          selected={selected.model === item.id}
+          configured={item.id === configuredModel}
+          onSelect={chooseModel}
+        />
       ))}
       {catalogPending ? <p className="px-2.5 py-2 text-xs text-muted-foreground">Loading models…</p> : null}
       {!catalogPending && !filteredModels.length && query ? <p className="px-2.5 py-2 text-xs text-muted-foreground">No catalog match.</p> : null}
