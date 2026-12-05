@@ -177,100 +177,188 @@ function inspect(
   }
 }
 
-function redactParsedJsonNode(
-  node: unknown,
-  preserveTransferCapabilities: boolean,
-  jsonDepth: number,
-  ctx: { changed: boolean; nodes: number; exceeded: boolean },
-): unknown {
-  ctx.nodes += 1;
-  if (ctx.nodes > PAPERCLIP_MAX_NODES) {
-    ctx.exceeded = true;
-    return node;
-  }
-  if (typeof node === "string") {
-    const redacted = redactString(node, preserveTransferCapabilities, jsonDepth);
-    if (redacted !== node) ctx.changed = true;
-    return redacted;
-  }
-  if (Array.isArray(node)) {
-    return node.map((item) =>
-      redactParsedJsonNode(item, preserveTransferCapabilities, jsonDepth, ctx),
-    );
-  }
-  if (typeof node === "object" && node !== null) {
-    const record = node as Record<string, unknown>;
-    const sigV4PostKeys = preserveTransferCapabilities
-      ? getSemanticPreservedSigV4PostKeys(record)
-      : null;
-    const out: Record<string, unknown> = {};
-    for (const [childKey, childValue] of Object.entries(record)) {
-      let nextValue: unknown;
-      if (
-        typeof childValue === "string" &&
-        PAPERCLIP_JSON_CREDENTIAL_KEY.test(childKey)
-      ) {
-        if (preserveTransferCapabilities && sigV4PostKeys?.has(childKey)) {
-          nextValue = childValue;
-        } else {
-          nextValue = PAPERCLIP_SEMANTIC_REDACTED;
-          if (childValue !== PAPERCLIP_SEMANTIC_REDACTED) ctx.changed = true;
-        }
-      } else {
-        nextValue = redactParsedJsonNode(
-          childValue,
-          preserveTransferCapabilities,
-          jsonDepth,
-          ctx,
-        );
-      }
-      Object.defineProperty(out, childKey, {
-        value: nextValue,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-    }
-    return out;
-  }
-  return node;
-}
+const JSON_KEPT_START_CODE = 0xe002;
+const JSON_KEPT_END = String.fromCharCode(0xe003);
+const JSON_NUMBER_STICKY_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 
 function tryRedactJsonString(
-  value: string,
+  source: string,
   preserveTransferCapabilities: boolean,
   jsonDepth: number,
 ): string | null {
   if (
     jsonDepth >= PAPERCLIP_MAX_NESTED_JSON_DEPTH ||
-    value.length > PAPERCLIP_MAX_STRING_LENGTH
+    source.length > PAPERCLIP_MAX_STRING_LENGTH
   ) {
     return null;
   }
-  const trimmed = value.trim();
-  if (trimmed.length < 2) return null;
-  const first = trimmed[0];
-  const last = trimmed[trimmed.length - 1];
-  const looksJson =
-    (first === "{" && last === "}") ||
-    (first === "[" && last === "]") ||
-    (first === '"' && last === '"');
-  if (!looksJson) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
+  const len = source.length;
+  let start = 0;
+  while (start < len) {
+    const ch = source.charCodeAt(start);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) start += 1;
+    else break;
+  }
+  let end = len;
+  while (end > start) {
+    const ch = source.charCodeAt(end - 1);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) end -= 1;
+    else break;
+  }
+  if (end - start < 2) return null;
+  const first = source.charCodeAt(start);
+  const last = source.charCodeAt(end - 1);
+  const isContainer = (first === 123 && last === 125) || (first === 91 && last === 93);
+  const isQuotedString = first === 34 && last === 34;
+  if (!isContainer && !isQuotedString) return null;
+
+  const out: string[] = [];
+  if (start > 0) out.push(source.slice(0, start));
+  let i = start;
+  let openDepth = 0;
+  let changed = false;
+  let pendingCredentialValue = false;
+  let topLevelStringDone = false;
+
+  while (i < end) {
+    const ch = source.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      const wsStart = i;
+      i += 1;
+      while (i < end) {
+        const nextCh = source.charCodeAt(i);
+        if (nextCh === 32 || nextCh === 9 || nextCh === 10 || nextCh === 13) i += 1;
+        else break;
+      }
+      out.push(source.slice(wsStart, i));
+      continue;
+    }
+    if (topLevelStringDone) return null;
+    if (ch === JSON_KEPT_START_CODE) {
+      const closeIndex = source.indexOf(JSON_KEPT_END, i + 1);
+      if (closeIndex < 0 || closeIndex >= end) return null;
+      out.push(source.slice(i, closeIndex + 1));
+      i = closeIndex + 1;
+      pendingCredentialValue = false;
+      continue;
+    }
+    if (ch === 34) {
+      const tokenStart = i;
+      i += 1;
+      let closed = false;
+      while (i < end) {
+        const inner = source.charCodeAt(i);
+        if (inner === 92) {
+          i += 2;
+          if (i > end) return null;
+          continue;
+        }
+        if (inner === 34) {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (inner < 32) return null;
+        i += 1;
+      }
+      if (!closed) return null;
+      const rawToken = source.slice(tokenStart, i);
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawToken);
+      } catch {
+        return null;
+      }
+      if (typeof decoded !== "string") return null;
+      if (isQuotedString) {
+        if (i !== end) return null;
+        topLevelStringDone = true;
+      }
+      let lookahead = i;
+      while (lookahead < end) {
+        const nextCh = source.charCodeAt(lookahead);
+        if (nextCh === 32 || nextCh === 9 || nextCh === 10 || nextCh === 13) lookahead += 1;
+        else break;
+      }
+      const isPropertyName = isContainer && lookahead < end && source.charCodeAt(lookahead) === 58;
+      let redacted: string;
+      if (isPropertyName) {
+        pendingCredentialValue = PAPERCLIP_JSON_CREDENTIAL_KEY.test(decoded);
+        redacted = redactString(decoded, preserveTransferCapabilities, jsonDepth + 1);
+      } else if (pendingCredentialValue) {
+        pendingCredentialValue = false;
+        redacted = PAPERCLIP_SEMANTIC_REDACTED;
+      } else {
+        redacted = redactString(decoded, preserveTransferCapabilities, jsonDepth + 1);
+      }
+      if (redacted !== decoded) {
+        out.push(JSON.stringify(redacted));
+        changed = true;
+      } else {
+        out.push(rawToken);
+      }
+      continue;
+    }
+    if (!isContainer) return null;
+    if (ch === 123 || ch === 91) {
+      openDepth += 1;
+      pendingCredentialValue = false;
+      out.push(source[i]!);
+      i += 1;
+      continue;
+    }
+    if (ch === 125 || ch === 93) {
+      openDepth -= 1;
+      if (openDepth < 0) return null;
+      pendingCredentialValue = false;
+      out.push(source[i]!);
+      i += 1;
+      continue;
+    }
+    if (ch === 58) {
+      out.push(":");
+      i += 1;
+      continue;
+    }
+    if (ch === 44) {
+      pendingCredentialValue = false;
+      out.push(",");
+      i += 1;
+      continue;
+    }
+    if (source.startsWith("true", i)) {
+      pendingCredentialValue = false;
+      out.push("true");
+      i += 4;
+      continue;
+    }
+    if (source.startsWith("false", i)) {
+      pendingCredentialValue = false;
+      out.push("false");
+      i += 5;
+      continue;
+    }
+    if (source.startsWith("null", i)) {
+      pendingCredentialValue = false;
+      out.push("null");
+      i += 4;
+      continue;
+    }
+    JSON_NUMBER_STICKY_RE.lastIndex = i;
+    const numMatch = JSON_NUMBER_STICKY_RE.exec(source);
+    if (numMatch && numMatch.index === i && i + numMatch[0].length <= end) {
+      pendingCredentialValue = false;
+      out.push(numMatch[0]);
+      i += numMatch[0].length;
+      continue;
+    }
     return null;
   }
-  const ctx = { changed: false, nodes: 0, exceeded: false };
-  const redacted = redactParsedJsonNode(
-    parsed,
-    preserveTransferCapabilities,
-    jsonDepth + 1,
-    ctx,
-  );
-  if (ctx.exceeded) return null;
-  return ctx.changed ? JSON.stringify(redacted) : value;
+
+  if (isContainer && openDepth !== 0) return null;
+  if (!changed) return source;
+  if (end < len) out.push(source.slice(end));
+  return out.join("");
 }
 
 function redactString(
@@ -278,31 +366,37 @@ function redactString(
   preserveTransferCapabilities: boolean,
   jsonDepth = 0,
 ): string {
-  const jsonRedacted = tryRedactJsonString(value, preserveTransferCapabilities, jsonDepth);
-  if (jsonRedacted !== null) return jsonRedacted;
-  const queryRe = PAPERCLIP_STANDALONE_URL_RE.test(value)
+  const structured = preserveTransferCapabilities
+    ? protectSemanticStructuredTransferCapabilitiesInText(value)
+    : null;
+  const working = structured ? structured.text : value;
+  const jsonRedacted = tryRedactJsonString(working, preserveTransferCapabilities, jsonDepth);
+  if (jsonRedacted !== null) {
+    return structured ? structured.restore(jsonRedacted) : jsonRedacted;
+  }
+  const queryRe = PAPERCLIP_STANDALONE_URL_RE.test(working)
     ? PAPERCLIP_STANDALONE_URL_SECRET_QUERY
     : jsonDepth > 0
       ? PAPERCLIP_PARSED_JSON_SECRET_QUERY
       : PAPERCLIP_SECRET_QUERY;
   if (!preserveTransferCapabilities) {
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
-    const redacted = value
+    const redacted = working
       .replace(PAPERCLIP_SECRET_VALUE, PAPERCLIP_SEMANTIC_REDACTED)
       .replace(queryRe, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
       .replace(PAPERCLIP_JSON_CREDENTIAL_FIELD, `$1${PAPERCLIP_SEMANTIC_REDACTED}$3`);
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
     return redacted;
   }
-  const structured = protectSemanticStructuredTransferCapabilitiesInText(value);
-  const urls = protectSemanticTransferCapabilityUrls(structured.text);
+  const urls = protectSemanticTransferCapabilityUrls(working);
   PAPERCLIP_SECRET_VALUE.lastIndex = 0;
   const redacted = urls.text
     .replace(PAPERCLIP_SECRET_VALUE, PAPERCLIP_SEMANTIC_REDACTED)
     .replace(queryRe, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
     .replace(PAPERCLIP_JSON_CREDENTIAL_FIELD, `$1${PAPERCLIP_SEMANTIC_REDACTED}$3`);
   PAPERCLIP_SECRET_VALUE.lastIndex = 0;
-  return structured.restore(urls.restore(redacted));
+  const restoredUrls = urls.restore(redacted);
+  return structured ? structured.restore(restoredUrls) : restoredUrls;
 }
 
 function redact(

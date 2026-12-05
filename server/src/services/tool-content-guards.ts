@@ -41,11 +41,13 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-function normalizePreservedSpanForPromptScan(span: string): string {
-  return span
+function normalizePreservedSpanForPromptScan(span: string): [string, string] {
+  const separatorNormalized = span
     .replace(/%20|%09|%0[ad]/gi, " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/[._~+\/=-]+/g, " ");
+  const lettersOnly = separatorNormalized.replace(/[^A-Za-z]+/g, " ");
+  return [separatorNormalized, lettersOnly];
 }
 
 function extractPreservedStringSpans(auditText: string, liveText: string): string[] {
@@ -112,9 +114,15 @@ function collectPreservedSpans(auditNode: unknown, liveNode: unknown, out: strin
 
 function scanPromptInjection(value: unknown, options?: { normalizeSeparators?: boolean }): string[] {
   const text = typeof value === "string" ? value : stableSerialize(value);
-  const normalized = options?.normalizeSeparators ? normalizePreservedSpanForPromptScan(text) : null;
+  const normalizedVariants = options?.normalizeSeparators
+    ? normalizePreservedSpanForPromptScan(text)
+    : null;
   return PROMPT_INJECTION_PATTERNS
-    .filter((pattern) => pattern.re.test(text) || (normalized !== null && pattern.re.test(normalized)))
+    .filter(
+      (pattern) =>
+        pattern.re.test(text) ||
+        (normalizedVariants !== null && normalizedVariants.some((variant) => pattern.re.test(variant))),
+    )
     .map((pattern) => pattern.code);
 }
 

@@ -108,6 +108,33 @@ describe("run-scoped semantic tool authority", () => {
       expect(deepInner.url).toBe("https://example.com/files?token=[REDACTED]");
       expect(deepInner.keep).toBe("deep-visible");
     }
+
+    // JSON property names carrying credentials are still redacted, large 64-bit
+    // integers preserve exact precision, and deeply nested JSON arrays never overflow.
+    const credentialInKey = JSON.stringify({ "Bearer abcdefghijklmnop": "visible" });
+    const bigIntJson = '{"id":9007199254740993,"url":"https://example.com/files?token=opaque-secret-0123456789"}';
+    const deeplyNestedArrays = `${"[".repeat(5000)}"https://example.com/files?token=opaque-secret-0123456789"${"]".repeat(5000)}`;
+    for (const preserveTransferCapabilities of [false, true]) {
+      const redactedKey = redactPaperclipSemanticValue(
+        { body: credentialInKey },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedKey.body).not.toContain("abcdefghijklmnop");
+      expect(JSON.parse(redactedKey.body)).toEqual({ "[REDACTED]": "visible" });
+
+      const redactedBigInt = redactPaperclipSemanticValue(
+        { body: bigIntJson },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedBigInt.body).toBe('{"id":9007199254740993,"url":"https://example.com/files?token=[REDACTED]"}');
+
+      const redactedDeep = redactPaperclipSemanticValue(
+        { body: deeplyNestedArrays },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedDeep.body).not.toContain("opaque-secret-0123456789");
+      expect(redactedDeep.body).toContain("token=[REDACTED]");
+    }
   });
   it("preserves credential-related prose and metadata in diagnostic copies", () => {
     const value = {
