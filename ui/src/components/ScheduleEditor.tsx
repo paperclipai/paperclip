@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
@@ -152,7 +152,7 @@ function ordinalSuffix(n: number): string {
 
 export { describeSchedule };
 
-export function getScheduleCronValidation(cron: string): {
+export function getScheduleCronValidation(cron: string, timeZone: string): {
   valid: boolean;
   message: string;
   nextFires: Date[];
@@ -183,7 +183,7 @@ export function getScheduleCronValidation(cron: string): {
     };
   }
 
-  const nextFires = nextCronFires(trimmed, 3, { timeZone: "UTC" });
+  const nextFires = nextCronFires(trimmed, 3, { timeZone });
   return {
     valid: true,
     message: nextFires.length > 0 ? "Valid cron." : "Valid cron, but no upcoming fires were found.",
@@ -193,12 +193,14 @@ export function getScheduleCronValidation(cron: string): {
 
 export function ScheduleEditor({
   value,
+  timeZone,
   onChange,
   onValidityChange,
   inline = false,
   trailing,
 }: {
   value: string;
+  timeZone: string;
   onChange: (cron: string) => void;
   onValidityChange?: (valid: boolean) => void;
   /** Lay the frequency and its time controls out on one wrapping line. */
@@ -213,7 +215,7 @@ export function ScheduleEditor({
   const [dayOfWeek, setDayOfWeek] = useState(parsed.dayOfWeek);
   const [dayOfMonth, setDayOfMonth] = useState(parsed.dayOfMonth);
   const [customCron, setCustomCron] = useState(preset === "custom" ? value : "");
-  const customValidation = useMemo(() => getScheduleCronValidation(customCron), [customCron]);
+  const customValidation = useMemo(() => getScheduleCronValidation(customCron, timeZone), [customCron, timeZone]);
 
   useEffect(() => {
     onValidityChange?.(preset !== "custom" || customValidation.valid);
@@ -276,7 +278,7 @@ export function ScheduleEditor({
               // their submit affordance in the same render. Relying solely on the
               // effect below leaves a one-tick window where an invalid draft still
               // reads as valid to the parent.
-              const nextValidation = getScheduleCronValidation(nextCron);
+              const nextValidation = getScheduleCronValidation(nextCron, timeZone);
               onValidityChange?.(nextValidation.valid);
               if (nextValidation.valid) {
                 emitChange("custom", hour, minute, dayOfWeek, dayOfMonth, nextCron);
@@ -296,7 +298,19 @@ export function ScheduleEditor({
           >
             {customValidation.message}
             {customValidation.valid && customValidation.nextFires.length > 0
-              ? ` Next: ${customValidation.nextFires.map((fire) => fire.toLocaleString()).join(", ")}.`
+              ? <>
+                {" Next: "}
+                {customValidation.nextFires.map((fire, index) => {
+                  const iso = fire.toISOString();
+                  return (
+                    <Fragment key={iso}>
+                      {index > 0 ? ", " : null}
+                      <time dateTime={iso}>{fire.toLocaleString(undefined, { timeZone })}</time>
+                    </Fragment>
+                  );
+                })}
+                .
+              </>
               : null}
           </p>
         </div>

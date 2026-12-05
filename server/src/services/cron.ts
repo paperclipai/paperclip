@@ -37,6 +37,8 @@ export interface ParsedCron {
   daysOfMonth: number[];
   months: number[];
   daysOfWeek: number[];
+  daysOfMonthWildcard: boolean;
+  daysOfWeekWildcard: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +222,17 @@ export function parseCron(expression: string): ParsedCron {
     daysOfMonth: parseField(tokens[2]!, FIELD_SPECS[2]!),
     months: parseField(tokens[3]!, FIELD_SPECS[3]!),
     daysOfWeek: parseField(tokens[4]!, FIELD_SPECS[4]!),
+    daysOfMonthWildcard: tokens[2]!.startsWith("*"),
+    daysOfWeekWildcard: tokens[4]!.startsWith("*"),
   };
+}
+
+export function matchesCronDay(cron: ParsedCron, dayOfMonth: number, dayOfWeek: number): boolean {
+  const matchesDayOfMonth = cron.daysOfMonth.includes(dayOfMonth);
+  const matchesDayOfWeek = cron.daysOfWeek.includes(dayOfWeek);
+  return cron.daysOfMonthWildcard || cron.daysOfWeekWildcard
+    ? matchesDayOfMonth && matchesDayOfWeek
+    : matchesDayOfMonth || matchesDayOfWeek;
 }
 
 /**
@@ -276,8 +288,7 @@ export function nextCronTick(cron: ParsedCron, after: Date): Date | null {
       continue;
     }
 
-    // Check day of month AND day of week (both must match)
-    if (!cron.daysOfMonth.includes(dayOfMonth) || !cron.daysOfWeek.includes(dayOfWeek)) {
+    if (!matchesCronDay(cron, dayOfMonth, dayOfWeek)) {
       // Advance one day
       d.setUTCDate(d.getUTCDate() + 1);
       d.setUTCHours(0, 0, 0, 0);
