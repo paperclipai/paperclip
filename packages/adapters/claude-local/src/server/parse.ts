@@ -1,4 +1,5 @@
 import type { UsageSummary } from "@paperclipai/adapter-utils";
+import type { ProviderFailure } from "@paperclipai/shared";
 import {
   asString,
   asNumber,
@@ -271,14 +272,36 @@ export function detectClaudeLoginRequired(input: {
   // The token-failure markers match only against the parsed terminal fields of
   // a failed run. The raw stdout is untrusted, so a model that prints a token
   // phrase, or a successful run that repeats one, does not flip the classifier.
-  const tokenFailure =
-    parsed !== null &&
-    claudeResultIndicatesAuthFailure(parsed) &&
-    CLAUDE_AUTH_TOKEN_FAILURE_RE.test(collectClaudeTerminalText(parsed));
+  const tokenFailure = claudeTerminalTokenFailure(parsed);
 
   return {
     requiresLogin: loginPrompt || tokenFailure,
     loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
+  };
+}
+
+function claudeTerminalTokenFailure(parsed: Record<string, unknown> | null): boolean {
+  return parsed !== null &&
+    claudeResultIndicatesAuthFailure(parsed) &&
+    CLAUDE_AUTH_TOKEN_FAILURE_RE.test(collectClaudeTerminalText(parsed));
+}
+
+export function claudeSubscriptionTokenRejection(input: {
+  parsed: Record<string, unknown> | null;
+  subscriptionToken: boolean;
+}): ProviderFailure | null {
+  const { parsed } = input;
+  if (!input.subscriptionToken || parsed === null || !claudeTerminalTokenFailure(parsed)) return null;
+  const status = asNumber(parsed.api_error_status, 0);
+  if (parsed.api_error_origin !== "first_party" || (status !== 401 && status !== 403)) return null;
+  return {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "authentication",
+    message: "Anthropic rejected authentication for this run.",
+    httpStatus: status,
+    retryability: "requires_action",
   };
 }
 

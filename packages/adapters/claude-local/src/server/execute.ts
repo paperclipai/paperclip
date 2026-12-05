@@ -72,6 +72,7 @@ import {
   claudeModelReceipts,
   parseClaudeStreamJson, createClaudeStreamParser,
   describeClaudeFailure,
+  claudeSubscriptionTokenRejection,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
   isClaudeMaxTurnsResult,
@@ -171,6 +172,13 @@ function isBedrockAuth(env: Record<string, string>): boolean {
     env.CLAUDE_CODE_USE_BEDROCK === "true" ||
     hasNonEmptyEnvValue(env, "ANTHROPIC_BEDROCK_BASE_URL")
   );
+}
+
+function usesClaudeSubscriptionToken(env: Record<string, string>): boolean {
+  return hasNonEmptyEnvValue(env, "CLAUDE_CODE_OAUTH_TOKEN")
+    && resolveClaudeBillingType(env) === "subscription"
+    && !["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"].some((key) => hasNonEmptyEnvValue(env, key))
+    && !["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"].some((key) => env[key] === "1" || env[key] === "true");
 }
 
 function resolveClaudeBillingType(env: Record<string, string>): "api" | "subscription" | "metered_api" {
@@ -1291,6 +1299,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : claudeRefusal
         ? "model_refusal"
         : null;
+      const tokenRejection = failed && resolvedErrorCode === "claude_auth_required"
+        ? claudeSubscriptionTokenRejection({ parsed, subscriptionToken: usesClaudeSubscriptionToken(modelEnv) })
+        : null;
       const mergedResultJson: Record<string, unknown> = {
         ...parsed,
         ...(sshSessionState && runtimeSessionId && !sshSessionState.canResume
@@ -1304,6 +1315,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        ...(tokenRejection ? { providerFailure: tokenRejection } : {}),
       };
 
       return {

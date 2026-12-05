@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   claudeModelUsageTotals,
+  claudeSubscriptionTokenRejection,
   parseClaudeStreamJson,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
@@ -82,6 +83,28 @@ describe("detectClaudeLoginRequired", () => {
     expect(
       detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin,
     ).toBe(true);
+    const refused = {
+      is_error: true, subtype: "success", terminal_reason: "api_error", api_error_status: 401,
+      api_error_type: "authentication_error", api_error_origin: "first_party",
+      result: "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+    };
+    const refusedWithoutOrigin = {
+      is_error: true, subtype: "success", api_error_status: 401, error: "authentication_failed",
+      result: "Failed to authenticate. API Error: 401 Invalid bearer token",
+    };
+    expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: true })).toMatchObject({
+      provider: "anthropic", category: "authentication", retryability: "requires_action", httpStatus: 401,
+      message: "Anthropic rejected authentication for this run.",
+    });
+    expect(claudeSubscriptionTokenRejection({ parsed: refused, subscriptionToken: false })).toBeNull();
+    expect(claudeSubscriptionTokenRejection({ parsed: { ...refused, api_error_status: 503 }, subscriptionToken: true })).toBeNull();
+    for (const older of [refusedWithoutOrigin, { ...refused, api_error_origin: undefined }]) {
+      expect(detectClaudeLoginRequired({ parsed: older, stdout: "", stderr: "" }).requiresLogin).toBe(true);
+      expect(claudeSubscriptionTokenRejection({ parsed: older, subscriptionToken: true })).toBeNull();
+    }
+    for (const result of [parsed.result, "Failed to authenticate with the MCP server. API Error: 401 Unauthorized", "Failed to authenticate. API Error: 503 Service Unavailable"]) {
+      expect(claudeSubscriptionTokenRejection({ parsed: { is_error: true, result }, subscriptionToken: true })).toBeNull();
+    }
   });
 
   it("does not classify a successful probe whose assistant text repeats a token phrase", () => {
@@ -114,6 +137,7 @@ describe("detectClaudeLoginRequired", () => {
     expect(
       detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin,
     ).toBe(false);
+    expect(claudeSubscriptionTokenRejection({ parsed, subscriptionToken: true })).toBeNull();
   });
 
   it("keeps a transient failure with an assistant token phrase on the transient lane", () => {
