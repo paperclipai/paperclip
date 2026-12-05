@@ -2,25 +2,53 @@ import { sql } from "drizzle-orm";
 import { heartbeatRuns } from "@paperclipai/db";
 import { runStopPresentationJson } from "./run-cancellation.js";
 
-export const executionRunColumns = {
+/**
+ * Scalar columns on `heartbeat_runs` that are both required by
+ * `executionProjectionsForRuns` and already selected on public live-run rows.
+ */
+const sharedLiveRunExecutionScalarColumns = {
   id: heartbeatRuns.id,
   agentId: heartbeatRuns.agentId,
-  driverKind: heartbeatRuns.driverKind,
-  errorCode: heartbeatRuns.errorCode,
-  executionControlDeadlineAt: heartbeatRuns.executionControlDeadlineAt,
   finishedAt: heartbeatRuns.finishedAt,
   lastOutputAt: heartbeatRuns.lastOutputAt,
   lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
-  nativeIssueId: heartbeatRuns.nativeIssueId,
   nextAction: heartbeatRuns.nextAction,
+  runtimeMode: heartbeatRuns.runtimeMode,
+  startedAt: heartbeatRuns.startedAt,
+  status: heartbeatRuns.status,
+} as const;
+
+/**
+ * Additional scalar columns on `heartbeat_runs` required by
+ * `executionProjectionsForRuns` (including `companyId` for tenant scoping)
+ * that are not exposed uniformly across all live-run response shapes.
+ *
+ * Adding a column here automatically updates `executionRunColumns`,
+ * `executionProjectionExtraScalarColumns`, `buildPreloadedExecutionProjectionRun`,
+ * and `stripLiveRunProjectionInternals`.
+ */
+const extraExecutionScalarColumns = {
+  companyId: heartbeatRuns.companyId,
+  driverKind: heartbeatRuns.driverKind,
+  errorCode: heartbeatRuns.errorCode,
+  executionControlDeadlineAt: heartbeatRuns.executionControlDeadlineAt,
+  nativeIssueId: heartbeatRuns.nativeIssueId,
   processPid: heartbeatRuns.processPid,
   retryOfRunId: heartbeatRuns.retryOfRunId,
-  runtimeMode: heartbeatRuns.runtimeMode,
   scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
   scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
   scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-  startedAt: heartbeatRuns.startedAt,
-  status: heartbeatRuns.status,
+} as const;
+
+type SharedScalarKey = keyof typeof sharedLiveRunExecutionScalarColumns;
+type ExtraScalarKey = keyof typeof extraExecutionScalarColumns;
+type PrefixedExtraScalarColumns = {
+  [K in ExtraScalarKey as `_${K}`]: (typeof extraExecutionScalarColumns)[K];
+};
+
+export const executionRunColumns = {
+  ...sharedLiveRunExecutionScalarColumns,
+  ...extraExecutionScalarColumns,
   contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
     'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
     'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
@@ -37,18 +65,41 @@ export type ExecutionProjectionRunInput = Pick<
   keyof typeof executionRunColumns
 >;
 
-/** Extra scalar columns on `heartbeat_runs` needed to build `ExecutionProjectionRunInput` without re-querying. */
-export const executionProjectionExtraScalarColumns = {
-  _driverKind: heartbeatRuns.driverKind,
-  _errorCode: heartbeatRuns.errorCode,
-  _executionControlDeadlineAt: heartbeatRuns.executionControlDeadlineAt,
-  _nativeIssueId: heartbeatRuns.nativeIssueId,
-  _processPid: heartbeatRuns.processPid,
-  _retryOfRunId: heartbeatRuns.retryOfRunId,
-  _scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
-  _scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
-  _scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-} as const;
+const extraScalarKeys = Object.keys(extraExecutionScalarColumns) as ExtraScalarKey[];
+
+/** Prefixed extra scalar columns derived directly from `extraExecutionScalarColumns`. */
+export const executionProjectionExtraScalarColumns = Object.fromEntries(
+  extraScalarKeys.map((key) => [`_${key}`, extraExecutionScalarColumns[key]]),
+) as PrefixedExtraScalarColumns;
+
+const internalProjectionKeys = new Set<string>([
+  ...extraScalarKeys.map((key) => `_${key}`),
+  "_ctx",
+  "_usage",
+  "_result",
+]);
+
+type PrefixedExtraScalarValues = {
+  [K in ExtraScalarKey as `_${K}`]: (typeof heartbeatRuns.$inferSelect)[K];
+};
+
+export type PreloadedLiveRunProjectionRow = Pick<typeof heartbeatRuns.$inferSelect, SharedScalarKey>
+  & PrefixedExtraScalarValues
+  & {
+    _ctx: Record<string, unknown> | null;
+    _result: Record<string, unknown> | null;
+  };
+
+/** Removes internal `_`-prefixed single-pass projection columns before emitting a public run row. */
+export function stripLiveRunProjectionInternals<T extends Record<string, unknown>>(
+  row: T,
+): Omit<T, keyof PrefixedExtraScalarColumns | "_ctx" | "_usage" | "_result"> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (!internalProjectionKeys.has(key)) out[key] = value;
+  }
+  return out as Omit<T, keyof PrefixedExtraScalarColumns | "_ctx" | "_usage" | "_result">;
+}
 
 /**
  * Extracts cost + execution stop/finalization fields from `result_json` in a
@@ -159,49 +210,27 @@ export function singlePassLiveRunUsageJsonSql() {
   ) end`;
 }
 
-export function buildPreloadedExecutionProjectionRun(row: {
-  id: string;
-  agentId: string;
-  finishedAt: Date | null;
-  lastOutputAt: Date | null;
-  lastUsefulActionAt: Date | null;
-  nextAction: string | null;
-  runtimeMode: string;
-  startedAt: Date | null;
-  status: string;
-  _driverKind: string | null;
-  _errorCode: string | null;
-  _executionControlDeadlineAt: Date | null;
-  _nativeIssueId: string | null;
-  _processPid: number | null;
-  _retryOfRunId: string | null;
-  _scheduledRetryAt: Date | null;
-  _scheduledRetryAttempt: number;
-  _scheduledRetryReason: string | null;
-  _ctx: Record<string, unknown> | null;
-  _result: Record<string, unknown> | null;
-}): ExecutionProjectionRunInput {
+export function buildPreloadedExecutionProjectionRun(
+  row: PreloadedLiveRunProjectionRow,
+): ExecutionProjectionRunInput {
   const ctx = row._ctx ?? {};
   const result = row._result;
-  return {
+  const scalars: Record<string, unknown> = {
     id: row.id,
     agentId: row.agentId,
-    driverKind: row._driverKind,
-    errorCode: row._errorCode,
-    executionControlDeadlineAt: row._executionControlDeadlineAt,
     finishedAt: row.finishedAt,
     lastOutputAt: row.lastOutputAt,
     lastUsefulActionAt: row.lastUsefulActionAt,
-    nativeIssueId: row._nativeIssueId,
     nextAction: row.nextAction,
-    processPid: row._processPid,
-    retryOfRunId: row._retryOfRunId,
     runtimeMode: row.runtimeMode,
-    scheduledRetryAt: row._scheduledRetryAt,
-    scheduledRetryAttempt: row._scheduledRetryAttempt,
-    scheduledRetryReason: row._scheduledRetryReason,
     startedAt: row.startedAt,
     status: row.status,
+  };
+  for (const key of extraScalarKeys) {
+    scalars[key] = row[`_${key}` as keyof PrefixedExtraScalarValues];
+  }
+  return {
+    ...(scalars as Pick<typeof heartbeatRuns.$inferSelect, SharedScalarKey | ExtraScalarKey>),
     contextSnapshot: {
       issueId: ctx.issueId ?? null,
       wakeReason: ctx.wakeReason ?? null,

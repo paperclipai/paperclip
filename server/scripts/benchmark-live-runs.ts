@@ -45,7 +45,7 @@ import {
   type Db,
 } from "../../packages/db/src/index.js";
 import { errorHandler } from "../src/middleware/index.js";
-import { createAgentLifecycle } from "../src/services/agent-lifecycle.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../src/services/agent-lifecycle.js";
 import { authorizationReadScope } from "../src/services/authorization-read-scope.js";
 import { clearAgentQueueLineCache } from "../src/services/heartbeat/queued-run-line.js";
 import { agentRoutes } from "../src/routes/agents.js";
@@ -91,6 +91,7 @@ const BASELINE_FILES = [
   "server/src/modules/active-run-watchdog/index.ts",
   "server/src/services/recovery/service.ts",
   "server/src/services/heartbeat/queued-run-line.ts",
+  "server/src/services/native-runtime/native-runner-ownership.ts",
   "server/src/services/execution-blocker.ts",
   "server/src/services/execution-projection.ts",
   "server/src/services/heartbeat-run-privacy.ts",
@@ -345,6 +346,21 @@ async function main() {
         permissions: {},
       }, { runnerResolved: true }),
     ]);
+    // Complete lifecycle preparation so hired agents reach `ready` instead of
+    // short-circuiting queued runs to `agent_setup_pending`.
+    const lifecycleWorker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete",
+      runHost: async () => "complete",
+    });
+    try {
+      const allAgentIds = [...agentIds, otherAgentId];
+      for (let step = 0; step < 4; step++) {
+        await Promise.all(allAgentIds.map((id) => lifecycleWorker.process(id)));
+      }
+    } finally {
+      await lifecycleWorker.stop();
+    }
 
     const openProjectId = randomUUID();
     const privateProjectId = randomUUID();
@@ -790,6 +806,23 @@ async function main() {
         normalizeWallClockFields(bLast.body),
         `Payload mismatch on ${sc.name}!`,
       );
+      if (sc.name.includes("cold queue cache") || sc.name.includes("warm queue cache")) {
+        const queuedRows = (tLast.body as Array<{ status?: string; execution?: { cause?: string; agentQueue?: unknown } }>)
+          .filter((row) => row.status === "queued");
+        assert.ok(queuedRows.length >= 2, `Expected queued runs in ${sc.name}`);
+        assert.ok(
+          queuedRows.every((row) => row.execution?.cause !== "agent_setup_pending"),
+          `Queued runs in ${sc.name} unexpectedly stayed in agent_setup_pending`,
+        );
+        assert.ok(
+          queuedRows.some((row) => row.execution?.cause === "previous_run_settling"),
+          `Expected at least one queued run in ${sc.name} to exercise previous_run_settling`,
+        );
+        assert.ok(
+          queuedRows.some((row) => row.execution?.cause === "agent_at_capacity" && Boolean(row.execution?.agentQueue)),
+          `Expected at least one queued run in ${sc.name} to exercise agent_at_capacity with agentQueue`,
+        );
+      }
       assert.ok(
         tLast.serverTiming?.includes(sc.expectServerTiming),
         `Missing ${sc.expectServerTiming} Server-Timing header on ${sc.name}: ${tLast.serverTiming}`,

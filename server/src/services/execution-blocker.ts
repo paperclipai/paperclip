@@ -14,13 +14,10 @@ import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
-import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteExecutionHasStopped } from "./remote-execution-termination.js";
+import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair, recoveredWorkMessage, savedWorkOffersRetry, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
-import {
-  nativeManualAdmissionHoldMatches,
-  nativeManualAdmissionOwnerColumns,
-} from "./native-runtime/native-runner-ownership.js";
+import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
@@ -95,24 +92,10 @@ export async function pendingRunCleanupRunIds(
   const pending = new Set<string>();
   if (uniqueIds.length === 0) return pending;
 
-  // Read manual-admission hold candidates and recovery-cleanup stop leases in
-  // one parallel wave instead of sequentially per predecessor run.
-  const [holdCandidates, recoveryLeases] = await Promise.all([
-    db.select(nativeManualAdmissionOwnerColumns)
-      .from(heartbeatRuns)
-      .innerJoin(nativeRunFinalizations, and(
-        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
-        eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-        eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId),
-      ))
-      .where(and(
-        eq(heartbeatRuns.companyId, companyId),
-        inArray(heartbeatRuns.id, uniqueIds),
-        eq(heartbeatRuns.runtimeMode, "native"),
-        eq(nativeRunFinalizations.phase, "terminal_failure"),
-        inArray(nativeRunFinalizations.failureCode, ["native_restart_recovery_blocked", "native_retry_cancelled"]),
-        isNull(nativeRunFinalizations.resultId),
-      )),
+  // Read manual-admission holds (delegating to the canonical helper) and
+  // recovery-cleanup stop leases in one parallel wave instead of per run.
+  const [heldRunIds, recoveryLeases] = await Promise.all([
+    nativeManualAdmissionHeldRunIds(db, companyId, uniqueIds),
     db.select()
       .from(environmentLeases)
       .where(and(
@@ -121,21 +104,7 @@ export async function pendingRunCleanupRunIds(
         sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
       )),
   ]);
-
-  const matchedHoldRunIds = [...new Set(
-    holdCandidates
-      .filter((row) => nativeManualAdmissionHoldMatches({ companyId, runId: row.runId }, row))
-      .map((row) => row.runId),
-  )];
-  if (matchedHoldRunIds.length > 0) {
-    const stillHeld = await Promise.all(
-      matchedHoldRunIds.map(async (runId) =>
-        (await remoteExecutionHasStopped(db, companyId, runId)) ? null : runId),
-    );
-    for (const runId of stillHeld) {
-      if (runId) pending.add(runId);
-    }
-  }
+  for (const runId of heldRunIds) pending.add(runId);
 
   const remaining = uniqueIds.filter((id) => !pending.has(id));
   if (remaining.length === 0) return pending;

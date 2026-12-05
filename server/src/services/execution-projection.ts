@@ -69,7 +69,11 @@ export async function executionProjectionsForRuns(
 
   const uniqueRunIds = [...new Set(runIds)];
   const preloadedById = options.preloadedRuns
-    ? new Map(options.preloadedRuns.map((run) => [run.id, run]))
+    ? new Map(
+        options.preloadedRuns
+          .filter((run) => run.companyId === companyId)
+          .map((run) => [run.id, run]),
+      )
     : null;
   const runs = preloadedById && uniqueRunIds.every((id) => preloadedById.has(id))
     ? uniqueRunIds.map((id) => preloadedById.get(id)!)

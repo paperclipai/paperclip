@@ -67,17 +67,10 @@ import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type Nati
 import { paperclipRunnerTransitionConfig, normalizeLegacyRunnerProvider, isPaperclipRunnerProvider, PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { applyMcpReasoningEffort } from "../services/public-mcp/agent-config.js";
 import { executionProjectionForRun, executionProjectionsForRuns } from "../services/execution-projection.js";
-import {
-  buildPreloadedExecutionProjectionRun,
-  executionProjectionExtraScalarColumns,
-  singlePassLiveRunContextSnapshotSql,
-  singlePassLiveRunResultJsonSql,
-  singlePassLiveRunUsageJsonSql,
-} from "../services/live-run-projection-columns.js";
+import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
-import { selectDashboardRunIds } from "../services/dashboard-run-selection.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -158,7 +151,7 @@ import {
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
-import { createRunSecretRedactionRegistry, type PreloadedRunRedactionRow } from "../services/run-secret-redaction.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -7442,187 +7435,11 @@ export function agentRoutes(
 
     await timing.run(async () => {
       if (!(await timing.time("access", () => assertRunTelemetryReadAllowed(req, res, companyId)))) return;
-
-      const columns = {
-        id: heartbeatRuns.id,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        companyId: heartbeatRuns.companyId,
-        status: heartbeatRuns.status,
-        invocationSource: heartbeatRuns.invocationSource,
-        triggerDetail: heartbeatRuns.triggerDetail,
-        startedAt: heartbeatRuns.startedAt,
-        finishedAt: heartbeatRuns.finishedAt,
-        createdAt: heartbeatRuns.createdAt,
-        agentId: heartbeatRuns.agentId,
-        agentName: agentsTable.name,
-        agentAppearance: agentsTable.appearance,
-        adapterType: agentsTable.adapterType,
-        logBytes: heartbeatRuns.logBytes,
-        livenessState: heartbeatRuns.livenessState,
-        livenessReason: heartbeatRuns.livenessReason,
-        continuationAttempt: heartbeatRuns.continuationAttempt,
-        lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
-        nextAction: heartbeatRuns.nextAction,
-        lastOutputAt: heartbeatRuns.lastOutputAt,
-        lastOutputSeq: heartbeatRuns.lastOutputSeq,
-        lastOutputStream: heartbeatRuns.lastOutputStream,
-        lastOutputBytes: heartbeatRuns.lastOutputBytes,
-        processStartedAt: heartbeatRuns.processStartedAt,
-        scopeKind: heartbeatRuns.scopeKind,
-        issueId: heartbeatRuns.issueId,
-        ...executionProjectionExtraScalarColumns,
-        _ctx: singlePassLiveRunContextSnapshotSql({ includeSecretRedactions: true }).as("_ctx"),
-        _usage: singlePassLiveRunUsageJsonSql().as("_usage"),
-        _result: singlePassLiveRunResultJsonSql().as("_result"),
-      };
-
-      const liveRunsQuery = db
-        .select(columns)
-        .from(heartbeatRuns)
-        .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            inArray(heartbeatRuns.status, ["queued", "running"]),
-          ),
-        )
-        // Running runs first: a deep queue must not push the work actually
-        // running past the limit.
-        .orderBy(sql`case when ${heartbeatRuns.status} = 'running' then 0 else 1 end`, desc(heartbeatRuns.createdAt));
-
-      const liveRuns = distinctTasks ? [] : await timing.time("query", () => liveRunsQuery.limit(limit));
-      let rawRows = liveRuns;
-
-      if (distinctTasks) {
-        // Return enough representatives for the dashboard to count cards beyond
-        // its visible four, rather than stopping at the minimum display count.
-        const selectedIds = await timing.time("distinct_tasks", () => selectDashboardRunIds(db, companyId, limit));
-        const selectedRows = selectedIds.length === 0 ? [] : await timing.time("query", () => db
-          .select(columns)
-          .from(heartbeatRuns)
-          .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-          .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, selectedIds))));
-        const byId = new Map(selectedRows.map((run) => [run.id, run]));
-        rawRows = selectedIds.flatMap((id) => {
-          const run = byId.get(id);
-          return run ? [run] : [];
-        });
-      } else if (targetRunCount > 0 && liveRuns.length < targetRunCount) {
-        const activeIds = liveRuns.map((r) => r.id);
-        const recentRuns = await timing.time("recent_pad", () => db
-          .select(columns)
-          .from(heartbeatRuns)
-          .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              not(inArray(heartbeatRuns.status, ["queued", "running"])),
-              ...(activeIds.length > 0 ? [not(inArray(heartbeatRuns.id, activeIds))] : []),
-            ),
-          )
-          .orderBy(desc(heartbeatRuns.createdAt))
-          .limit(targetRunCount - liveRuns.length));
-
-        rawRows = [...liveRuns, ...recentRuns];
-      }
-
-      if (rawRows.length === 0) {
-        timing.setAttributes({
-          "live_runs.row_count": 0,
-          "live_runs.readable_count": 0,
-          "live_runs.running_count": 0,
-          "live_runs.queued_count": 0,
-        });
-        res.setHeader("Server-Timing", timing.header());
-        res.json([]);
-        return;
-      }
-
-      const hasPreloaded = rawRows.every((row) =>
-        "_ctx" in row && "_usage" in row && "_result" in row && "_driverKind" in row);
-      const rows = rawRows.map((row) => {
-        if (!hasPreloaded) return row;
-        const {
-          _driverKind: _dk,
-          _errorCode: _ec,
-          _executionControlDeadlineAt: _ecd,
-          _nativeIssueId: _nid,
-          _processPid: _ppid,
-          _retryOfRunId: _rr,
-          _scheduledRetryAt: _sra,
-          _scheduledRetryAttempt: _srat,
-          _scheduledRetryReason: _srr,
-          _ctx,
-          _usage,
-          _result,
-          ...publicFields
-        } = row;
-        const ctx = _ctx ?? {};
-        const usage = _usage ?? {};
-        const result = _result ?? {};
-        return {
-          ...publicFields,
-          contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
-          contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
-          inputTokens: (usage.inputTokens ?? null) as number | null,
-          cachedInputTokens: (usage.cachedInputTokens ?? null) as number | null,
-          outputTokens: (usage.outputTokens ?? null) as number | null,
-          totalTokens: (usage.totalTokens ?? null) as number | null,
-          costUsd: (result.costUsd ?? null) as number | null,
-        };
-      });
-      const preloadedRuns = hasPreloaded ? rawRows.map(buildPreloadedExecutionProjectionRun) : undefined;
-      const preloadedRegistries: ReadonlyMap<string, PreloadedRunRedactionRow> | undefined = hasPreloaded
-        ? new Map(rawRows.map((row) => [
-            row.id,
-            {
-              contextSnapshot: { paperclipSecretRedactions: row._ctx?.paperclipSecretRedactions ?? null },
-              credentialConnectionName: null,
-            },
-          ]))
-        : undefined;
-
-      const [projections, readDecisions, silences] = await Promise.all([
-        timing.time("projections", () => executionProjectionsForRuns(
-          db,
-          companyId,
-          rows.map((run) => run.id),
-          new Date(),
-          {
-            ...(preloadedRuns ? { preloadedRuns } : {}),
-            timePhase: (phase, work) => timing.time(`projections_${phase}`, work),
-          },
-        )),
-        timing.time("read_decisions", () => getHeartbeatRunReadDecisions(
-          db,
-          access,
-          req.actor,
-          rows,
-          { verifiedCompanyScopeReadId: companyId },
-        )),
-        timing.time("output_silence", () => heartbeat.buildRunOutputSilences(rows)),
-      ]);
-      const readableCount = readDecisions.filter(Boolean).length;
-
-      const payload = rows.map((run, index) => !readDecisions[index] ? redactHeartbeatRunListRow(run) : ({
-        ...heartbeat.decorateActiveRunStatus(run),
-        agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
-        avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
-        execution: projections.get(run.id) ?? null,
-        outputSilence: silences[index]!,
-      }));
       const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-      const body = await timing.time("redaction", () => (
-        preloadedRegistries
-          ? runRedactions.redactForRuns(companyId, payload, viewerUserId, { preloadedRegistries })
-          : runRedactions.redactForRuns(companyId, payload, viewerUserId)
-      ));
-      timing.setAttributes({
-        "live_runs.row_count": rows.length,
-        "live_runs.readable_count": readableCount,
-        "live_runs.running_count": rows.filter((run) => run.status === "running").length,
-        "live_runs.queued_count": rows.filter((run) => run.status === "queued").length,
-      });
+      const body = await listCompanyLiveRuns(
+        { db, access, heartbeat, runRedactions, executionProjectionsForRuns },
+        { companyId, actor: req.actor, viewerUserId, limit, targetRunCount, distinctTasks, timing },
+      );
       res.setHeader("Server-Timing", timing.header());
       res.json(body);
     });

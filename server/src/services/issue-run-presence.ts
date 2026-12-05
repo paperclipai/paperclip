@@ -7,6 +7,7 @@ import {
   executionProjectionExtraScalarColumns,
   singlePassLiveRunContextSnapshotSql,
   singlePassLiveRunResultJsonSql,
+  stripLiveRunProjectionInternals,
 } from "./live-run-projection-columns.js";
 import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
 import type { heartbeatService } from "./heartbeat.js";
@@ -93,24 +94,9 @@ export function issueRunPresenceService(
 
     if (rawRows.length === 0) return [];
 
-    const hasPreloaded = rawRows.every((row) => "_ctx" in row && "_result" in row && "_driverKind" in row);
     const rows = rawRows.map((row) => {
-      if (!hasPreloaded) return row;
-      const {
-        _driverKind: _dk,
-        _errorCode: _ec,
-        _executionControlDeadlineAt: _ecd,
-        _nativeIssueId: _nid,
-        _processPid: _ppid,
-        _retryOfRunId: _rr,
-        _scheduledRetryAt: _sra,
-        _scheduledRetryAttempt: _srat,
-        _scheduledRetryReason: _srr,
-        _ctx,
-        _result,
-        ...publicFields
-      } = row;
-      const ctx = _ctx ?? {};
+      const publicFields = stripLiveRunProjectionInternals(row);
+      const ctx = row._ctx ?? {};
       return {
         ...publicFields,
         queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
@@ -118,7 +104,7 @@ export function issueRunPresenceService(
         contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
       };
     });
-    const preloadedRuns = hasPreloaded ? rawRows.map(buildPreloadedExecutionProjectionRun) : undefined;
+    const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);
     const silenceInputs = rows.map((run) => ({ ...run, companyId: issue.companyId }));
     const [projections, silences] = await Promise.all([
       time("projections", () => executionProjectionsForRuns(
@@ -126,7 +112,7 @@ export function issueRunPresenceService(
         issue.companyId,
         rows.map((run) => run.id),
         new Date(),
-        preloadedRuns ? { preloadedRuns } : {},
+        { preloadedRuns },
       )),
       time("output_silence", () => heartbeat.buildRunOutputSilences
         ? heartbeat.buildRunOutputSilences(silenceInputs)
