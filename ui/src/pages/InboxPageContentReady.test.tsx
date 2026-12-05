@@ -399,6 +399,71 @@ describe("Issues / Inbox page-load content readiness gates", () => {
     }
   });
 
+  async function renderEverything(approvals: Approval[], savedFilters: Record<string, unknown>, dismissals: InboxDismissal[] = []) {
+    route.params = new URLSearchParams("view=everything");
+    localStorage.setItem("paperclip:inbox:filters:company-1", JSON.stringify(savedFilters));
+    const now = new Date();
+    api.compact.mockResolvedValue([createIssue({
+      id: "task-1", companyId: "company-1", title: "Matching task", status: "todo",
+      projectId: "project-1", assigneeAgentId: null, assigneeUserId: "user-1",
+      updatedAt: now, lastActivityAt: now,
+    })]);
+    api.approvals.mockResolvedValue(approvals);
+    api.agents.mockResolvedValue([]);
+    api.projects.mockResolvedValue([]);
+    api.directory.mockResolvedValue([]);
+    api.labels.mockResolvedValue([]);
+    api.dismissals.mockResolvedValue(dismissals);
+    api.experimentalSettings.mockResolvedValue({});
+    api.liveRuns.mockResolvedValue([]);
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><Inbox tab="all" surfaceLabel="Tasks" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("Matching task"));
+  }
+
+  it.each([
+    { name: "Last 24 hours", filters: { updatedWithin: "24h" }, recentVisible: true },
+    { name: "project", filters: { projects: ["project-1"] }, recentVisible: false },
+    { name: "task status", filters: { statuses: ["todo"] }, recentVisible: false },
+    { name: "assignee", filters: { assignees: ["__me"] }, recentVisible: false },
+  ])("applies the $name filter to approval rows in Everything", async ({ filters, recentVisible }) => {
+    const now = new Date();
+    const old = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+    const decision = (id: string, name: string, updatedAt: Date): Approval => ({
+      id, companyId: "company-1", type: "hire_agent", status: "pending", payload: { name },
+      requestedByAgentId: null, requestedByUserId: null, decidedByUserId: null,
+      decidedAt: null, decisionNote: null, createdAt: updatedAt, updatedAt,
+    });
+    await renderEverything([
+      decision("old", "Old decision", old), decision("recent", "Current decision", now),
+    ], { allApprovalFilter: "actionable", issueFilters: filters });
+    expect(container.textContent).not.toContain("Old decision");
+    expect(container.textContent?.includes("Current decision")).toBe(recentVisible);
+  });
+
+  it.each(["actionable", "all", "resolved"])("honors dismissal and explicit history with saved approval filter %s", async (filter) => {
+    const now = new Date();
+    const decision = (id: string, name: string, status: Approval["status"]): Approval => ({
+      id, companyId: "company-1", type: "hire_agent", status, payload: { name },
+      requestedByAgentId: null, requestedByUserId: "user-1", decidedByUserId: "user-1",
+      decidedAt: null, decisionNote: null, createdAt: now, updatedAt: now,
+    });
+    const dismissals = ["handled", "dismissed"].map((id): InboxDismissal => ({
+      id, companyId: "company-1", userId: "user-1", itemKey: `approval:${id}`,
+      dismissedAt: now, createdAt: now, updatedAt: now, fingerprint: null,
+      kind: "dismiss", snoozedUntil: null,
+    }));
+    await renderEverything([
+      decision("handled", "Handled decision", "approved"),
+      decision("dismissed", "Dismissed decision", "pending"),
+      decision("open", "Open decision", "pending"),
+    ], { allApprovalFilter: filter }, dismissals);
+    expect(container.textContent?.includes("Handled decision")).toBe(filter === "resolved");
+    expect(container.textContent?.includes("Open decision")).toBe(filter !== "resolved");
+    expect(container.textContent).not.toContain("Dismissed decision");
+  });
+
   it("keeps attention summary enabled for navigation badge on /decisions/queues/:key while disabling it on /decisions and /issues?view=needs_attention", async () => {
     api.attentionSummary.mockResolvedValue({ deskBadgeCount: 7, generatedAt: "2026-12-05T00:00:00.000Z" });
     function BadgeHarness() {

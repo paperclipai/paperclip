@@ -30,7 +30,7 @@ describe("Mine reveal sources", () => {
       dismissals: [dismissal("approval:pending"), dismissal("join:join-1"), dismissal("run:run-1"), dismissal("approval:other-resolved"), dismissal("run:other")],
       failedRunIds: ["run-1"],
     });
-    expect(sources.approvals.map((entry) => entry.id)).toEqual(["pending", "mine-resolved"]);
+    expect(sources.approvals.map((entry) => entry.id)).toEqual(["pending"]);
     expect(sources.joinRequests.map((entry) => entry.id)).toEqual(["join-1"]);
     expect(sources.dismissals.map((entry) => entry.itemKey)).toEqual(["approval:pending", "join:join-1", "run:run-1"]);
     expect(readMineRevealSources(sources, "user-1", "company-1")).toBe(sources);
