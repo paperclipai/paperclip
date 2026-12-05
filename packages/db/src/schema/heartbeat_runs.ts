@@ -313,5 +313,8 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.agentId, table.createdAt.desc())
       .where(sql`coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId', '') = ''`)
       .concurrently(),
+    wakeupRequestIdx: index("heartbeat_runs_wakeup_request_id_idx")
+      .on(table.wakeupRequestId)
+      .concurrently(),
   }),
 );
