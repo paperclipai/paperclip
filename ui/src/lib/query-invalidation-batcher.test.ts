@@ -102,14 +102,39 @@ describe("createInvalidationBatcher", () => {
     expect(client.invalidateQueries).toHaveBeenCalledTimes(2);
   });
 
-  it("dispose cancels a pending flush", () => {
-    const { client } = fakeClient();
-    const batcher = createInvalidationBatcher(client, 300);
+  it("dispose cancels a pending flush and keeps the batcher reusable after tab return", async () => {
+    let resolveSlow!: () => void;
+    const invalidateQueries = vi.fn(() => {
+      if (invalidateQueries.mock.calls.length === 1) {
+        return new Promise<void>((resolve) => { resolveSlow = resolve; });
+      }
+      return Promise.resolve();
+    });
+    const batcher = createInvalidationBatcher({ invalidateQueries }, 300, { minSpacingMs: 5_000 });
 
-    batcher.schedule({ queryKey: ["a"] });
+    // Cancel before flush fires.
+    batcher.schedule({ queryKey: ["dropped"] });
     batcher.dispose();
-    vi.advanceTimersByTime(1000);
-    expect(client.invalidateQueries).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(invalidateQueries).not.toHaveBeenCalled();
+
+    // Start a slow flush, hide the tab mid-flush (dispose), then return and schedule again.
+    void batcher.schedule({ queryKey: ["in-flight"] });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+    batcher.dispose();
+    // Old slow flush settles after dispose; must not corrupt inFlightFlushes or arm stale timers.
+    resolveSlow();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+
+    // Subsequent live events on the resumed tab flush normally.
+    const resumed = batcher.schedule({ queryKey: ["resumed"] });
+    await vi.advanceTimersByTimeAsync(300);
+    await resumed;
+    expect(invalidateQueries).toHaveBeenCalledTimes(2);
+    expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ["resumed"] });
   });
 
   it("flush() invalidates immediately", () => {

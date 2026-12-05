@@ -85,7 +85,10 @@ export function createInvalidationBatcher(
   // End of the last flush that sent invalidations; spacing counts from it.
   let lastFlushAt = Number.NEGATIVE_INFINITY;
   let inFlightFlushes = 0;
-  let disposed = false;
+  // Incremented on dispose() so in-flight flushes from before a tab hide never
+  // re-arm timers or skew spacing, while the batcher remains reusable when the
+  // tab returns.
+  let generation = 0;
   // Keyed by a stable serialization of the filters so repeated invalidations of
   // the same key (the common case) collapse to one entry.
   const pending = new Map<string, PendingInvalidation>();
@@ -99,15 +102,16 @@ export function createInvalidationBatcher(
       clearTimeout(timer);
       timer = null;
     }
-    if (disposed || pending.size === 0) return;
+    if (pending.size === 0) return;
     if (minSpacingMs > 0 && inFlightFlushes > 0) return;
     // Leading edge: a quiet lane flushes after the normal batch interval.
     // Trailing edge: a busy lane waits until its spacing has elapsed since
     // the previous flush completed.
     const delay = Math.max(intervalMs, lastFlushAt + minSpacingMs - Date.now());
+    const armedGeneration = generation;
     timer = setTimeout(() => {
       timer = null;
-      if (disposed || pending.size === 0) return;
+      if (armedGeneration !== generation || pending.size === 0) return;
       if (minSpacingMs > 0 && inFlightFlushes > 0) return;
       if (minSpacingMs > 0 && lastFlushAt + minSpacingMs - Date.now() > 0) {
         armTimer();
@@ -130,6 +134,7 @@ export function createInvalidationBatcher(
     }
     const entries = removeCoveredFilters([...pending.values()]);
     pending.clear();
+    const flushGeneration = generation;
     lastFlushAt = Date.now();
     inFlightFlushes += 1;
     try {
@@ -140,13 +145,15 @@ export function createInvalidationBatcher(
           : queryClient.invalidateQueries(effective);
       }));
     } finally {
-      inFlightFlushes -= 1;
-      lastFlushAt = Math.max(lastFlushAt, Date.now());
       deferred?.resolve();
-      // Re-arm from completion time if invalidations arrived while this spaced
-      // flush was in flight so slow reads never overlap or cancel each other.
-      if (minSpacingMs > 0 && inFlightFlushes === 0 && pending.size > 0 && !disposed) {
-        armTimer();
+      if (flushGeneration === generation) {
+        inFlightFlushes -= 1;
+        lastFlushAt = Math.max(lastFlushAt, Date.now());
+        // Re-arm from completion time if invalidations arrived while this spaced
+        // flush was in flight so slow reads never overlap or cancel each other.
+        if (minSpacingMs > 0 && inFlightFlushes === 0 && pending.size > 0) {
+          armTimer();
+        }
       }
     }
   };
@@ -169,13 +176,14 @@ export function createInvalidationBatcher(
   };
 
   const dispose = () => {
-    disposed = true;
+    generation += 1;
+    inFlightFlushes = 0;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
     pending.clear();
-    // Release any awaiters so they don't hang forever after teardown.
+    // Release any awaiters so they don't hang forever after teardown or tab hide.
     windowDeferred?.resolve();
     windowDeferred = null;
   };

@@ -9,6 +9,8 @@ import {
   issueListBroadcastExclusions,
   isVisibleRowDetailDirectAction,
   isVisibleRowDetailRelationAction,
+  readRecord,
+  readString,
   shouldReconcileOnInitialHealthyOpen,
   shouldRefreshOnboardingFirstTask,
   shouldRefreshStarPromptDone,
@@ -228,16 +230,6 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     epoch: state.epoch,
   } : DISCONNECTED_TRANSCRIPT_STREAM;
-}
-
-function readString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function readRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return null;
-  return value as Record<string, unknown>;
 }
 
 function shortId(value: string) {
