@@ -60,7 +60,15 @@ function overage(input: Partial<AiConnectionUsageOverage>): AiConnectionUsageOve
 }
 
 class ProbeFailure extends Error {
-  constructor(readonly code: NonNullable<AiConnectionUsage["errorCode"]>) { super(code); }
+  constructor(readonly code: NonNullable<AiConnectionUsage["errorCode"]>, readonly retryAt?: string) { super(code); }
+}
+
+export function parseUsageRetryAfter(value: string | null, now = Date.now()): string | undefined {
+  const raw = value?.trim();
+  if (!raw) return undefined;
+  const at = /^\d+$/.test(raw) ? now + Number(raw) * 1000 : Date.parse(raw);
+  if (!Number.isFinite(at) || at <= now || !Number.isFinite(new Date(at).getTime())) return undefined;
+  return new Date(at).toISOString();
 }
 
 export async function readUsage(url: string, headers: Record<string, string>, request: typeof fetch): Promise<ObjectValue> {
@@ -69,10 +77,11 @@ export async function readUsage(url: string, headers: Record<string, string>, re
     headers, redirect: "error", signal: AbortSignal.timeout(15000),
   });
   if (!response.ok) {
+    const retryAt = response.status === 429 ? parseUsageRetryAfter(response.headers.get("retry-after")) : undefined;
     await response.body?.cancel();
     throw new ProbeFailure(response.status === 401 ? "authentication_required"
       : response.status === 403 ? "permission_denied"
-      : response.status === 429 ? "rate_limited" : "provider_unavailable");
+      : response.status === 429 ? "rate_limited" : "provider_unavailable", retryAt);
   }
   // Provider errors and raw responses must never be returned to the caller.
   const reader = response.body?.getReader();
@@ -342,6 +351,42 @@ export async function probeAiConnectionUsage(
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };
   } catch (error) {
     const errorCode = error instanceof ProbeFailure ? error.code : "provider_unavailable";
-    return { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode] };
+    return { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode], ...(error instanceof ProbeFailure && error.retryAt ? { retryAt: error.retryAt } : {}) };
   }
 }
+
+type UsageObservation = Awaited<ReturnType<typeof probeAiConnectionUsage>>;
+
+export function createUsageObservationCache(now = Date.now) {
+  const observations = new Map<string, { value: UsageObservation; expires: number; failures: number }>();
+  const inFlight = new Map<string, Promise<UsageObservation>>();
+  return async (key: string, probe: () => Promise<UsageObservation>): Promise<UsageObservation> => {
+    const prior = observations.get(key);
+    if (prior && prior.expires > now()) return prior.value;
+    const pending = inFlight.get(key);
+    if (pending) return pending;
+    const work = Promise.resolve().then(probe).then(observed => {
+      const current = now();
+      const failures = observed.errorCode === "rate_limited" ? (prior?.failures ?? 0) + 1 : 0;
+      const resets = observed.limits.map(w => Date.parse(w.resetsAt ?? "")).filter(t => Number.isFinite(t) && t > current);
+      let expires = observed.status === "ok"
+        ? Math.min(current + (observed.provider === "anthropic" ? 300_000 : 60_000), ...resets)
+        : current + 60_000;
+      let value = observed;
+      if (failures) {
+        const requested = Date.parse(observed.retryAt ?? "");
+        const cooldown = Math.min(1_800_000, 300_000 * 2 ** Math.min(failures - 1, 3));
+        expires = Math.max(current + cooldown, Number.isFinite(requested) ? requested : 0);
+        const retryAt = new Date(expires).toISOString();
+        value = { ...observed, retryAt, message: "The provider rate limited the usage check. Next check after " + retryAt + "." };
+      }
+      if (!observations.has(key) && observations.size >= 1000) observations.delete(observations.keys().next().value!);
+      observations.set(key, { value, expires, failures });
+      return value;
+    }).finally(() => { inFlight.delete(key); });
+    inFlight.set(key, work);
+    return work;
+  };
+}
+
+export const cachedUsageObservation = createUsageObservationCache();

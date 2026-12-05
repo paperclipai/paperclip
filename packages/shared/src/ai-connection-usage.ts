@@ -46,6 +46,7 @@ export interface AiConnectionUsage {
   overage: AiConnectionUsageOverage | null;
   errorCode?: "unsupported" | "connection_unavailable" | "authentication_required" | "permission_denied" | "rate_limited" | "provider_unavailable" | "invalid_response";
   message?: string;
+  retryAt?: string;
 }
 
 export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod): boolean {
