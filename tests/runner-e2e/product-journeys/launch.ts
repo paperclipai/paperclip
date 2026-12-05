@@ -16,6 +16,7 @@ import { askQuestion, taskCreate } from "./basic-flows.js";
 import { taskDocumentPersistence } from "./task-document-flow.js";
 import { projectTaskContext } from "./project-context-flow.js";
 import { runAgentJourney } from "./agent-flows.js";
+import { retainHireRequestFailure } from "./hire-delegate-flow.js";
 import { runActiveFollowup } from "./active-followup-flow.js";
 import { runClarificationJourney } from "./clarification-flow.js";
 import { runChatContinuity } from "./chat-continuity-flow.js";
@@ -355,6 +356,9 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
         await captureProductScreenshot(ready.page, ready.api.origin, path.join(evidenceDir, `${id}.png`), deadlineAt);
         result.screenshots = [{ id, label: productJourneys.find(j => j.id === id)!.label, file: `${id}.png` }];
       } catch (error) {
+        if (id === "hire-delegate-reuse" && phase === "setup") {
+          await retainHireRequestFailure(path.join(outputDir, "private-stories", id), error);
+        }
         const failure = journeyFailure(error);
         evidence.outcome = failure.outcome;
         evidence.phases.push({ phase, ...failure });

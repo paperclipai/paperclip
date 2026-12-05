@@ -41,16 +41,19 @@ export async function hireDelegateReuse(context: JourneyContext, session: Target
   try {
     await runHireDelegateReuse(context, session, campaignId, evidence, options);
   } catch (error) {
-    const diagnostic = connectionRequestDiagnostic(error);
-    if (diagnostic) {
-      try {
-        await mkdir(options.directory, { recursive: true, mode: 0o700 });
-        await writeFile(path.join(options.directory, "api-request-failure.json"), JSON.stringify(diagnostic), { mode: 0o600 });
-      } catch {
-        console.warn("hire_delegate_api_diagnostic_write_failed");
-      }
-    }
+    await retainHireRequestFailure(options.directory, error);
     throw error;
+  }
+}
+
+export async function retainHireRequestFailure(directory: string, error: unknown) {
+  const diagnostic = connectionRequestDiagnostic(error);
+  if (!diagnostic) return;
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(directory, "api-request-failure.json"), JSON.stringify(diagnostic), { mode: 0o600 });
+  } catch {
+    console.warn("hire_delegate_api_diagnostic_write_failed");
   }
 }
 

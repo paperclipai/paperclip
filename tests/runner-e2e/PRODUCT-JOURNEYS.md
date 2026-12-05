@@ -591,8 +591,9 @@ to the existing creation-receipt and uncertain-outcome cleanup checks.
 A journey failure from a hosted API call keeps its fixed code, such as
 `api_status_500` or `api_request_failed`; other errors stay
 `journey_operation_failed`.
-For `hire-delegate-reuse`, a terminal `ConnectionApi` transport failure also
-writes `private-stories/hire-delegate-reuse/api-request-failure.json`. It contains
+For `hire-delegate-reuse`, a terminal `ConnectionApi` transport failure during
+fixture setup or the journey writes
+`private-stories/hire-delegate-reuse/api-request-failure.json`. It contains
 the HTTP method, a fixed route template, the failure category, and the attempt
 number. Unknown routes and categories are recorded as `unknown`. The diagnostic
 excludes request URLs, identifiers, headers, payloads, and raw exception text.
