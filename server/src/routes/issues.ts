@@ -5349,6 +5349,62 @@ export function issueRoutes(
     return source?.projectId ?? null;
   }
 
+  async function containAgentCreateProject(input: {
+    req: Request;
+    companyId: string;
+    parent: typeof issueRows.$inferSelect | null;
+    effectiveParentId: string | null;
+    body: { projectId?: string | null };
+  }) {
+    if (input.req.actor.type !== "agent" || !input.req.actor.agentId) return;
+    let scopeProjectId: string | null = null;
+    let scopeIssueId: string | null = null;
+    let scopeIssueIdentifier: string | null = null;
+    const parent = input.parent
+      ?? (input.effectiveParentId ? await svc.getById(input.effectiveParentId) : null);
+    if (parent && parent.companyId === input.companyId) {
+      scopeProjectId = parent.projectId ?? null;
+      scopeIssueId = parent.id;
+      scopeIssueIdentifier = parent.identifier ?? null;
+    }
+    if (
+      !scopeProjectId &&
+      input.req.actor.runId &&
+      isUuidLike(input.req.actor.runId)
+    ) {
+      const [run] = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, input.req.actor.runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.agentId, input.req.actor.agentId),
+      ));
+      if (run) {
+        const source = await loadRunBoundIssue(db, run);
+        if (source && source.companyId === input.companyId && !isConversation(source)) {
+          scopeProjectId = source.projectId ?? null;
+          scopeIssueId = source.id;
+          scopeIssueIdentifier = source.identifier ?? null;
+        }
+      }
+    }
+    if (!scopeProjectId) return;
+    const requestedProjectId =
+      typeof input.body.projectId === "string" ? input.body.projectId : null;
+    if (requestedProjectId && requestedProjectId !== scopeProjectId) {
+      throw unprocessable(
+        `Tasks created from ${scopeIssueIdentifier ?? "this task"} must stay in the same project.`,
+        {
+          code: "agent_task_project_mismatch",
+          sourceIssueId: scopeIssueId,
+          sourceIssueIdentifier: scopeIssueIdentifier,
+          projectId: scopeProjectId,
+          requestedProjectId,
+          allowedProjectIds: [scopeProjectId],
+        },
+      );
+    }
+    if (!input.body.projectId) input.body.projectId = scopeProjectId;
+  }
+
   async function assertCanAssignTasks(
     req: Request,
     companyId: string,
@@ -13676,6 +13732,13 @@ export function issueRoutes(
         return;
       }
     }
+    await containAgentCreateProject({
+      req,
+      companyId,
+      parent: createParent,
+      effectiveParentId: effectiveParentId ?? null,
+      body: createBody,
+    });
     if (createBody.originRunId) {
       const [originRun] = await db.select().from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, createBody.originRunId), eq(heartbeatRuns.companyId, companyId)));
@@ -14105,6 +14168,13 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
+      await containAgentCreateProject({
+        req,
+        companyId: parent.companyId,
+        parent,
+        effectiveParentId: parent.id,
+        body: createBody,
+      });
       assertActorMayWriteIssueScope(req, createBody.scope);
       const {
         channelPublications: childChannelPublications,
