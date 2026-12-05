@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { HttpError } from "../../../errors.js";
-import { redactSensitiveText } from "../../../redaction.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
+import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-transport.js";
 
 export const SUPABASE_API_URL = "https://api.supabase.com/v1";
 export const SUPABASE_METHOD = "management-api";
-export type SupabaseRequest = (url: string, init: RequestInit) => Promise<Response>;
+export type SupabaseRequest = GovernedRestRequest;
 const MAX_BYTES = 2 * 1024 * 1024;
 const projectRefSchema = z.string().regex(/^[a-z]{20}$/);
 const slugSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/);
@@ -84,35 +84,49 @@ const functionFields = ["id", "slug", "name", "status", "version", "created_at",
 export function supabaseClient(headers: Record<string, string>, request: SupabaseRequest, projectRef: unknown,
   signal: AbortSignal = AbortSignal.timeout(30_000), deadlineAt: number = Date.now() + 30_000) {
   if (!projectRefSchema.safeParse(projectRef).success) throw fail(422, "supabase_project_invalid", "Reconnect Supabase with a valid project reference.");
-  const authorization = new Headers(headers).get("Authorization");
-  if (!authorization || !/^Bearer \S+$/.test(authorization)) throw fail(422, "supabase_credential_missing", "Reconnect Supabase with a personal access token.");
-  const secret = authorization.slice(7);
-  const base = `${SUPABASE_API_URL}/projects/${projectRef}`;
-  const deadlineError = fail(504, "supabase_deadline_exceeded", "The Supabase action deadline expired. Inspect the provider state before retrying a write.");
-  const outputLimitError = fail(502, "supabase_output_limit", "Supabase returned an oversized response.");
-  const expired = () => deadlineError;
-  async function bounded<T>(work: () => Promise<T>): Promise<T> {
-    const remaining = deadlineAt - Date.now();
-    if (signal.aborted || remaining <= 0) throw expired();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let abort: () => void = () => {};
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => { if (signal.aborted || Date.now() >= deadlineAt) throw expired(); return work(); }),
-        new Promise<never>((_resolve, reject) => {
-          abort = () => reject(expired());
-          signal.addEventListener("abort", abort, { once: true });
-          timer = setTimeout(abort, remaining);
-        }),
-      ]);
-    } finally { if (timer) clearTimeout(timer); signal.removeEventListener("abort", abort); }
-  }
-  function sanitize(value: unknown): unknown {
-    if (typeof value === "string") return redactSensitiveText(value.split(secret).join("[REDACTED]"));
-    if (Array.isArray(value)) return value.map(sanitize);
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [redactSensitiveText(key.split(secret).join("[REDACTED]")), sanitize(item)]));
-    return value;
-  }
+  const transport = createGovernedRestTransport({
+    headers,
+    request,
+    baseUrl: `${SUPABASE_API_URL}/projects/${projectRef}`,
+    maxBytes: MAX_BYTES,
+    signal,
+    deadlineAt,
+    defaultHeaders: { Accept: "application/json" },
+    errors: {
+      credentialMissing: {
+        code: "supabase_credential_missing",
+        message: "Reconnect Supabase with a personal access token.",
+        pattern: /^Bearer \S+$/,
+      },
+      invalidEndpoint: { code: "supabase_invalid_endpoint", message: "Unexpected Supabase endpoint." },
+      deadlineExceeded: {
+        code: "supabase_deadline_exceeded",
+        message: "The Supabase action deadline expired. Inspect the provider state before retrying a write.",
+      },
+      inputLimit: { code: "supabase_input_limit", message: "Supabase source files exceed the upload limit." },
+      outputLimit: { code: "supabase_output_limit", message: "Supabase returned an oversized response." },
+      outcomeUnknown: {
+        code: "supabase_outcome_unknown",
+        transportMessage: (isWrite) =>
+          isWrite
+            ? "Supabase did not return a result. The operation may have completed; inspect its state before retrying."
+            : "Supabase could not complete this request.",
+        serverErrorMessage: "Supabase reported an error after this write. The operation may have completed; inspect its state before retrying.",
+        interruptedMessage: "Supabase's response was interrupted. Inspect the operation before retrying.",
+        unparseableWriteMessage: "Supabase returned an unreadable response after this write. The operation may have completed; inspect its state before retrying.",
+      },
+      invalidResponse: { code: "supabase_invalid_response", message: "Supabase returned an invalid response." },
+      httpError: (responseStatus) => {
+        const status = [400, 401, 402, 403, 404, 409, 422, 429].includes(responseStatus) ? responseStatus : 502;
+        return fail(status, "supabase_request_failed", status === 401 || status === 403
+          ? "Supabase denied access. Reconnect with a personal access token authorized for this project and action."
+          : status === 402 ? "Supabase requires an account or billing change for this operation."
+          : status === 429 ? "Supabase rate limited this request. Wait before retrying."
+          : status === 404 ? "Supabase could not find this project or function." : "Supabase could not complete this operation.");
+      },
+    },
+  });
+  const { withinDeadline: bounded, sanitize } = transport;
   // Auth and PostgREST responses can include secrets. Positive field selection
   // happens before the result reaches gateway/audit serialization.
   function select(value: unknown, fields: readonly string[]) {
@@ -120,52 +134,14 @@ export function supabaseClient(headers: Record<string, string>, request: Supabas
     return sanitize(Object.fromEntries(fields.filter(key => data[key] === null
       || ["string", "number", "boolean"].includes(typeof data[key])).map(key => [key, data[key]])));
   }
-  async function send(path: string, method = "GET", body?: BodyInit, contentType?: string): Promise<unknown> {
-    let response: Response;
-    try {
-      response = await bounded(() => request(base + path, {
-        method, body, redirect: "error", signal,
-        headers: { Authorization: authorization!, Accept: "application/json", ...(contentType ? { "Content-Type": contentType } : {}) },
-      }));
-    } catch (error) {
-      // The local timer is authoritative even if wall-clock time moved back or
-      // the timer fired just before Date.now() reaches the absolute deadline.
-      if (error === deadlineError || signal.aborted || Date.now() >= deadlineAt) throw expired();
-      throw fail(502, "supabase_outcome_unknown", method === "GET" ? "Supabase could not complete this request." : "Supabase did not return a result. The operation may have completed; inspect its state before retrying.");
-    }
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
-      // Configuration may be applied before the provider reports a restart
-      // failure. A server error is not proof that a write had no effect.
-      if (method !== "GET" && (response.status >= 500 || response.status === 408)) {
-        throw fail(502, "supabase_outcome_unknown", "Supabase reported an error after this write. The operation may have completed; inspect its state before retrying.");
-      }
-      const status = [400, 401, 402, 403, 404, 409, 422, 429].includes(response.status) ? response.status : 502;
-      throw fail(status, "supabase_request_failed", status === 401 || status === 403
-        ? "Supabase denied access. Reconnect with a personal access token authorized for this project and action."
-        : status === 402 ? "Supabase requires an account or billing change for this operation."
-        : status === 429 ? "Supabase rate limited this request. Wait before retrying."
-        : status === 404 ? "Supabase could not find this project or function." : "Supabase could not complete this operation.");
-    }
-    if (response.status === 204 || !response.body) return null;
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const part = await bounded(() => reader.read());
-        if (part.done) break;
-        size += part.value.byteLength;
-        if (size > MAX_BYTES) throw outputLimitError;
-        chunks.push(part.value);
-      }
-    } catch (error) {
-      if (error === deadlineError || error === outputLimitError) throw error;
-      throw fail(502, "supabase_outcome_unknown", "Supabase's response was interrupted. Inspect the operation before retrying.");
-    } finally { void reader.cancel().catch(() => {}); }
-    if (!size) return null;
-    try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-    catch { throw fail(502, "supabase_invalid_response", "Supabase returned an invalid response."); }
+  async function send(path: string, method: "GET" | "POST" | "PATCH" | "DELETE" = "GET", body?: BodyInit, contentType?: string): Promise<unknown> {
+    const response = await transport.send({
+      path,
+      method,
+      rawBody: body,
+      headers: contentType ? { "Content-Type": contentType } : undefined,
+    });
+    return response.body;
   }
   async function invoke(name: string, parameters: unknown): Promise<unknown> {
     const operation = operations.find(candidate => candidate.name === name);

@@ -1,9 +1,9 @@
 import { HttpError } from "../../../errors.js";
-import { redactSensitiveText } from "../../../redaction.js";
+import { createGovernedRestTransport, type GovernedRestRequest } from "../rest-transport.js";
 import { VERCEL_API_URL, vercelOperations, vercelTeamIdSchema } from "./catalog.js";
 export { VERCEL_API_URL, VERCEL_METHOD, VERCEL_TOOLS, vercelRisk, isCurrentVercelCatalogEntry, isVercelConnection } from "./catalog.js";
 
-export type VercelRequest = (url: string, init: RequestInit) => Promise<Response>;
+export type VercelRequest = GovernedRestRequest;
 const MAX_BYTES = 4 * 1024 * 1024;
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const failure = (status: number, code: string, message: string) => new HttpError(status, message, { code });
@@ -22,81 +22,46 @@ function collection(value: Record<string, unknown>, key: string): unknown[] {
  * the gateway owns company, run, policy, approval and audit enforcement. */
 export function vercelClient(headers: Record<string, string>, request: VercelRequest, configuredTeamId: unknown,
   signal: AbortSignal = AbortSignal.timeout(30_000), deadlineAt: number = Date.now() + 30_000) {
-  // Do not pass unvalidated credentials through Headers: its validation error
-  // can echo the rejected value into a logged exception.
-  const authorization = Object.entries(headers).find(([key]) => key.toLowerCase() === "authorization")?.[1];
-  if (!authorization || !/^Bearer [^\r\n]+$/.test(authorization)) throw failure(422, "vercel_credential_missing", "Reconnect Vercel to restore its access token.");
+  const transport = createGovernedRestTransport({
+    headers,
+    request,
+    baseUrl: VERCEL_API_URL,
+    maxBytes: MAX_BYTES,
+    signal,
+    deadlineAt,
+    defaultHeaders: { "Content-Type": "application/json", "User-Agent": "Paperclip" },
+    errors: {
+      credentialMissing: { code: "vercel_credential_missing", message: "Reconnect Vercel to restore its access token." },
+      invalidEndpoint: { code: "vercel_invalid_endpoint", message: "Unexpected Vercel endpoint." },
+      deadlineExceeded: { code: "vercel_deadline_exceeded", message: "The Vercel request timed out. A submitted operation may still complete; inspect its state before retrying." },
+      inputLimit: { code: "vercel_input_limit", message: "The Vercel request exceeds 4 MiB. Use a Git deployment for larger projects." },
+      outputLimit: { code: "vercel_output_limit", message: "Vercel's response exceeded 4 MiB. Request a smaller page." },
+      outcomeUnknown: {
+        code: "vercel_outcome_unknown",
+        transportMessage: () => "Vercel did not return a result. A submitted operation may still complete; inspect its state before retrying.",
+        serverErrorMessage: "Vercel reported an error after this write. The operation may have completed; inspect its state before retrying.",
+        interruptedMessage: "Vercel's response was interrupted. Inspect the operation before retrying.",
+        unparseableWriteMessage: "Vercel returned an unreadable response after the write was submitted. Inspect its state before retrying.",
+      },
+      invalidResponse: { code: "vercel_invalid_response", message: "Vercel returned an invalid response." },
+      httpError: (responseStatus) => {
+        const status = [400, 401, 402, 403, 404, 409, 422, 429].includes(responseStatus) ? responseStatus : 502;
+        return failure(status, "vercel_request_failed", status === 401 || status === 403
+          ? "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect."
+          : status === 429 ? "Vercel rate limited this request. Wait before retrying."
+          : status === 404 ? "Vercel could not find this resource in the connected team."
+          : status === 402 ? "Vercel requires a plan or billing change for this operation."
+          : "Vercel could not complete this operation. Check the arguments and resource state before retrying.");
+      },
+    },
+  });
   const parsedTeam = vercelTeamIdSchema.safeParse(configuredTeamId);
   if (!parsedTeam.success) throw failure(422, "vercel_team_required", "Configure the Vercel team ID for this connection.");
   const teamId = parsedTeam.data;
-  const token = authorization.slice(7);
-  const deadlineError = failure(504, "vercel_deadline_exceeded", "The Vercel request timed out. A submitted operation may still complete; inspect its state before retrying.");
-
-  async function withinDeadline<T>(work: () => Promise<T>): Promise<T> {
-    if (signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
-    let abort!: () => void;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => { if (signal.aborted || Date.now() >= deadlineAt) throw deadlineError; return work(); }),
-        new Promise<never>((_resolve, reject) => {
-          abort = () => reject(deadlineError);
-          signal.addEventListener("abort", abort, { once: true });
-          timer = setTimeout(abort, Math.max(0, deadlineAt - Date.now()));
-        }),
-      ]);
-    } finally { signal.removeEventListener("abort", abort); if (timer) clearTimeout(timer); }
-  }
-  function sanitize(value: unknown): unknown {
-    if (typeof value === "string") return redactSensitiveText(value.split(token).join("[REDACTED]"));
-    if (Array.isArray(value)) return value.map(sanitize);
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key.split(token).join("[REDACTED]"), sanitize(item)]));
-    return value;
-  }
-  async function send(path: string, method = "GET", body?: unknown, query: Record<string, unknown> = {}): Promise<unknown> {
-    const url = new URL(path, VERCEL_API_URL);
-    for (const [key, value] of Object.entries(query)) if (value !== undefined) url.searchParams.set(key, String(value));
-    url.searchParams.set("teamId", teamId);
-    const serialized = body === undefined ? undefined : JSON.stringify(body);
-    if (serialized && Buffer.byteLength(serialized) > MAX_BYTES) throw failure(422, "vercel_input_limit", "The Vercel request exceeds 4 MiB. Use a Git deployment for larger projects.");
-    let response: Response;
-    try {
-      response = await withinDeadline(() => request(url.href, { method, headers: { Authorization: authorization!, "Content-Type": "application/json", "User-Agent": "Paperclip" },
-        redirect: "error", signal, ...(serialized === undefined ? {} : { body: serialized }) }));
-    } catch (error) {
-      if (error === deadlineError || signal.aborted || Date.now() >= deadlineAt) throw deadlineError;
-      throw failure(502, "vercel_outcome_unknown", "Vercel did not return a result. A submitted operation may still complete; inspect its state before retrying.");
-    }
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
-      const status = [400, 401, 402, 403, 404, 409, 422, 429].includes(response.status) ? response.status : 502;
-      throw failure(status, "vercel_request_failed", status === 401 || status === 403
-        ? "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect."
-        : status === 429 ? "Vercel rate limited this request. Wait before retrying."
-        : status === 404 ? "Vercel could not find this resource in the connected team."
-        : status === 402 ? "Vercel requires a plan or billing change for this operation."
-        : "Vercel could not complete this operation. Check the arguments and resource state before retrying.");
-    }
-    if (response.status === 204 || !response.body) return null;
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let length = 0;
-    const outputLimitError = failure(502, "vercel_output_limit", "Vercel's response exceeded 4 MiB. Request a smaller page.");
-    try {
-      for (;;) {
-        const part = await withinDeadline(() => reader.read());
-        if (part.done) break;
-        length += part.value.byteLength;
-        if (length > MAX_BYTES) throw outputLimitError;
-        chunks.push(part.value);
-      }
-    } catch (error) {
-      if (error === deadlineError || error === outputLimitError) throw error;
-      throw failure(502, "vercel_outcome_unknown", "Vercel's response was interrupted. Inspect the operation before retrying.");
-    } finally { void reader.cancel().catch(() => {}); }
-    if (!length) return null;
-    try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-    catch { throw failure(502, "vercel_invalid_response", "Vercel returned an invalid response."); }
+  const { sanitize } = transport;
+  async function send(path: string, method: "GET" | "POST" | "PATCH" | "DELETE" = "GET", body?: unknown, query: Record<string, unknown> = {}): Promise<unknown> {
+    const response = await transport.send({ path, method, jsonBody: body, query: { ...query, teamId } });
+    return response.body;
   }
   function assertProject(value: unknown, requested?: string) {
     const project = record(value);
