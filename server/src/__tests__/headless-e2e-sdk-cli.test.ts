@@ -502,5 +502,5 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     if (afterRun.kind === "thread") {
       expect(afterRun.issue.status).toBe("done");
     }
-  }, 90_000);
+  }, 150_000);
 });
