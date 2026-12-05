@@ -3189,14 +3189,16 @@ export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: Au
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
-        select 1 from ${issues} where ${issues.id}::text = claimed.id and ${issues.companyId} = ${approvals.companyId})
+        select 1 from ${issues}
+          where ${issues.id} = ${canonicalExecutionUuid(sql`claimed.id`)}
+            and ${issues.companyId} = ${approvals.companyId}
+            and ${readable})
   ) and not exists (
-    select 1 from ${issues} where ${issues.companyId} = ${approvals.companyId}
-      and (${issues.id}::text = ${approvals.payload}->>'issueId'
-        or ${issues.id}::text = ${approvals.payload}->>'sourceIssueId'
-        or exists (select 1 from ${issueApprovals} ia where ia.approval_id = ${approvals.id}
-          and ia.company_id = ${approvals.companyId} and ia.issue_id = ${issues.id}))
-      and not (${readable})
+    select 1 from ${issueApprovals} ia
+      inner join ${issues} on ${issues.id} = ia.issue_id and ${issues.companyId} = ${approvals.companyId}
+      where ia.approval_id = ${approvals.id}
+        and ia.company_id = ${approvals.companyId}
+        and not coalesce(${readable}, false)
   )`;
 }
 

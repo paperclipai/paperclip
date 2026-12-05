@@ -5,7 +5,11 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "../lib/queryKeys";
 
-const { pushToast, companySelection, routeSelection } = vi.hoisted(() => ({ pushToast: vi.fn(), companySelection: { id: "company-1" }, routeSelection: { pathname: "/tasks" } }));
+const { pushToast, companySelection, routeSelection } = vi.hoisted(() => ({
+  pushToast: vi.fn(),
+  companySelection: { id: "company-1" },
+  routeSelection: { pathname: "/tasks", search: "" },
+}));
 const { sessionRead, healthRead } = vi.hoisted(() => ({ sessionRead: vi.fn(), healthRead: vi.fn() }));
 vi.mock("./CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: companySelection.id, selectedCompany: { id: companySelection.id } }),
@@ -47,6 +51,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     vi.useFakeTimers();
     companySelection.id = "company-1";
     routeSelection.pathname = "/tasks";
+    routeSelection.search = "";
     pollRead.mockReset().mockResolvedValue([]);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     read.mockReset();
@@ -678,5 +683,91 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
     expect(read).toHaveBeenCalledTimes(readsAtUnmount);
     expect(construct).toHaveBeenCalledTimes(attemptsAtUnmount);
+  });
+
+  it("skips the 1s duplicate refetch wave on fresh initial socket open while still reconciling per-entity queries and genuine reconnects", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    routeSelection.pathname = "/DEMO/issues";
+    routeSelection.search = "?view=mine";
+
+    const mineContextKey = [...queryKeys.issues.list("company-1"), "mine-context", "viewer"] as const;
+    const inboxMineRead = vi.fn(async () => {
+      const snapshot = { userId: "viewer", issues: [], contextIssues: [], failureRuns: [], failureIssueIds: [] };
+      client.setQueryData(mineContextKey, snapshot);
+      return snapshot.issues;
+    });
+    const summariesRead = vi.fn(async () => []);
+    const agentsRead = vi.fn(async () => [{ id: "agent-1", name: "Agent 1", status: "running" }]);
+    const liveRunsRead = vi.fn(async () => [{ id: "run-1", status: "running", agentId: "agent-1", issueId: "task-1" }]);
+    const attentionSummaryRead = vi.fn(async () => ({ deskBadgeCount: 0 }));
+    const detailRead = vi.fn(async () => ({ id: "task-1", title: "Task 1" }));
+
+    function WarmReloadPage() {
+      useQuery({ queryKey: [...queryKeys.issues.listMineByMe("company-1"), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"], queryFn: inboxMineRead });
+      useQuery({ queryKey: queryKeys.issues.summaryBatch("company-1", "viewer", ["task-1"]), queryFn: summariesRead });
+      useQuery({ queryKey: queryKeys.agents.list("company-1"), queryFn: agentsRead });
+      useQuery({ queryKey: queryKeys.liveRuns("company-1"), queryFn: liveRunsRead });
+      useQuery({ queryKey: [...queryKeys.attention("company-1"), "viewer", "summary"], queryFn: attentionSummaryRead });
+      useQuery({ queryKey: queryKeys.issues.detail("task-1"), queryFn: detailRead });
+      return <span>mounted</span>;
+    }
+
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><WarmReloadPage /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(summariesRead).toHaveBeenCalledTimes(1);
+    expect(agentsRead).toHaveBeenCalledTimes(1);
+    expect(liveRunsRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+    expect(detailRead).toHaveBeenCalledTimes(1);
+
+    // 500ms later, initial healthy socket opens and receives a generic event right away.
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    await act(async () => Socket.instances[0].onopen?.());
+    await act(async () => Socket.instances[0].onmessage?.({
+      data: JSON.stringify({
+        id: 1,
+        companyId: "company-1",
+        type: "activity.logged",
+        createdAt: new Date().toISOString(),
+        payload: { entityType: "issue", entityId: "other-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" },
+      }),
+    }));
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+
+    // Zero duplicate wave on freshly booted company lists & off-surface attention summary.
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(summariesRead).toHaveBeenCalledTimes(1);
+    expect(agentsRead).toHaveBeenCalledTimes(1);
+    expect(liveRunsRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+    // Per-entity detail query still reconciles on initial healthy open.
+    expect(detailRead).toHaveBeenCalledTimes(2);
+
+    // Direct attention event refreshes attention/summary immediately (300ms fast lane).
+    await act(async () => Socket.instances[0].onmessage?.({
+      data: JSON.stringify({
+        id: 2,
+        companyId: "company-1",
+        type: "activity.logged",
+        createdAt: new Date().toISOString(),
+        payload: { entityType: "approval", entityId: "app-1", action: "approval.created", actorType: "agent", actorId: "agent-1" },
+      }),
+    }));
+    await act(async () => vi.advanceTimersByTimeAsync(350));
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(2);
+
+    // Genuine disconnect + reconnect still reconciles every active query.
+    await act(async () => Socket.instances[0].onclose?.());
+    await act(async () => vi.advanceTimersByTimeAsync(1_001));
+    await act(async () => Socket.instances.at(-1)?.onopen?.());
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(inboxMineRead).toHaveBeenCalledTimes(2);
+    expect(summariesRead).toHaveBeenCalledTimes(2);
+    expect(agentsRead).toHaveBeenCalledTimes(2);
+    expect(liveRunsRead).toHaveBeenCalledTimes(2);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(3);
   });
 });

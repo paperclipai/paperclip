@@ -31,6 +31,7 @@ export async function listIssueSummaries(
     externalConversationState: externalConversationStateSql(),
     projectId: issues.projectId,
     parentId: issues.parentId,
+    executionRunId: issues.executionRunId,
     assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId,
   }).from(issues).where(and(
@@ -85,10 +86,18 @@ export async function listIssueNavigationState(
   const uniqueIds = [...new Set(ids)];
   if (!uniqueIds.length) return new Map();
   const requested = sql.join(uniqueIds.map(id => sql`${id}::uuid`), sql`, `);
-  const unread = unreadForUserCondition(companyId, userId, {
-    lastCommentAt: sql`issues.last_comment_at`, lastReadAt: sql`issues.last_read_at`,
-    lastExternalCommentAt: sql`issues.last_external_comment_at`,
-  });
+  // `navigation_facts` is already strictly filtered by `navigation_participants`,
+  // so `unreadForUserCondition` does not need to re-evaluate `touchedByUserCondition`.
+  const unread = unreadForUserCondition(
+    companyId,
+    userId,
+    {
+      lastCommentAt: sql`issues.last_comment_at`,
+      lastReadAt: sql`issues.last_read_at`,
+      lastExternalCommentAt: sql`issues.last_external_comment_at`,
+    },
+    { alreadyTouched: true },
+  );
   // Explicit SQL preserves qualification inside the shared correlated rules.
   // MATERIALIZED prevents PostgreSQL from repeating privacy and viewer facts
   // across the task-state and child-count branches of the final union.

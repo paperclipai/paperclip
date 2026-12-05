@@ -523,6 +523,7 @@ import {
   resolveRemoteProviderPackSource,
   readBundledRemoteProviderPackManifest,
   providerSessionIdentityFromDurableProviderState,
+  remoteResumeProviderSessionIdentity,
   durableProviderCheckpointFailureReason,
   providerSessionIdentityTransitionIsAllowed,
   providerPlanMarkdown,
@@ -5236,6 +5237,55 @@ describe("split durable provider checkpoint identity", () => {
       });
     },
   );
+
+  it.each([
+    ["codex", "codex_app_server"],
+    ["opencode", "opencode_server"],
+  ] as const)(
+    "resumes a %s session in place whose turn start a timeout left ambiguous, so the Runner settles it",
+    (provider, driverKind) => {
+      // The state a per-turn Runner saved after OpenCode's prompt_async timed
+      // out on the first turn: the session is open, the start is ambiguous.
+      const providerState = {
+        schema: "paperclip.runner.codex-provider-state.v1",
+        lifecycle: "session_open",
+        config: { provider, driver: driverKind },
+        threadId: "driver-session-1",
+        providerSessionId: "provider-session-1",
+        activeProviderTurnId: null,
+        ambiguousTurnStartPending: true,
+      };
+      const input = execution({ kind: provider }, driverKind);
+      const empty = { providerSessionId: null, providerBackendSessionId: null, providerSessionIdentity: null };
+      // A live checkpoint still requires settled provider state.
+      expect(providerSessionIdentityFromDurableProviderState({ execution: input, providerState })).toEqual(empty);
+      expect(remoteResumeProviderSessionIdentity({ execution: input, providerState })).toEqual({
+        providerSessionId: "driver-session-1",
+        providerBackendSessionId: "provider-session-1",
+        providerSessionIdentity: null,
+      });
+      // Every other condition of a resumable session still applies.
+      for (const changed of [
+        { activeProviderTurnId: "provider-turn-1" },
+        { threadId: null },
+        { lifecycle: "closed" },
+        { config: { provider, driver: "other_driver" } },
+      ]) {
+        expect(remoteResumeProviderSessionIdentity({ execution: input, providerState: { ...providerState, ...changed } }))
+          .toEqual(empty);
+      }
+    },
+  );
+
+  it("keeps an ambiguous Cursor Cloud turn start unresumable in place", () => {
+    const providerState = {
+      schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open",
+      config: { provider: "cursor_cloud", driver: "cursor_cloud_api" }, threadId: "driver-session-1",
+      providerSessionId: null, activeProviderTurnId: null, ambiguousTurnStartPending: true,
+    };
+    expect(remoteResumeProviderSessionIdentity({ execution: execution({ kind: "cursor_cloud" }, "cursor_cloud_api"), providerState }))
+      .toEqual({ providerSessionId: null, providerBackendSessionId: null, providerSessionIdentity: null });
+  });
 
   it("rejects active or scope-conflicting provider state", () => {
     const profileDigest = `sha256:${"a".repeat(64)}`;
@@ -24578,6 +24628,7 @@ describe("runnerd provider runtime wiring", () => {
     ["fresh", "external_checkpoint", "external_pending_turn", "external_wrong_identity", "external_unregistered", "existing_state", "symlink_parent", "wrong_identity", "wrong_runner", "wrong_lease", "missing_control_plane", "connected", "committed_event", "committed_command", "pending_turn", "remote_probe_failed", "backup_present"]
       .map((scenario) => ({ outcome, scenario, homeMode: "isolated" }))),
     ...["resumed", "replacement"].map(outcome => ({ outcome, scenario: "fresh", homeMode: "preconfigured" })),
+    { outcome: "resumed", scenario: "suspended_ambiguous_turn_start", homeMode: "isolated" },
     ...["interrupted_bootstrap", "interrupted_bootstrap_other_run", "interrupted_bootstrap_unproven", "interrupted_bootstrap_symlink_parent",
       "interrupted_bootstrap_unopened", "interrupted_bootstrap_unopened_unproven", "interrupted_bootstrap_unopened_other_run",
       "interrupted_bootstrap_unopened_active_turn", "interrupted_bootstrap_unprepared", "interrupted_bootstrap_unprepared_unproven",
@@ -24679,6 +24730,18 @@ describe("runnerd provider runtime wiring", () => {
           activeProviderTurnId: scenario.endsWith("_active_turn") ? "turn-in-progress" : null, ambiguousTurnStartPending: false,
           config: { provider: "codex", driver: "codex_app_server" } })).toString("base64"),
       };
+      if (command.args?.[1]?.includes("base64") && scenario === "suspended_ambiguous_turn_start") {
+        // A per-turn Runner suspended after its first turn.start timed out.
+        const providerOnly = !command.args[1].includes("runner-state.json");
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(providerOnly ? {
+          schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId: "retained-provider-thread",
+          providerSessionId: null, activeProviderTurnId: null, ambiguousTurnStartPending: true,
+          config: { provider: "codex", driver: "codex_app_server" },
+        } : {
+          runnerInstanceId: "runner-new-in-retained-workspace", normalizedSessionId: execution.session.normalizedSessionId,
+          runId: execution.binding.runId, lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null,
+        })).toString("base64") };
+      }
       if (command.args?.[1]?.includes("base64") && scenario.startsWith("interrupted_bootstrap")) return {
         exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify({
           runnerInstanceId: "runner-new-in-retained-workspace", normalizedSessionId: execution.session.normalizedSessionId,
@@ -24823,7 +24886,16 @@ describe("runnerd provider runtime wiring", () => {
       interrupted_bootstrap_unopened_other_run: "other_run,provider=unopened,proof=held",
       interrupted_bootstrap_unopened_active_turn: "same_run,provider=opened,proof=held",
     }[scenario];
-    if (scenario === "interrupted_bootstrap" || scenario === "interrupted_bootstrap_unopened" || scenario === "interrupted_bootstrap_unprepared"
+    if (scenario === "suspended_ambiguous_turn_start") {
+      // Before the fix every same-run resume failed here with
+      // `provider_identity_incomplete (identity_binding)`. The restored Runner
+      // owns settling the ambiguous start.
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(onTraceEvent).toHaveBeenCalledWith(expect.objectContaining({
+        payload: expect.objectContaining({ span: "provider.session.resume", identityPresent: true }),
+      }));
+      expect(remoteExecute.mock.calls.some(([command]) => command.args?.[2] === "paperclip-runner-claim-unstarted-session")).toBe(false);
+    } else if (scenario === "interrupted_bootstrap" || scenario === "interrupted_bootstrap_unopened" || scenario === "interrupted_bootstrap_unprepared"
       || scenario === "interrupted_bootstrap_unprepared_unrecorded" || scenario === "interrupted_bootstrap_connected_checkpoint_proven") {
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       const siblings = await readdir(dirname(sessionRoot));

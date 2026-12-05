@@ -1301,4 +1301,58 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       svc.count(companyId, { attention: "blocked", assigneeAgentId: "not-a-uuid" }),
     ).rejects.toThrow(/assigneeAgentId/i);
   });
+
+  it("maintains in_review attention via taskId fallbacks and partial-index recovery issues", async () => {
+    const { companyId, agentId } = await createCompany("RVM");
+    const strandedSourceId = await insertIssue({
+      companyId, identifier: "RVM-1", title: "Stranded review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const livenessSourceId = await insertIssue({
+      companyId, identifier: "RVM-2", title: "Liveness review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const taskIdRunReviewId = await insertIssue({
+      companyId, identifier: "RVM-3", title: "TaskId active run review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const taskIdWakeReviewId = await insertIssue({
+      companyId, identifier: "RVM-4", title: "TaskId queued wake review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const unattendedReviewId = await insertIssue({
+      companyId, identifier: "RVM-5", title: "Unattended review", status: "in_review", assigneeAgentId: agentId,
+    });
+
+    await db.insert(issues).values([
+      {
+        companyId, identifier: "RVM-6", title: "Stranded recovery", status: "todo",
+        originKind: "stranded_issue_recovery", originId: strandedSourceId,
+      },
+      {
+        companyId, identifier: "RVM-7", title: "Liveness recovery", status: "in_progress",
+        originKind: "harness_liveness_escalation",
+        originId: buildIssueGraphLivenessIncidentKey({
+          companyId, issueId: livenessSourceId, state: "needs_review_attention",
+        }),
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "running", contextSnapshot: { taskId: taskIdRunReviewId },
+    });
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", status: "queued", payload: { taskId: taskIdWakeReviewId },
+    });
+
+    const rows = await svc.list(companyId, {
+      issueIds: [strandedSourceId, livenessSourceId, taskIdRunReviewId, taskIdWakeReviewId, unattendedReviewId],
+    }) as Array<Issue>;
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    expect(byId.get(strandedSourceId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(strandedSourceId)?.reviewAttention?.paths.some((p) => p.kind === "recovery")).toBe(true);
+    expect(byId.get(livenessSourceId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(livenessSourceId)?.reviewAttention?.paths.some((p) => p.kind === "recovery")).toBe(true);
+    expect(byId.get(taskIdRunReviewId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(taskIdRunReviewId)?.reviewAttention?.paths.some((p) => p.kind === "active_run")).toBe(true);
+    expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.paths.some((p) => p.kind === "queued_wake")).toBe(true);
+    expect(byId.get(unattendedReviewId)?.reviewAttention?.state).toBe("stalled");
+  });
 });

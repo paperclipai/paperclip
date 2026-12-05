@@ -9,6 +9,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { cn } from "../lib/utils";
 import { applyIssueFilters, countActiveIssueFilters, type IssueFilterState, type IssueFilterWorkspaceContext } from "../lib/issue-filters";
 import { useIssueListPages } from "../hooks/useIssueListPages";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { TaskListPagination } from "./TaskListPagination";
 import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
 import { resolveInboxIssueBlockerAttention } from "../lib/inbox-live-descendants";
@@ -90,6 +91,7 @@ export function BlockedInboxView({
     error={pages.loadMoreError} loadMore={pages.loadMore}
     autoLoad={!searchQuery.trim() && countActiveIssueFilters(issueFilters, true) === 0} />;
   const blockedView = useQueryView(blockedQuery);
+  usePageContentReady(!isLoading && blockedView.kind !== "reconnecting");
 
   const allRows = useMemo(() => buildBlockedInboxRows(blockedIssues), [blockedIssues]);
   const filteredRows = useMemo(
