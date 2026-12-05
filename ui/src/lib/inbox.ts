@@ -168,7 +168,6 @@ function normalizeInboxCategoryFilter(value: unknown): InboxCategoryFilter {
 }
 
 export function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
-  // Older clients saved "all" as the default. History now requires an explicit choice.
   return value === "resolved" ? "resolved" : "actionable";
 }
 

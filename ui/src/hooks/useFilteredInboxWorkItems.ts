@@ -14,7 +14,6 @@ export function useFilteredInboxWorkItems(
     () => items.filter((item) => item.kind !== "issue").map((item) => ({ updatedAt: new Date(item.timestamp) })),
     [items],
   );
-  // Reuse the task filter's deadline scheduler so an idle page also ages out decisions.
   const now = useIssueUpdatedFilterNow(datedRows, filters.updatedWithin);
   return useMemo(
     () => filterInboxWorkItems(items, filters, dismissedAtByKey, includeApprovalHistory, now),
