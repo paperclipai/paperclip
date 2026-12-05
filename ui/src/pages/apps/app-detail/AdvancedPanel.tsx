@@ -167,6 +167,7 @@ function KeySection({
 export function ReconnectCard({
   connection,
   galleryEntry,
+  retainedAgentId,
   onReconnected,
   onReconnect,
   onSignInStarted,
@@ -176,6 +177,7 @@ export function ReconnectCard({
 }: {
   connection: ToolConnection;
   galleryEntry: AppDefinition | null;
+  retainedAgentId?: string | null;
   onReconnected: () => void;
   onReconnect?: () => void;
   onSignInStarted?: () => void;
@@ -188,15 +190,20 @@ export function ReconnectCard({
   const workspaceGate = useGoogleWorkspaceServiceGate();
   const [startError, setStartError] = useState<string | null>(null);
   const reconnectOAuth = useMutation({
-    // Reconnect is not a new identity choice. Personal-only connections must
-    // put the replacement token back on the signed-in user's existing grant;
-    // shared and legacy fallback connections keep using the organization slot.
+    // Reconnect preserves the existing identity rather than choosing a new one.
     mutationFn: (workspaceServices?: GoogleWorkspaceServiceSelection) => {
       setStartError(null);
       const services = workspaceServices ? { workspaceServices } : {};
-      return connection.credentialPolicy === "per_user"
-        ? toolsApi.startOAuth(connection.id, { asCurrentUser: true, ...services })
-        : workspaceServices ? toolsApi.startOAuth(connection.id, services) : toolsApi.startOAuth(connection.id);
+      if (connection.credentialPolicy === "per_user") {
+        return toolsApi.startOAuth(connection.id, { asCurrentUser: true, ...services });
+      }
+      if (connection.credentialPolicy === "per_agent") {
+        if (!retainedAgentId) {
+          throw new Error("The dedicated agent identity could not be found. Reload the page to try again.");
+        }
+        return toolsApi.startOAuth(connection.id, { asAgentId: retainedAgentId, ...services });
+      }
+      return workspaceServices ? toolsApi.startOAuth(connection.id, services) : toolsApi.startOAuth(connection.id);
     },
     onSuccess: async (start) => {
       try {
