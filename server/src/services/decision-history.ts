@@ -17,7 +17,6 @@ type HistoryOptions = DecisionHistoryQuery & {
 };
 type Cursor = { at: string; id: string; sort: "newest" | "oldest" };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_AUTH_FILTER_BATCH_LIMIT = 1_000;
 
 export function itemVerdictsHistoryLabel(result: unknown): string | null {
   if (!result || typeof result !== "object" || !("outcome" in result) || result.outcome !== "resolved"
@@ -301,26 +300,6 @@ function issueAudienceIsUserCondition(userId: string, instigatedIssueIds: readon
   return or(...branches);
 }
 
-async function filterReadableIssueIds(
-  db: Db,
-  companyId: string,
-  issueIds: readonly string[],
-  readable: SQL<boolean>,
-): Promise<Set<string>> {
-  const unique = [...new Set(issueIds)];
-  if (unique.length === 0) return new Set();
-  const rows = await db
-    .select({ id: issues.id })
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, unique), readable));
-  return new Set(rows.map((row) => row.id));
-}
-
-type HistoryCutoffResult = {
-  failed: boolean;
-  cutoffMs: number | null;
-};
-
 function computeHistoryCutoffMs(
   rows: ReadonlyArray<{ resolvedAt: Date | string | null }>,
   limit: number,
@@ -331,65 +310,6 @@ function computeHistoryCutoffMs(
   const times = rows.map((row) => new Date(row.resolvedAt!).getTime());
   times.sort((a, b) => (sort === "oldest" ? a - b : b - a));
   return times[targetCount - 1] ?? null;
-}
-
-async function collectAuthorizedHistoryRows<Row extends { sourceId: string; resolvedAt: Date | string | null }>(options: {
-  limit: number;
-  sort: Cursor["sort"];
-  initialCursor: Cursor | null;
-  keyPrefix: string;
-  fetchBatch: (batchCursor: Cursor | null, batchLimit: number) => Promise<Row[]>;
-  filterAuthorized: (batch: Row[]) => Promise<Row[]>;
-  getCutoff?: () => Promise<HistoryCutoffResult>;
-}): Promise<Row[]> {
-  const targetCount = options.limit + 1;
-  const collected: Row[] = [];
-  let batchCursor = options.initialCursor;
-  let batchLimit = targetCount;
-  let cutoffResolved = false;
-  let cutoffMs: number | null = null;
-
-  while (collected.length < targetCount) {
-    const batch = await options.fetchBatch(batchCursor, batchLimit);
-    if (batch.length === 0) break;
-    if (options.getCutoff && !cutoffResolved) {
-      const cutoff = await options.getCutoff();
-      if (cutoff.failed) return [];
-      cutoffMs = cutoff.cutoffMs;
-      cutoffResolved = true;
-    }
-    let candidates = batch;
-    let reachedCutoff = false;
-    if (cutoffMs !== null) {
-      candidates = [];
-      for (const row of batch) {
-        const atMs = new Date(row.resolvedAt!).getTime();
-        const pastCutoff = options.sort === "oldest" ? atMs > cutoffMs : atMs < cutoffMs;
-        if (pastCutoff) {
-          reachedCutoff = true;
-          break;
-        }
-        candidates.push(row);
-      }
-    }
-    if (candidates.length > 0) {
-      const authorized = await options.filterAuthorized(candidates);
-      for (const row of authorized) {
-        collected.push(row);
-        if (collected.length >= targetCount) break;
-      }
-    }
-    if (reachedCutoff || collected.length >= targetCount || batch.length < batchLimit) break;
-    const last = batch[batch.length - 1]!;
-    batchCursor = {
-      at: new Date(last.resolvedAt!).toISOString(),
-      id: `${options.keyPrefix}:${last.sourceId}`,
-      sort: options.sort,
-    };
-    batchLimit = Math.min(batchLimit * 2, MAX_AUTH_FILTER_BATCH_LIMIT);
-  }
-
-  return collected;
 }
 
 /**
@@ -614,217 +534,186 @@ export function decisionHistoryService(db: Db) {
           .limit(1)
           .as("first_approval_link");
 
-        // Three bounded, keyset-paginated candidate reads verified against the
-        // exact task/approval read predicates in small batches so authorization
-        // subplans only evaluate on candidate rows instead of scanning the full
-        // company issue and approval tables. Interactions and decisions also
-        // establish an exact timestamp cutoff so approvals that cannot enter
-        // the top `limit + 1` page are pruned before `approvalReadSqlCondition`.
-        const interactionsPromise = skipInteractions
-          ? Promise.resolve([])
-          : timing.time("interactions", () =>
-              collectAuthorizedHistoryRows({
-                limit,
-                sort,
-                initialCursor: cursor,
-                keyPrefix: "issue_thread_interaction",
-                fetchBatch: (batchCursor, batchLimit) =>
-                  db.select({
-                    sourceId: issueThreadInteractions.id,
-                    issueId: issues.id,
-                    issueIdentifier: issues.identifier,
-                    issueTitle: issues.title,
-                    agentId: agents.id,
-                    agentName: agents.name,
-                    projectId: projects.id,
-                    projectName: projects.name,
-                    title: issueThreadInteractions.title,
-                    outcome: issueThreadInteractions.status,
-                    resolvedAt: interactionTime,
-                    resolvedByUserId: issueThreadInteractions.resolvedByUserId,
-                    resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
-                    kind: issueThreadInteractions.kind,
-                    payload: issueThreadInteractions.payload,
-                    result: issueThreadInteractions.result,
-                  })
-                    .from(issueThreadInteractions)
-                    .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
-                    .leftJoin(agents, and(eq(agents.id, issueThreadInteractions.createdByAgentId), eq(agents.companyId, companyId)))
-                    .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-                    .where(and(
-                      eq(issueThreadInteractions.companyId, companyId),
-                      isNotNull(issueThreadInteractions.resolvedAt),
-                      notInArray(issueThreadInteractions.status, ["pending"]),
-                      interactionOutcome,
-                      interactionScope,
-                      handledForMe ? uuidAnySql(issueThreadInteractions.id, receipts.interactionIds) : undefined,
-                      options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
-                      ...sharedConditions(rawInteractionTime, interactionTime, interactionKey, issueThreadInteractions.title, batchCursor),
-                    ))
-                    .orderBy(order(interactionTime), order(interactionKey))
-                    .limit(batchLimit),
-                filterAuthorized: async (batch) => {
-                  const readableIds = await filterReadableIssueIds(
-                    db,
-                    companyId,
-                    batch.map((row) => row.issueId),
+        // Bounded, keyset-paginated queries with authorization enforced in SQL
+        // before any row or payload leaves PostgreSQL. Interactions and
+        // decisions run first so their `(limit + 1)` timestamp establishes an
+        // exact SQL cutoff that prunes historical approvals before
+        // `approvalReadSqlCondition` runs.
+        const [interactionRows, decisionRows] = await Promise.all([
+          skipInteractions
+            ? Promise.resolve([])
+            : timing.time("interactions", () =>
+                db.select({
+                  sourceId: issueThreadInteractions.id,
+                  issueId: issues.id,
+                  issueIdentifier: issues.identifier,
+                  issueTitle: issues.title,
+                  agentId: agents.id,
+                  agentName: agents.name,
+                  projectId: projects.id,
+                  projectName: projects.name,
+                  title: issueThreadInteractions.title,
+                  outcome: issueThreadInteractions.status,
+                  resolvedAt: interactionTime,
+                  resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+                  resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+                  kind: issueThreadInteractions.kind,
+                  payload: issueThreadInteractions.payload,
+                  result: issueThreadInteractions.result,
+                })
+                  .from(issueThreadInteractions)
+                  .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
+                  .leftJoin(agents, and(eq(agents.id, issueThreadInteractions.createdByAgentId), eq(agents.companyId, companyId)))
+                  .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
+                  .where(and(
+                    eq(issueThreadInteractions.companyId, companyId),
                     readable,
-                  );
-                  return batch.filter((row) => readableIds.has(row.issueId));
-                },
-              }),
-            );
-        const decisionsPromise = skipDecisions
-          ? Promise.resolve([])
-          : timing.time("decisions", () =>
-              collectAuthorizedHistoryRows({
-                limit,
-                sort,
-                initialCursor: cursor,
-                keyPrefix: "decision",
-                fetchBatch: (batchCursor, batchLimit) =>
-                  db.select({
-                    sourceId: decisions.id,
-                    issueId: issues.id,
-                    issueIdentifier: issues.identifier,
-                    issueTitle: issues.title,
-                    agentId: agents.id,
-                    agentName: agents.name,
-                    projectId: projects.id,
-                    projectName: projects.name,
-                    title: decisions.title,
-                    outcome: decisions.status,
-                    resolvedAt: decisionTime,
-                    resolvedByUserId: decisions.decidedByUserId,
-                    chosenOptionId: decisions.chosenOptionId,
-                    options: decisions.options,
-                    metadata: decisions.metadata,
-                  })
-                    .from(decisions)
-                    .innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
-                    .leftJoin(agents, and(eq(agents.id, decisions.originAgentId), eq(agents.companyId, companyId)))
-                    .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-                    .where(and(
-                      eq(decisions.companyId, companyId),
-                      notInArray(decisions.status, ["open"]),
-                      decisionOutcome,
-                      decisionScope,
-                      handledForMe ? uuidAnySql(decisions.id, receipts.decisionIds) : undefined,
-                      options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
-                      ...sharedConditions(rawDecisionTime, decisionTime, decisionKey, decisions.title, batchCursor),
-                    ))
-                    .orderBy(order(decisionTime), order(decisionKey))
-                    .limit(batchLimit),
-                filterAuthorized: async (batch) => {
-                  const decisionIds = batch.map((row) => row.sourceId);
-                  const [readableOrigins, targetRows] = await Promise.all([
-                    filterReadableIssueIds(db, companyId, batch.map((row) => row.issueId), readable),
-                    db.select({
-                      decisionId: decisionTargetIssues.decisionId,
-                      companyId: decisionTargetIssues.companyId,
-                      issueId: decisionTargetIssues.issueId,
-                    })
-                      .from(decisionTargetIssues)
-                      .where(inArray(decisionTargetIssues.decisionId, decisionIds)),
-                  ]);
-                  const extraTargetIds = targetRows
-                    .filter((target) => target.companyId === companyId && !readableOrigins.has(target.issueId))
-                    .map((target) => target.issueId);
-                  const readableTargets = extraTargetIds.length > 0
-                    ? await filterReadableIssueIds(db, companyId, extraTargetIds, readable)
-                    : new Set<string>();
-                  const blockedDecisionIds = new Set<string>();
-                  for (const target of targetRows) {
-                    if (
-                      target.companyId !== companyId
-                      || (!readableOrigins.has(target.issueId) && !readableTargets.has(target.issueId))
-                    ) {
-                      blockedDecisionIds.add(target.decisionId);
-                    }
-                  }
-                  return batch.filter((row) => readableOrigins.has(row.issueId) && !blockedDecisionIds.has(row.sourceId));
-                },
-              }),
-            );
-        const approvalCutoffPromise: Promise<HistoryCutoffResult> = Promise.all([
-          interactionsPromise,
-          decisionsPromise,
-        ]).then(
-          ([iRows, dRows]) => ({
-            failed: false,
-            cutoffMs: computeHistoryCutoffMs([...iRows, ...dRows], limit, sort),
-          }),
-          () => ({ failed: true, cutoffMs: null }),
-        );
-        const approvalsPromise = skipApprovals
-          ? Promise.resolve([])
-          : timing.time("approvals", () =>
-              collectAuthorizedHistoryRows({
-                limit,
-                sort,
-                initialCursor: cursor,
-                keyPrefix: "approval",
-                getCutoff: () => approvalCutoffPromise,
-                fetchBatch: (batchCursor, batchLimit) =>
-                  db.select({
-                    sourceId: approvals.id,
-                    linkedIssueId: sql<string | null>`${firstApprovalLink.issueId}`,
-                    issueId: issues.id,
-                    issueIdentifier: issues.identifier,
-                    issueTitle: issues.title,
-                    agentId: agents.id,
-                    agentName: agents.name,
-                    projectId: projects.id,
-                    projectName: projects.name,
-                    type: approvals.type,
-                    payload: approvals.payload,
-                    outcome: approvals.status,
-                    resolvedAt: approvalTime,
-                    resolvedByUserId: approvals.decidedByUserId,
-                    decisionNote: approvals.decisionNote,
-                  })
-                    .from(approvals)
-                    .leftJoinLateral(firstApprovalLink, sql`true`)
-                    .leftJoin(issues, and(eq(issues.id, firstApprovalLink.issueId), eq(issues.companyId, companyId)))
-                    .leftJoin(agents, and(eq(agents.id, approvals.requestedByAgentId), eq(agents.companyId, companyId)))
-                    .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-                    .where(and(
-                      eq(approvals.companyId, companyId),
-                      notInArray(approvals.status, ["pending"]),
-                      approvalOutcome,
-                      approvalScope,
-                      handledForMe ? uuidAnySql(approvals.id, receipts.approvalIds) : undefined,
-                      options.agentId ? eq(approvals.requestedByAgentId, options.agentId) : undefined,
-                      ...sharedConditions(rawApprovalTime, approvalTime, approvalKey, approvalTitleSql, batchCursor),
-                    ))
-                    .orderBy(order(approvalTime), order(approvalKey))
-                    .limit(batchLimit),
-                filterAuthorized: async (batch) => {
-                  const candidateIds = batch.map((row) => row.sourceId);
-                  const candidateIssueIds = batch.flatMap((row) => (row.issueId ? [row.issueId] : []));
-                  const [readableApprovalRows, readableIssues] = await Promise.all([
-                    db.select({ id: approvals.id })
-                      .from(approvals)
-                      .where(and(
-                        eq(approvals.companyId, companyId),
-                        inArray(approvals.id, candidateIds),
-                        approvalReadable!,
-                      )),
-                    filterReadableIssueIds(db, companyId, candidateIssueIds, readable),
-                  ]);
-                  const readableApprovalIds = new Set(readableApprovalRows.map((row) => row.id));
-                  return batch.filter((row) =>
-                    readableApprovalIds.has(row.sourceId)
-                    && (row.linkedIssueId === null || (row.issueId !== null && readableIssues.has(row.issueId))),
-                  );
-                },
-              }),
-            );
-        const [interactionRows, decisionRows, approvalRows] = await Promise.all([
-          interactionsPromise,
-          decisionsPromise,
-          approvalsPromise,
+                    isNotNull(issueThreadInteractions.resolvedAt),
+                    notInArray(issueThreadInteractions.status, ["pending"]),
+                    interactionOutcome,
+                    interactionScope,
+                    handledForMe ? uuidAnySql(issueThreadInteractions.id, receipts.interactionIds) : undefined,
+                    options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
+                    ...sharedConditions(rawInteractionTime, interactionTime, interactionKey, issueThreadInteractions.title, cursor),
+                  ))
+                  .orderBy(order(interactionTime), order(interactionKey))
+                  .limit(limit + 1),
+              ),
+          skipDecisions
+            ? Promise.resolve([])
+            : timing.time("decisions", () =>
+                db.select({
+                  sourceId: decisions.id,
+                  issueId: issues.id,
+                  issueIdentifier: issues.identifier,
+                  issueTitle: issues.title,
+                  agentId: agents.id,
+                  agentName: agents.name,
+                  projectId: projects.id,
+                  projectName: projects.name,
+                  title: decisions.title,
+                  outcome: decisions.status,
+                  resolvedAt: decisionTime,
+                  resolvedByUserId: decisions.decidedByUserId,
+                  chosenOptionId: decisions.chosenOptionId,
+                  options: decisions.options,
+                  metadata: decisions.metadata,
+                })
+                  .from(decisions)
+                  .innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
+                  .leftJoin(agents, and(eq(agents.id, decisions.originAgentId), eq(agents.companyId, companyId)))
+                  .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
+                  .where(and(
+                    eq(decisions.companyId, companyId),
+                    readable,
+                    notInArray(decisions.status, ["open"]),
+                    sql`not exists (select 1 from ${decisionTargetIssues} where ${decisionTargetIssues.decisionId} = ${decisions.id} and (${decisionTargetIssues.companyId} <> ${companyId} or not exists (select 1 from ${issues} where ${issues.companyId} = ${companyId} and ${issues.id} = ${decisionTargetIssues.issueId} and ${readable})))`,
+                    decisionOutcome,
+                    decisionScope,
+                    handledForMe ? uuidAnySql(decisions.id, receipts.decisionIds) : undefined,
+                    options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
+                    ...sharedConditions(rawDecisionTime, decisionTime, decisionKey, decisions.title, cursor),
+                  ))
+                  .orderBy(order(decisionTime), order(decisionKey))
+                  .limit(limit + 1),
+              ),
         ]);
+
+        const approvalCutoffMs = skipApprovals
+          ? null
+          : computeHistoryCutoffMs([...interactionRows, ...decisionRows], limit, sort);
+        const approvalCutoffCondition = approvalCutoffMs === null
+          ? undefined
+          : sort === "oldest"
+            // Any microsecond timestamp in millisecond `approvalCutoffMs`
+            // truncates to `<= approvalCutoffMs`; the next millisecond does not.
+            ? sql`${rawApprovalTime} < ${new Date(approvalCutoffMs + 1).toISOString()}::timestamptz`
+            : sql`${rawApprovalTime} >= ${new Date(approvalCutoffMs).toISOString()}::timestamptz`;
+
+        const approvalRows = skipApprovals
+          ? []
+          : await timing.time("approvals", () => {
+              // Order cheap approval candidates first (`OFFSET 0` fence) so
+              // PostgreSQL evaluates `approvalReadable` lazily in sort order
+              // and stops at `limit + 1` authorized rows without ever returning
+              // unauthorized payloads or scanning old approvals past the cutoff.
+              const candidateApprovals = db
+                .select({
+                  id: approvals.id,
+                  companyId: approvals.companyId,
+                  type: approvals.type,
+                  requestedByAgentId: approvals.requestedByAgentId,
+                  requestedByUserId: approvals.requestedByUserId,
+                  status: approvals.status,
+                  payload: approvals.payload,
+                  decisionNote: approvals.decisionNote,
+                  decidedByUserId: approvals.decidedByUserId,
+                  decidedAt: approvals.decidedAt,
+                  createdAt: approvals.createdAt,
+                  updatedAt: approvals.updatedAt,
+                  linkedIssueId: sql<string | null>`${firstApprovalLink.issueId}`.as("linked_issue_id"),
+                  resolvedAt: sql<Date>`${approvalTime}`.as("resolved_at"),
+                  sortKey: sql<string>`${approvalKey}`.as("sort_key"),
+                })
+                .from(approvals)
+                .leftJoinLateral(firstApprovalLink, sql`true`)
+                .leftJoin(issues, and(eq(issues.id, firstApprovalLink.issueId), eq(issues.companyId, companyId)))
+                .where(and(
+                  eq(approvals.companyId, companyId),
+                  notInArray(approvals.status, ["pending"]),
+                  or(isNull(firstApprovalLink.issueId), and(isNotNull(issues.id), readable)),
+                  approvalOutcome,
+                  approvalScope,
+                  handledForMe ? uuidAnySql(approvals.id, receipts.approvalIds) : undefined,
+                  options.agentId ? eq(approvals.requestedByAgentId, options.agentId) : undefined,
+                  approvalCutoffCondition,
+                  ...sharedConditions(rawApprovalTime, approvalTime, approvalKey, approvalTitleSql, cursor),
+                ))
+                .orderBy(order(approvalTime), order(approvalKey))
+                .offset(0)
+                .as("approvals");
+
+              const authorizedApprovals = db
+                .select({
+                  id: candidateApprovals.id,
+                  type: candidateApprovals.type,
+                  payload: candidateApprovals.payload,
+                  status: candidateApprovals.status,
+                  decidedByUserId: candidateApprovals.decidedByUserId,
+                  decisionNote: candidateApprovals.decisionNote,
+                  requestedByAgentId: candidateApprovals.requestedByAgentId,
+                  linkedIssueId: candidateApprovals.linkedIssueId,
+                  resolvedAt: candidateApprovals.resolvedAt,
+                  sortKey: candidateApprovals.sortKey,
+                })
+                .from(candidateApprovals)
+                .where(approvalReadable!)
+                .limit(limit + 1)
+                .as("authorized_approvals");
+
+              return db
+                .select({
+                  sourceId: authorizedApprovals.id,
+                  issueId: issues.id,
+                  issueIdentifier: issues.identifier,
+                  issueTitle: issues.title,
+                  agentId: agents.id,
+                  agentName: agents.name,
+                  projectId: projects.id,
+                  projectName: projects.name,
+                  type: authorizedApprovals.type,
+                  payload: authorizedApprovals.payload,
+                  outcome: authorizedApprovals.status,
+                  resolvedAt: authorizedApprovals.resolvedAt,
+                  resolvedByUserId: authorizedApprovals.decidedByUserId,
+                  decisionNote: authorizedApprovals.decisionNote,
+                })
+                .from(authorizedApprovals)
+                .leftJoin(issues, and(eq(issues.id, authorizedApprovals.linkedIssueId), eq(issues.companyId, companyId)))
+                .leftJoin(agents, and(eq(agents.id, authorizedApprovals.requestedByAgentId), eq(agents.companyId, companyId)))
+                .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
+                .orderBy(order(authorizedApprovals.resolvedAt), order(authorizedApprovals.sortKey));
+            });
 
         const interactionItems: DecisionHistoryItem[] = interactionRows.map(({ kind, payload, result, ...row }) => {
           const target = decisionHistoryTarget(payload);
@@ -849,7 +738,7 @@ export function decisionHistoryService(db: Db) {
             href: decisionHistoryHref(company.prefix, row.issueIdentifier ?? row.issueId, "decision", row.sourceId, null),
           };
         });
-        const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, linkedIssueId: _linkedIssueId, ...row }) => {
+        const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, ...row }) => {
           const withdrawn = row.outcome === "cancelled" && row.resolvedByUserId != null;
           return {
             ...row, id: `approval:${row.sourceId}`, sourceKind: "approval", resolvedByAgentId: null,

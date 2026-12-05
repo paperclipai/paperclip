@@ -170,31 +170,38 @@ export function attentionRoutes(
     if (limit !== undefined && !Number.isInteger(limit)) throw badRequest("limit must be an integer");
     const timing = createAttentionReadTiming();
     const userId = req.actor.userId;
-    const feedPromise = svc.list(companyId, {
-      userId,
-      includeDismissed,
-      actor: req.actor,
-      archived,
-      view,
-      all,
-      allowUnscopedAll: all,
-      activitySince,
-      activityUntil,
-      queue,
-      cursor,
-      sort: sortValue as AttentionSortMode | undefined,
-      limit,
-      timing,
-    });
-    // Receipts sit at the top of For you only; load them in parallel with the
-    // feed so they stay off the critical path.
-    const receiptsPromise = view === "mine"
-      ? timing.time("receipts", () => attentionReceiptService(db).list(companyId, { userId, actor: req.actor }))
-      : Promise.resolve(undefined);
-    const [feed, receipts] = await Promise.all([feedPromise, receiptsPromise]);
-    if (receipts !== undefined) {
-      feed.receipts = receipts;
-    }
+    const feed = await timing.run(
+      { "attention.read.mode": "feed", "attention.read.all": all },
+      async () => {
+        const feedPromise = svc.list(companyId, {
+          userId,
+          includeDismissed,
+          actor: req.actor,
+          archived,
+          view,
+          all,
+          allowUnscopedAll: all,
+          activitySince,
+          activityUntil,
+          queue,
+          cursor,
+          sort: sortValue as AttentionSortMode | undefined,
+          limit,
+          timing,
+        });
+        // Receipts sit at the top of For you only; load them in parallel with
+        // the feed inside the same `attention.read` root span so they stay off
+        // the critical path while folding cleanly under `attention.read`.
+        const receiptsPromise = view === "mine"
+          ? timing.time("receipts", () => attentionReceiptService(db).list(companyId, { userId, actor: req.actor }))
+          : Promise.resolve(undefined);
+        const [result, receipts] = await Promise.all([feedPromise, receiptsPromise]);
+        if (receipts !== undefined) {
+          result.receipts = receipts;
+        }
+        return result;
+      },
+    );
     res.setHeader("Server-Timing", timing.header());
     res.json(feed);
   });

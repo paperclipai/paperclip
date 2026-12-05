@@ -4,6 +4,7 @@ import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   approvals,
   authUsers,
@@ -21,6 +22,7 @@ import {
   heartbeatRuns,
   inboxDismissals,
   issueComments,
+  issueRelations,
   issueThreadInteractions,
   issues,
   projects,
@@ -792,6 +794,120 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
         reason: "budget_owner",
         alsoInCompany: true,
       });
+
+      // Equal-priority, equal-updatedAt blocked tasks sharing a terminal blocker
+      // must break ties using `issueLatestLogAtExpr` rules: local inbox actions
+      // and automatic read-projection recovery cleanup must NOT shift the winner,
+      // while a real task activity entry MUST shift it.
+      const terminalBlockerId = randomUUID();
+      const [lowerBlockedId, higherBlockedId] = [randomUUID(), randomUUID()].sort();
+      const tiedUpdatedAt = new Date(now - 60 * 60_000);
+      await db.insert(issues).values([
+        {
+          id: terminalBlockerId,
+          companyId,
+          issueNumber: 901,
+          identifier: "SRO-901",
+          title: "Unassigned terminal blocker",
+          status: "backlog",
+          priority: "high",
+          originKind: "manual",
+          createdByUserId: viewerId,
+          createdAt: tiedUpdatedAt,
+          updatedAt: tiedUpdatedAt,
+        },
+        {
+          id: lowerBlockedId!,
+          companyId,
+          issueNumber: 902,
+          identifier: "SRO-902",
+          title: "Tied blocked task A",
+          status: "blocked",
+          priority: "high",
+          originKind: "manual",
+          createdByUserId: viewerId,
+          assigneeAgentId: workerId,
+          createdAt: tiedUpdatedAt,
+          updatedAt: tiedUpdatedAt,
+        },
+        {
+          id: higherBlockedId!,
+          companyId,
+          issueNumber: 903,
+          identifier: "SRO-903",
+          title: "Tied blocked task B",
+          status: "blocked",
+          priority: "high",
+          originKind: "manual",
+          createdByUserId: viewerId,
+          assigneeAgentId: workerId,
+          createdAt: tiedUpdatedAt,
+          updatedAt: tiedUpdatedAt,
+        },
+      ]);
+      await db.insert(issueRelations).values([
+        { companyId, issueId: terminalBlockerId, relatedIssueId: lowerBlockedId!, type: "blocks" },
+        { companyId, issueId: terminalBlockerId, relatedIssueId: higherBlockedId!, type: "blocks" },
+      ]);
+      await db.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "user",
+          actorId: viewerId,
+          action: "issue.read_marked",
+          entityType: "issue",
+          entityId: lowerBlockedId!,
+          details: {},
+          createdAt: new Date(tiedUpdatedAt.getTime() + 10 * 60_000),
+        },
+        {
+          companyId,
+          actorType: "user",
+          actorId: viewerId,
+          action: "issue.inbox_archived",
+          entityType: "issue",
+          entityId: lowerBlockedId!,
+          details: {},
+          createdAt: new Date(tiedUpdatedAt.getTime() + 11 * 60_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "issue.recovery_action_resolved",
+          entityType: "issue",
+          entityId: lowerBlockedId!,
+          details: { source: "source_revalidation", trigger: "read_projection" },
+          createdAt: new Date(tiedUpdatedAt.getTime() + 12 * 60_000),
+        },
+      ]);
+
+      const feedWithIgnoredActivity = (await request(meteredApp)
+        .get(`/api/companies/${companyId}/attention?all=true`)
+        .expect(200)).body as AttentionFeed;
+      const blockerCardBefore = feedWithIgnoredActivity.items.find(
+        (item) => item.sourceKind === "blocker_attention" && item.subject.id === terminalBlockerId,
+      );
+      expect(blockerCardBefore?.relatedIssue?.id).toBe(higherBlockedId);
+
+      // A genuine task activity entry on `lowerBlockedId` overrides the id tie-break.
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "user",
+        actorId: viewerId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: lowerBlockedId!,
+        details: { field: "description" },
+        createdAt: new Date(tiedUpdatedAt.getTime() + 13 * 60_000),
+      });
+      const feedWithRealActivity = (await request(meteredApp)
+        .get(`/api/companies/${companyId}/attention?all=true`)
+        .expect(200)).body as AttentionFeed;
+      const blockerCardAfter = feedWithRealActivity.items.find(
+        (item) => item.sourceKind === "blocker_attention" && item.subject.id === terminalBlockerId,
+      );
+      expect(blockerCardAfter?.relatedIssue?.id).toBe(lowerBlockedId);
     } finally {
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });

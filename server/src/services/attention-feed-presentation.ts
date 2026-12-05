@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -31,6 +31,8 @@ import { firstApprovalIssueId } from "./approval-visibility.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
 import { DECISION_QUEUE_SEEDS, decisionQueueService } from "./decision-queues.js";
+import { automaticReadRecoveryCleanupCondition } from "./issue-participation.js";
+import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS } from "./issue-participation-candidates.js";
 import { attentionIssueCondition, nonChatAndChannelIssueCondition, visibleIssueCondition } from "./issue-visibility.js";
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 
@@ -280,7 +282,10 @@ export async function resolveTiedBlockedRootWinners<T extends { id: string; prio
         latestAt: sql<Date | null>`max(${issueComments.createdAt})`,
       })
       .from(issueComments)
-      .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, ids)))
+      .where(and(
+        eq(issueComments.companyId, companyId),
+        sql`${issueComments.issueId} = any(${sql.param(ids)}::uuid[])`,
+      ))
       .groupBy(issueComments.issueId),
     db
       .select({
@@ -291,7 +296,11 @@ export async function resolveTiedBlockedRootWinners<T extends { id: string; prio
       .where(and(
         eq(activityLog.companyId, companyId),
         eq(activityLog.entityType, "issue"),
-        inArray(activityLog.entityId, ids),
+        sql`${activityLog.entityId} = any(${sql.param(ids)}::text[])`,
+        // Match `issueLatestLogAtExpr` so read marks, personal inbox changes,
+        // and automatic read-projection recovery cleanups cannot shift winners.
+        sql`not ${automaticReadRecoveryCleanupCondition()}`,
+        notInArray(activityLog.action, [...ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS]),
       ))
       .groupBy(activityLog.entityId),
   ]);
@@ -309,9 +318,12 @@ export async function resolveTiedBlockedRootWinners<T extends { id: string; prio
         latestCommentMs.get(candidate.id) ?? 0,
         latestActivityMs.get(candidate.id) ?? 0,
       );
+      const candidateUpdatedMs = candidate.updatedAt.getTime();
+      const bestUpdatedMs = best.updatedAt.getTime();
       if (
         candidateActivity > bestActivity
-        || (candidateActivity === bestActivity && candidate.id > best.id)
+        || (candidateActivity === bestActivity && candidateUpdatedMs > bestUpdatedMs)
+        || (candidateActivity === bestActivity && candidateUpdatedMs === bestUpdatedMs && candidate.id > best.id)
       ) {
         best = candidate;
         bestActivity = candidateActivity;

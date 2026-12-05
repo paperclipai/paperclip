@@ -19,18 +19,13 @@ import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import {
-  blockingIssueMap,
-  issueImageMap,
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
   loadIdleExternalChatIssueIds,
-  planDocumentMap,
   scopedApprovalExecutionIssueCondition,
   scopedExecutionIssueCondition,
-  type BlockingIssueSummary,
   type IssueSubjectRow,
   type IssueSummaryRow,
-  type PlanDocumentSummary,
 } from "./attention-feed-presentation.js";
 import { providerHoldRuns, scheduledProviderWaits } from "./attention-provider-limits.js";
 import type { AttentionReadTiming } from "./attention-read-timing.js";
@@ -52,17 +47,6 @@ import { budgetService } from "./budgets.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService } from "./issues.js";
-
-export {
-  blockingIssueMap,
-  issueImageMap,
-  issueSummaryMap,
-  planDocumentMap,
-  type BlockingIssueSummary,
-  type IssueSubjectRow,
-  type IssueSummaryRow,
-  type PlanDocumentSummary,
-};
 
 export const PENDING_INTERACTION_STATUSES = ["pending"] as const;
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;

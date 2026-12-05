@@ -151,6 +151,90 @@ describe("attention read & history timing", () => {
     expect(timing.header()).toContain("attention_lane_reviews;dur=");
   });
 
+  it("folds parallel receipts and nested timing.run calls under one attention.read root span", async () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    const timing = createAttentionReadTiming();
+    let resolveReceipts!: () => void;
+    const receiptsGate = new Promise<void>((resolve) => {
+      resolveReceipts = resolve;
+    });
+    let rootEndedBeforeReceipts = false;
+
+    const runPromise = timing.run(
+      { "attention.read.mode": "feed", "attention.read.all": true },
+      async () => {
+        // Mirror `GET /attention?view=mine`: `svc.list` calls `timing.run(...)`
+        // while the route loads `receipts` in parallel.
+        const feedPromise = timing.run(
+          { "attention.read.view": "mine", "attention.read.include_queues": true },
+          async (setRootAttrs) => {
+            await timing.time("bootstrap", async () => undefined);
+            setRootAttrs({ "attention.read.item_count": 3, "attention.read.total_count": 5 });
+            return "feed";
+          },
+        );
+        const receiptsPromise = timing.time("receipts", async () => {
+          await receiptsGate;
+          return ["r1"];
+        });
+        await feedPromise;
+        rootEndedBeforeReceipts = otel.recorded[0]?.ended ?? true;
+        resolveReceipts();
+        return Promise.all([feedPromise, receiptsPromise]);
+      },
+    );
+
+    const result = await runPromise;
+    expect(result).toEqual(["feed", ["r1"]]);
+    expect(rootEndedBeforeReceipts).toBe(false);
+    // Only one `attention.read` root span is emitted, and both `bootstrap` and
+    // `receipts` fold directly beneath it.
+    expect(otel.recorded.map((span) => [span.name, span.parentName, span.ended])).toEqual([
+      ["attention.read", null, true],
+      ["attention.read.receipts", "attention.read", true],
+      ["attention.read.bootstrap", "attention.read", true],
+    ]);
+    expect(otel.recorded[0]?.attributes).toEqual({
+      "attention.read.mode": "feed",
+      "attention.read.all": true,
+      "attention.read.view": "mine",
+      "attention.read.include_queues": true,
+      "attention.read.item_count": 3,
+      "attention.read.total_count": 5,
+    });
+    expect(timing.header()).toContain("attention_bootstrap;dur=");
+    expect(timing.header()).toContain("attention_receipts;dur=");
+  });
+
+  it("ignores late attribute writes from an inner timing.run after the outer span rejects", async () => {
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    const timing = createAttentionReadTiming();
+    let releaseInner!: () => void;
+    const innerGate = new Promise<void>((resolve) => {
+      releaseInner = resolve;
+    });
+    let innerFinished!: Promise<void>;
+
+    await expect(
+      timing.run({ "attention.read.mode": "feed" }, async () => {
+        innerFinished = timing.run({}, async (setRootAttrs) => {
+          await innerGate;
+          setRootAttrs({ "attention.read.item_count": 99 });
+        });
+        const failingReceipts = timing.time("receipts", async () => {
+          throw new Error("receipts failed");
+        });
+        await Promise.all([innerFinished, failingReceipts]);
+      }),
+    ).rejects.toThrow("receipts failed");
+
+    releaseInner();
+    await innerFinished;
+
+    expect(otel.recorded[0]?.ended).toBe(true);
+    expect(otel.recorded[0]?.attributes).toEqual({ "attention.read.mode": "feed" });
+  });
+
   it("marks failed spans with ERROR status only (no exception message), ends them, and preserves errors", async () => {
     process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
     const timing = createAttentionHistoryTiming();

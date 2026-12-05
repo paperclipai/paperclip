@@ -113,21 +113,28 @@ function runTracedSpan<T>(
   spanName: string,
   attributes: Record<string, ClosedSpanAttributeValue | undefined> | undefined,
   work: (setAttributes: (attrs: Record<string, ClosedSpanAttributeValue | undefined>) => void) => Promise<T>,
-  onComplete?: (durationMs: number) => void,
+  options?: {
+    onComplete?: (durationMs: number) => void;
+    onSpanStart?: (span: Span | undefined) => void;
+    onSpanFinish?: () => void;
+  },
 ): Promise<T> {
   return withDatabaseOperation(spanName, () => {
     const start = performance.now();
     if (!isOtelEndpointEnabled()) {
+      options?.onSpanStart?.(undefined);
       return Promise.resolve()
         .then(() => work(() => undefined))
         .finally(() => {
-          onComplete?.(performance.now() - start);
+          options?.onSpanFinish?.();
+          options?.onComplete?.(performance.now() - start);
         });
     }
 
     let operation: Promise<T> | undefined;
     const execute = (span?: Span): Promise<T> => {
       if (operation) return operation;
+      options?.onSpanStart?.(span);
       const setAttrs = (attrs: Record<string, ClosedSpanAttributeValue | undefined>) => {
         applyClosedAttributes(span, attrs);
       };
@@ -139,7 +146,8 @@ function runTracedSpan<T>(
       }
       operation = pending.then(
           (value) => {
-            onComplete?.(performance.now() - start);
+            options?.onSpanFinish?.();
+            options?.onComplete?.(performance.now() - start);
             try {
               span?.end();
             } catch {
@@ -148,7 +156,8 @@ function runTracedSpan<T>(
             return value;
           },
           (error) => {
-            onComplete?.(performance.now() - start);
+            options?.onSpanFinish?.();
+            options?.onComplete?.(performance.now() - start);
             try {
               // Status code only — never attach exception messages to spans.
               span?.setStatus({ code: SpanStatusCode.ERROR });
@@ -182,82 +191,92 @@ function runTracedSpan<T>(
   });
 }
 
-export type AttentionReadTiming = {
+type AttentionTiming<Phase extends string, Attrs extends Record<string, ClosedSpanAttributeValue | undefined>> = {
   run<T>(
-    attributes: AttentionReadSpanAttributes,
-    work: (setAttributes: (attrs: AttentionReadSpanAttributes) => void) => Promise<T>,
+    attributes: Attrs,
+    work: (setAttributes: (attrs: Attrs) => void) => Promise<T>,
   ): Promise<T>;
   time<T>(
-    phase: AttentionReadPhase,
-    work: (setAttributes: (attrs: AttentionReadSpanAttributes) => void) => Promise<T>,
-    attributes?: AttentionReadSpanAttributes,
+    phase: Phase,
+    work: (setAttributes: (attrs: Attrs) => void) => Promise<T>,
+    attributes?: Attrs,
   ): Promise<T>;
   header(): string;
 };
 
-export function createAttentionReadTiming(): AttentionReadTiming {
+export type AttentionReadTiming = AttentionTiming<AttentionReadPhase, AttentionReadSpanAttributes>;
+export type AttentionHistoryTiming = AttentionTiming<AttentionHistoryPhase, AttentionHistorySpanAttributes>;
+
+function createAttentionTiming<
+  Phase extends string,
+  Attrs extends Record<string, ClosedSpanAttributeValue | undefined>,
+>(config: {
+  tracerName: string;
+  rootSpanName: string;
+  rootMetricName: string;
+  phaseMetricPrefix: string;
+}): AttentionTiming<Phase, Attrs> {
   const start = performance.now();
-  const durations = new Map<AttentionReadPhase, number>();
+  const durations = new Map<Phase, number>();
+  let activeRoot: { span: Span | undefined; active: boolean } | undefined;
   return {
     run(attributes, work) {
-      return runTracedSpan("paperclip.attention-read", "attention.read", attributes, work);
+      if (activeRoot?.active) {
+        const current = activeRoot;
+        applyClosedAttributes(current.span, attributes);
+        const setAttrs = (attrs: Attrs) => {
+          if (current.active) applyClosedAttributes(current.span, attrs);
+        };
+        return Promise.resolve().then(() => work(setAttrs));
+      }
+      const entry: { span: Span | undefined; active: boolean } = { span: undefined, active: true };
+      return runTracedSpan(config.tracerName, config.rootSpanName, attributes, work, {
+        onSpanStart(span) {
+          entry.span = span;
+          activeRoot = entry;
+        },
+        onSpanFinish() {
+          entry.active = false;
+          if (activeRoot === entry) activeRoot = undefined;
+        },
+      });
     },
     time(phase, work, attributes) {
       return runTracedSpan(
-        "paperclip.attention-read",
-        `attention.read.${phase}`,
+        config.tracerName,
+        `${config.rootSpanName}.${phase}`,
         attributes,
         work,
-        (durationMs) => {
-          durations.set(phase, (durations.get(phase) ?? 0) + durationMs);
+        {
+          onComplete(durationMs) {
+            durations.set(phase, (durations.get(phase) ?? 0) + durationMs);
+          },
         },
       );
     },
     header() {
       return [
-        `paperclip_attention;dur=${(performance.now() - start).toFixed(1)}`,
-        ...[...durations].map(([phase, duration]) => `attention_${phase};dur=${duration.toFixed(1)}`),
+        `${config.rootMetricName};dur=${(performance.now() - start).toFixed(1)}`,
+        ...[...durations].map(([phase, duration]) => `${config.phaseMetricPrefix}_${phase};dur=${duration.toFixed(1)}`),
       ].join(", ");
     },
   };
 }
 
-export type AttentionHistoryTiming = {
-  run<T>(
-    attributes: AttentionHistorySpanAttributes,
-    work: (setAttributes: (attrs: AttentionHistorySpanAttributes) => void) => Promise<T>,
-  ): Promise<T>;
-  time<T>(
-    phase: AttentionHistoryPhase,
-    work: (setAttributes: (attrs: AttentionHistorySpanAttributes) => void) => Promise<T>,
-    attributes?: AttentionHistorySpanAttributes,
-  ): Promise<T>;
-  header(): string;
-};
+export function createAttentionReadTiming(): AttentionReadTiming {
+  return createAttentionTiming<AttentionReadPhase, AttentionReadSpanAttributes>({
+    tracerName: "paperclip.attention-read",
+    rootSpanName: "attention.read",
+    rootMetricName: "paperclip_attention",
+    phaseMetricPrefix: "attention",
+  });
+}
 
 export function createAttentionHistoryTiming(): AttentionHistoryTiming {
-  const start = performance.now();
-  const durations = new Map<AttentionHistoryPhase, number>();
-  return {
-    run(attributes, work) {
-      return runTracedSpan("paperclip.attention-history", "attention.history", attributes, work);
-    },
-    time(phase, work, attributes) {
-      return runTracedSpan(
-        "paperclip.attention-history",
-        `attention.history.${phase}`,
-        attributes,
-        work,
-        (durationMs) => {
-          durations.set(phase, (durations.get(phase) ?? 0) + durationMs);
-        },
-      );
-    },
-    header() {
-      return [
-        `paperclip_attention_history;dur=${(performance.now() - start).toFixed(1)}`,
-        ...[...durations].map(([phase, duration]) => `history_${phase};dur=${duration.toFixed(1)}`),
-      ].join(", ");
-    },
-  };
+  return createAttentionTiming<AttentionHistoryPhase, AttentionHistorySpanAttributes>({
+    tracerName: "paperclip.attention-history",
+    rootSpanName: "attention.history",
+    rootMetricName: "paperclip_attention_history",
+    phaseMetricPrefix: "history",
+  });
 }

@@ -79,6 +79,10 @@ import {
   materializeAndReadQueueAndTriage,
   planDocumentMap,
   resolveTiedBlockedRootWinners,
+  type BlockingIssueSummary,
+  type IssueSubjectRow,
+  type IssueSummaryRow,
+  type PlanDocumentSummary,
   type QueueMembershipRow,
 } from "./attention-feed-presentation.js";
 import { createAttentionReadTiming, type AttentionReadTiming } from "./attention-read-timing.js";
@@ -88,16 +92,11 @@ import {
   loadAttentionSourceLanes,
   readRecord,
   type BlockedAttentionIssue,
-  type BlockingIssueSummary,
-  type IssueSubjectRow,
-  type IssueSummaryRow,
-  type PlanDocumentSummary,
 } from "./attention-source-lanes.js";
 import {
   ATTENTION_READ_CONCURRENCY,
   createStatementLimitedDb,
   enrichAttentionItemsForSummary,
-  groupedSourcePredicate,
   needsAudienceContextInSummary,
 } from "./attention-summary-enrichment.js";
 
@@ -624,52 +623,13 @@ async function enrichAttentionItems(
   companyId: string,
   items: AttentionItem[],
   now: number,
-  includePresentation = true,
-  includeQueues = true,
-  preloaded?: {
+  preloaded: {
     queueRows: QueueMembershipRow[];
     triageRows: Array<typeof decisionTriage.$inferSelect>;
   },
 ) {
   if (items.length === 0) return items;
-  let queueRows: QueueMembershipRow[];
-  let triageRows: Array<typeof decisionTriage.$inferSelect>;
-  if (preloaded) {
-    queueRows = preloaded.queueRows;
-    triageRows = preloaded.triageRows;
-  } else {
-    const queuePredicate = includeQueues
-      ? groupedSourcePredicate(decisionQueueItems.sourceKind, decisionQueueItems.sourceId, items)
-      : undefined;
-    const triagePredicate = groupedSourcePredicate(decisionTriage.sourceKind, decisionTriage.sourceId, items);
-    [queueRows, triageRows] = await Promise.all([
-      !queuePredicate ? Promise.resolve([]) : db
-        .select({
-          sourceKind: decisionQueueItems.sourceKind,
-          sourceId: decisionQueueItems.sourceId,
-          key: decisionQueues.key,
-          title: decisionQueues.title,
-          retentionDays: decisionQueues.retentionDays,
-        })
-        .from(decisionQueueItems)
-        .innerJoin(decisionQueues, and(
-          eq(decisionQueueItems.queueId, decisionQueues.id),
-          eq(decisionQueues.companyId, companyId),
-        ))
-        .where(and(
-          eq(decisionQueueItems.companyId, companyId),
-          queuePredicate,
-        ))
-        .orderBy(asc(decisionQueues.title), asc(decisionQueues.key)),
-      !triagePredicate ? Promise.resolve([]) : db
-        .select()
-        .from(decisionTriage)
-        .where(and(
-          eq(decisionTriage.companyId, companyId),
-          triagePredicate,
-        )),
-    ]);
-  }
+  const { queueRows, triageRows } = preloaded;
   const queuesBySource = new Map<string, AttentionQueueRef[]>();
   const retentionDaysBySource = new Map<string, number[]>();
   for (const row of queueRows) {
@@ -688,37 +648,25 @@ async function enrichAttentionItems(
     row,
   ]));
 
-  const agentIds = [...new Set([
-    ...items.map(readMetadataAgentId),
-    ...triageRows.map((row) => row.setByAgentId),
-  ].filter((value): value is string => Boolean(value)))];
-  const agentNameById = new Map(!includePresentation || agentIds.length === 0 ? [] : await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)))
-    .then((rows) => rows.map((row) => [row.id, row.name] as const)));
-
+  // Agent names and requester labels are hydrated only for the visible page
+  // during the presentation phase; keep queue, triage, and retention fields here.
   const enriched = items.map((item) => {
     const triage = triageBySource.get(itemSourceKey(item));
     const decideBy = triage?.decideBy === "date" ? triage.decideByDate : triage?.decideBy ?? null;
     const decideByAttribution: AttentionTriageAttribution | null = triage ? {
       type: triage.setByType as AttentionTriageAttribution["type"],
       agentId: triage.setByAgentId ?? null,
-      agentName: triage.setByAgentId ? agentNameById.get(triage.setByAgentId) ?? null : null,
+      agentName: null,
       userId: triage.setByUserId ?? null,
       runId: triage.setByRunId ?? null,
       responsibleUserId: triage.responsibleUserId ?? null,
       updatedAt: toIso(triage.updatedAt),
     } : null;
-    const originAgentId = readMetadataAgentId(item);
     const requesterUserId = readMetadataRequesterUserId(item);
-    const originAgentName = originAgentId ? agentNameById.get(originAgentId) ?? null : null;
     return {
       ...item,
-      originAgentName,
-      requester: originAgentId && originAgentName
-        ? { kind: "agent" as const, id: originAgentId, name: originAgentName }
-        : requesterUserId ? { kind: "user" as const, id: requesterUserId, name: null } : null,
+      originAgentName: null,
+      requester: requesterUserId ? { kind: "user" as const, id: requesterUserId, name: null } : null,
       queues: queuesBySource.get(itemSourceKey(item)) ?? [],
       decideBy,
       decideByAttribution,
@@ -2472,7 +2420,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           );
           setEnrichAttrs({ "attention.read.queue_materialized": materialized });
           // Defer agent-name presentation hydration to the final visible page.
-          return enrichAttentionItems(db, companyId, collectedItems, now, false, true, { queueRows, triageRows });
+          return enrichAttentionItems(db, companyId, collectedItems, now, { queueRows, triageRows });
         }
         // Summary/taskIndex reads without a queue filter only need archived and
         // active-snooze flags; keep GET /attention/summary strictly read-only.
