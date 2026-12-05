@@ -25,8 +25,11 @@ import {
   type SuggestRoutineInteraction,
   type SuggestRoutinePayload,
 } from "@paperclipai/shared";
+import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { getTelemetryClient } from "../telemetry.js";
+import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { isAcceptClaimLost, issueThreadInteractionService, type AcceptClaim } from "./issue-thread-interactions.js";
 import { responsibilityService } from "./responsibilities.js";
@@ -343,6 +346,15 @@ export function routineSuggestionService(
       throw error;
     }
     const trigger = created.trigger;
+    try {
+      const telemetryClient = getTelemetryClient();
+      if (telemetryClient) {
+        const person = resolveTelemetryPerson({ runOwnerUserId: actor.userId });
+        withTelemetryActor({ companyId: issue.companyId, person }, () => trackRoutineCreated(telemetryClient));
+      }
+    } catch (err) {
+      logger.warn({ err, routineId: routine.id }, "failed to emit routine.created telemetry");
+    }
 
     const filed: FiledUnder = [];
     try {

@@ -1,3 +1,4 @@
+import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
@@ -209,6 +210,7 @@ export interface HeartbeatRuntimeExecutionInput {
   effects: {
     onUsageCaptureReady: (persistFailure: () => Promise<void>) => void;
     onNativeDispatchStarted: () => void;
+    onTaskSessionPublicationReady: (context: NativeTaskSessionPublicationContext | undefined) => void;
     onLegacyAdapterEntered: () => void;
     onWorkspaceRestoreFailure: (evidence: Record<string, unknown>) => void;
     onProviderResourceDisposition: (disposition: ProviderResourceDisposition) => void;
@@ -618,6 +620,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             ),
           }
         : undefined;
+      input.effects.onTaskSessionPublicationReady(taskSessionPublication);
       const nativeDispatchAtMs = Date.now();
       const runCreatedAtMs = run.createdAt.getTime();
       const runStartedAtMs = (run.startedAt ?? run.createdAt).getTime();
@@ -726,6 +729,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
+              ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
+                ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
               managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],

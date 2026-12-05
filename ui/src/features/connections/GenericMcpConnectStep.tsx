@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { Loader2, Plus, X } from "lucide-react";
+import { Check, Copy, Loader2, Plus, X } from "lucide-react";
 import type { AppDefinition, ConnectToolAppResult } from "@paperclipai/shared";
 import { InlineBanner } from "@/components/InlineBanner";
 import { Button } from "@/components/ui/button";
@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { RadioCard } from "@/components/ui/radio-card";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
+import { useCopyAction } from "@/lib/use-copy-action";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { MachineSignInSetup } from "./MachineSignInSetup";
@@ -106,6 +107,7 @@ export function GenericMcpConnectStep({
   onOAuthClientIdChange,
   oauthClientSecret,
   onOAuthClientSecretChange,
+  callbackUrl,
   advancedOpen,
   onAdvancedOpenChange,
   guidance,
@@ -131,6 +133,7 @@ export function GenericMcpConnectStep({
   onOAuthClientIdChange: (next: string) => void;
   oauthClientSecret: string;
   onOAuthClientSecretChange: (next: string) => void;
+  callbackUrl?: string | null;
   advancedOpen: boolean;
   onAdvancedOpenChange: (next: boolean) => void;
   guidance: GenericConnectGuidance | null;
@@ -148,6 +151,7 @@ export function GenericMcpConnectStep({
   const [clientFieldsOpen, setClientFieldsOpen] = useState(false);
   // Machine sign-in runs its own setup and test, so it is a choice beside the modes, not one of them.
   const [machineSelected, setMachineSelected] = useState(false);
+  const { copied: callbackCopied, failed: callbackCopyFailed, copy: copyCallbackUrl } = useCopyAction();
   const machine = Boolean(machineSelected && machineSignIn);
   const headerError = authMode === "custom_headers" ? customHeaderError(headers) : null;
   const canSubmit = canSubmitGenericConnect({
@@ -169,6 +173,7 @@ export function GenericMcpConnectStep({
   const showClientFields = clientFieldsOpen
     || oauthClientId.trim().length > 0
     || oauthClientSecret.trim().length > 0
+    || guidance?.focus === "oauth_client"
     || guidance?.focus === "credentials";
 
   const updateHeader = (id: string, patch: Partial<CustomHeaderRow>) => {
@@ -293,6 +298,32 @@ export function GenericMcpConnectStep({
             Paperclip sets sign-in up on its own whenever the server allows it. Fill these in only when the
             server’s docs tell you to register Paperclip yourself first.
           </p>
+          {callbackUrl ? (
+            <div>
+              <label className="text-sm font-medium text-foreground">Paperclip callback URL</label>
+              <div className="mt-2 flex min-w-0 flex-col gap-2 sm:flex-row">
+                <div
+                  title={callbackUrl}
+                  className="min-h-10 min-w-0 flex-1 rounded-md border border-input bg-muted/40 px-3 py-2 font-mono text-xs leading-tight text-foreground break-all"
+                >
+                  {callbackUrl}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  aria-label="Copy callback URL"
+                  onClick={() => void copyCallbackUrl(callbackUrl)}
+                >
+                  {callbackCopied ? <Check className="mr-2 h-4 w-4" aria-hidden="true" /> : <Copy className="mr-2 h-4 w-4" aria-hidden="true" />}
+                  {callbackCopied ? "Copied" : callbackCopyFailed ? "Copy failed" : "Copy"}
+                </Button>
+              </div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                Share this exact URL with the provider if it allowlists clients, or add it when registering your own app.
+              </p>
+            </div>
+          ) : null}
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="text-sm font-medium text-foreground" htmlFor="generic-mcp-client-id">

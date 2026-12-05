@@ -821,4 +821,102 @@ describe("native status authority", () => {
       expect(arbitrate({ assessment: blocked("agent"), agentBlockerRecoverable: true, ...held })).toMatchObject({ reasonCode: "task_wide_blocker_bound" });
     }
   });
+
+  it.each(["current_track", "task_wide"] as const)("falls back to board without reassigning when a non-dependency %s blocker names another agent", (scope) => {
+    const action = "Review the release notes draft.";
+    const decision = arbitrate({
+      agentBlockerRecoverable: true,
+      assessment: assessment({
+        reportedDisposition: "blocked",
+        hasBlockingRemainingWork: true,
+        blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "reviewer", scope, unblockAction: action },
+      }),
+    });
+    expect(decision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        unblockDescriptor: { owner: "board", action },
+        effects: [{ kind: "bind_blocker", owner: "board", action }],
+      }),
+    );
+    expect("handoffAgentId" in decision).toBe(false);
+  });
+
+  it("keeps the reporting agent as owner on a dependency-gated block even when blocker.owner names another agent", () => {
+    const action = "Wait for the upstream dependency task to finish.";
+    const namedOther = assessment({
+      reportedDisposition: "blocked",
+      blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "reviewer", scope: "current_track", unblockAction: action },
+    });
+    const decision = arbitrate({ assessment: namedOther, hasUnresolvedIssueBlockers: true });
+    expect(decision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound",
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
+        effects: [],
+      }),
+    );
+    expect("handoffAgentId" in decision).toBe(false);
+
+    // An unresolved or deprecated agent name on a dependency-gated block also
+    // stays with the reporting agent rather than paging the board.
+    const unresolvedAgent = assessment({
+      reportedDisposition: "blocked",
+      blocker: { boardOwned: true, ownerKind: "agent", ownerAgentId: null, scope: "current_track", unblockAction: action },
+    });
+    const unresolvedDecision = arbitrate({ assessment: unresolvedAgent, hasUnresolvedIssueBlockers: true });
+    expect(unresolvedDecision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound",
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
+        effects: [],
+      }),
+    );
+    expect("handoffAgentId" in unresolvedDecision).toBe(false);
+  });
+
+  it("preserves an authorized task monitor wait even when unresolved issue blockers exist", () => {
+    const monitorWait = assessment({
+      reportedDisposition: "yielded",
+      objectiveSatisfied: false,
+      allCriteriaSatisfied: false,
+      hasBlockingRemainingWork: true,
+      continuation: { kind: "monitor", summary: "Wait 15m for CI", idempotencyKey: "ci-wait" },
+    });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitAuthorized: true }))
+      .toMatchObject({
+        statusAction: "preserve",
+        toStatus: "in_progress",
+        reasonCode: "scheduled_monitor_waiting",
+        effects: [{ kind: "release_checkout" }],
+      });
+    expect(arbitrate({
+      assessment: monitorWait,
+      hasUnresolvedIssueBlockers: true,
+      monitorWaitAuthorized: true,
+      publishedExternalReview: true,
+    })).toMatchObject({
+      statusAction: "in_review",
+      toStatus: "in_review",
+      reasonCode: "scheduled_monitor_waiting",
+      effects: [{ kind: "release_checkout" }],
+    });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitDispatched: true }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "scheduled_monitor_dispatched", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitSuperseded: true }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "scheduled_monitor_superseded", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitPreserved: true }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "scheduled_monitor_preserved", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true, monitorWaitAuthorized: false }))
+      .toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
+    expect(arbitrate({ assessment: monitorWait, hasUnresolvedIssueBlockers: true }))
+      .toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
+    expect(arbitrate({
+      assessment: { ...monitorWait, reportedDisposition: "done" },
+      hasUnresolvedIssueBlockers: true,
+      monitorWaitAuthorized: true,
+    })).toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
+  });
 });

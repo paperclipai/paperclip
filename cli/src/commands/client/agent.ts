@@ -25,6 +25,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerBoardAgentAuthCommands } from "../board/agent-auth.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -228,6 +229,7 @@ function buildAgentEnvExports(input: {
 
 export function registerAgentCommands(program: Command): void {
   const agent = program.command("agent").description("Agent operations");
+  registerBoardAgentAuthCommands(agent);
 
   addCommonClientOptions(
     agent
@@ -296,7 +298,7 @@ export function registerAgentCommands(program: Command): void {
     agent
       .command("list")
       .description("List agents for a company")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .action(async (opts: AgentListOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
@@ -399,6 +401,22 @@ export function registerAgentCommands(program: Command): void {
           const payload = updateAgentSchema.parse(parseJson(opts.payloadJson));
           const updated = await ctx.api.patch<Agent>(apiPath`/api/agents/${agentId}`, payload);
           printOutput(updated, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
+
+  addCommonClientOptions(
+    agent
+      .command("clear-error")
+      .description("Clear an agent's error status")
+      .argument("<agentId>", "Agent ID")
+      .action(async (agentId: string, opts: BaseClientOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const cleared = await ctx.api.post<Agent>(apiPath`/api/agents/${agentId}/clear-error`, {});
+          printOutput(cleared, { json: ctx.json });
         } catch (err) {
           handleCommandError(err);
         }
@@ -835,7 +853,7 @@ export function registerAgentCommands(program: Command): void {
         "Create an agent API key, install local Paperclip skills for Codex/Claude, and print shell exports",
       )
       .argument("<agentRef>", "Agent ID or shortname/url-key")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .option("--key-name <name>", "API key label", "local-cli")
       .option(
         "--no-install-skills",

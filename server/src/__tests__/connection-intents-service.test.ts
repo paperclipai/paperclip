@@ -232,25 +232,21 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     }
   });
 
-  it("discovers GitHub review bots independently from chat connectors", async () => {
+  it("always discovers GitHub review bots while keeping experimental chat connectors gated", async () => {
     const settings = instanceSettingsService(db);
     const previous = await settings.getExperimental();
     const service = connectionIntentService(db);
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: true });
+      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
       expect((await service.search(claims, "github")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
-      await settings.updateExperimental({ enableChatConnectors: true, enableGitHubReviewBots: false });
-      expect((await service.search(claims, "github")).results.some(item =>
-        item.service === "github-code-review-bot")).toBe(false);
     } finally {
       await settings.updateExperimental({
         enableChatConnectors: previous.enableChatConnectors,
-        enableGitHubReviewBots: previous.enableGitHubReviewBots,
       });
     }
   });
@@ -458,6 +454,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       .rejects.toThrow("was not found");
     expect((await service.search(claims, "github")).results).toEqual([
       expect.objectContaining({ service: "github", state: "available" }),
+      expect.objectContaining({ service: "github-code-review-bot", state: "available" }),
       expect.objectContaining({ service: "github-copilot", state: "available" }),
     ]);
     await expect(service.request(claims, "github")).resolves.toMatchObject({
@@ -1118,6 +1115,70 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       validatedAdoption: { agentUpdatedAt: f.agent.updatedAt, binding: setup.aiConnection! },
     })).resolves.toMatchObject({ status: "accepted" });
     expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0]!.runtimeConfig.aiConnection).toMatchObject({ provider: "github", mode: "responsible_user" });
+  });
+
+  it("does not create a Connect OpenRouter card on auth failures for Cloud starter-trial agents", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const userId = `trial-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Starter Trial Auth Repair Co",
+      issuePrefix: `ST${randomUUID().slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      membershipRole: "owner",
+      status: "active",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Starter Chief of Staff",
+      role: "ceo",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna" },
+      runtimeConfig: { cloudTrialInference: true },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Chat with Starter Chief of Staff",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "failed",
+      responsibleUserId: userId,
+      errorCode: "provider_auth_failed",
+      contextSnapshot: { issueId },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openrouter",
+          phase: "turn",
+          category: "authentication",
+          retryability: "non_retryable",
+          httpStatus: 401,
+          message: "No cookie auth credentials found",
+        },
+      },
+    });
+    const intents = connectionIntentService(db);
+    await expect(intents.requestForRunAuthFailure(runId)).resolves.toBeNull();
+    expect(
+      await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.issueId, issueId)),
+    ).toHaveLength(0);
   });
 
   async function accessFixture(source = "composio") {

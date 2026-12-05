@@ -73,6 +73,10 @@ function resolveAnthropicApiKey(): string | null {
   return apiKey && apiKey.length > 0 ? apiKey : null;
 }
 
+export function canDiscoverClaudeModels(): boolean {
+  return !isBedrockEnv() && resolveAnthropicApiKey() !== null;
+}
+
 function resolveAnthropicBaseUrl(): string {
   const baseUrl = process.env.ANTHROPIC_BASE_URL?.trim();
   return baseUrl && baseUrl.length > 0 ? baseUrl.replace(/\/+$/, "") : "https://api.anthropic.com";

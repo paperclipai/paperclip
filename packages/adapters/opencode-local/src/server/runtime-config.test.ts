@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/adapter-utils/openrouter-attribution";
-import { prepareOpenCodeRuntimeConfig } from "./runtime-config.js";
+import { applyOpenCodeProviderEnvAliases, prepareOpenCodeRuntimeConfig } from "./runtime-config.js";
 
 const cleanupPaths = new Set<string>();
 
@@ -481,5 +481,38 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     expect(config.permission).toBeUndefined();
     expect(config.provider.openrouter.options.headers["HTTP-Referer"]).toBe("https://paperclip.ing");
     await prepared.cleanup();
+  });
+
+  it("mirrors GEMINI_API_KEY into GOOGLE_GENERATIVE_AI_API_KEY when absent or blank", async () => {
+    const configHome = await makeConfigHome();
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome, GEMINI_API_KEY: "gemini-fixture-key" },
+      config: { model: "google/gemini-2.5-flash" },
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+    expect(prepared.env.GEMINI_API_KEY).toBe("gemini-fixture-key");
+    expect(prepared.env.GOOGLE_GENERATIVE_AI_API_KEY).toBe("gemini-fixture-key");
+    await prepared.cleanup();
+  });
+
+  it("preserves explicit GOOGLE_GENERATIVE_AI_API_KEY and blank managed isolation", () => {
+    expect(
+      applyOpenCodeProviderEnvAliases({
+        GEMINI_API_KEY: "gemini-key",
+        GOOGLE_GENERATIVE_AI_API_KEY: "explicit-google-key",
+      }),
+    ).toEqual({
+      GEMINI_API_KEY: "gemini-key",
+      GOOGLE_GENERATIVE_AI_API_KEY: "explicit-google-key",
+    });
+    expect(
+      applyOpenCodeProviderEnvAliases({
+        GEMINI_API_KEY: "",
+        GOOGLE_GENERATIVE_AI_API_KEY: "",
+      }),
+    ).toEqual({
+      GEMINI_API_KEY: "",
+      GOOGLE_GENERATIVE_AI_API_KEY: "",
+    });
   });
 });

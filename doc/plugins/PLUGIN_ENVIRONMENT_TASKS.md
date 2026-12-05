@@ -75,9 +75,14 @@ The `credential` field has one of these types:
 
 | `type` | Contents | Harness |
 | --- | --- | --- |
-| `codex-auth-json` | `authJson`: the selected Codex `auth.json` | `codex` |
+| `auth-file` | `provider` and `content`: the provider's saved sign-in file, as written | `codex`, `grok`, or `antigravity` |
 | `claude-env` | `environment`: exactly one of `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | `claude` |
-| `provider-env` | `provider` and `environment`: one complete variable set for that provider | `grok`, `copilot` or `opencode` |
+| `provider-env` | `provider` and `environment`: one complete variable set for that provider | `grok`, `copilot`, `opencode` or `antigravity` |
+
+An `auth-file` carries a saved Codex, Grok, or Google sign-in. Install it as
+written in the provider's home. When the provider refreshes it, the `credentials`
+operation returns the refreshed copy in the same form, and Core saves it to the
+account. `ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS` exports the provider list.
 
 A `provider-env` credential contains exactly one of these variable sets and no
 other variable:
@@ -87,6 +92,7 @@ other variable:
 | `grok` | `XAI_API_KEY` |
 | `copilot` | `COPILOT_GITHUB_TOKEN` |
 | `opencode` | `OPENROUTER_API_KEY`, or `PAPERCLIP_AI_PROVIDER_URL` with `PAPERCLIP_AI_PROVIDER_KEY` |
+| `antigravity` | `GEMINI_API_KEY`, or `PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET` |
 
 `ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS` exports this list. A server test
 checks every set against the names that the Runner forwards to each provider. Every value
@@ -94,17 +100,26 @@ is non-empty and contains no NUL byte. The `provider` always matches the
 Runner harness of the task. Set the variables in the environment of the Runner
 process. The Runner gives each variable only to its provider.
 
-For `copilot`, also set `PAPERCLIP_ACPX_CREDENTIAL_BINDING` in the Runner
-environment. Its value is this JSON object, with the normalized session ID of
-the task's PRP identity:
+For `copilot` and `antigravity`, also set `PAPERCLIP_ACPX_CREDENTIAL_BINDING`
+in the Runner environment. Its value is this JSON object, with the provider as
+`agent`, its variable names as `names`, and the normalized session ID of the
+task's PRP identity:
 
 ```json
 {"schema":"paperclip.acpx_credential_binding.v1","agent":"copilot","sessionId":"<normalizedSessionId>","names":["COPILOT_GITHUB_TOKEN"]}
 ```
 
-The Runner refuses a Copilot token without a matching binding.
-Core does not send a Grok subscription login. A Grok agent must use an xAI API
-key in a plugin environment.
+The Runner refuses a Copilot token or a Gemini API key without a matching
+binding. For `antigravity`, the Runner also removes every other `GOOGLE_*` and
+`GEMINI_*` variable before it starts the provider, so a configured variable
+cannot redirect the key.
+
+For a saved Google sign-in, install the canonical OAuth document in a private
+task-owned file (mode 0600) and pass its absolute path to Runner in
+`PAPERCLIP_ACPX_AUTH_JSON_FILE`. The ACP server uses
+`antigravity-acp/acp_token.json`. The unified CLI uses
+`antigravity-cli/antigravity-oauth-token`. Runner observes the native file and
+writes refresh-token changes back to the bound file before notifying Core.
 
 ## Configured environment
 
@@ -201,13 +216,16 @@ this field, the provider must:
 - Move the source Runner state (`runner-state.json`) out of the Runner state
   directory into an archive, so that the Runner creates new state.
 - Start the Runner as the claimant identity with the fresh `bootstrapTicket`.
-- Return `runner: { version, digest }` and `archivedState` (the archived Runner
-  state) on the `resumed` result.
+- Return `runner: { version, digest }` on the `resumed` result.
 
-Core accepts the archived state only when it is the source's settled cut: the
-`suspended` lifecycle, or the `ready` lifecycle with an empty outbox, every
-event acknowledged and no command in progress. Core then sends one ordinary
-`run.attach` with no authority hand-off. A retry with the same source, ticket
+The provider is the authority on whether a park exists. It relaunches only from
+the source's settled cut, and Core does not check that cut again. That cut is the
+`suspended` lifecycle, or the `ready` lifecycle with an empty outbox, every event
+acknowledged and no command in progress. Core resumes on the assumption that the
+source parked. When the task has no park of that source, return `unavailable`
+once nothing runs for the task, and Core starts a fresh task from the saved
+session. Otherwise Core sends one ordinary `run.attach` with no authority
+hand-off. A retry with the same source, ticket
 and `runner` must return the original result and must not start a second
 Runner. Without `runner` on `resume`, keep the claimant handover above.
 
@@ -274,18 +292,14 @@ turn replay. A known `unavailable` result still requires ordinary physical
 cleanup. Transparent cold fallback remains a separate qualification requirement.
 
 A normal Core cache timeout detaches only Core's quiet local owner. The host
-keeps its retained resources under its own retention policy. Core's existing
-completed-session record stores only the confirmed source, physical task and a
-digest of the selected account, credential revision and workspace scope. The
-transport returns the exact source after the host's release receipt; Core does
-not infer it from a local checkpoint marker, which may still name an older run.
-An invalid source receipt or failed proof write keeps cleanup under the same
-owner until physical retirement finishes. Later
-cache adoption validates that Core-authored proof before claiming or
-reconnecting. A stale or missing proof never licenses a claim. A changed
-selection remains blocked until guarded retirement/recovery; it does not imply
-that a cold launch is safe. Confirmed claim or physical cleanup clears only the
-matching proof. Raw tickets are never stored in this record.
+keeps its retained resources under its own retention policy. Core keeps no
+record of a release beyond that owner. The transport returns the exact source
+after the host's release receipt. Core checks it against the attached run,
+session, Runner and lease, and only then marks its owner released. An invalid
+source receipt keeps cleanup under the same owner until physical retirement
+finishes. A later run resumes the source Core restores from its controller
+checkpoint, on the lease's current task only, and the provider answers from its
+own park record. Raw tickets are never stored.
 
 When graceful host eviction has saved a suspended session and Core has recorded
 physical stop, a later allocation can use ordinary `resumeFrom` recovery. Core
@@ -303,6 +317,25 @@ apply; retaining a released Runner does not by itself make a tenant safe to slee
 Provider recovery, bounded host retention and deployment qualification are still
 required before activation. Recovery from a Core crash
 between claim and source authentication is not qualified by this integration.
+
+## Startup stages
+
+While the host waits for one of your task operations for a run (for example
+`prepare` or `submit`), your worker can tell the board which startup stage the
+task is on:
+
+```ts
+await ctx.environmentTasks.reportStartupStage({ taskId, stage: "starting_environment" });
+```
+
+The stages are the shared `RUN_STARTUP_STAGES`. The host also tracks the run's
+stage from its own steps. Your report shows instead of the host's stage until
+the operation returns, and it may name an earlier stage, such as a stopped
+machine starting during `submit`. The host ignores a report outside such an
+operation, for a task your plugin does not own, or after the agent turn has
+started. A report never fails the operation, so call it best effort. It
+requires `environment.drivers.register`. An older host does not have the
+method, so catch and ignore its error.
 
 ## Error codes
 
@@ -354,48 +387,12 @@ authority as submission.
 Core requires preparation version 1 for native plugin execution. It validates
 and saves the result before it submits its configuration ID.
 
-### Stopped source reconciliation
+### Stopped source fields
 
-A plugin’s `describe` response advertises `codexSourceRecoveryVersion: 1` for
-Codex App Server and `acpxSourceRecoveryVersion: 1` for ACPX. It can advertise
-either, both, or neither. Each field means the host can verify and restore a
-stopped source for that provider without starting another turn. Core requires
-the field for the selected provider and verifies the run’s eligibility.
-
-Core admission recognizes native Codex and qualified Claude through ACPX. ACPX
-Codex is a different provider and cannot use either attestation. Claude admission
-checks both saved and current profiles against Runner’s qualified catalog;
-decodable historical profiles do not authorize recovery. Preparation, submission
-and attachment retain that provider binding. Runner’s launch factory normalizes
-Claude’s model, mode, permissions, effort and runtime content before Core compares
-them with the saved source or current owner. Core revalidates the claim and
-profiles after worker replies. This admission does not activate executor recovery.
-It grants no replacement authority or exception to deterministic recovery refusals.
-
-The authenticated request belongs to
-the current run while `prepare` and `submit` carry the predecessor Runner identity.
-Core derives this relationship from its saved source-consumer claim; a mismatched
-run ID alone never grants recovery. Both operations must name the same `resumeFrom`, exact source Runner identity, and current
-`accountIdentity`. The request and lease still belong to the current run.
-Preparation must save this source binding with its new configuration. Submission
-must verify the same binding before it starts the source process.
-
-Core requires the source run to have a committed successful result, an encrypted
-PRP journal, confirmed physical termination, and no other source consumer. Core
-claims the source under the current native controller lease. This does not change
-the source run's status or result. A stale source controller cannot write its
-journal after this claim. Workspace export and settlement holds still apply.
-After source submission, the same current owner can prepare its attachment with
-the exact source as `priorIdentity`. This does not grant ordinary warm reuse.
-
-The provider must verify the original account, workspace, runtime, and source
-ownership before launch. The provider must reject saved active goals, pending tools, ambiguous starts, and
-uncertain work before launch. Runner verifies that a saved idle provider remains
-idle when restored.
-Until the existing authenticated `run.attach` operation changes authority, the
-Core retains semantic inputs and sends no fresh predecessor business commands
-while the restored source reconciles its journal and known cleanup. Ordinary suspended recovery and live attachment keep their existing
-checks. Providers that omit the capability do not support predecessor recovery.
+A `describe` response can include `codexSourceRecoveryVersion: 1` and
+`acpxSourceRecoveryVersion: 1`. Core accepts these fields for compatibility and
+does not use them. Core does not prepare or submit a predecessor's launch under
+a later run.
 
 ## Launch authentication validation
 
@@ -489,9 +486,16 @@ cancellation prevented task admission. It must not mean that an export failed.
 
 Core saves the account grant, secret reference, and session epoch on the lease.
 It saves no credential bytes or temporary path in lease metadata. After process
-termination, it can recover a Codex refresh even if Core restarted. It uses the
-existing account comparison and secret service. A revoked grant, replaced
-account, or changed session epoch discards the old refresh.
+termination, it can recover a Codex or Google sign-in refresh even if Core
+restarted. It uses the existing account comparison and secret service. A
+revoked grant, replaced account, or changed session epoch discards the old
+refresh.
+
+For a Google sign-in sent as an `auth-file`, return the current private file
+with `provider: "antigravity"` on both live and final export. Core accepts a
+rotation only while the original grant and saved credential generation still
+match. Previously admitted `provider-env` sign-ins retain their stopped export
+and Google account verification.
 
 Keep file synchronization and backup outside this API. The provider must retain
 recoverable credential state until task completion succeeds.
@@ -572,6 +576,40 @@ before publishing it. Deliverables additionally verify the caller's expected
 size and digest. Providers without this operation fail closed; Core never falls
 back to reading remote paths on the server. Existing artifact uploads are unchanged.
 
+## Supported adapters
+
+A task driver (`kind: "environment_driver"` with `supportsTasks: true`) lists
+the adapters it runs in `supportedAdapters`. Support is all or nothing: a listed
+adapter that has a Paperclip sign-in (Claude, Codex and Grok today) must also be
+signed in on the driver, so the manifest must declare `supportsLoginPty` and
+`creationOperationVersion: 1`. Core checks the running worker for every method
+each listed adapter needs: `environmentTask`, `environmentAcquireLease` and
+`environmentReleaseLease` for every adapter, the login methods for a sign-in,
+and `loginPtyReadCredential` for a sign-in that saves a file. It removes an
+adapter whose methods are missing and logs it. Core refuses to save an agent
+whose harness the environment's driver does not list, and the adapter list shows
+that harness as unavailable there. A driver without `supportedAdapters` keeps
+the earlier behavior: every Runner harness, Claude sign-in, and Codex sign-in
+when the worker reads credentials back.
+
+An environment driver that can allocate a dedicated sign-in sandbox may also
+declare `supportsAgentlessLogin: true`. Core can then acquire a
+`purpose: "login"` lease without an agent ID, including for a company's first
+connection. The driver scopes the login and its cleanup to that allocation.
+`requiresAgent` continues to govern ordinary agent provisioning.
+
+A plugin can set an ordered `loginDriverPreference` array on its manifest.
+Use distinct keys of its own login-capable environment drivers. Starting a login
+on that plugin selects an active environment available to the company whose
+running driver supports the harness. Within one driver the requested environment
+wins, then environment ID breaks ties. Agentless drivers use no agent disk.
+Core skips computer targets without an eligible agent for the caller. An empty
+selection fails before login starts. Lease acquisition, credential readback,
+and cleanup use the selected environment; a provider failure never starts a
+second login. Task and workspace routing continue to use the task environment.
+In New Agent setup, sign-in can use a sandbox or another eligible computer
+while the draft computer prepares. Tests that use the draft computer wait for it.
+
 ## Login allocations on an existing computer
 
 A login-capable environment driver can host authorization on a saved agent's
@@ -597,7 +635,8 @@ Inspection by `creationOperation` must return that exact allocation as
 `creationLease`, with its provider ID matching the observation envelope, so a
 lost acquisition reply still reaches the existing cleanup path.
 
-Claude uses the existing setup-token output parser. Codex uses the optional
-`loginPtyReadCredential` hook to read its fixed auth artifact. Both retain the
-existing owner-bound credential completion and durable cleanup. A restart
+Claude uses the existing setup-token output parser. Codex and Grok save an
+`auth.json`, which Core reads with `loginPtyReadCredential` using the
+allocation's command key; the result is `{ kind: "auth-file", content }`. All
+three retain the existing owner-bound credential completion and durable cleanup. A restart
 interrupts an unfinished login; it does not resume the terminal.

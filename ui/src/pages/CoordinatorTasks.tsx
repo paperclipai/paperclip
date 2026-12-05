@@ -13,6 +13,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
+import { TaskListPagination } from "@/components/TaskListPagination";
 import { TaskList, type TaskListItem } from "@/components/TaskList";
 import { TaskListToolbar } from "@/components/TaskListToolbar";
 import { TruncatedTextMarqueeProvider } from "@/components/TruncatedText";
@@ -31,7 +32,7 @@ import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
-import { defaultIssueFilterState, type IssueFilterState } from "@/lib/issue-filters";
+import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { loadTaskListView, saveTaskListView, taskListViews, taskListViewStorageKey, type TaskListView } from "@/lib/task-list-views";
@@ -57,6 +58,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const urlStatuses = JSON.stringify(params.getAll("status"));
   const urlLabels = JSON.stringify(params.getAll("label").filter(Boolean));
   const urlView = params.get("view");
+  const urlUpdatedFilter = readIssueUpdatedParams(params);
+  const urlUpdated = JSON.stringify(urlUpdatedFilter);
+  const updatedBefore = issueUpdatedServerBefore(urlUpdatedFilter);
   const viewStorageKey = taskListViewStorageKey("coordinator", userId ?? "local-board");
   const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: loadTaskListView(viewStorageKey) }));
   const savedView = preference.key === viewStorageKey ? preference.view : loadTaskListView(viewStorageKey);
@@ -95,7 +99,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const normalizedView = normalizeTaskViewKey(urlView);
   const presetStatuses = normalizedView && taskView(normalizedView).surface === "issues" ? taskView(normalizedView).statuses ?? [] : [];
   const initialStatuses: string[] = params.has("status") ? params.getAll("status") : presetStatuses;
-  const previousUrlFilters = useRef({ assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly });
+  const previousUrlFilters = useRef({ assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated });
   const needsAttention = view === "blocked";
   const archivedView = urlView === "archived";
   const hideArchived = view === "inbox" || view === "unread";
@@ -122,12 +126,12 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   useEffect(() => { setBreadcrumbs([{ label: "Tasks" }]); }, [setBreadcrumbs]);
 
   const tasks = useInfiniteQuery({
-    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive],
+    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, updatedBefore ?? "__any__", view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive],
     queryFn: async ({ pageParam, signal }) => {
       const pages = await Promise.all((workspaceIds.length ? workspaceIds : [undefined]).map(workspaceId => issuesApi.listCompact(companyId!, {
       projection: "index", limit: pageSize, offset: pageParam, includeAgentCreatedTasks: true, includeRoutineExecutions: true,
       sortField: serverSortField, sortDir: serverSortDir,
-      includeBlockedBy: includeBlockedBy || undefined, q: deferredQuery || undefined, participantAgentId, workspaceId, originKind,
+      includeBlockedBy: includeBlockedBy || undefined, updatedBefore, q: deferredQuery || undefined, participantAgentId, workspaceId, originKind,
       unreadForUserId: view === "unread" ? "me" : undefined,
       inboxArchivedByUserId: hideArchived && userId ? "me" : undefined,
       inboxArchive,
@@ -142,7 +146,11 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: !!companyId && !!userId && needsAttention });
   // Resolve every pending task in bounded index batches, including tasks outside
   // the first list page. Keep full task enrichment out of the collection read.
-  const attentionIds = needsAttention ? attention.data?.taskIds ?? [] : [];
+  const attentionScope = JSON.stringify([companyId, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, originKind, includeBlockedBy]);
+  const [attentionPaging, setAttentionPaging] = useState({ scope: attentionScope, limit: 100 });
+  const attentionLimit = attentionPaging.scope === attentionScope ? attentionPaging.limit : 100;
+  const allAttentionIds = needsAttention ? attention.data?.taskIds ?? [] : [];
+  const attentionIds = allAttentionIds.slice(0, attentionLimit);
   const attentionBatches = Array.from({ length: Math.ceil(attentionIds.length / 100) }, (_, index) => attentionIds.slice(index * 100, (index + 1) * 100));
   const attentionTasks = useQueries({ queries: attentionBatches.map(ids => ({
     queryKey: [...queryKeys.issues.list(companyId!), "coordinator-attention-index", userId, participantAgentId, deferredQuery, originKind, includeBlockedBy, ids],
@@ -210,23 +218,26 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     searchMode: "server",
     liveIssueIds: collectLiveIssueIds(liveRuns.data, records),
     viewStorageKey,
-    initialFilters: { labels: params.getAll("label").filter(Boolean), assignees: params.getAll("assignee"), statuses: initialStatuses, routineTasksOnly },
+    initialFilters: { labels: params.getAll("label").filter(Boolean), assignees: params.getAll("assignee"), statuses: initialStatuses, routineTasksOnly, ...urlUpdatedFilter },
   });
   useEffect(() => {
     const previous = previousUrlFilters.current;
-    if (previous.assignee === urlAssignee && previous.view === urlView && previous.statuses === urlStatuses && previous.labels === urlLabels && previous.routineTasksOnly === routineTasksOnly) return;
-    previousUrlFilters.current = { assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly };
+    if (previous.assignee === urlAssignee && previous.view === urlView && previous.statuses === urlStatuses && previous.labels === urlLabels && previous.routineTasksOnly === routineTasksOnly && previous.updated === urlUpdated) return;
+    previousUrlFilters.current = { assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated };
     collection.updateFilters({
       ...(previous.labels !== urlLabels ? { labels: params.getAll("label").filter(Boolean) } : {}),
       ...(previous.routineTasksOnly !== routineTasksOnly ? { routineTasksOnly } : {}),
+      ...(previous.updated !== urlUpdated ? JSON.parse(urlUpdated) as Partial<IssueFilterState> : {}),
       ...(previous.assignee !== urlAssignee ? { assignees: params.getAll("assignee") } : {}),
       ...(previous.view !== urlView || previous.statuses !== urlStatuses ? { statuses: initialStatuses } : {}),
     });
-  }, [urlAssignee, urlView, urlStatuses, urlLabels, initialStatuses, routineTasksOnly, collection.updateFilters]);
+  }, [urlAssignee, urlView, urlStatuses, urlLabels, urlUpdated, initialStatuses, routineTasksOnly, collection.updateFilters]);
   const updateFilters = (patch: Partial<IssueFilterState>) => {
     collection.updateFilters(patch);
-    if (patch.assignees === undefined && patch.statuses === undefined && patch.labels === undefined && patch.routineTasksOnly === undefined) return;
+    const updatedChanged = patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined;
+    if (patch.assignees === undefined && patch.statuses === undefined && patch.labels === undefined && patch.routineTasksOnly === undefined && !updatedChanged) return;
     const next = new URLSearchParams(params);
+    if (updatedChanged) writeIssueUpdatedParams(next, { ...collection.filters, ...patch });
     if (patch.routineTasksOnly !== undefined) {
       if (patch.routineTasksOnly) next.set("originKind", "routine_execution");
       else next.delete("originKind");
@@ -250,7 +261,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const clearFilters = () => {
     collection.updateFilters(defaultIssueFilterState);
     const next = new URLSearchParams(params);
-    for (const key of ["q", "assignee", "status", "label", "originKind"]) next.delete(key);
+    for (const key of ["q", "assignee", "status", "label", "originKind", "updated", "updatedFrom", "updatedTo"]) next.delete(key);
     if (!needsAttention && !archivedView) next.set("view", "all");
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
   };
@@ -258,11 +269,26 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const update = useMutation({ mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) => data.status === "cancelled" ? cancelTask(id, data) : issuesApi.update(id, data),
     onSuccess: () => { void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId!) }); void client.invalidateQueries({ queryKey: queryKeys.attention(companyId!) }); },
   });
-  const error = (needsAttention ? attention.error ?? attentionTasks.find(task => task.error)?.error : tasks.error)
+  const attentionMoreError = attentionTasks.slice(1).find(task => task.error)?.error;
+  const isLoadingMore = needsAttention ? attentionTasks.slice(1).some(task => task.isFetching) : tasks.isFetchingNextPage;
+  const loadMoreError = needsAttention ? attentionMoreError : tasks.isFetchNextPageError ? tasks.error : null;
+  const loadMore = () => {
+    if (!needsAttention) {
+      if (tasks.hasNextPage && !tasks.isFetching) void tasks.fetchNextPage({ cancelRefetch: false });
+    } else if (!attentionTasks.some(task => task.isFetching)) {
+      if (attentionMoreError) {
+        for (const task of attentionTasks) if (task.error) void task.refetch();
+      } else {
+        setAttentionPaging(current => current.scope === attentionScope && current.limit !== attentionLimit
+          ? current : { scope: attentionScope, limit: attentionLimit + 100 });
+      }
+    }
+  };
+  const error = (needsAttention ? attention.error ?? attentionTasks[0]?.error : tasks.isFetchNextPageError ? null : tasks.error)
     ?? (view === "unread" ? parentContext.error : null)
     ?? agents.error ?? projects.error ?? directory.error ?? labels.error ?? (update.error instanceof TaskCancellationDismissedError ? null : update.error)
     ?? (collection.filters.liveOnly ? liveRuns.error : null);
-  const pending = (needsAttention ? attention.isPending || attentionTasks.some(task => task.isPending) : tasks.isPending)
+  const pending = (needsAttention ? attention.isPending || (records.length === 0 && attentionTasks.some(task => task.isPending)) : tasks.isPending)
     || (view === "unread" && parentIds.length > 0 && parentContext.isPending)
     || (collection.filters.liveOnly && liveRuns.isPending);
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
@@ -307,7 +333,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
         getArchiveAction={getArchiveAction} issueLinkState={issueLinkState} collapsedIds={collection.collapsedIds} onCollapsedIdsChange={collection.setCollapsedIds} /> : empty}</div>
       {collection.layout === "board" ? collection.matchingItems.length
         ? <KanbanBoard showOverflowFades issues={collection.matchingItems.map(item => enrichIssueRow(item.issue))} agents={agents.data} onUpdateIssue={(id, data) => update.mutate({ id, data })} /> : empty : null}
-      {!needsAttention && tasks.hasNextPage ? <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground"><span>{view === "unread" ? unreadIds.size : items.length} tasks loaded. Load more to include them in filters.</span><Button variant="outline" size="sm" disabled={tasks.isFetchingNextPage} onClick={() => void tasks.fetchNextPage()}>{tasks.isFetchingNextPage ? "Loading…" : "Load more tasks"}</Button></div> : null}
+      <TaskListPagination hasMore={needsAttention ? attentionLimit < allAttentionIds.length : tasks.hasNextPage}
+        isLoadingMore={isLoadingMore} error={loadMoreError} loadMore={loadMore}
+        autoLoad={!deferredQuery && collection.activeFilterCount === 0} />
     </>}
   </section></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>;
 }
