@@ -1346,6 +1346,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }[] = [];
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
+    const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
+    const commentOrderKey = (sequence?: number) =>
+      1 + Math.min(sequence ?? 0, 999) / 1000;
     const deletedCommentIds = new Set(
       projectedComments
         .filter((comment) => Boolean(comment.deletedAt))
@@ -1365,8 +1368,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ms: comment.conversationAnchorAt
           ? toMs(comment.conversationAnchorAt)
           : toMs(comment.createdAt),
-        order:
-          1 + Math.min(comment.conversationAnchorSequence ?? 0, 999) / 1000,
+        order: commentOrderKey(comment.conversationAnchorSequence),
       });
     }
     visibleComments.forEach((comment, index) => {
@@ -1408,8 +1410,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? toMs(comment.conversationAnchorAt)
             : toMs(comment.createdAt),
         order: sourceAnchor
-          ? sourceAnchor.order + 0.0005
-          : 1 + Math.min(comment.conversationAnchorSequence ?? 0, 999) / 1000,
+          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
+          : commentOrderKey(comment.conversationAnchorSequence),
         id: item.id,
         item,
       });

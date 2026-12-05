@@ -60,6 +60,8 @@ import {
   type PreparedCloudSponsoredFastResponse,
 } from "./cloud-fast-response-key-store.js";
 import { logger } from "../middleware/logger.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
 
 function isCloudSponsoredProvider(provider: string | null | undefined): boolean {
   return provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER;
@@ -122,6 +124,31 @@ export type FastResponseExternalAuthorization = (
   request: Request,
 ) => Promise<FastResponsePromptInput>;
 
+function runClaimsComment(
+  run: {
+    id: string;
+    status?: string | null;
+    context: Record<string, unknown> | null | undefined;
+  },
+  commentId: string,
+): boolean {
+  const wakeCommentId =
+    typeof run.context?.wakeCommentId === "string"
+      ? run.context.wakeCommentId
+      : typeof run.context?.commentId === "string"
+        ? run.context.commentId
+        : null;
+  return (
+    wakeCommentId === commentId ||
+    queuedCommentIdsFromRunContext(run.context).includes(commentId) ||
+    firstTurnClaimedCommentIds({
+      id: run.id,
+      status: run.status,
+      contextSnapshot: run.context,
+    }).has(commentId)
+  );
+}
+
 /** A run created for this turn is not older work that this turn is waiting on. */
 export async function fastResponseTurnQueued(
   db: Db,
@@ -133,6 +160,7 @@ export async function fastResponseTurnQueued(
   if (!request.agentId) return false;
   const runs = await db
     .select({
+      id: heartbeatRuns.id,
       status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt,
       context: heartbeatRuns.contextSnapshot,
@@ -146,12 +174,10 @@ export async function fastResponseTurnQueued(
       ),
     );
   return runs.some((run) => {
-    const sourceCommentId =
-      run.context?.wakeCommentId ?? run.context?.commentId;
     const ownsTurn =
       run.context?.issueId === request.issueId &&
       (request.sourceCommentId
-        ? sourceCommentId === request.sourceCommentId
+        ? runClaimsComment(run, request.sourceCommentId)
         : run.createdAt >= request.acceptedAt);
     return (
       run.status === "queued" ||
@@ -161,21 +187,28 @@ export async function fastResponseTurnQueued(
 }
 
 /**
- * Web-UI follow-up comments (`!endpointId && sourceCommentId`) submitted while
- * another run is already running (or queued earlier) on the same issue go into
- * the bottom queued-message tray rather than starting immediately. Suppress
- * their fast responses so they neither inject premature acknowledgements into
- * an active turn nor leave orphaned receipts if edited or discarded in the tray.
+ * Web-UI follow-up comments (`!endpointId && agentId && sourceCommentId`)
+ * submitted while another run is already running (or queued earlier) on the
+ * same issue go into the bottom queued-message tray rather than starting
+ * immediately. Suppress their fast responses so they neither inject premature
+ * acknowledgements into an active turn nor leave orphaned receipts if edited
+ * or discarded in the tray. Board chat (`agentId == null`) streams without a
+ * heartbeat run and stays exempt.
  */
 async function isQueuedBehindActiveIssueRun(
   db: Db,
   request: Pick<
     FastResponseSource,
-    "companyId" | "issueId" | "sourceCommentId" | "endpointId" | "acceptedAt"
+    "companyId" | "issueId" | "agentId" | "sourceCommentId" | "endpointId" | "acceptedAt"
   >,
   knownExecutionRunId?: string | null,
 ): Promise<boolean> {
-  if (!request.issueId || !request.sourceCommentId || request.endpointId) {
+  if (
+    !request.issueId ||
+    !request.agentId ||
+    !request.sourceCommentId ||
+    request.endpointId
+  ) {
     return false;
   }
   const executionRunId =
@@ -196,15 +229,24 @@ async function isQueuedBehindActiveIssueRun(
   const issueMatch = executionRunId
     ? or(
         eq(heartbeatRuns.id, executionRunId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
-        sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+        and(
+          eq(heartbeatRuns.agentId, request.agentId),
+          or(
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
+            sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+          ),
+        ),
       )
-    : or(
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
-        sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+    : and(
+        eq(heartbeatRuns.agentId, request.agentId),
+        or(
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
+          sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+        ),
       );
   const runs = await db
     .select({
+      id: heartbeatRuns.id,
       status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt,
       context: heartbeatRuns.contextSnapshot,
@@ -218,24 +260,7 @@ async function isQueuedBehindActiveIssueRun(
       ),
     );
   return runs.some((run) => {
-    const ctx = run.context as Record<string, unknown> | null | undefined;
-    const wakeCommentId =
-      typeof ctx?.wakeCommentId === "string"
-        ? ctx.wakeCommentId
-        : typeof ctx?.commentId === "string"
-          ? ctx.commentId
-          : null;
-    const wakeCommentIds = Array.isArray(ctx?.wakeCommentIds)
-      ? ctx.wakeCommentIds
-      : [];
-    const firstTurnCommentIds = Array.isArray(ctx?.firstTurnCommentIds)
-      ? ctx.firstTurnCommentIds
-      : [];
-    const ownsTurn =
-      wakeCommentId === request.sourceCommentId ||
-      wakeCommentIds.includes(request.sourceCommentId) ||
-      firstTurnCommentIds.includes(request.sourceCommentId);
-    if (ownsTurn) return false;
+    if (runClaimsComment(run, request.sourceCommentId!)) return false;
     return (
       run.status === "running" ||
       (run.status === "queued" && run.createdAt < request.acceptedAt)

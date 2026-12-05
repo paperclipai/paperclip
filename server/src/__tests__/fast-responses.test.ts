@@ -1908,5 +1908,55 @@ describe("fast response accepted turns", () => {
         .from(fastResponseRequests)
         .where(eq(fastResponseRequests.sourceKey, `issue:${f.issueId}`)),
     ).toHaveLength(1);
+
+    // 7. Board chat (agentId: null, sourceCommentId set, endpointId unset) stays exempt even if the issue has a running run.
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: null,
+        responsibleUserId: "alice",
+        sourceCommentId: f.comment.id,
+        sourceKey: `board:${f.comment.id}`,
+        acceptedAt: f.source.acceptedAt,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `board:${f.comment.id}`)),
+    ).toHaveLength(1);
+
+    // 8. A comment already claimed by the active run's firstTurnQueuedInput receipt is NOT suppressed.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "running",
+        contextSnapshot: {
+          issueId: f.issueId,
+          wakeCommentId: otherCommentId,
+          firstTurnQueuedInput: {
+            schema: "paperclip.first-turn-queued-input.v1",
+            runId: activeRun!.id,
+            wakeupRequestIds: [randomUUID()],
+            commentIds: [f.comment.id],
+            claimedAt: new Date().toISOString(),
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, activeRun!.id));
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `first-turn-claimed:${f.comment.id}`,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `first-turn-claimed:${f.comment.id}`)),
+    ).toHaveLength(1);
   });
 });
