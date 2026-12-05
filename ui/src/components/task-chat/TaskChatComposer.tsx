@@ -871,7 +871,7 @@ export function TaskChatComposer({
   const showStop =
     !queuedEdit &&
     !submitting &&
-    body.trim().length === 0 &&
+    editorBody.trim().length === 0 &&
     attachments.length === 0 &&
     Boolean(onStop || stopControl.stopping);
   const uploadPending = attachments.some((item) => item.status === "uploading");
