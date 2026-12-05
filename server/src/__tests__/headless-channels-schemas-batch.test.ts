@@ -31,6 +31,8 @@ import {
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { executeCoalescedChannelPost } from "../services/headless-post-group-commit.js";
+import { claimTask } from "../services/headless-task-queue.js";
+import { assignTask } from "../services/headless-task-workflows.js";
 import { issueService } from "../services/issues.js";
 import { withRequestActor } from "../services/request-actor-context.js";
 import {
@@ -2288,5 +2290,49 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(replyKey(replies[0].comment.id)).toEqual([keyB]);
     expect(replyKey(replies[1].comment.id)).toEqual([null]);
     expect(rows.some((r) => r.apiKeyId === drainingKey)).toBe(false);
+  });
+
+  it("14. records the caller's API key on task claims and assignments written outside a request context", async () => {
+    const sessionActor = await resolveHeadlessActor(
+      db,
+      {
+        actor: {
+          type: "board",
+          userId: ownerUserId,
+          source: "session",
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        },
+        header: () => undefined,
+      } as any,
+      companyId,
+      { deploymentMode: "authenticated", requiredAction: "tasks.claim" },
+    );
+    const claimKey = randomUUID();
+    const assignKey = randomUUID();
+    const [prefixRow] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
+    const [toClaim, toAssign] = await db
+      .insert(issues)
+      .values([1, 2].map((n) => ({
+        companyId,
+        title: `Keyed task ${n}`,
+        status: "todo",
+        scope: "board" as const,
+        priority: "medium",
+        issueNumber: 9000 + n,
+        identifier: `${prefixRow!.issuePrefix}-${9000 + n}`,
+      })))
+      .returning();
+
+    const claim = await claimTask(db, companyId, { ...sessionActor, keyId: claimKey }, { issueId: toClaim!.id, leaseSec: 30 });
+    expect(claim?.issue.id).toBe(toClaim!.id);
+    await assignTask(db, toAssign!.id, { ...sessionActor, keyId: assignKey }, { assigneeAgentId: reviewerAgentId });
+
+    const rows = await db
+      .select({ entityId: activityLog.entityId, action: activityLog.action, apiKeyId: activityLog.apiKeyId })
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+    expect(rows.filter((r) => r.action === "issue.claimed").map((r) => [r.entityId, r.apiKeyId])).toEqual([[toClaim!.id, claimKey]]);
+    expect(rows.filter((r) => r.action === "issue.assigned").map((r) => [r.entityId, r.apiKeyId])).toEqual([[toAssign!.id, assignKey]]);
   });
 });
