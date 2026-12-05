@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { count, eq, inArray } from "drizzle-orm";
 import { agents, approvals, companies, createDb, getEmbeddedPostgresTestSupport, heartbeatRuns, issueAccessGrants, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
@@ -105,18 +106,40 @@ describePostgres("sidebar badge failure candidates", () => {
     await verify({ ...fixture.options, actor: { type: "none" } });
   });
 
-  it("rechecks private issue grants and deletion on every request", async () => {
+  it.each(["default", "sort"] as const)("rechecks private issue grants and deletion with the %s plan", async plan => {
+    const permissionFixture = await seedSidebarFixture(db, "empty");
+    fixtures.push(permissionFixture);
+    const { companyId, actorId, privateIssueId, publicIssueId } = permissionFixture;
+    const [privateAgentId, publicAgentId] = [randomUUID(), randomUUID()];
+    await db.insert(agents).values([
+      { id: privateAgentId, companyId, name: "Private run agent" },
+      { id: publicAgentId, companyId, name: "Public run agent" },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId: privateAgentId, issueId: privateIssueId, scopeKind: "issue", status: "failed", responsibleUserId: "user-1" },
+      { companyId, agentId: publicAgentId, issueId: publicIssueId, scopeKind: "issue", status: "failed", responsibleUserId: "user-1" },
+    ]);
     const service = sidebarBadgeService(db);
-    const options = { ...fixture.options, currentUserId: "user-1" };
-    const denied = await service.get(fixture.companyId, options);
-    const [grant] = await db.insert(issueAccessGrants).values({ issueId: fixture.privateIssueId, subjectType: "agent", subjectId: fixture.actorId, source: "explicit" }).returning();
-    const allowed = await service.get(fixture.companyId, options);
-    expect(allowed.failedRuns).toBe(denied.failedRuns + 1);
-    await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant!.id));
-    expect(await service.get(fixture.companyId, options)).toEqual(denied);
-    await db.delete(issues).where(eq(issues.id, fixture.publicIssueId));
-    expect((await service.get(fixture.companyId, options)).failedRuns).toBe(denied.failedRuns - 1);
-    await verify(options);
+    const options = { ...permissionFixture.options, currentUserId: "user-1" };
+    try {
+      if (plan === "sort") {
+        await db.$client.unsafe("SET enable_indexscan = off");
+        await db.$client.unsafe("SET enable_bitmapscan = off");
+      }
+      const denied = await service.get(companyId, options);
+      expect(denied.failedRuns).toBe(1);
+      const [grant] = await db.insert(issueAccessGrants).values({ issueId: privateIssueId, subjectType: "agent", subjectId: actorId, source: "explicit" }).returning();
+      expect((await service.get(companyId, options)).failedRuns).toBe(2);
+      await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant!.id));
+      expect(await service.get(companyId, options)).toEqual(denied);
+      await db.delete(issues).where(eq(issues.id, publicIssueId));
+      expect((await service.get(companyId, options)).failedRuns).toBe(0);
+    } finally {
+      if (plan === "sort") {
+        await db.$client.unsafe("RESET enable_indexscan");
+        await db.$client.unsafe("RESET enable_bitmapscan");
+      }
+    }
   });
 
   it("preserves equal-time input order with index and sort plans", async () => {
