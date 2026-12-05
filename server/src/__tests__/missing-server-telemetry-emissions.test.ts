@@ -8,6 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
@@ -29,6 +30,7 @@ import {
   routineRuns,
   routineTriggers,
   routines,
+  statusDecisionEffects,
   statusDecisions,
   workAssessments,
 } from "@paperclipai/db";
@@ -42,6 +44,8 @@ import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-co
 const telemetryMocks = vi.hoisted(() => ({
   track: vi.fn(),
   getTelemetryClient: vi.fn(),
+  emitAgentTaskRun: vi.fn(),
+  actualEmitAgentTaskRun: null as ((...args: unknown[]) => Promise<void>) | null,
 }));
 
 const nativeRunnerMocks = vi.hoisted(() => ({
@@ -54,6 +58,20 @@ vi.mock("../telemetry.js", () => ({
   trackCloudTrialExposure: vi.fn(),
 }));
 
+vi.mock("../services/agent-task-run-telemetry.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/agent-task-run-telemetry.js")>(
+    "../services/agent-task-run-telemetry.js",
+  );
+  telemetryMocks.actualEmitAgentTaskRun = actual.emitAgentTaskRun as unknown as (...args: unknown[]) => Promise<void>;
+  telemetryMocks.emitAgentTaskRun.mockImplementation((...args: unknown[]) =>
+    actual.emitAgentTaskRun(...(args as Parameters<typeof actual.emitAgentTaskRun>)),
+  );
+  return {
+    ...actual,
+    emitAgentTaskRun: telemetryMocks.emitAgentTaskRun,
+  };
+});
+
 vi.mock("../vendor/paperclip-runner/index.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../vendor/paperclip-runner/index.js")>()),
   executeNativeSession: nativeRunnerMocks.executeNativeSession,
@@ -64,6 +82,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
+import { validateExecutionReconciliation } from "../services/execution-recovery-resolution.js";
 import { createPostgresWatchdogAdapter } from "../modules/active-run-watchdog/adapters/postgres.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { onboardingSeedService } from "../services/onboarding-seed.js";
@@ -76,6 +95,14 @@ import {
   NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS,
   NATIVE_RESTART_EVIDENCE_HARD_CAP_MS,
 } from "../services/native-runtime/native-restart-recovery.js";
+import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
+import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
+import { projectCommittedRun } from "../services/native-runtime/native-run-projection.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import {
+  CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL,
+} from "../vendor/paperclip-runner/testing.js";
 import { nativeControllerAuthorityDigest } from "../services/native-runtime/native-runner-ownership.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
@@ -104,6 +131,11 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
   beforeEach(() => {
     capturedEvents = [];
     nativeRunnerMocks.executeNativeSession.mockReset();
+    telemetryMocks.emitAgentTaskRun.mockReset();
+    if (telemetryMocks.actualEmitAgentTaskRun) {
+      const actualEmit = telemetryMocks.actualEmitAgentTaskRun;
+      telemetryMocks.emitAgentTaskRun.mockImplementation((...args: unknown[]) => actualEmit(...args));
+    }
     telemetryMocks.track.mockReset();
     telemetryMocks.track.mockImplementation((event: string, dims: Record<string, unknown>) => {
       capturedEvents.push({
@@ -127,13 +159,15 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
     await db.delete(issueThreadInteractions);
     await db.delete(issueComments);
     await db.delete(issueRecoveryActions);
+    await db.delete(nativeRunFinalizations);
+    await db.delete(statusDecisionEffects);
     await db.delete(statusDecisions);
     await db.delete(workAssessments);
     await db.delete(nativeRunResults);
     await db.delete(completionContracts);
     await db.delete(environmentLeases);
-    await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRunEvents);
+    await db.delete(agentWakeupRequests);
     await db.delete(heartbeatRuns);
     await db.delete(companyOnboardingSeeds);
     await db.delete(issues);
@@ -1013,5 +1047,401 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
       expect(taskRunEvents[0]?.companyId).toBe(companyId);
       expect(taskRunEvents[0]?.person?.userId).toBe("user-creator");
     });
+  });
+
+  it("returns finalizeNativeRun and projectCommittedRun without awaiting emitAgentTaskRun when leaving retryable_failure", async () => {
+    const { companyId, agentId } = await seedBaseCompany();
+    const now = new Date();
+
+    // Case 1: projectCommittedRun transitioning failed/retryable_failure -> failed/committed must not await telemetry.
+    const projIssueId = randomUUID();
+    const projContractId = randomUUID();
+    const projRunId = randomUUID();
+    const projResultId = randomUUID();
+    await db.insert(issues).values({
+      id: projIssueId,
+      companyId,
+      title: "Non-blocking projection leaving retryable failure",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      createdByUserId: "user-creator",
+      responsibleUserId: "user-responsible",
+    });
+    await db.insert(completionContracts).values({
+      id: projContractId,
+      companyId,
+      issueId: projIssueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "telemetry-nonblocking-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {
+        revision: "telemetry-nonblocking-v1",
+        objective: "Project non-blocking",
+        criteria: [{ id: "objective", requirement: "Return immediately" }],
+      },
+      canonicalSha256: `contract-${projContractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    const [projRun] = await db.insert(heartbeatRuns).values({
+      id: projRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      runtimeMode: "native",
+      nativeIssueId: projIssueId,
+      nativePhase: "retryable_failure",
+      nativeSessionId: projRunId,
+      runnerInstanceId: randomUUID(),
+      completionContractId: projContractId,
+      completionContractSha256: `contract-${projContractId}`,
+      startedAt: new Date(now.getTime() - 10_000),
+      finishedAt: new Date(now.getTime() - 2_000),
+      errorCode: "provider_transport_failed",
+      contextSnapshot: { issueId: projIssueId },
+    }).returning();
+    await db.insert(nativeRunResults).values({
+      id: projResultId,
+      companyId,
+      issueId: projIssueId,
+      runId: projRunId,
+      completionContractId: projContractId,
+      serverFingerprint: `fp-${projResultId}`,
+      schemaStatus: "accepted",
+      resultJson: {
+        terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, runTerminalState: "failed", turnTerminalState: "failed" },
+      },
+      canonicalSha256: `sha-${projResultId}`,
+    });
+    const [projCoordinator] = await db.insert(nativeRunFinalizations).values({
+      runId: projRunId,
+      companyId,
+      issueId: projIssueId,
+      phase: "committed",
+      resultId: projResultId,
+    }).returning();
+
+    let releaseProjTelemetry!: () => void;
+    const pendingProjTelemetry = new Promise<void>((resolve) => {
+      releaseProjTelemetry = resolve;
+    });
+    telemetryMocks.emitAgentTaskRun.mockImplementationOnce(() => pendingProjTelemetry);
+    try {
+      const outcome = await Promise.race([
+        projectCommittedRun({ db, run: projRun!, coordinator: projCoordinator! }).then(() => "returned" as const),
+        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 250)),
+      ]);
+      expect(outcome).toBe("returned");
+      expect(telemetryMocks.emitAgentTaskRun).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseProjTelemetry();
+      await pendingProjTelemetry;
+    }
+
+    // Case 2: finalizeNativeRun transitioning failed/retryable_failure -> failed/committed must not await telemetry.
+    const finIssueId = randomUUID();
+    const finContractId = randomUUID();
+    const finRunId = randomUUID();
+    const finSessionId = randomUUID();
+    const finRunnerInstanceId = randomUUID();
+    const finContractSha = `contract-${finContractId}`;
+    await db.insert(issues).values({
+      id: finIssueId,
+      companyId,
+      title: "Non-blocking finalizer leaving retryable failure",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      createdByUserId: "user-creator",
+      responsibleUserId: "user-responsible",
+    });
+    await db.insert(completionContracts).values({
+      id: finContractId,
+      companyId,
+      issueId: finIssueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "telemetry-nonblocking-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {
+        revision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+        objective: "Finalize non-blocking",
+        criteria: [{ id: "objective", requirement: "Return immediately" }],
+      },
+      canonicalSha256: finContractSha,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: finRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: finIssueId,
+      nativeSessionId: finSessionId,
+      runnerInstanceId: finRunnerInstanceId,
+      completionContractId: finContractId,
+      completionContractSha256: finContractSha,
+      contextSnapshot: { issueId: finIssueId },
+    });
+    const port = new PaperclipControlPlanePort(db, {
+      companyId,
+      issueId: finIssueId,
+      runId: finRunId,
+      agentId,
+      sessionId: finSessionId,
+      completionContractId: finContractId,
+      completionContractSha256: finContractSha,
+      sourceInstanceId: finRunnerInstanceId,
+      controlPlaneSourceInstanceId: "telemetry-nonblocking-test",
+    });
+    await port.openRun({
+      identity: { runId: finRunId, sessionId: finSessionId, companyId, issueId: finIssueId, agentId },
+      backendKind: "mock",
+      sourceInstanceId: finRunnerInstanceId,
+    });
+    await port.completeRun({
+      result: {
+        ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        reportedWorkDisposition: "blocked",
+        completionClaim: {
+          ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim,
+          objectiveSatisfied: false,
+        },
+        blocker: {
+          reasonCode: "tool_error",
+          owner: { kind: "agent", name: "worker" },
+          unblockAction: "Retry after fixing tool failure.",
+          scope: "task_wide",
+        },
+      },
+      terminal: {
+        ...CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        reportedWorkDisposition: "blocked",
+        runTerminalState: "failed",
+        turnTerminalState: "failed",
+      },
+      callerResultId: `${finRunId}:result`,
+    });
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      nativePhase: "retryable_failure",
+      finishedAt: new Date(now.getTime() - 1_000),
+      errorCode: "provider_transport_failed",
+    }).where(eq(heartbeatRuns.id, finRunId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "retryable_failure",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+    }).where(eq(nativeRunFinalizations.runId, finRunId));
+
+    telemetryMocks.emitAgentTaskRun.mockClear();
+    let releaseFinTelemetry!: () => void;
+    const pendingFinTelemetry = new Promise<void>((resolve) => {
+      releaseFinTelemetry = resolve;
+    });
+    telemetryMocks.emitAgentTaskRun.mockImplementationOnce(() => pendingFinTelemetry);
+    try {
+      const outcome = await Promise.race([
+        finalizeNativeRun({
+          db,
+          runId: finRunId,
+          workspaceFinalizeStatus: "succeeded",
+          projectRunStatus: true,
+          skipNativeResponsePresentation: true,
+          skipExternalConversationSettlement: true,
+          skipNativeRecoveryNotices: true,
+          skipExternalAgentSettlement: true,
+        }).then(() => "returned" as const),
+        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 250)),
+      ]);
+      expect(outcome).toBe("returned");
+      expect(telemetryMocks.emitAgentTaskRun).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseFinTelemetry();
+      await pendingFinTelemetry;
+    }
+  });
+
+  it("emits agent.task_run when retiring a superseded native retry via restart recovery or session resumption", async () => {
+    const { companyId, agentId } = await seedBaseCompany();
+    const now = new Date();
+
+    async function seedSupersededRetryFixture(label: string) {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      const successorRunId = randomUUID();
+      const leaseId = randomUUID();
+      const workspaceId = randomUUID();
+      const providerLeaseId = `daytona-lease-${label}`;
+      const remoteCwd = `/workspace/${label}`;
+      const failedAt = new Date(now.getTime() - 60_000);
+
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: `Superseded retry ${label}`,
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        createdByUserId: "user-creator",
+        responsibleUserId: "user-responsible",
+        executionRunId: null,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "failed",
+        runtimeMode: "native",
+        runtimeModeResolvedAt: failedAt,
+        nativeIssueId: issueId,
+        nativePhase: "retryable_failure",
+        responsibleUserId: "user-responsible",
+        startedAt: new Date(failedAt.getTime() - 15_000),
+        finishedAt: failedAt,
+        errorCode: "provider_transport_failed",
+        contextSnapshot: { issueId },
+        runnerProfileJson: {
+          nativeWorkspaceSync: {
+            schema: "paperclip.native-workspace-sync/v3",
+            state: "prepared",
+            descriptorSha256: "a".repeat(64),
+            baselineSha256: "b".repeat(64),
+            finalHostSha256: null,
+            workspaceId,
+            leaseId,
+            providerLeaseId,
+            remoteCwd,
+            resourceDisposition: null,
+          },
+        },
+      });
+      await db.insert(nativeRunFinalizations).values({
+        runId,
+        companyId,
+        issueId,
+        phase: "retryable_failure",
+        attempt: 1,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: new Date(now.getTime() - 1_000),
+      });
+      await db.insert(environmentLeases).values({
+        id: leaseId,
+        companyId,
+        issueId,
+        heartbeatRunId: runId,
+        provider: "daytona",
+        providerLeaseId,
+        leasePolicy: "ephemeral",
+        status: "active",
+        metadata: { remoteCwd, driver: "sandbox" },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: successorRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "committed",
+        responsibleUserId: "user-responsible",
+        startedAt: new Date(failedAt.getTime() + 5_000),
+        finishedAt: new Date(failedAt.getTime() + 10_000),
+        contextSnapshot: {
+          issueId,
+          previousRunId: runId,
+          taskRetryRequestId: `retry-req-${label}`,
+        },
+      });
+      return { issueId, runId };
+    }
+
+    // Path 1: native-restart-recovery
+    const restartFixture = await seedSupersededRetryFixture("restart");
+    capturedEvents = [];
+    const restartDispositions = await claimNativeRestartRecoveries({
+      db,
+      restartKind: "hard",
+      runIds: [restartFixture.runId],
+      now,
+    });
+    expect(restartDispositions).toEqual([
+      { kind: "blocked", runId: restartFixture.runId, reason: "native_retry_superseded" },
+    ]);
+    await vi.waitFor(() => {
+      const taskRunEvents = capturedEvents.filter((e) => e.event === "agent.task_run");
+      expect(taskRunEvents).toHaveLength(1);
+      expect(taskRunEvents[0]?.dims).toMatchObject({
+        agent_id: agentId,
+        state: "failed",
+        adapter_type: "claude_local",
+        agent_role: "engineer",
+      });
+      expect(taskRunEvents[0]?.companyId).toBe(companyId);
+      expect(taskRunEvents[0]?.person?.userId).toBe("user-creator");
+    });
+
+    // Path 2: native-finalization-reconciler (claimNativeSessionResumptions)
+    const resumeFixture = await seedSupersededRetryFixture("resumption");
+    capturedEvents = [];
+    const resumeClaims = await claimNativeSessionResumptions({
+      db,
+      runnerInstanceId: "test-runner",
+      runIds: [resumeFixture.runId],
+      now,
+    });
+    expect(resumeClaims).toEqual([]);
+    const [retiredRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, resumeFixture.runId));
+    expect(retiredRun?.nativePhase).toBe("terminal_failure");
+    await vi.waitFor(() => {
+      const taskRunEvents = capturedEvents.filter((e) => e.event === "agent.task_run");
+      expect(taskRunEvents).toHaveLength(1);
+      expect(taskRunEvents[0]?.dims).toMatchObject({
+        agent_id: agentId,
+        state: "failed",
+        adapter_type: "claude_local",
+        agent_role: "engineer",
+      });
+      expect(taskRunEvents[0]?.companyId).toBe(companyId);
+      expect(taskRunEvents[0]?.person?.userId).toBe("user-creator");
+    });
+  });
+
+  it("requires an explicit root telemetryDb when validateExecutionReconciliation settles controller containment", async () => {
+    const { companyId, agentId } = await seedBaseCompany();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const actionId = randomUUID();
+
+    await expect(
+      validateExecutionReconciliation({
+        db,
+        telemetryDb: undefined as unknown as ReturnType<typeof createDb>,
+        companyId,
+        issueId,
+        agentId,
+        sourceRunId: runId,
+        controllerContainment: { actionId, actorId: "user-board" },
+        decision: {
+          runId,
+          providerStopped: true,
+          controllerStopped: true,
+          controllerAuthorityDigest: "a".repeat(64),
+          actionOutcome: "not_performed",
+          outcomeEvidence: "Verified original controller host stopped before containment.",
+        },
+      }),
+    ).rejects.toThrow("controller_containment_requires_root_telemetry_db");
   });
 });

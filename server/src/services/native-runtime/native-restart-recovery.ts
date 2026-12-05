@@ -50,8 +50,7 @@ import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { logger } from "../../middleware/logger.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { emitTerminalRunFailure } from "../agent-task-run-telemetry.js";
-import { isNewTerminalRunFailure } from "../run-failure-report.js";
+import { emitTerminalRunFailure, isNewTerminalRunFailure } from "../run-failure-report.js";
 import { nativeControllerAuthorityDigest, isNativeRunnerOwnershipHeld, readNativeRemoteExecutionOwnership } from "./native-runner-ownership.js";
 import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
@@ -1272,9 +1271,17 @@ export async function claimNativeRestartRecoveries(input: {
           reason: "result_already_persisted",
         } as const;
       }
-      if (!input.liveRunExecutions?.has(row.run.id) && await retireSupersededNativeRetry(tx as unknown as Db, {
-        run: row.run, coordinator: row.coordinator, issueExecutionRunId: row.issueExecutionRunId, now,
-      })) return { kind: "blocked", runId: row.run.id, reason: "native_retry_superseded" } as const;
+      const retiredSuperseded = !input.liveRunExecutions?.has(row.run.id)
+        ? await retireSupersededNativeRetry(tx as unknown as Db, {
+            run: row.run, coordinator: row.coordinator, issueExecutionRunId: row.issueExecutionRunId, now,
+          })
+        : null;
+      if (retiredSuperseded) {
+        if (isNewTerminalRunFailure(row.run, retiredSuperseded)) {
+          terminalRunToReport = retiredSuperseded;
+        }
+        return { kind: "blocked", runId: row.run.id, reason: "native_retry_superseded" } as const;
+      }
       const profile = row.run.runnerProfileJson ?? {};
       const storedRemoteWorkspace = remoteWorkspaceRunReferenceSchema.safeParse(profile.remoteWorkspace);
       const remoteWorkspace = readNativeWorkspaceSyncReference(profile.nativeWorkspaceSync)

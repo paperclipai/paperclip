@@ -7,8 +7,6 @@ import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
-import type { RunFailureReportOptions } from "./run-failure-diagnostics.js";
-import { isNewTerminalRunFailure, isPendingNativeRetry, isRunFailureStatus, reportRunFailure } from "./run-failure-report.js";
 import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -16,6 +14,36 @@ type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
   & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+
+export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
+export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
+
+export function isRunFailureStatus(status: string): status is RunFailureStatus {
+  return status === "failed" || status === "timed_out" || status === "cancelled";
+}
+
+/**
+ * A native run that waits for a same-run retry is stored as `failed` with
+ * `nativePhase: "retryable_failure"`. That is not terminal: the retry or the
+ * workspace copy-back retry can still finish the run as succeeded.
+ */
+export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
+  return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
+}
+
+/**
+ * Whether a status write is a new terminal failure for telemetry and
+ * `reportRunFailure`. A write into a pending native retry (`failed` with
+ * `nativePhase: "retryable_failure"`) is not terminal. A run that leaves a
+ * pending native retry into a terminal failure status counts, even when
+ * `status` stays `failed`, because its earlier write was skipped.
+ */
+export function isNewTerminalRunFailure(before: RunFailureTransitionState, after: RunFailureTransitionState): boolean {
+  if (!isRunFailureStatus(after.status)) return false;
+  if (isPendingNativeRetry(after)) return false;
+  if (after.status !== before.status) return true;
+  return isPendingNativeRetry(before);
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -305,33 +333,6 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
       "failed to emit agent.task_run telemetry",
     );
   }
-}
-
-/**
- * Emits post-commit terminal failure telemetry (`agent.task_run`) and, unless
- * disabled with `failureReport: false`, reports the failure to Sentry.
- * Skips pending native retries (`failed` with `nativePhase: "retryable_failure"`).
- * When `before` is provided, emits only when `isNewTerminalRunFailure(before, run)`
- * is true. Always fire-and-forget; never blocks or throws.
- */
-export function emitTerminalRunFailure(
-  db: Db,
-  run: HeartbeatRun,
-  options?: {
-    before?: Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase"> | null;
-    failureReport?: RunFailureReportOptions | false;
-  },
-): boolean {
-  if (options?.before !== undefined) {
-    if (!options.before || !isNewTerminalRunFailure(options.before, run)) return false;
-  } else if (!isRunFailureStatus(run.status) || isPendingNativeRetry(run)) {
-    return false;
-  }
-  void emitAgentTaskRun(db, run);
-  if (options?.failureReport !== false) {
-    void reportRunFailure(db, run, options?.failureReport);
-  }
-  return true;
 }
 
 /** Loads a committed run before emitting telemetry, keeping database rows out of application contracts. */

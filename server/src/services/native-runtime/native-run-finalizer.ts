@@ -2215,7 +2215,7 @@ export async function finalizeNativeRun(input: {
         void reportRunFailure(input.db, projection.after);
       } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
         && isNewTerminalRunFailure(projection.before, projection.after)) {
-        await emitAgentTaskRun(input.db, projection.after);
+        void emitAgentTaskRun(input.db, projection.after);
         void reportRunFailure(input.db, projection.after);
       }
       if (input.projectRunStatus)
