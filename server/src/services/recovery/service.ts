@@ -691,6 +691,7 @@ const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
+const PROVIDER_QUOTA_MONITOR_DISPATCH_GRACE_MS = 10 * 60 * 1000;
 
 export const ISSUE_TERMINAL_MIN_RUN_AGE_MS = 60_000;
 
@@ -4835,7 +4836,8 @@ export function recoveryService(
     if (
       !latestRun ||
       !issue.monitorNextCheckAt ||
-      issue.monitorNextCheckAt.getTime() <= now.getTime()
+      issue.monitorNextCheckAt.getTime() <=
+        now.getTime() - PROVIDER_QUOTA_MONITOR_DISPATCH_GRACE_MS
     )
       return false;
     const monitor = parseObject(parseObject(issue.executionPolicy).monitor);
