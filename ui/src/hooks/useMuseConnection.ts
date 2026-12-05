@@ -17,7 +17,7 @@ export function museConnectionState(connection: MuseConnection | undefined,
     && connection.canConfigureConnection && connection.enabled && connection.agentStatus !== "pending_approval";
   const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > Date.now();
   const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= Date.now();
-  const staleReceiver = passed && !!b?.lastReceiverContactAt
+  const staleReceiver = passed && !testing && !!b?.lastReceiverContactAt
     && Date.now() - Date.parse(b.lastReceiverContactAt) >= MUSE_RECEIVER_STALE_MS;
   return {
     paired: b?.paired ?? false, receiverDetected: b?.receiverDetected ?? false,

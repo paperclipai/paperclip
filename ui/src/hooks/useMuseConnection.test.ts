@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MuseBinding, MuseConnection } from "@paperclipai/shared";
-import { museConnectionState } from "./useMuseConnection";
+import { museConnectionState, useMuseConnectionState } from "./useMuseConnection";
 
 function binding(overrides: Partial<MuseBinding> = {}): MuseBinding {
   return {
@@ -60,5 +63,87 @@ describe("museConnectionState receiver staleness", () => {
       connection({ lastReceiverContactAt: stale }, { enabled: false }),
     );
     expect(state.problem).toBe("disabled");
+  });
+
+  it("keeps the current background test ahead of a stale check-in", () => {
+    const stale = new Date(Date.now() - 10 * 60_000).toISOString();
+    const challenge = new Date(Date.now() + 60_000).toISOString();
+    const state = museConnectionState(connection({
+      lastReceiverContactAt: stale, challengeExpiresAt: challenge,
+    }));
+    expect(state.testing).toBe(true);
+    expect(state.problem).toBeUndefined();
+  });
+});
+
+describe("useMuseConnectionState live refresh", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  function mount(state: MuseConnectionStateInput) {
+    const result = {} as { current: ReturnType<typeof useMuseConnectionState> };
+    function Harness() {
+      result.current = useMuseConnectionState(state);
+      return null;
+    }
+    act(() => root.render(createElement(Harness)));
+    return { result };
+  }
+  type MuseConnectionStateInput = Parameters<typeof useMuseConnectionState>[0];
+
+  it("flags receiver_stale the moment the stored check-in crosses the boundary", () => {
+    vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
+    const contact = new Date(Date.now() - 61_000).toISOString();
+    const { result } = mount(connection({ lastReceiverContactAt: contact }));
+    expect(result.current.problem).toBeUndefined();
+    act(() => vi.advanceTimersByTime(59_000));
+    expect(result.current.problem).toBe("receiver_stale");
+  });
+
+  it("flags receiver_stale exactly at the frozen boundary", () => {
+    vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
+    const contact = new Date(Date.now() - 119_000).toISOString();
+    const { result } = mount(connection({ lastReceiverContactAt: contact }));
+    expect(result.current.problem).toBeUndefined();
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(result.current.problem).toBe("receiver_stale");
+  });
+
+  it("lets the earlier deadline wake first when the challenge ends before the stale boundary", () => {
+    vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
+    const { result } = mount(connection({
+      lastReceiverContactAt: new Date(Date.now() - 61_000).toISOString(),
+      challengeExpiresAt: new Date(Date.now() + 30_000).toISOString(),
+    }));
+    expect(result.current.testing).toBe(true);
+    expect(result.current.problem).toBeUndefined();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(result.current.problem).toBe("no_recent_response");
+  });
+
+  it("lets the earlier deadline wake first when the stale boundary precedes the challenge expiry", () => {
+    vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
+    const { result } = mount(connection({
+      lastReceiverContactAt: new Date(Date.now() - 90_000).toISOString(),
+      challengeExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }));
+    expect(result.current.testing).toBe(true);
+    expect(result.current.problem).toBeUndefined();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(result.current.problem).toBeUndefined();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(result.current.problem).toBe("no_recent_response");
   });
 });
