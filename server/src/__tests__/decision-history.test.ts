@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import { attentionRoutes } from "../routes/attention.js";
+import { errorHandler } from "../middleware/index.js";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
@@ -455,5 +459,183 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     } finally {
       txSpy.mockRestore();
     }
+  });
+
+  it("paginates cleanly across multi-batch private rows and approval timestamp cutoffs in both sort orders", async () => {
+    vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const publicIssueId = randomUUID();
+    const privateIssueId = randomUUID();
+    const viewerId = "history-batch-viewer";
+    const otherUserId = "history-batch-other";
+    await db.insert(companies).values({ id: companyId, name: "History Batch Privacy", issuePrefix: "HBP" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Batch Agent", role: "engineer", adapterType: "codex_local" });
+    await db.insert(issues).values([
+      { id: publicIssueId, companyId, identifier: "HBP-1", title: "Public task", createdByUserId: viewerId },
+      { id: privateIssueId, companyId, identifier: "HBP-2", title: "Private task", visibility: "private", createdByUserId: otherUserId },
+    ]);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId });
+
+    const base = Date.parse("2026-10-20T12:00:00.000Z");
+    const at = (minuteOffset: number) => new Date(base + minuteOffset * 60_000);
+
+    // Seed 4 private interactions newer than 3 readable interactions, 2 private
+    // decisions newer than 1 readable decision, and 4 private approvals ahead of
+    // 2 readable approvals (one inside and one strictly outside the page-1 cutoff).
+    const readableInteractionIds = [randomUUID(), randomUUID(), randomUUID()];
+    const readableDecisionId = randomUUID();
+    const readableApprovalNewerId = randomUUID();
+    const readableApprovalOlderId = randomUUID();
+    const privateApprovalIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+
+    await db.insert(issueThreadInteractions).values([
+      ...[20, 19, 18, 17].map((offset) => ({
+        companyId, issueId: privateIssueId, kind: "ask_user_questions" as const, status: "answered" as const,
+        title: `Private Q ${offset}`, resolvedByUserId: viewerId, resolvedAt: at(offset),
+        payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] },
+      })),
+      { id: readableInteractionIds[0]!, companyId, issueId: publicIssueId, kind: "ask_user_questions", status: "answered",
+        title: "Public Q 1", resolvedByUserId: viewerId, resolvedAt: at(12), payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] } },
+      { id: readableInteractionIds[1]!, companyId, issueId: publicIssueId, kind: "ask_user_questions", status: "answered",
+        title: "Public Q 2", resolvedByUserId: viewerId, resolvedAt: at(10), payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] } },
+      { id: readableInteractionIds[2]!, companyId, issueId: publicIssueId, kind: "ask_user_questions", status: "answered",
+        title: "Public Q 3", resolvedByUserId: viewerId, resolvedAt: at(6), payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] } },
+    ]);
+    await db.insert(decisions).values([
+      ...[16, 15].map((offset) => ({
+        companyId, originIssueId: privateIssueId, originAgentId: agentId, originRunId: runId,
+        title: `Private D ${offset}`, body: "Choose", options: [{ id: "yes", label: "Yes", effects: [] }],
+        chosenOptionId: "yes", status: "decided" as const, decidedAt: at(offset), expiresAt: at(offset),
+        decidedByUserId: viewerId, signedSpec: "test", targetSnapshots: {},
+      })),
+      { id: readableDecisionId, companyId, originIssueId: publicIssueId, originAgentId: agentId, originRunId: runId,
+        title: "Public D 1", body: "Choose", options: [{ id: "yes", label: "Yes", effects: [] }],
+        chosenOptionId: "yes", status: "decided", decidedAt: at(8), expiresAt: at(8),
+        decidedByUserId: viewerId, signedSpec: "test", targetSnapshots: {} },
+    ]);
+    await db.insert(approvals).values([
+      ...privateApprovalIds.map((id, idx) => ({
+        id, companyId, type: "request_board_approval", status: "approved",
+        requestedByAgentId: agentId, decidedByUserId: viewerId, decidedAt: at(25 - idx),
+        payload: { title: `Private A ${idx}`, issueId: privateIssueId },
+      })),
+      { id: readableApprovalNewerId, companyId, type: "request_board_approval", status: "approved",
+        requestedByAgentId: agentId, decidedByUserId: viewerId, decidedAt: at(11),
+        payload: { title: "Public A newer", issueId: publicIssueId } },
+      { id: readableApprovalOlderId, companyId, type: "request_board_approval", status: "approved",
+        requestedByAgentId: agentId, decidedByUserId: viewerId, decidedAt: at(2),
+        payload: { title: "Public A older", issueId: publicIssueId } },
+    ]);
+    await db.insert(issueApprovals).values([
+      ...privateApprovalIds.map((approvalId) => ({ companyId, issueId: privateIssueId, approvalId })),
+      { companyId, issueId: publicIssueId, approvalId: readableApprovalNewerId },
+      { companyId, issueId: publicIssueId, approvalId: readableApprovalOlderId },
+    ]);
+
+    const service = decisionHistoryService(db);
+    const actor = { type: "board" as const, userId: viewerId, ignoreInstanceAdmin: true, authorizingUserId: viewerId };
+    const expectedNewest = [
+      readableInteractionIds[0]!,
+      readableApprovalNewerId,
+      readableInteractionIds[1]!,
+      readableDecisionId,
+      readableInteractionIds[2]!,
+      readableApprovalOlderId,
+    ];
+
+    for (const sort of ["newest", "oldest"] as const) {
+      const full = await service.list(companyId, { actor, userId: viewerId, scope: "mine", sort, limit: 100 });
+      const expected = sort === "newest" ? expectedNewest : [...expectedNewest].reverse();
+      expect(full.items.map((item) => item.sourceId), `${sort} full list`).toEqual(expected);
+
+      const paged: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await service.list(companyId, { actor, userId: viewerId, scope: "mine", sort, limit: 2, cursor });
+        paged.push(...page.items.map((item) => item.sourceId));
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      expect(paged, `${sort} cursor-paginated list`).toEqual(expected);
+    }
+  });
+
+  it("emits Server-Timing phases without raw identifiers on /attention/history and includes handled-for budget receipts", async () => {
+    const companyId = randomUUID();
+    const policyId = randomUUID();
+    const approvalId = randomUUID();
+    const incidentId = randomUUID();
+    const viewerId = "history-timing-viewer";
+    const otherUserId = "history-timing-actor";
+    await db.insert(companies).values({
+      id: companyId, name: "History Timing Co", issuePrefix: "HTC", budgetOwnerUserId: viewerId,
+    });
+    await db.insert(budgetPolicies).values({
+      id: policyId, companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents",
+      windowKind: "calendar_month_utc", amount: 1000, warnPercent: 80, hardStopEnabled: true, notifyEnabled: true, isActive: true,
+    });
+    await db.insert(approvals).values({
+      id: approvalId, companyId, type: "budget_override_required", status: "approved",
+      decidedByUserId: otherUserId, decidedAt: new Date("2026-10-25T10:00:00.000Z"),
+      payload: { title: "Budget hard stop" },
+    });
+    await db.insert(budgetIncidents).values({
+      id: incidentId, companyId, policyId, scopeType: "company", scopeId: companyId, metric: "billed_cents",
+      windowKind: "calendar_month_utc", windowStart: new Date("2026-10-01T00:00:00.000Z"),
+      windowEnd: new Date("2026-11-01T00:00:00.000Z"), thresholdType: "hard",
+      amountLimit: 1000, amountObserved: 1200, status: "resolved", approvalId,
+      resolvedAt: new Date("2026-10-25T10:00:00.000Z"),
+    });
+    await db.insert(activityLog).values({
+      companyId, actorType: "user", actorId: otherUserId, action: "budget.incident_resolved",
+      entityType: "budget_incident", entityId: incidentId,
+      details: {
+        handledForUserId: viewerId,
+        receipt: {
+          outcome: "limit_raised", sourceKind: "budget_alert", sourceId: incidentId,
+          issueId: null, title: "Budget hard stop", actorUserId: otherUserId,
+        },
+      },
+      createdAt: new Date("2026-10-25T10:00:00.000Z"),
+    });
+
+    const app = express();
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = {
+        type: "board", source: "session", userId: viewerId, companyIds: [companyId], isInstanceAdmin: false,
+      };
+      next();
+    });
+    app.use("/api", attentionRoutes(db));
+    app.use(errorHandler);
+
+    const handledRes = await request(app)
+      .get(`/api/companies/${companyId}/attention/history?scope=mine&handledForMe=true&limit=20`)
+      .expect(200);
+    expect(handledRes.body.items).toHaveLength(1);
+    expect(handledRes.body.items[0]).toMatchObject({
+      sourceKind: "approval",
+      sourceId: approvalId,
+      handledForUserId: viewerId,
+    });
+    const handledTiming = String(handledRes.headers["server-timing"] ?? "");
+    expect(handledTiming).toContain("paperclip_attention_history;dur=");
+    expect(handledTiming).toContain("history_bootstrap;dur=");
+    expect(handledTiming).toContain("history_scope_inputs;dur=");
+    expect(handledTiming).toContain("history_approvals;dur=");
+    expect(handledTiming).toContain("history_handled_for;dur=");
+    expect(handledTiming).not.toContain(companyId);
+    expect(handledTiming).not.toContain(viewerId);
+    expect(handledTiming).not.toContain(approvalId);
+
+    const mineRes = await request(app)
+      .get(`/api/companies/${companyId}/attention/history?scope=mine&limit=20`)
+      .expect(200);
+    expect(mineRes.body.items.map((item: { sourceId: string }) => item.sourceId)).toContain(approvalId);
+    const mineTiming = String(mineRes.headers["server-timing"] ?? "");
+    expect(mineTiming).toContain("history_interactions;dur=");
+    expect(mineTiming).toContain("history_decisions;dur=");
+    expect(mineTiming).toContain("history_approvals;dur=");
   });
 });
