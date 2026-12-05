@@ -14,6 +14,7 @@ import {
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
+import { parseSqlTimestamp } from "./issue-comment-stats.js";
 
 /**
  * Local inbox audit actions that do not count as canonical task activity when
@@ -143,13 +144,6 @@ export type ParticipationCandidateSelection = {
   ids: string[];
   lastActivityByIssueId: Map<string, ParticipationCandidateLastActivity> | null;
 };
-
-function parseCandidateTimestamp(value: unknown): Date | null {
-  if (value == null) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-  const parsed = new Date(String(value));
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
 
 /**
  * Single-query CTE pipeline for `issueService.list` when
@@ -439,8 +433,8 @@ export async function selectParticipationCandidates(
   const lastActivityByIssueId = new Map<string, ParticipationCandidateLastActivity>();
   for (const row of typedRows) {
     lastActivityByIssueId.set(row.id, {
-      latestCommentAt: parseCandidateTimestamp(row.latest_comment_at),
-      latestLogAt: parseCandidateTimestamp(row.latest_log_at),
+      latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
+      latestLogAt: parseSqlTimestamp(row.latest_log_at),
     });
   }
   return {

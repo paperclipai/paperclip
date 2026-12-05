@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { companies, companyMemberships, createDb, issues, principalPermissionGrants } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, issues, principalPermissionGrants } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -31,6 +31,7 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
 
   afterEach(async () => {
     await db.delete(issues);
+    await db.delete(agents);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
     await db.delete(companies);
@@ -282,14 +283,6 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
       requireBoardApprovalForNewAgents: false,
     });
     await seedCloudTenantMember(companyId);
-    await db.insert(companyMemberships).values({
-      companyId,
-      principalType: "user",
-      principalId: "limited-user-1",
-      status: "active",
-      membershipRole: "member",
-      updatedAt: new Date(),
-    });
     await db.insert(issues).values([
       {
         id: visibleId,
@@ -297,7 +290,7 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
         title: "Visible task",
         status: "todo",
         priority: "medium",
-        createdByUserId: "limited-user-1",
+        createdByUserId: "cloud-user-1",
       },
       {
         id: privateId,
@@ -341,28 +334,79 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
     expect(rowsTiming).toMatch(/issues_blocker_attention;dur=\d+\.\d/);
     expect(rowsTiming).toMatch(/issues_review_attention;dur=\d+\.\d/);
 
-    // Non-company-scope actor must not see the private issue (fail-closed post-filter path).
+    // Low-trust agent is denied `company_scope:read`, while open issues still pass
+    // SQL `readCondition`. Downstream Wave 4 reads must wait until `filterIssuesForActor`
+    // finishes and must never receive issues outside the agent's trust boundary.
+    const outsideBoundaryOpenId = randomUUID();
+    await db.insert(issues).values({
+      id: outsideBoundaryOpenId,
+      companyId,
+      title: "Open task outside trust boundary",
+      status: "in_review",
+      priority: "high",
+      visibility: "open",
+      createdByUserId: "cloud-user-1",
+    });
+    const [restrictedAgent] = await db.insert(agents).values({
+      companyId,
+      name: "Restricted reviewer",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: visibleId },
+        },
+      },
+    }).returning();
+
     const limitedApp = express();
     limitedApp.use(express.json());
     limitedApp.use((req, _res, next) => {
       (req as any).actor = {
-        type: "board",
-        userId: "limited-user-1",
-        companyIds: [companyId],
-        memberships: [{ companyId, membershipRole: "member", status: "active" }],
-        source: "cloud_tenant",
-        isInstanceAdmin: false,
+        type: "agent",
+        agentId: restrictedAgent!.id,
+        companyId,
+        source: "agent_key",
       };
       next();
     });
     limitedApp.use("/api", issueRoutes(db, {} as any));
     limitedApp.use(errorHandler);
 
-    const limitedRes = await request(limitedApp)
-      .get(`/api/companies/${companyId}/issues`)
-      .query({ view: "rows", ids: `${visibleId},${privateId}`, limit: "20" });
+    const executedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const client = db.$client as unknown as { unsafe: (q: string, p?: unknown[]) => unknown };
+    const origUnsafe = client.unsafe.bind(client);
+    client.unsafe = (q: string, p?: unknown[]) => {
+      executedQueries.push({ sql: q, params: Array.isArray(p) ? p : [] });
+      return origUnsafe(q, p);
+    };
+    let limitedRes: request.Response;
+    try {
+      limitedRes = await request(limitedApp)
+        .get(`/api/companies/${companyId}/issues`)
+        .query({ view: "rows", ids: `${visibleId},${outsideBoundaryOpenId}`, limit: "20" });
+    } finally {
+      client.unsafe = origUnsafe;
+    }
+
     expect(limitedRes.status, JSON.stringify(limitedRes.body)).toBe(200);
     expect(limitedRes.body.map((issue: { id: string }) => issue.id)).toEqual([visibleId]);
-    expect(limitedRes.headers["server-timing"] ?? "").toMatch(/paperclip_issues;dur=\d+\.\d/);
+    const limitedTiming = limitedRes.headers["server-timing"] ?? "";
+    expect(limitedTiming).toMatch(/paperclip_issues;dur=\d+\.\d/);
+    expect(limitedTiming).toMatch(/issues_filter;dur=\d+\.\d/);
+    const filterReadIdx = executedQueries.findIndex(
+      (q) => q.sql.includes("ARRAY[") && q.sql.includes('from "issues"'),
+    );
+    const interruptionIdx = executedQueries.findIndex((q) =>
+      q.sql.includes("requested_interruption_issues"),
+    );
+    expect(filterReadIdx).toBeGreaterThanOrEqual(0);
+    expect(interruptionIdx).toBeGreaterThan(filterReadIdx);
+    const serializedInterruptionParams = JSON.stringify(executedQueries[interruptionIdx]!.params);
+    expect(serializedInterruptionParams).toContain(visibleId);
+    expect(serializedInterruptionParams).not.toContain(outsideBoundaryOpenId);
   });
 });

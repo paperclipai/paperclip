@@ -3,6 +3,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInboxMineTiming } from "./inbox-mine-timing.js";
+import { mapWithConcurrency } from "./issue-comment-stats.js";
 import {
   ISSUE_LIST_OTEL_TRACER_NAME,
   createIssueListTiming,
@@ -165,5 +166,23 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
     expect(header).toMatch(/^paperclip_issues;dur=\d+\.\d/);
     expect(header).toContain("issues_access;dur=");
     expect(header).toContain("issues_query;dur=");
+  });
+
+  it("caps parallel chunk execution at the configured concurrency limit while preserving order", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const results = await mapWithConcurrency(
+      Array.from({ length: 12 }, (_, idx) => idx),
+      4,
+      async (item) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return item * 10;
+      },
+    );
+    expect(peak).toBe(4);
+    expect(results).toEqual([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]);
   });
 });

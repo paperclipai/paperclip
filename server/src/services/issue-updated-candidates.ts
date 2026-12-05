@@ -7,19 +7,13 @@ import {
 } from "@paperclipai/db";
 import { automaticReadRecoveryCleanupCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS } from "./issue-participation-candidates.js";
+import { parseSqlTimestamp } from "./issue-comment-stats.js";
 
 export type IssueUpdatedCandidate = {
   id: string;
   latestCommentAt: Date | null;
   latestLogAt: Date | null;
 };
-
-function parseTimestamp(value: unknown): Date | null {
-  if (value == null) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-  const parsed = new Date(String(value));
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
 
 /**
  * Two-phase Top-K cutoff candidate selector for `issueService.list` when
@@ -197,7 +191,7 @@ export async function selectUpdatedCandidatePage(
     latest_log_at: Date | string | null;
   }>).map((row) => ({
     id: row.id,
-    latestCommentAt: parseTimestamp(row.latest_comment_at),
-    latestLogAt: parseTimestamp(row.latest_log_at),
+    latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
+    latestLogAt: parseSqlTimestamp(row.latest_log_at),
   }));
 }

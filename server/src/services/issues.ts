@@ -39,6 +39,12 @@ import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition, selectParticipationCandidates } from "./issue-participation-candidates.js";
 import { selectUpdatedCandidatePage } from "./issue-updated-candidates.js";
+import {
+  ISSUE_BATCH_CHUNK_CONCURRENCY,
+  mapWithConcurrency,
+  parseSqlTimestamp,
+  readUserCommentStatsForIssues,
+} from "./issue-comment-stats.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
@@ -3382,8 +3388,10 @@ async function labelMapForIssues(
 ): Promise<Map<string, IssueLabelRow[]>> {
   const map = new Map<string, IssueLabelRow[]>();
   if (issueIds.length === 0) return map;
-  const chunkResults = await Promise.all(
-    chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((issueIdChunk) =>
+  const chunkResults = await mapWithConcurrency<string[], Array<{ issueId: string; label: IssueLabelRow }>>(
+    chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE),
+    ISSUE_BATCH_CHUNK_CONCURRENCY,
+    async (issueIdChunk) =>
       dbOrTx
         .select({
           issueId: issueLabels.issueId,
@@ -3393,7 +3401,6 @@ async function labelMapForIssues(
         .innerJoin(labels, eq(issueLabels.labelId, labels.id))
         .where(inArray(issueLabels.issueId, issueIdChunk))
         .orderBy(asc(labels.name), asc(labels.id)),
-    ),
   );
   for (const rows of chunkResults) {
     for (const row of rows) {
@@ -3441,24 +3448,30 @@ async function watchdogMapForIssues(
     ids.push(row.id);
     byCompany.set(row.companyId, ids);
   }
-  await Promise.all(
-    [...byCompany.entries()].flatMap(([companyId, issueIds]) =>
-      chunkList([...new Set(issueIds)], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map(async (issueIdChunk) => {
-        const watchdogRows = await dbOrTx
-          .select()
-          .from(issueWatchdogs)
-          .where(
-            and(
-              eq(issueWatchdogs.companyId, companyId),
-              inArray(issueWatchdogs.issueId, issueIdChunk),
-              eq(issueWatchdogs.status, "active"),
-            ),
-          );
-        for (const row of watchdogRows) {
-          map.set(row.issueId, summarizeIssueWatchdog(row));
-        }
-      }),
-    ),
+  const watchdogWork = [...byCompany.entries()].flatMap(([companyId, issueIds]) =>
+    chunkList([...new Set(issueIds)], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((issueIdChunk) => ({
+      companyId,
+      issueIdChunk,
+    })),
+  );
+  await mapWithConcurrency(
+    watchdogWork,
+    ISSUE_BATCH_CHUNK_CONCURRENCY,
+    async ({ companyId, issueIdChunk }) => {
+      const watchdogRows = await dbOrTx
+        .select()
+        .from(issueWatchdogs)
+        .where(
+          and(
+            eq(issueWatchdogs.companyId, companyId),
+            inArray(issueWatchdogs.issueId, issueIdChunk),
+            eq(issueWatchdogs.status, "active"),
+          ),
+        );
+      for (const row of watchdogRows) {
+        map.set(row.issueId, summarizeIssueWatchdog(row));
+      }
+    },
   );
   return map;
 }
@@ -4943,27 +4956,33 @@ async function listIssueReviewAttentionMap(
   if (knownNonWaitingReviewIds.length === 0 && unknownSlackReviewIds.length === 0) return result;
 
   const reviewIssues: Array<Pick<IssueRow, keyof typeof reviewAttentionIssueSelect>> = [];
-  const [knownReviewChunks, unknownReviewChunks] = await Promise.all([
-    Promise.all(
-      chunkList(knownNonWaitingReviewIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((chunk) =>
-        dbOrTx
-          .select(reviewAttentionIssueSelect)
-          .from(issues)
-          .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk))),
-      ),
-    ),
-    Promise.all(
-      chunkList(unknownSlackReviewIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((chunk) =>
-        dbOrTx
-          .select(reviewAttentionIssueSelect)
-          .from(issues)
-          .where(
-            and(eq(issues.companyId, companyId), inArray(issues.id, chunk), nonIdleSlackIssueCondition()),
-          ),
-      ),
-    ),
-  ]);
-  for (const rows of [...knownReviewChunks, ...unknownReviewChunks]) {
+  const reviewChunkWork = [
+    ...chunkList(knownNonWaitingReviewIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((chunk) => ({
+      chunk,
+      filterSlack: false,
+    })),
+    ...chunkList(unknownSlackReviewIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((chunk) => ({
+      chunk,
+      filterSlack: true,
+    })),
+  ];
+  const reviewChunks = await mapWithConcurrency<
+    { chunk: string[]; filterSlack: boolean },
+    Array<Pick<IssueRow, keyof typeof reviewAttentionIssueSelect>>
+  >(
+    reviewChunkWork,
+    ISSUE_BATCH_CHUNK_CONCURRENCY,
+    async ({ chunk, filterSlack }) =>
+      dbOrTx
+        .select(reviewAttentionIssueSelect)
+        .from(issues)
+        .where(
+          filterSlack
+            ? and(eq(issues.companyId, companyId), inArray(issues.id, chunk), nonIdleSlackIssueCondition())
+            : and(eq(issues.companyId, companyId), inArray(issues.id, chunk)),
+        ),
+  );
+  for (const rows of reviewChunks) {
     reviewIssues.push(...rows);
   }
   if (reviewIssues.length === 0) return result;
@@ -5566,13 +5585,6 @@ function withActiveRuns(
   }));
 }
 
-function parseExecutedTimestamp(value: unknown): Date | null {
-  if (value == null) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-  const parsed = new Date(String(value));
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
 async function userCommentStatsForIssues(
   dbOrTx: any,
   companyId: string,
@@ -5580,90 +5592,15 @@ async function userCommentStatsForIssues(
   issueIds: string[],
   options?: { alreadyTouched?: boolean },
 ): Promise<IssueUserCommentStats[]> {
-  if (issueIds.length === 0) return [];
-  const chunkResults = await Promise.all(
-    chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map(async (issueIdChunk) => {
-      const unread = unreadForUserCondition(
-        companyId,
-        userId,
-        {
-          lastCommentAt: sql`issues.last_comment_at`,
-          lastReadAt: sql`issues.last_read_at`,
-          lastExternalCommentAt: sql`issues.last_external_comment_at`,
-        },
-        {
-          scopedIssueIds: issueIdChunk,
-          alreadyTouched: options?.alreadyTouched,
-        },
-      );
-      const rawRows = await dbOrTx.execute(sql<{
-        issueId: string;
-        myLastCommentAt: Date | string | null;
-        lastExternalCommentAt: Date | string | null;
-        isUnreadForMe: boolean;
-      }>`
-        WITH
-          comment_stats AS MATERIALIZED (
-            SELECT
-              ${issueComments.issueId} AS id,
-              MAX(CASE WHEN ${issueComments.authorUserId} = ${userId} AND ${directHumanCommentCondition()}
-                THEN ${issueComments.createdAt} END) AS last_comment_at,
-              MAX(CASE WHEN ${issueComments.deletedAt} IS NULL
-                  AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
-                THEN ${issueComments.createdAt} END) AS last_external_comment_at
-            FROM ${issueComments}
-            WHERE ${issueComments.companyId} = ${companyId}
-              AND ${issueComments.issueId} = ANY(${sql.param(issueIdChunk)}::uuid[])
-            GROUP BY ${issueComments.issueId}
-          ),
-          issue_facts AS (
-            SELECT
-              i.id,
-              i.company_id,
-              i.status,
-              i.created_by_user_id,
-              i.created_by_agent_id,
-              i.assignee_user_id,
-              i.created_at,
-              i.origin_kind,
-              cs.last_comment_at,
-              cs.last_external_comment_at,
-              rs.last_read_at
-            FROM ${issues} i
-            LEFT JOIN comment_stats cs ON cs.id = i.id
-            LEFT JOIN ${issueReadStates} rs
-              ON rs.company_id = ${companyId}
-              AND rs.issue_id = i.id
-              AND rs.user_id = ${userId}
-            WHERE i.company_id = ${companyId}
-              AND i.id = ANY(${sql.param(issueIdChunk)}::uuid[])
-          )
-        SELECT
-          issues.id::text AS "issueId",
-          issues.last_comment_at AS "myLastCommentAt",
-          issues.last_external_comment_at AS "lastExternalCommentAt",
-          COALESCE(${unread}, false) AS "isUnreadForMe"
-        FROM issue_facts AS issues
-      `);
-      const rows = (Array.isArray(rawRows) ? rawRows : Array.from(rawRows as Iterable<unknown>)) as Array<{
-        issueId: string;
-        myLastCommentAt: Date | string | null;
-        lastExternalCommentAt: Date | string | null;
-        isUnreadForMe: boolean;
-      }>;
-      const byIssueId = new Map(rows.map((row) => [row.issueId, row]));
-      return issueIdChunk.map((issueId) => {
-        const row = byIssueId.get(issueId);
-        return {
-          issueId,
-          myLastCommentAt: parseExecutedTimestamp(row?.myLastCommentAt ?? null),
-          lastExternalCommentAt: parseExecutedTimestamp(row?.lastExternalCommentAt ?? null),
-          isUnreadForMe: row?.isUnreadForMe === true,
-        };
-      });
-    }),
+  return readUserCommentStatsForIssues(
+    dbOrTx,
+    companyId,
+    userId,
+    issueIds,
+    ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+    (facts, unreadOptions) => unreadForUserCondition(companyId, userId, facts, unreadOptions),
+    options,
   );
-  return chunkResults.flat();
 }
 
 async function userReadStatsForIssues(
@@ -5673,8 +5610,10 @@ async function userReadStatsForIssues(
   issueIds: string[],
 ): Promise<IssueReadStat[]> {
   if (issueIds.length === 0) return [];
-  const chunkResults = await Promise.all(
-    chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map((issueIdChunk) =>
+  const chunkResults = await mapWithConcurrency<string[], IssueReadStat[]>(
+    chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE),
+    ISSUE_BATCH_CHUNK_CONCURRENCY,
+    async (issueIdChunk) =>
       dbOrTx
         .select({
           issueId: issueReadStates.issueId,
@@ -5688,7 +5627,6 @@ async function userReadStatsForIssues(
             inArray(issueReadStates.issueId, issueIdChunk),
           ),
         ),
-    ),
   );
   return chunkResults.flat();
 }
@@ -5705,8 +5643,12 @@ async function lastActivityStatsForIssues(
     ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
     sql`, `,
   );
-  await Promise.all(
-    chunkList(uniqueIssueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE).map(async (issueIdChunk) => {
+  // Each chunk executes two concurrent queries (comments + activity_log), so cap
+  // chunk concurrency at half the per-helper budget to keep <= 4 queries in flight.
+  await mapWithConcurrency(
+    chunkList(uniqueIssueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE),
+    Math.max(1, Math.floor(ISSUE_BATCH_CHUNK_CONCURRENCY / 2)),
+    async (issueIdChunk) => {
       const [commentResult, logResult] = await Promise.all([
         dbOrTx.execute(sql<{ issueId: string; latestCommentAt: Date | string | null }>`
           SELECT target.issue_id::text AS "issueId", lc.created_at AS "latestCommentAt"
@@ -5750,7 +5692,7 @@ async function lastActivityStatsForIssues(
       }>;
 
       for (const row of commentRows) {
-        const latestCommentAt = parseExecutedTimestamp(row.latestCommentAt);
+        const latestCommentAt = parseSqlTimestamp(row.latestCommentAt);
         const existing = byIssueId.get(row.issueId);
         if (existing) existing.latestCommentAt = latestCommentAt;
         else {
@@ -5762,7 +5704,7 @@ async function lastActivityStatsForIssues(
         }
       }
       for (const row of logRows) {
-        const latestLogAt = parseExecutedTimestamp(row.latestLogAt);
+        const latestLogAt = parseSqlTimestamp(row.latestLogAt);
         const existing = byIssueId.get(row.issueId);
         if (existing) existing.latestLogAt = latestLogAt;
         else {
@@ -5773,7 +5715,7 @@ async function lastActivityStatsForIssues(
           });
         }
       }
-    }),
+    },
   );
   return [...byIssueId.values()];
 }
