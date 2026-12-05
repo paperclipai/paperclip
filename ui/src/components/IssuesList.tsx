@@ -2170,7 +2170,8 @@ function StreamlinedIssuesList({
         </p>
       )}
       {hierarchy.error ? <div role="alert" className="flex items-center gap-2 text-sm text-destructive"><p>{describeError(hierarchy.error, { action: "load task hierarchy" }).body}</p><Button variant="outline" size="sm" onClick={hierarchy.refetch}>Retry hierarchy</Button></div> : null}
-      {!collectionLoading && !error && !externalObjectFilterError && visibleListRowCount === 0 && viewState.viewMode === "list" && (
+      {!collectionLoading && !error && !externalObjectFilterError && visibleListRowCount === 0 && viewState.viewMode === "list"
+        && !hasMoreIssues && !isLoadingMoreIssues && !loadMoreIssuesError && !hierarchy.error && (
         <EmptyState
           icon={CircleDot}
           message="No tasks match the current filters or search."
