@@ -1963,6 +1963,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(wakeup.mock.calls.map(([agentId]) => agentId).sort()).toEqual([firstAgent, secondAgent].sort());
     });
 
+    it("still raises the earlier task's card when the latching task's own card cannot be created", async () => {
+      const t = await setup("earlier-task-conflict", 2);
+      const [firstAgent, secondAgent] = t.agentIds as [string, string];
+      const intents = connectionIntentService(db);
+      const first = await t.run(firstAgent, "failed", "claude_auth_required", await t.attributionFor(firstAgent));
+      expect(await intents.requestForRunAuthFailure(first.runId)).toBeNull();
+      const second = await t.run(secondAgent, "failed", "claude_auth_required", await t.attributionFor(secondAgent));
+      await db.insert(issueThreadInteractions).values({ companyId, issueId: second.issueId, kind: "request_confirmation", status: "pending",
+        title: "Unrelated", createdByAgentId: secondAgent, payload: { version: 1, prompt: "Unrelated" },
+        idempotencyKey: `connection-intent:${second.runId}:${t.userId}:anthropic:ai` });
+      await expect(intents.requestForRunAuthFailure(second.runId)).rejects.toThrow(/idempotency key/);
+      expect(await t.latches()).toBe(1);
+      const [earlierCard] = await t.cards(first.issueId);
+      expect(earlierCard).toMatchObject({ status: "pending", sourceRunId: first.runId });
+    });
+
     it("resets the count after a successful run", async () => {
       const t = await setup("reset");
       const attribution = await t.attributionFor(t.agentIds[0]!);

@@ -1551,10 +1551,12 @@ export function connectionIntentService(db: Db) {
     if (!attribution && !isAiAuthenticationRepairable(run, binding.provider)) return null;
     if (attribution && attribution.provider !== binding.provider) return null;
     if ((saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {
+      let latchedRunIds: string[] = [];
       const outcome = await aiConnectionService(db).markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
         runStartedAt: run.startedAt ?? run.createdAt,
         attribution: attribution as unknown as AiConnectionAttribution & { identity: string },
-        onLatched: earlierFailures ? ids => earlierFailures.push(...ids.filter(id => id !== run.id)) : undefined });
+        onLatched: earlierFailures ? ids => { latchedRunIds = ids; } : undefined });
+      if (outcome === "latched") earlierFailures?.push(...latchedRunIds.filter(id => id !== run.id));
       if (outcome === "below_threshold" || outcome === "stale_generation" || outcome === "recovered") return null;
     }
     return requestWithContext(context, binding.provider, { purpose: "ai" });
@@ -1570,13 +1572,15 @@ export function connectionIntentService(db: Db) {
     // Controller-only entry point. Runtime tokens still require a running run.
     requestForRunAuthFailure: async (runId: string) => {
       const earlierFailures: string[] = [];
-      const card = await requestForFailedAuthRun(runId, earlierFailures);
-      for (const earlierRunId of earlierFailures) {
-        await requestForFailedAuthRun(earlierRunId).catch(error => {
-          logger.warn({ err: error, runId: earlierRunId }, "Could not request AI repair for an earlier failed run");
-        });
+      try {
+        return await requestForFailedAuthRun(runId, earlierFailures);
+      } finally {
+        for (const earlierRunId of earlierFailures) {
+          await requestForFailedAuthRun(earlierRunId).catch(error => {
+            logger.warn({ err: error, runId: earlierRunId }, "Could not request AI repair for an earlier failed run");
+          });
+        }
       }
-      return card;
     },
     // Controller-only entry point. Runtime tokens still require a running run.
     requestForRunGitHubAuthFailure: async (runId: string, resultJsonOverride?: Record<string, unknown> | null) => {
