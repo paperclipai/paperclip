@@ -16,7 +16,7 @@ import * as workspaceRecovery from "../services/workspace-recovery.js";
 import * as workspaceRecoveryWork from "../services/workspace-recovery-work.js";
 import { idleBackupWakeMarker, markIdleBackupWakeRequired } from "../services/idle-database-backup.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
-import { decisionService, decisionRetentionService, toolAccessService, githubConnectionEventService, reconcileBuiltInAgentsOnStartup, reconcileCodexLocalManagedHomesOnStartup, reconcilePersistedRuntimeServicesOnStartup, expirePendingInteractionsOnClosedIssues } from "../services/index.js";
+import { decisionService, decisionRetentionService, toolAccessService, githubConnectionEventService, reconcileBuiltInAgentsOnStartup, reconcileCodexLocalManagedHomesOnStartup, reconcilePersistedRuntimeServicesOnStartup, expirePendingInteractionsOnClosedIssues, backfillLegacySkillVersions } from "../services/index.js";
 
 import { companies, runDatabaseBackup, type Db } from "@paperclipai/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -487,6 +487,11 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  backfillLegacySkillVersions: vi.fn(async () => ({
+    scanned: 0,
+    converted: 0,
+    failed: [],
+  })),
   backfillLegacyToolOAuthTokens: vi.fn(async () => ({
     scannedConnections: 0,
     migratedConnections: 0,
@@ -975,6 +980,45 @@ describe("startServer feedback export wiring", () => {
     await startServer(); await settleStartupHousekeeping();
     expect(heartbeatServiceMock.registerExternalConversationSettlementWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     if (enabled) expect(heartbeatServiceMock.registerExternalConversationSettlementWork.mock.calls[0][1]()).toBe(true);
+  });
+
+  it("backfills legacy unversioned skills after listen and aborts in-flight remote conversion on server close", async () => {
+    const deferred = Promise.withResolvers<{
+      scanned: number;
+      converted: number;
+      failed: Array<{ companyId: string; skillId: string; key: string; reason: string }>;
+    }>();
+    vi.mocked(backfillLegacySkillVersions).mockReturnValueOnce(deferred.promise);
+
+    await startServer();
+
+    expect(fakeServer.listen).toHaveBeenCalledOnce();
+    expect(backfillLegacySkillVersions).toHaveBeenCalledOnce();
+    const signal = vi.mocked(backfillLegacySkillVersions).mock.calls[0]?.[1]?.signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal?.aborted).toBe(false);
+
+    deferred.resolve({
+      scanned: 2,
+      converted: 1,
+      failed: [{ companyId: "co-1", skillId: "skill-missing", key: "paperclipai/paperclip/paperclip-dev", reason: "No SKILL.md file was found" }],
+    });
+    await settleStartupHousekeeping();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failedCount: 1,
+        failedSkills: [{ companyId: "co-1", skillId: "skill-missing", key: "paperclipai/paperclip/paperclip-dev", reason: "No SKILL.md file was found" }],
+      }),
+      "Some legacy skills could not be converted automatically and still need repair",
+    );
+
+    const closeHandlers = fakeServer.on.mock.calls
+      .concat(fakeServer.once.mock.calls)
+      .filter(([event]) => event === "close")
+      .map(([, handler]) => handler as () => void);
+    for (const handler of closeHandlers) handler();
+    expect(signal?.aborted).toBe(true);
   });
 
   it.each([false, true])("registers native recovery notices only when maintenance is enabled (%s)", async enabled => {
