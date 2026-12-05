@@ -27,3 +27,8 @@ it("initializes heartbeat's agent directory retry reason independently", async (
   const directory = await import("../services/heartbeat/agent-directory-busy.js");
   expect(directory.AGENT_DIRECTORY_BUSY_RETRY_REASON).toBe("agent_directory_busy");
 });
+
+it("initializes run dispatch's agent directory retry reason independently", async () => {
+  const dispatch = await import("../modules/run-dispatch/index.js");
+  expect(dispatch.AGENT_DIRECTORY_BUSY_RETRY_REASON).toBe("agent_directory_busy");
+});
