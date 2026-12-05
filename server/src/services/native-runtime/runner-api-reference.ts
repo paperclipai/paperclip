@@ -191,14 +191,13 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/issues/{}/interactions": {
     "section": "Issues (Tasks)",
-    "description": "Create issue-thread interaction (`suggest_tasks`, `ask_user_questions`, `request_confirmation`, `request_checkbox_confirmation`, `request_item_verdicts`)",
+    "description": "Create issue-thread interaction (`suggest_tasks`, `ask_user_questions`, `request_confirmation`, `request_checkbox_confirmation`, `request_item_verdicts`). Paperclip applies the resolver policy.",
     "examples": [
       {
         "body": {
           "kind": "ask_user_questions",
           "idempotencyKey": "questions:{issueId}:responsibility-text:v1",
           "title": "Hire responsibility",
-          "resolverPolicy": "human_only",
           "continuationPolicy": "wake_assignee",
           "payload": {
             "version": 1,
@@ -221,7 +220,6 @@ export const runnerApiReference: Record<string, { section: string; description?:
           "kind": "ask_user_questions",
           "idempotencyKey": "questions:{issueId}:responsibility:v1",
           "title": "Hire responsibility",
-          "resolverPolicy": "human_only",
           "continuationPolicy": "wake_assignee",
           "payload": {
             "version": 1,

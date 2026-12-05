@@ -245,7 +245,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     wakePrompt,
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
-    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
+    "Use Paperclip's request_human_input for durable task questions. Save the exact question or choices with continuationPolicy:wake_assignee. When the answer is needed to continue, yield with response_wake and cite interaction:<id> from its saved receipt. A human-owned blocker requires an active request restricted to humans or addressed to its verified owner, a linked approval, or an open decision with automatic continuation. Reuse an existing active request. A blocker description alone does not ask the user.",
     externalChatTurn && wake?.externalChatProvider === "github"
       ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
       : "",

@@ -343,12 +343,12 @@ describe("buildPaperclipTaskMarkdown", () => {
       expect(markdown).toContain("Do not post a second copy of your ordinary reply");
       expect(markdown).toContain("Neither queued nor uncertain means delivered");
       expect(markdown).toContain("honor their action policies");
+      expect(markdown).not.toContain("resolverPolicy");
       if (nativeRunner) {
         expect(markdown).toContain('interactionKind: "questions"');
         expect(markdown).not.toContain("POST /api/issues/$PAPERCLIP_TASK_ID/interactions");
       } else {
         expect(markdown).toContain("POST /api/issues/$PAPERCLIP_TASK_ID/interactions");
-        expect(markdown).toContain('resolverPolicy: "human_only"');
         expect(markdown).toContain("PATCH this task to in_review");
       }
     }
