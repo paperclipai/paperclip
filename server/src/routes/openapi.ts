@@ -1,3 +1,4 @@
+import { interactionLocationPath } from "./interaction-location-openapi.js";
 import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
@@ -5410,6 +5411,8 @@ registry.registerPath({
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
+
+registry.registerPath(interactionLocationPath(r));
 
 registry.registerPath({
   method: "post",
