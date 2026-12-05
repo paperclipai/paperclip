@@ -34,6 +34,7 @@ export function createDeliveryWorkCoordinator(input: {
       // Opt in only when run has recorded per-item failure backoffs. Other
       // eligible items may already be due, unlike an unchanged failed deadline.
       nextRunAtOnError?: () => number | null;
+      retryAtOnError?: () => number | null;
       // An empty queue's maintenance may wait until dispatch admission reopens.
       // Notifications and unresolved producer writes still reconcile in drain.
       pausePassiveMaintenance?: boolean;
@@ -89,15 +90,17 @@ export function createDeliveryWorkCoordinator(input: {
           let failure = error;
           let scheduled = false;
           try {
-            const scopedRetry = runFailed && task.nextRunAtOnError;
-            const next = input.canRun() ? (scopedRetry ? scopedRetry() : task.nextRunAt?.()) : null;
-            if (scopedRetry && next != null) {
-              schedule(0, Math.max(Date.now(), next));
+            const backoffRetry = runFailed && task.retryAtOnError;
+            const backoffAt = input.canRun() && backoffRetry ? backoffRetry() : null;
+            if (backoffAt != null) {
+              schedule(0, Math.max(Date.now(), backoffAt));
               scheduled = true;
             } else {
               schedule(task.retryMs);
               scheduled = true;
-              if (next != null && next > Date.now()) schedule(0, next);
+              const scopedRetry = runFailed && task.nextRunAtOnError;
+              const next = input.canRun() ? (scopedRetry ? scopedRetry() : task.nextRunAt?.()) : null;
+              if (next != null && (scopedRetry || next > Date.now())) schedule(0, Math.max(Date.now(), next));
             }
           } catch (deadlineError) {
             failure = new AggregateError([error, deadlineError], "Delivery failure deadline could not be read");

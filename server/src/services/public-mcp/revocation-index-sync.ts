@@ -136,7 +136,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
     },
     hasPending: async () => false,
     nextRunAt,
-    nextRunAtOnError: nextRunAt,
+    retryAtOnError: () => retryAt,
   });
   return registered ? {
     ...registered,

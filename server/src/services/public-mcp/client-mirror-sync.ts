@@ -211,7 +211,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         pending=true;throw error;
       }
     },
-    hasPending:async()=>false,nextRunAt,nextRunAtOnError:nextRunAt,
+    hasPending:async()=>false,nextRunAt,retryAtOnError:()=>retryAt,
   });
   const worker=registered?{...registered,wake(){retryAt=null;registered.wake();}}:registered;
   return {worker,instanceId};

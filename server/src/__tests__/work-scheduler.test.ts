@@ -57,7 +57,7 @@ describe("delivery work coordinator error backoff deadlines", () => {
     };
     return installDatabaseWorkSignals(owner);
   }
-  it("honors a future nextRunAtOnError deadline beyond retryMs without waking early", async () => {
+  it("honors a future retryAtOnError deadline beyond retryMs without waking early while keeping nextRunAtOnError capped at retryMs", async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
     const owner = createOwner();
     const calls: number[] = [];
@@ -72,7 +72,7 @@ describe("delivery work coordinator error backoff deadlines", () => {
       },
       hasPending: async () => false,
       nextRunAt: () => retryAt,
-      nextRunAtOnError: () => retryAt,
+      retryAtOnError: () => retryAt,
     });
     await worker.ready;
     expect(calls).toEqual([0]);
@@ -81,9 +81,19 @@ describe("delivery work coordinator error backoff deadlines", () => {
     expect(calls).toEqual([0]);
     await vi.advanceTimersByTimeAsync(1);
     expect(calls).toEqual([0, 80_000]);
+
+    const staleDeadlineWorker = coordinator.register(DELIVERY_QUEUES.scheduledBoardPosts, {
+      retryMs: 5_000,
+      run: async () => { throw new Error("temporary db error"); },
+      hasPending: async () => false,
+      nextRunAt: () => Date.now() + 86_400_000,
+      nextRunAtOnError: () => Date.now() + 86_400_000,
+    });
+    await staleDeadlineWorker.ready;
+    expect(coordinator.nextWakeAt()).toBe(85_000);
     await coordinator.stop();
   });
-  it("falls back to retryMs when nextRunAtOnError returns null, non-finite, or database work is pending", async () => {
+  it("falls back to retryMs when retryAtOnError returns null, non-finite, or database work is pending", async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
     const owner = createOwner();
     const errors: unknown[] = [];
@@ -93,7 +103,7 @@ describe("delivery work coordinator error backoff deadlines", () => {
       retryMs: 5_000,
       run: async () => { throw new Error("boom"); },
       hasPending: async () => false,
-      nextRunAtOnError: () => nextValue,
+      retryAtOnError: () => nextValue,
     });
     await worker.ready;
     expect(coordinator.nextWakeAt()).toBe(5_000);
