@@ -18,7 +18,9 @@ const fixture = vi.hoisted(() => ({
   listApplications: vi.fn(),
   listConnections: vi.fn(),
   connectApp: vi.fn(),
+  probeGenericMcp: vi.fn(),
   startOAuth: vi.fn(),
+  getConnection: vi.fn(),
   putConnectionInstalls: vi.fn(),
   listAgents: vi.fn(),
 }));
@@ -62,9 +64,10 @@ vi.mock("@/api/tools", () => ({
     listApplications: (...args: unknown[]) => fixture.listApplications(...args),
     listConnections: (...args: unknown[]) => fixture.listConnections(...args),
     connectApp: (...args: unknown[]) => fixture.connectApp(...args),
+    probeGenericMcp: (...args: unknown[]) => fixture.probeGenericMcp(...args),
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
-    getConnection: vi.fn(),
+    getConnection: (...args: unknown[]) => fixture.getConnection(...args),
     getCloudConnectorEnrollment: vi.fn(),
     startCloudConnectorEnrollment: vi.fn(),
   },
@@ -156,11 +159,11 @@ async function settle() {
   }
 }
 
-async function renderFlow() {
+async function renderFlow(props: Partial<React.ComponentProps<typeof ConnectionSetupFlow>> = {}) {
   await act(async () => {
     root.render(
       <QueryClientProvider client={queryClient}>
-        <ConnectionSetupFlow host="page" />
+        <ConnectionSetupFlow host="page" {...props} />
       </QueryClientProvider>,
     );
   });
@@ -200,6 +203,7 @@ beforeEach(() => {
   fixture.listConnections.mockResolvedValue({ connections: [] });
   fixture.listAgents.mockResolvedValue([]);
   fixture.putConnectionInstalls.mockResolvedValue({});
+  fixture.probeGenericMcp.mockImplementation(() => new Promise(() => undefined));
   vi.spyOn(window, "open").mockReturnValue({
     close: vi.fn(),
     closed: false,
@@ -365,5 +369,171 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
     });
     await settle();
     expect((fixture.connectApp.mock.calls[4]?.[1] as Record<string, unknown>).resumeConnectionId).toBeUndefined();
+  });
+
+  it("auto-detects OAuth in the background, pre-fills editable display name, and submits the edited name", async () => {
+    fixture.search = `link=${encodeURIComponent("https://api.spreadjam.com/mcp")}`;
+    fixture.probeGenericMcp.mockResolvedValue({
+      endpointUrl: "https://api.spreadjam.com/mcp",
+      detectedAuth: "oauth_auto",
+      registrationMethod: "dcr",
+      authorizationHost: "api.spreadjam.com",
+      issuer: "https://api.spreadjam.com",
+      suggestedName: "Jam",
+      toolCount: null,
+      oauthCallbackUrl: CALLBACK_URL,
+    });
+    fixture.connectApp.mockResolvedValue(oauthConnectResult("conn-jam-1", "shared", "https://api.spreadjam.com/oauth/authorize"));
+
+    await renderFlow({ byoOnly: true });
+
+    expect(fixture.probeGenericMcp).toHaveBeenCalledWith("company-1", { link: "https://api.spreadjam.com/mcp" });
+    expect(container.textContent).toContain("Browser sign-in detected at api.spreadjam.com");
+    expect(container.textContent).toContain("Server URL");
+    expect(container.textContent).not.toContain("Pick app");
+
+    const nameInput = container.querySelector<HTMLInputElement>("#generic-mcp-name");
+    expect(nameInput).toBeTruthy();
+    expect(nameInput?.value).toBe("Jam");
+
+    await setInputValue(nameInput!, "SpreadJam");
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({
+        link: "https://api.spreadjam.com/mcp",
+        name: "SpreadJam for the organization",
+      }),
+    );
+  });
+
+  it("auto-reveals the key input when the background probe detects bearer auth", async () => {
+    fixture.probeGenericMcp.mockResolvedValue({
+      endpointUrl: DREAMDATA_URL,
+      detectedAuth: "bearer",
+      registrationMethod: null,
+      authorizationHost: null,
+      issuer: null,
+      suggestedName: null,
+      toolCount: null,
+      oauthCallbackUrl: CALLBACK_URL,
+    });
+
+    await renderFlow({ byoOnly: true });
+
+    expect(container.querySelector<HTMLInputElement>("#generic-mcp-key")).toBeTruthy();
+    expect(container.textContent).toContain("key or token");
+  });
+
+  it("resumes a saved custom MCP draft via ?resume=<id>&editAuth=1 without a gallery entry", async () => {
+    const savedDraft = draftConnection("conn-saved-1", "shared");
+    savedDraft.name = "SpreadJam";
+    savedDraft.config = { url: "https://api.spreadjam.com/mcp", unverifiedServer: true };
+    fixture.search = "resume=conn-saved-1&editAuth=1";
+    fixture.getConnection.mockResolvedValue(savedDraft);
+    fixture.listConnections.mockResolvedValue({ connections: [savedDraft] });
+    fixture.listApplications.mockResolvedValue({
+      applications: [{ id: savedDraft.applicationId, companyId: "company-1", name: "SpreadJam", type: "mcp_remote", status: "draft" }],
+    });
+    fixture.connectApp.mockResolvedValue({
+      connectionId: savedDraft.id,
+      connection: { ...savedDraft, status: "active", enabled: true },
+      application: { id: savedDraft.applicationId, name: "SpreadJam" },
+      auth: null,
+      actions: { readOnly: [], canMakeChanges: [] },
+    });
+
+    await renderFlow({ byoOnly: true });
+
+    expect(container.textContent).toContain("https://api.spreadjam.com/mcp");
+    expect(container.textContent).toContain("How does this server sign in?");
+    expect(container.textContent).not.toContain("This setup can’t be resumed");
+
+    // Switch to Key or token and enter an API key; submit resumes the exact draft.
+    const keyOption = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((el) =>
+      el.textContent?.includes("Key or token"),
+    );
+    expect(keyOption).toBeTruthy();
+    await act(async () => {
+      keyOption!.click();
+    });
+    const keyInput = container.querySelector<HTMLInputElement>("#generic-mcp-key");
+    expect(keyInput).toBeTruthy();
+    await setInputValue(keyInput!, "sk_live_test");
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({
+        link: "https://api.spreadjam.com/mcp",
+        authMode: "bearer",
+        resumeConnectionId: "conn-saved-1",
+      }),
+    );
+  });
+
+  it("renders a clean OAuth waiting screen without duplicate unverified badges and polls after opening in a new tab", async () => {
+    vi.useFakeTimers();
+    try {
+      fixture.search = `link=${encodeURIComponent("https://api.spreadjam.com/mcp")}`;
+      fixture.connectApp.mockResolvedValue(
+        oauthConnectResult("conn-poll-1", "shared", "https://api.spreadjam.com/oauth/authorize"),
+      );
+      fixture.getConnection
+        .mockResolvedValueOnce({ ...draftConnection("conn-poll-1", "shared"), status: "draft", firstSignInPending: true })
+        .mockResolvedValueOnce({ ...draftConnection("conn-poll-1", "shared"), status: "active", enabled: true, firstSignInPending: false });
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ConnectionSetupFlow host="page" byoOnly />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => { await Promise.resolve(); });
+
+      await act(async () => {
+        findButton("Check link").click();
+      });
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => { await Promise.resolve(); });
+
+      // Must show Unverified server badge only ONCE, not duplicated.
+      const unverifiedMatches = (container.textContent ?? "").match(/Unverified server/g) ?? [];
+      expect(unverifiedMatches).toHaveLength(1);
+      // Must not talk about choosing a workspace for generic MCP servers.
+      expect(container.textContent).not.toContain("choose a workspace");
+      // Must not render a dead disabled "Opening …" button alongside the new-tab link.
+      expect(container.textContent).not.toMatch(/Opening .*\u2026/);
+
+      const newTabLink = [...container.querySelectorAll("a")].find((a) =>
+        a.textContent?.includes("Open sign-in in a new tab"),
+      );
+      expect(newTabLink).toBeTruthy();
+
+      // Clicking "Open sign-in in a new tab" drops the popup ref; polling must STILL detect activation.
+      await act(async () => {
+        newTabLink!.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+
+      expect(fixture.getConnection).toHaveBeenCalledWith("conn-poll-1", { fresh: true });
+      expect(fixture.navigate).toHaveBeenCalledWith("/apps/conn-poll-1/permissions");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

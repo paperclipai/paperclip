@@ -138,6 +138,21 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         : ("refresh_token" as const);
     const refreshRef = oauthSecretRef(connection, "oauth.refresh_token");
     if (grantType !== "client_credentials" && !refreshRef) {
+      const hasPriorAuthorization = Boolean(
+        oauth.connectedAt ||
+          oauth.reauthorizationRequiredAt ||
+          oauthSecretRef(connection, "oauth.access_token") ||
+          connection.credentialRefs.some(
+            (ref) => ref.name === "oauth.access_token",
+          ),
+      );
+      if (!hasPriorAuthorization) {
+        throw unprocessable("This app needs you to sign in.", {
+          code: "oauth_challenge",
+          setupUrl: connectionSetupUrl(connection),
+          reconnectUrl: connectionReconnectUrl(connection),
+        });
+      }
       throw new HttpError(
         422,
         "OAuth credentials have expired and no refresh token is available",

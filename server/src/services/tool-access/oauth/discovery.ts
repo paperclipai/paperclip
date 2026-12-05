@@ -122,6 +122,10 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       typeof metadata.resource === "string" && metadata.resource.trim()
         ? metadata.resource.trim()
         : null;
+    const resourceName =
+      typeof metadata.resource_name === "string" && metadata.resource_name.trim()
+        ? metadata.resource_name.trim()
+        : null;
     for (const candidate of authServerMetadataUrls(metadata)) {
       const authMetadata = await fetchJsonRecord(candidate.metadataUrl);
       if (!authMetadata) continue;
@@ -209,6 +213,7 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       metadataUrl,
       issuer,
       resource,
+      ...(resourceName ? { resourceName } : {}),
       clientIdMetadataDocumentSupported,
       issParameterSupported,
     };

@@ -73,11 +73,18 @@ import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
 import { StoredContentDeletionRow } from "./app-detail/StoredContentDeletion";
 import {
+  AdvancedPanel,
   ReconnectCard,
   DangerZone,
+  TechnicalDetails,
   connectionAddress,
   connectionTransportLabel,
 } from "./app-detail/AdvancedPanel";
+import {
+  oauthCallbackErrorMessage,
+  oauthStartFailureMessage,
+  readOAuthApiErrorDetails,
+} from "@/features/connections/oauthFailureMessages";
 import type { AccessDraft } from "./app-detail/types";
 import {
   connectionDisplayNameForOwner,
@@ -368,24 +375,77 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
 
   const authorization = useAuthorizationWindow();
   const workspaceGate = useGoogleWorkspaceServiceGate();
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const [awaitingOAuthCompletion, setAwaitingOAuthCompletion] = useState(false);
+  const [dismissedOAuthNotice, setDismissedOAuthNotice] = useState(false);
+  const oauthOutcome = searchParams.get("oauth");
+  const oauthCode = searchParams.get("code");
+  const oauthProviderError = searchParams.get("provider_error");
+  const oauthReturnMessage =
+    !dismissedOAuthNotice && (oauthOutcome === "failed" || oauthOutcome === "denied")
+      ? oauthCallbackErrorMessage(oauthOutcome, oauthCode, oauthProviderError)
+      : null;
+
+  const clearOAuthReturnParams = useCallback(() => {
+    setDismissedOAuthNotice(true);
+    if (searchParams.has("oauth") || searchParams.has("code") || searchParams.has("provider_error")) {
+      navigate(appTabHref(connectionId, "permissions"), { replace: true });
+    }
+  }, [connectionId, navigate, searchParams]);
+
+  const toggleConnection = useMutation({
+    mutationFn: () =>
+      toolsApi.updateConnection(connectionId, {
+        enabled: !(connection?.enabled ?? true),
+      }),
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId!) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
+      pushToast({
+        title: updated.enabled ? `${appName} resumed` : `${appName} paused`,
+        body: updated.enabled
+          ? "Agents can use this app again."
+          : "Agents can’t use this app while it’s paused.",
+        tone: "success",
+      });
+    },
+    onError: (error) =>
+      pushToast({
+        title: "Couldn't update the connection",
+        body: describeError(error).body,
+        tone: "error",
+      }),
+  });
+
   const startOAuth = useMutation({
-    mutationFn: (input?: { asAgentId?: string; workspaceServices?: GoogleWorkspaceServiceSelection }) => toolsApi.startOAuth(connectionId, input),
+    mutationFn: (input?: { asAgentId?: string; workspaceServices?: GoogleWorkspaceServiceSelection }) => {
+      setSignInError(null);
+      clearOAuthReturnParams();
+      return toolsApi.startOAuth(connectionId, input);
+    },
     onSuccess: async (start) => {
       try {
         await authorization.open(start);
+        setAwaitingOAuthCompletion(true);
       } catch (error) {
+        const message = oauthStartFailureMessage(error, describeError(error).body);
+        setSignInError(message);
         pushToast({
           title: "Couldn't start sign-in",
-          body: describeError(error).body,
+          body: message,
           tone: "error",
         });
       }
     },
     onError: (error) => {
       authorization.cancel();
+      setAwaitingOAuthCompletion(false);
+      const message = oauthStartFailureMessage(error, describeError(error).body);
+      setSignInError(message);
       pushToast({
         title: "Couldn't start sign-in",
-        body: describeError(error).body,
+        body: message,
         tone: "error",
       });
     },
@@ -403,6 +463,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
    */
   const startPersonalAuth = useMutation({
     mutationFn: (scopes?: string[]) => {
+      setSignInError(null);
+      clearOAuthReturnParams();
       const subjectUserId = grantsQuery.data?.currentUserId;
       if (!subjectUserId) throw new Error("Sign in again to connect your own account.");
       return toolsApi.startPersonalAuthorization(selectedCompanyId!, connectionId, {
@@ -414,23 +476,68 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     onSuccess: async ({ url, handoff }) => {
       try {
         await authorization.open({ authorizationUrl: url, handoff });
+        setAwaitingOAuthCompletion(true);
       } catch (error) {
+        const message = oauthStartFailureMessage(error, describeError(error).body);
+        setSignInError(message);
         pushToast({
           title: "Couldn't start sign-in",
-          body: describeError(error).body,
+          body: message,
           tone: "error",
         });
       }
     },
     onError: (error) => {
       authorization.cancel();
+      setAwaitingOAuthCompletion(false);
+      const message = oauthStartFailureMessage(error, describeError(error).body);
+      setSignInError(message);
       pushToast({
         title: "Couldn't start sign-in",
-        body: describeError(error).body,
+        body: message,
         tone: "error",
       });
     },
   });
+
+  useEffect(() => {
+    if (!awaitingOAuthCompletion || !connectionId || !selectedCompanyId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const latest = await toolsApi.getConnection(connectionId, { fresh: true });
+        if (cancelled) return;
+        const activated =
+          latest.status === "active"
+          && latest.firstSignInPending !== true
+          && !isAttentionHealthStatus(latest.healthStatus);
+        if (activated) {
+          setAwaitingOAuthCompletion(false);
+          setSignInError(null);
+          authorization.cancel();
+          queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
+          queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
+          queryClient.invalidateQueries({ queryKey: queryKeys.tools.connectionGrants(connectionId) });
+          queryClient.invalidateQueries({ queryKey: queryKeys.tools.connectionProfileConfiguration(selectedCompanyId, connectionId) });
+          queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(selectedCompanyId) });
+          queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
+          queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+          pushToast({
+            title: `${appName} connected`,
+            body: "Sign-in finished and tools are ready.",
+            tone: "success",
+          });
+        }
+      } catch {
+        // Ignore transient polling errors while sign-in is in progress.
+      }
+    };
+    const timer = window.setInterval(() => { void poll(); }, 2_500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [appName, authorization, awaitingOAuthCompletion, connectionId, pushToast, queryClient, selectedCompanyId]);
 
   // A denied or conflicting audience save keeps the dialog open with the
   // selection intact, so the error is surfaced inline rather than as a toast.
@@ -580,24 +687,90 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
 
   const aiGrantRevoked = connection.connectionPurpose === "ai"
     && grantRows.length > 0 && grantRows.every((grant) => grant.status === "revoked");
+  const isDraft = connection.status === "draft";
+  const isCustomRemoteMcp =
+    connection.transport === "mcp_remote"
+    && !logoEntry
+    && !managesRemoteMcpAccess
+    && !connection.config?.sourceTemplateKey
+    && !connection.transportConfig?.sourceTemplateKey;
+  const customMcpChangeAuthHref = isCustomRemoteMcp
+    ? customMcpSetupHref(connection, isDraft ? "resume" : "reconnect", true)
+    : null;
+  const customMcpContinueHref = isCustomRemoteMcp
+    ? customMcpSetupHref(connection, "resume", false)
+    : null;
+  const canSignInDraft = connection.credentialPolicy === "per_user"
+    ? grantsQuery.data?.capabilities.canConnectAsCurrentUser === true
+      && (!connection.createdByUserId || connection.createdByUserId === grantsQuery.data?.currentUserId)
+    : grantsQuery.data?.capabilities.canConfigure === true;
+  const startSignInForConnection = () => {
+    if (onReconnect) {
+      onReconnect(connection);
+      return;
+    }
+    if (connection.credentialPolicy === "per_user") {
+      workspaceGate.run(connection, (services) => {
+        authorization.reserve();
+        startPersonalAuth.mutate(services ? googleWorkspaceSelectedScopes(services) : undefined);
+      });
+      return;
+    }
+    if (connection.credentialPolicy === "per_agent" && managedIdentityGrant?.kind === "agent" && managedIdentityGrant.subjectAgentId) {
+      const agentId = managedIdentityGrant.subjectAgentId;
+      workspaceGate.run(connection, (services) => {
+        authorization.reserve();
+        startOAuth.mutate({ asAgentId: agentId, ...(services ? { workspaceServices: services } : {}) });
+      });
+      return;
+    }
+    workspaceGate.run(connection, (services) => {
+      authorization.reserve();
+      startOAuth.mutate(services ? { workspaceServices: services } : undefined);
+    });
+  };
   const status: StatusInfo = aiGrantRevoked ? { label: "Revoked", tone: "attention" } : statusFor(connection);
-  const needsReconnect = connection.requiresReauthorization
-    ?? (status.tone === "attention" && connection.healthStatus !== "unknown");
-  const actionsContent = renderActions?.(connection) ?? (connection.connectionPurpose === "ai" ? <ManagedAiConnectionDetails connection={connection} /> : undefined);
-  const actionCount = actionsContent !== undefined ? null : catalogQuery.data ? active.length : null;
+  const catalogAuthFailure = catalogView.kind === "error" && isCatalogAuthError(catalogView.error);
+  const needsReconnect = !isDraft && (
+    connection.requiresReauthorization
+    ?? (
+      (status.tone === "attention" && connection.healthStatus !== "unknown")
+      || isAttentionHealthStatus(connection.healthStatus)
+      || catalogAuthFailure
+    )
+  );
+  const actionsContent = renderActions?.(connection)
+    ?? (connection.connectionPurpose === "ai"
+      ? <ManagedAiConnectionDetails connection={connection} />
+      : catalogView.kind === "error"
+        ? <CatalogErrorActions
+            error={catalogView.error}
+            authFailure={catalogAuthFailure}
+            canReconnect={canReconnect}
+            reconnectPending={startOAuth.isPending || startPersonalAuth.isPending}
+            retrying={catalogView.isFetching}
+            changeAuthHref={customMcpChangeAuthHref}
+            onReconnect={connection.authKind === "oauth" ? startSignInForConnection : undefined}
+            onRetry={() => {
+              catalogView.retry();
+              void catalogQuery.refetch();
+            }}
+          />
+        : undefined);
+  const actionCount = isDraft || actionsContent !== undefined ? null : catalogQuery.data ? active.length : null;
   const reviewViews = [catalogView, profilesView, policiesView];
-  const permissionsViews = [...reviewViews, installsView, agentsView];
+  const permissionsCoreViews = [profilesView, policiesView, installsView, agentsView];
   const reviewLoading = catalogQuery.isLoading || profilesQuery.isLoading || policiesQuery.isLoading
     || reviewViews.some((view) => view.kind === "reconnecting");
-  const permissionsLoading = reviewLoading || installsQuery.isLoading || agentsQuery.isLoading
-    || permissionsViews.some((view) => view.kind === "reconnecting");
-  // Only a real failure replaces the panel; a transient refetch failure keeps the loaded tools.
+  const permissionsLoading = (!isDraft && catalogQuery.isLoading)
+    || profilesQuery.isLoading || policiesQuery.isLoading || installsQuery.isLoading || agentsQuery.isLoading
+    || permissionsCoreViews.some((view) => view.kind === "reconnecting");
+  // Only a real failure in core permissions data replaces the panel; catalog errors stay scoped to Actions.
   const reviewFailure = reviewViews.find((view) => view.kind === "error");
-  const permissionsFailure = permissionsViews.find((view) => view.kind === "error");
+  const permissionsFailure = permissionsCoreViews.find((view) => view.kind === "error");
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-12">
-      {authorization.fallback}
       {workspaceGate.dialog}
       <div className="flex flex-col gap-4">
       <ConnectionBackLink label={pluginHref ? baseAppName : "Plugins"} href={pluginHref ?? "/apps"} />
@@ -627,7 +800,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       </div>
       <div className={cn("flex flex-col gap-8", ANALYTICS_MASK_CLASS)}>
 
-      {status.tone === "attention" && connection.requiresReauthorization === false && (
+      {!isDraft && status.tone === "attention" && connection.requiresReauthorization === false && (
         <AccessRetryBanner
           message={connection.healthMessage}
           error={refreshGitHubAccess.error}
@@ -635,15 +808,51 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
           onRetry={() => refreshGitHubAccess.mutate()}
         />
       )}
+      {!isDraft && oauthReturnMessage && (
+        <section
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 px-4 py-3 text-sm"
+        >
+          <p className="min-w-0 flex-1 text-foreground">{oauthReturnMessage}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            {canReconnect && connection.authKind === "oauth" ? (
+              <Button size="sm" onClick={startSignInForConnection} disabled={startOAuth.isPending || startPersonalAuth.isPending}>
+                Try signing in again
+              </Button>
+            ) : null}
+            {canReconnect && customMcpChangeAuthHref ? (
+              <Button size="sm" variant="outline" asChild>
+                <Link to={customMcpChangeAuthHref}>Change sign-in method</Link>
+              </Button>
+            ) : null}
+            <Button size="sm" variant="ghost" onClick={clearOAuthReturnParams}>Dismiss</Button>
+          </div>
+        </section>
+      )}
+      {!isDraft && authorization.fallbackUrl && (
+        <section
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/50 px-4 py-3 text-sm"
+        >
+          <div className="flex items-center gap-2 text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" aria-hidden />
+            <span>Waiting for sign-in to finish in the new tab…</span>
+          </div>
+          {authorization.fallback}
+        </section>
+      )}
       {needsReconnect && (
         <ReconnectCard
           connection={connection}
           galleryEntry={logoEntry}
           canReconnect={canReconnect}
           reconnectUnavailableMessage={reconnectUnavailableMessage}
+          changeAuthHref={customMcpChangeAuthHref}
+          onSignInStarted={() => setAwaitingOAuthCompletion(true)}
           onReconnect={onReconnect ? () => onReconnect(connection) : (connection.connectionPurpose === "ai" || isRemoteMcpConnectorMethod(connection.config?.sourceTemplateKey, connection.config?.connectionMethodKey)) ? () => navigate(`/apps/connect?source=${aiConnectionSourceSlug(connection) ?? connection.config?.sourceTemplateKey}&reconnect=${connection.id}`) : undefined}
           onReconnected={() => {
             queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
             queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
             queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
           }}
@@ -651,7 +860,11 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       )}
 
       {activeTab === "review" && (
-        reviewFailure
+        isDraft
+          ? <section className="rounded-lg border border-border bg-muted/40 px-4 py-4 text-sm text-muted-foreground">
+              Finish connecting {baseAppName} on the Permissions tab before reviewing its actions.
+            </section>
+          : reviewFailure
           ? <AppReadError failure={reviewFailure} onRetry={() => {
               void catalogQuery.refetch();
               void profilesQuery.refetch();
@@ -667,7 +880,31 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
             />
       )}
       {activeTab === "permissions" && (
-        permissionsFailure
+        isDraft
+          ? <div className="flex flex-col gap-6">
+              <FinishSetupCard
+                appName={baseAppName}
+                connection={connection}
+                oauthHost={oauthAuthorizationHost(connection)}
+                permissionsLoading={grantsPending}
+                canSignIn={canSignInDraft}
+                canRemove={grantsQuery.data?.capabilities.canConfigure === true}
+                signInUnavailableMessage={reconnectUnavailableMessage}
+                signInPending={startOAuth.isPending || startPersonalAuth.isPending}
+                awaitingCompletion={awaitingOAuthCompletion}
+                fallbackAction={authorization.fallback}
+                errorMessage={signInError ?? oauthReturnMessage}
+                continueHref={customMcpContinueHref}
+                changeAuthHref={customMcpChangeAuthHref}
+                removing={disconnectRemote.isPending}
+                onSignIn={startSignInForConnection}
+                onRemove={() => disconnectRemote.mutate()}
+              />
+              <div className="border-t border-border pt-6">
+                <TechnicalDetails connection={connection} />
+              </div>
+            </div>
+          : permissionsFailure
           ? <AppReadError failure={permissionsFailure} onRetry={() => {
               void catalogQuery.refetch();
               void profilesQuery.refetch();
@@ -774,6 +1011,32 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 <section className="rounded-2xl bg-muted/50 px-4">
                   <StoredContentDeletionRow connectionId={connectionId} appName={appName} />
                 </section>
+              )}
+              {isCustomRemoteMcp && grantsQuery.data?.capabilities.canConfigure === true && (
+                <AdvancedPanel
+                  connection={connection}
+                  appName={appName}
+                  galleryEntry={logoEntry}
+                  removing={disconnectRemote.isPending}
+                  onRemove={() => disconnectRemote.mutate()}
+                  onReplaced={() => {
+                    queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connectionId) });
+                    queryClient.invalidateQueries({ queryKey: queryKeys.tools.catalog(connectionId) });
+                    queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
+                    queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+                  }}
+                  canReplaceCredential={canReconnect}
+                  credentialUnavailableMessage={reconnectUnavailableMessage}
+                  appToggleDisabled={toggleConnection.isPending}
+                  onToggleApp={() => toggleConnection.mutate()}
+                  changeAuthHref={customMcpChangeAuthHref}
+                  identityGrant={managedIdentityGrant}
+                  identityCurrentUserId={grantsQuery.data?.currentUserId ?? null}
+                  identityProviderName={baseAppName}
+                  credentialPolicy={connection.credentialPolicy}
+                  identityActionPending={startOAuth.isPending || startPersonalAuth.isPending}
+                  onReconnectIdentity={connection.authKind === "oauth" ? startSignInForConnection : undefined}
+                />
               )}
               </>}
             </div>
@@ -962,9 +1225,269 @@ function unverifiedRemoteHost(connection: ToolConnection): string | null {
   }
 }
 
+function customMcpUrlOf(connection: ToolConnection): string | null {
+  const value = connection.config?.url
+    ?? connection.config?.endpoint
+    ?? connection.config?.remoteUrl
+    ?? connection.transportConfig.url
+    ?? connection.transportConfig.endpoint
+    ?? connection.transportConfig.remoteUrl;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function customMcpSetupHref(
+  connection: ToolConnection,
+  mode: "resume" | "reconnect",
+  editAuth: boolean,
+): string {
+  const params = new URLSearchParams();
+  params.set(mode, connection.id);
+  if (connection.applicationId) params.set("applicationId", connection.applicationId);
+  const url = customMcpUrlOf(connection);
+  if (url) params.set("link", url);
+  if (editAuth) params.set("editAuth", "1");
+  return `/apps/byo?${params.toString()}`;
+}
+
+function oauthAuthorizationHost(connection: ToolConnection): string | null {
+  const oauth = connection.config?.oauth;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return null;
+  const record = oauth as { authorizationUrl?: unknown; issuer?: unknown };
+  const candidate = typeof record.authorizationUrl === "string"
+    ? record.authorizationUrl
+    : typeof record.issuer === "string"
+      ? record.issuer
+      : null;
+  if (!candidate) return null;
+  try {
+    return new URL(candidate).host || null;
+  } catch {
+    return null;
+  }
+}
+
+const CATALOG_AUTH_ERROR_CODES = new Set([
+  "oauth_refresh_missing",
+  "oauth_reauthorization_required",
+  "oauth_challenge",
+  "user_authorization_required",
+  "grant_credential_invalid",
+  "oauth_insufficient_scope",
+]);
+
+function isCatalogAuthError(error: unknown): boolean {
+  const code = readOAuthApiErrorDetails(error).code;
+  return Boolean(code && CATALOG_AUTH_ERROR_CODES.has(code));
+}
+
+function FinishSetupCard({
+  appName,
+  connection,
+  oauthHost,
+  permissionsLoading = false,
+  canSignIn,
+  canRemove,
+  signInUnavailableMessage,
+  signInPending,
+  awaitingCompletion,
+  fallbackAction,
+  errorMessage,
+  continueHref,
+  changeAuthHref,
+  removing,
+  onSignIn,
+  onRemove,
+}: {
+  appName: string;
+  connection: ToolConnection;
+  oauthHost: string | null;
+  permissionsLoading?: boolean;
+  canSignIn: boolean;
+  canRemove: boolean;
+  signInUnavailableMessage: string;
+  signInPending: boolean;
+  awaitingCompletion: boolean;
+  fallbackAction: ReactNode;
+  errorMessage: string | null;
+  continueHref: string | null;
+  changeAuthHref: string | null;
+  removing: boolean;
+  onSignIn: () => void;
+  onRemove: () => void;
+}) {
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const isOAuth = connection.authKind === "oauth";
+
+  return (
+    <section className="flex flex-col gap-5 rounded-2xl border border-border bg-muted/40 p-6">
+      <div className="space-y-1.5">
+        <h2 className="text-base font-semibold text-foreground">
+          Finish connecting {appName}
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          {isOAuth
+            ? oauthHost
+              ? `Sign in at ${oauthHost} to connect ${appName} and load its tools for your agents.`
+              : `Sign in to connect ${appName} and load its tools for your agents.`
+            : `Complete setup for ${appName} to verify the server and load its tools.`}
+        </p>
+      </div>
+
+      {errorMessage ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 px-3.5 py-2.5 text-sm text-foreground"
+        >
+          {errorMessage}
+        </div>
+      ) : null}
+
+      {awaitingCompletion ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background px-3.5 py-2.5 text-sm"
+        >
+          <div className="flex items-center gap-2 text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" aria-hidden />
+            <span>Waiting for sign-in to finish in the new tab…</span>
+          </div>
+          {fallbackAction}
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {isOAuth ? (
+            permissionsLoading ? (
+              <Button type="button" size="sm" disabled>
+                <Loader2 className="mr-1.5 size-3.5 animate-spin" aria-hidden />
+                Sign in to {appName}
+              </Button>
+            ) : canSignIn ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={signInPending}
+                onClick={onSignIn}
+              >
+                {signInPending ? <Loader2 className="mr-1.5 size-3.5 animate-spin" aria-hidden /> : null}
+                {signInPending ? "Opening sign-in…" : `Sign in to ${appName}`}
+              </Button>
+            ) : (
+              <p className="text-sm text-muted-foreground">{signInUnavailableMessage}</p>
+            )
+          ) : continueHref ? (
+            <Button size="sm" asChild>
+              <Link to={continueHref}>Continue setup</Link>
+            </Button>
+          ) : null}
+
+          {changeAuthHref ? (
+            <Button size="sm" variant="outline" asChild>
+              <Link to={changeAuthHref}>Change sign-in method</Link>
+            </Button>
+          ) : null}
+        </div>
+
+        {canRemove ? (
+          confirmRemove ? (
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={removing}
+                onClick={() => setConfirmRemove(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                disabled={removing}
+                onClick={onRemove}
+              >
+                {removing ? <Loader2 className="mr-1.5 size-3.5 animate-spin" aria-hidden /> : null}
+                Yes, remove it
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="text-muted-foreground hover:text-destructive"
+              onClick={() => setConfirmRemove(true)}
+            >
+              Remove
+            </Button>
+          )
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function CatalogErrorActions({
+  error,
+  authFailure,
+  canReconnect,
+  reconnectPending,
+  retrying,
+  changeAuthHref,
+  onReconnect,
+  onRetry,
+}: {
+  error: unknown;
+  authFailure: boolean;
+  canReconnect: boolean;
+  reconnectPending: boolean;
+  retrying: boolean;
+  changeAuthHref: string | null;
+  onReconnect?: () => void;
+  onRetry: () => void;
+}) {
+  const summary = describeError(error).body;
+  return (
+    <section
+      role="alert"
+      className="flex flex-col gap-3 rounded-2xl border border-border bg-muted/40 p-5"
+    >
+      <div className="space-y-1">
+        <h3 className="text-sm font-medium text-foreground">
+          {authFailure ? "Actions are unavailable until you reconnect" : "Couldn’t load actions"}
+        </h3>
+        <p className="text-sm text-muted-foreground">{summary}</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {authFailure && canReconnect && onReconnect ? (
+          <Button type="button" size="sm" disabled={reconnectPending} onClick={onReconnect}>
+            {reconnectPending ? <Loader2 className="mr-1.5 size-3.5 animate-spin" aria-hidden /> : null}
+            {reconnectPending ? "Opening sign-in…" : "Reconnect"}
+          </Button>
+        ) : (
+          <Button type="button" size="sm" variant="outline" disabled={retrying} onClick={onRetry}>
+            {retrying ? <Loader2 className="mr-1.5 size-3.5 animate-spin" aria-hidden /> : null}
+            Retry
+          </Button>
+        )}
+        {changeAuthHref ? (
+          <Button size="sm" variant="outline" asChild>
+            <Link to={changeAuthHref}>Change sign-in method</Link>
+          </Button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 type StatusInfo = { label: string; tone: "connected" | "attention" | "paused" };
 
 function statusFor(connection: ToolConnection): StatusInfo {
+  if (connection.status === "draft") {
+    return { label: "Setup incomplete", tone: "attention" };
+  }
   if (connection.enabled === false || connection.status === "disabled") {
     return { label: "Paused", tone: "paused" };
   }
