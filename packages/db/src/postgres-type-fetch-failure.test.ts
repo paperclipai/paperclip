@@ -17,31 +17,44 @@ const computeNodeUnavailable = message("E", Buffer.concat([
   Buffer.from([0]),
 ]));
 
-/**
- * A pooled Neon endpoint: it accepts the session at once, then answers each
- * statement with "Couldn't connect to compute node" while the compute is
- * unreachable. After `recover()`, a statement completes with no rows.
- */
 async function pooledEndpoint() {
   let computeReachable = false;
+  let acceptedSockets = 0;
   const server = net.createServer(socket => {
+    acceptedSockets += 1;
     socket.on("error", () => {});
     let started = false;
-    socket.on("data", () => {
-      if (!started) {
-        started = true;
-        socket.write(Buffer.concat([message("R", Buffer.alloc(4)), readyForQuery]));
-        return;
+    let pending = Buffer.alloc(0);
+    const answerStatement = () => socket.write(computeReachable
+      ? Buffer.concat([message("C", Buffer.from("SELECT 0\0")), readyForQuery])
+      : Buffer.concat([computeNodeUnavailable, readyForQuery]));
+    socket.on("data", chunk => {
+      pending = Buffer.concat([pending, chunk]);
+      for (;;) {
+        if (!started) {
+          if (pending.length < 4) return;
+          const length = pending.readUInt32BE(0);
+          if (pending.length < length) return;
+          pending = pending.subarray(length);
+          started = true;
+          socket.write(Buffer.concat([message("R", Buffer.alloc(4)), readyForQuery]));
+          continue;
+        }
+        if (pending.length < 5) return;
+        const type = String.fromCharCode(pending[0]!);
+        const length = pending.readUInt32BE(1) + 1;
+        if (pending.length < length) return;
+        pending = pending.subarray(length);
+        if (type === "Q" || type === "S") answerStatement();
+        if (type === "X") socket.end();
       }
-      socket.write(computeReachable
-        ? Buffer.concat([message("C", Buffer.from("SELECT 0\0")), readyForQuery])
-        : Buffer.concat([computeNodeUnavailable, readyForQuery]));
     });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as net.AddressInfo;
   return {
     url: `postgres://paperclip@127.0.0.1:${port}/paperclip`,
+    acceptedSockets: () => acceptedSockets,
     recover: () => { computeReachable = true; },
     close: () => new Promise<void>(resolve => server.close(() => resolve())),
   };
@@ -52,11 +65,6 @@ afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
 });
 
-// PAPERCLIP-BACKEND-9Z: every new postgres.js connection first loads array
-// types with an internal query that nothing awaited. When the endpoint failed
-// that query, the caller's statement rejected (and was handled), and the same
-// error also rejected the internal load with no handler. The server treats an
-// unhandled rejection as fatal, so one unreachable compute node stopped it.
 describe("postgres.js array type loading on a new connection", () => {
   it("rejects only the waiting statement when the endpoint fails the type query", async () => {
     const endpoint = await pooledEndpoint();
@@ -74,13 +82,12 @@ describe("postgres.js array type loading on a new connection", () => {
 
     await expect(sql.unsafe('select "id" from "heartbeat_runs" where "status" = $1', ["running"]))
       .rejects.toMatchObject({ name: "PostgresError", code: "XX000", message: "Couldn't connect to compute node" });
-    // Node reports an unobserved rejection after the current macrotask.
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
     expect(unhandled).toEqual([]);
 
-    // The connection stays usable once the compute node answers again.
     endpoint.recover();
     await expect(sql.unsafe("select 1")).resolves.toEqual([]);
+    expect(endpoint.acceptedSockets()).toBe(1);
   });
 });
