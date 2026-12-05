@@ -1381,7 +1381,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           lockedIssue,
           lockIssue,
           recovery: {
-            async readBlocker({ commentId, requestedByActorType, requestedByActorId }) {
+            async readBlocker({ agentId, commentId, requestedByActorType, requestedByActorId }) {
               const issue = lockedIssue;
               const userComment = requestedByActorType === "user" ? commentId : null;
               const [resetComment] = isConversation(issue) && userComment && requestedByActorId
@@ -1405,6 +1405,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
               const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
                 conversationResetCommentId: verifiedReset ? userComment : null,
                 lockedIssue: preserveWorkspace ? undefined : issue ?? undefined,
+                executingAgentId: agentId,
               });
               return { blocker, verifiedReset };
             },
