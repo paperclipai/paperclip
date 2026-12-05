@@ -1,3 +1,4 @@
+import { runnerApiRestriction } from "./runner-api-policy.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { buildOpenApiDocument } from "../../routes/openapi.js";
@@ -128,7 +129,7 @@ export function buildRunnerApiCatalog(document: Json = buildOpenApiDocument()): 
           const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === name);
           return descriptor ? [{ name, description: descriptor.description, supportedParameters: Object.keys((descriptor.inputSchema as Json).properties ?? {}) }] : [];
         }),
-        runnerRestrictions: ["Active run and assignment must remain authorized.",
+        runnerRestrictions: [...(runnerApiRestriction(method, path) ? [runnerApiRestriction(method, path)!] : []), "Active run and assignment must remain authorized.",
           conversationalConfirmation
             ? "This records an ordinary conversational confirmation under existing resolver permissions. It cannot decide governed approvals or impersonate the user."
             : "The HTTP route enforces the same endpoint, payload, company, resource and approval permissions as agent REST access."],
