@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6319,6 +6319,172 @@ describe("company portability", () => {
       "managed-other-company",
     );
     expect(agentSvc.create).toHaveBeenCalledTimes(createCallsBeforeInvalidProfile);
+  });
+
+  it("generates devicePrivateKeyPem when importing openclaw_gateway agents unless disabled or already present", async () => {
+    const [fixture] = await agentSvc.list();
+    agentSvc.list.mockResolvedValue([
+      {
+        ...fixture,
+        adapterType: "openclaw_gateway",
+        adapterConfig: { url: "wss://gateway.example.com/ws" },
+      },
+    ]);
+    const portability = companyPortabilityService({} as any);
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: false, agents: true, projects: false, issues: false },
+    });
+
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({
+      id: "agent-created",
+      ...input,
+    }));
+
+    const baseRequest = {
+      source: { type: "inline" as const, rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: "company-1" },
+      agents: "all" as const,
+      collisionStrategy: "rename" as const,
+    };
+
+    await portability.importBundle(baseRequest, "user-1");
+    const generatedConfig = agentSvc.create.mock.calls[0]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(typeof generatedConfig.devicePrivateKeyPem).toBe("string");
+    expect(createPrivateKey(generatedConfig.devicePrivateKeyPem as string).asymmetricKeyType).toBe("ed25519");
+
+    await portability.importBundle({
+      ...baseRequest,
+      target: { mode: "new_company" as const, newCompanyName: "Gateway Co" },
+    }, "user-1");
+    const newCompanyConfig = agentSvc.create.mock.calls[1]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(typeof newCompanyConfig.devicePrivateKeyPem).toBe("string");
+    expect(createPrivateKey(newCompanyConfig.devicePrivateKeyPem as string).asymmetricKeyType).toBe("ed25519");
+
+    await portability.importBundle({
+      ...baseRequest,
+      adapterOverrides: {
+        claudecoder: {
+          adapterType: "openclaw_gateway",
+          adapterConfig: { url: "wss://gateway.example.com/ws", disableDeviceAuth: true },
+        },
+      },
+    }, "user-1");
+    const disabledConfig = agentSvc.create.mock.calls[2]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(disabledConfig.devicePrivateKeyPem).toBeUndefined();
+
+    await portability.importBundle({
+      ...baseRequest,
+      adapterOverrides: {
+        claudecoder: {
+          adapterType: "openclaw_gateway",
+          adapterConfig: { url: "wss://gateway.example.com/ws", disableDeviceAuth: "true" },
+        },
+      },
+    }, "user-1");
+    const stringDisabledConfig = agentSvc.create.mock.calls[3]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(stringDisabledConfig.devicePrivateKeyPem).toBeUndefined();
+
+    await portability.importBundle({
+      ...baseRequest,
+      adapterOverrides: {
+        claudecoder: {
+          adapterType: "openclaw_gateway",
+          adapterConfig: { url: "wss://gateway.example.com/ws", disableDeviceAuth: "1" },
+        },
+      },
+    }, "user-1");
+    const numericStringDisabledConfig = agentSvc.create.mock.calls[4]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(numericStringDisabledConfig.devicePrivateKeyPem).toBeUndefined();
+
+    for (const [offset, nonRuntimeFlag] of ([1, "yes", "on"] as const).entries()) {
+      await portability.importBundle({
+        ...baseRequest,
+        adapterOverrides: {
+          claudecoder: {
+            adapterType: "openclaw_gateway",
+            adapterConfig: { url: "wss://gateway.example.com/ws", disableDeviceAuth: nonRuntimeFlag },
+          },
+        },
+      }, "user-1");
+      const generatedForRuntimeEnabled = agentSvc.create.mock.calls[5 + offset]?.[1]?.adapterConfig as Record<string, unknown>;
+      expect(typeof generatedForRuntimeEnabled.devicePrivateKeyPem).toBe("string");
+      expect(createPrivateKey(generatedForRuntimeEnabled.devicePrivateKeyPem as string).asymmetricKeyType).toBe("ed25519");
+    }
+
+    const explicitKey = "-----BEGIN PRIVATE KEY-----\nexplicit-key\n-----END PRIVATE KEY-----";
+    await portability.importBundle({
+      ...baseRequest,
+      adapterOverrides: {
+        claudecoder: {
+          adapterType: "openclaw_gateway",
+          adapterConfig: { url: "wss://gateway.example.com/ws", devicePrivateKeyPem: explicitKey },
+        },
+      },
+    }, "user-1");
+    const explicitConfig = agentSvc.create.mock.calls[8]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(explicitConfig.devicePrivateKeyPem).toBe(explicitKey);
+  });
+
+  it("preserves or backfills devicePrivateKeyPem when replacing an existing openclaw_gateway agent", async () => {
+    const [fixture] = await agentSvc.list();
+    const existingPairedKey = "-----BEGIN PRIVATE KEY-----\nexisting-paired-key\n-----END PRIVATE KEY-----";
+    const portability = companyPortabilityService({} as any);
+    agentSvc.list.mockResolvedValue([
+      {
+        ...fixture,
+        adapterType: "openclaw_gateway",
+        adapterConfig: { url: "wss://gateway.example.com/ws" },
+      },
+    ]);
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: false, agents: true, projects: false, issues: false },
+    });
+
+    const existingWithKey = {
+      ...fixture,
+      adapterType: "openclaw_gateway",
+      adapterConfig: { url: "wss://gateway.example.com/ws", devicePrivateKeyPem: existingPairedKey },
+    };
+    agentSvc.list.mockResolvedValue([existingWithKey]);
+    agentSvc.getById.mockResolvedValue(existingWithKey);
+    agentSvc.update.mockImplementation(async (id: string, input: Record<string, unknown>) => ({
+      id,
+      ...existingWithKey,
+      ...input,
+    }));
+
+    const replaceRequest = {
+      source: { type: "inline" as const, rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: "company-1" },
+      agents: "all" as const,
+      collisionStrategy: "replace" as const,
+    };
+
+    await portability.importBundle(replaceRequest, "user-1");
+    const preservedConfig = agentSvc.update.mock.calls[0]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(preservedConfig.devicePrivateKeyPem).toBe(existingPairedKey);
+
+    agentSvc.update.mockClear();
+    const existingWithoutKey = {
+      ...fixture,
+      adapterType: "openclaw_gateway",
+      adapterConfig: { url: "wss://gateway.example.com/ws" },
+    };
+    agentSvc.list.mockResolvedValue([existingWithoutKey]);
+    agentSvc.getById.mockResolvedValue(existingWithoutKey);
+    agentSvc.update.mockImplementation(async (id: string, input: Record<string, unknown>) => ({
+      id,
+      ...existingWithoutKey,
+      ...input,
+    }));
+
+    await portability.importBundle(replaceRequest, "user-1");
+    const backfilledConfig = agentSvc.update.mock.calls[0]?.[1]?.adapterConfig as Record<string, unknown>;
+    expect(typeof backfilledConfig.devicePrivateKeyPem).toBe("string");
+    expect(createPrivateKey(backfilledConfig.devicePrivateKeyPem as string).asymmetricKeyType).toBe("ed25519");
   });
 });
 
