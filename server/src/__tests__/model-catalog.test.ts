@@ -1,0 +1,81 @@
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  describePricing,
+  formatContextWindow,
+  formatPerMillionTokens,
+  parseUnitPrice,
+} from "../services/model-catalog-format.js";
+import { listGatewayModels } from "../services/gateway-models.js";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("quotes price per million tokens, and free as free", () => {
+  expect(formatPerMillionTokens(0)).toBe("free");
+  expect(formatPerMillionTokens(0.00000002)).toBe("$0.02/M");
+  expect(formatPerMillionTokens(0.000001)).toBe("$1.00/M");
+  expect(formatPerMillionTokens(0.0000035)).toBe("$3.50/M");
+  expect(formatPerMillionTokens(0.0000375)).toBe("$38/M");
+  expect(formatPerMillionTokens(undefined)).toBeNull();
+  expect(formatPerMillionTokens(-1)).toBeNull();
+});
+
+it("reads a catalog price string, and ignores junk", () => {
+  expect(parseUnitPrice("0.00000125")).toBe(0.00000125);
+  expect(parseUnitPrice(0.5)).toBe(0.5);
+  expect(parseUnitPrice("")).toBeNull();
+  expect(parseUnitPrice("not-a-number")).toBeNull();
+  expect(parseUnitPrice(null)).toBeNull();
+});
+
+it("rounds a context window to the unit a person reads", () => {
+  expect(formatContextWindow(1_000_000)).toBe("1M ctx");
+  expect(formatContextWindow(1_050_000)).toBe("1.1M ctx");
+  expect(formatContextWindow(200_000)).toBe("200k ctx");
+  expect(formatContextWindow(131_072)).toBe("131k ctx");
+  expect(formatContextWindow(512)).toBe("512 ctx");
+  expect(formatContextWindow(0)).toBeNull();
+});
+
+it("joins only the facts that exist, and nothing when none do", () => {
+  expect(describePricing({ inputPerToken: 0.000001, outputPerToken: 0.000002, contextWindow: 200_000 }))
+    .toBe("$1.00/M in · $2.00/M out · 200k ctx");
+  expect(describePricing({ inputPerToken: 0.000001 })).toBe("$1.00/M in");
+  expect(describePricing({ contextWindow: 8_192 })).toBe("8k ctx");
+  expect(describePricing({})).toBeUndefined();
+});
+
+it("lists a gateway's models with its own facts", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+    data: [
+      { id: "kimi-k3", display_name: "Kimi K3" },
+      { id: "deepseek-v41-flash", model_info: { max_input_tokens: 1_000_000, input_cost_per_token: 0.00000005, output_cost_per_token: 0.00000048 } },
+    ],
+  }), { status: 200 })));
+
+  const models = await listGatewayModels({ baseUrl: "http://127.0.0.1:4000/", auth: "bearer", apiKey: "sk-test" });
+  expect(models).toEqual([
+    { id: "deepseek-v41-flash", label: "deepseek-v41-flash", provider: "127.0.0.1:4000",
+      detail: "$0.05/M in · $0.48/M out · 1M ctx" },
+    { id: "kimi-k3", label: "Kimi K3", provider: "127.0.0.1:4000" },
+  ]);
+});
+
+it("accepts the other catalog shapes a gateway may answer with", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ models: [{ id: "a" }] }), { status: 200 })));
+  await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4001" }))
+    .resolves.toEqual([{ id: "a", label: "a", provider: "127.0.0.1:4001" }]);
+
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([{ id: "b" }]), { status: 200 })));
+  await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4002" }))
+    .resolves.toEqual([{ id: "b", label: "b", provider: "127.0.0.1:4002" }]);
+});
+
+it("returns null so the caller can fall back when the gateway cannot be read", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("nope", { status: 404 })));
+  await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4003" })).resolves.toBeNull();
+
+  vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("ECONNREFUSED"); }));
+  await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4004" })).resolves.toBeNull();
+});
