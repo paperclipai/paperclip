@@ -169,6 +169,7 @@ function invocationWorkLiveSql(companyId: string): SQL {
       select 1 from ${heartbeatRuns} retry where retry.company_id = ${companyId}
         and retry.agent_id = ${toolInvocations.agentId}
         and retry.id is distinct from ${toolInvocations.runId}
+        and (${toolInvocations.issueId} is null or retry.issue_id = ${toolInvocations.issueId})
         and retry.started_at is not null
         and retry.started_at <= coalesce(${toolInvocations.startedAt}, ${toolInvocations.updatedAt})
         and not ${settledRunSql(sql`retry.id`)}))
