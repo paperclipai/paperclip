@@ -3019,6 +3019,22 @@ function importSecretKey(input: CompanyPortabilityEnvInput, suffix: string) {
   return `import-${scope}-${input.key}-${suffix}`;
 }
 
+function isTopLevelMaterializedSecretInput(
+  input: CompanyPortabilityEnvInput,
+  adapterSecretFields: readonly string[],
+) {
+  return input.kind === "secret"
+    && (input.key.startsWith("access.") || adapterSecretFields.includes(input.key));
+}
+
+function isTopLevelAdapterInputDestination(
+  input: CompanyPortabilityEnvInput,
+  adapterSecretFields: readonly string[],
+) {
+  return adapterSecretFields.includes(input.key)
+    || (input.kind === "secret" && input.key.startsWith("access."));
+}
+
 function writeManifestEnvBinding(
   manifest: CompanyPortabilityManifest,
   input: CompanyPortabilityEnvInput,
@@ -3029,7 +3045,7 @@ function writeManifestEnvBinding(
     const agent = manifest.agents.find((entry) => entry.slug === input.agentSlug);
     if (!agent) return;
     const adapterConfig = isPlainRecord(agent.adapterConfig) ? agent.adapterConfig : {};
-    if (adapterSecretFields.includes(input.key)) {
+    if (isTopLevelMaterializedSecretInput(input, adapterSecretFields)) {
       agent.adapterConfig = { ...adapterConfig, [input.key]: binding };
       return;
     }
@@ -5797,12 +5813,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             ? manifestAgent.adapterConfig.env
             : {};
           for (const envInput of materializedAgentInputs) {
-            const binding = envInput.kind === "secret"
-              && sourceAdapterSecretFields.includes(envInput.key)
+            const binding = isTopLevelMaterializedSecretInput(envInput, sourceAdapterSecretFields)
               ? manifestAgent.adapterConfig[envInput.key]
               : manifestAdapterEnv[envInput.key];
             if (binding === undefined) continue;
-            if (finalAdapterSecretFields.includes(envInput.key)) {
+            if (isTopLevelAdapterInputDestination(envInput, finalAdapterSecretFields)) {
               normalizedAdapter.adapterConfig[envInput.key] = binding;
               continue;
             }

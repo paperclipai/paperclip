@@ -196,4 +196,69 @@ describeEmbeddedPostgres("company portability adapter config secrets", () => {
     expect(resolved.config.apiKey).toBe("hermes-override-key");
     expect(importedApiKey.secretId).toBeTruthy();
   });
+
+  it("keeps agent-access credentials at their top-level config path", async () => {
+    const sourceCompanyId = randomUUID();
+    await db.insert(companies).values({
+      id: sourceCompanyId,
+      name: "Agent Access Source",
+      issuePrefix: `T${sourceCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    const sourceSecret = await secretService(db).create(sourceCompanyId, {
+      name: "Agent API key",
+      provider: "local_encrypted",
+      value: "source-access-key",
+    });
+    await createAgentLifecycle(db).requestHire(sourceCompanyId, {
+      name: "Access Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {
+        command: "echo ready",
+        "access.API_KEY": {
+          type: "secret_ref",
+          secretId: sourceSecret.id,
+          version: "latest",
+        },
+      },
+      runtimeConfig: {},
+      spentMonthlyCents: 0,
+      lastHeartbeatAt: null,
+    });
+
+    const exported = await companyPortabilityService(db).exportBundle(sourceCompanyId, {
+      include: { company: true, agents: true, projects: false, issues: false },
+    });
+    expect(JSON.stringify(exported)).not.toContain(sourceSecret.id);
+    expect(exported.manifest.envInputs).toContainEqual(expect.objectContaining({
+      key: "access.API_KEY",
+      agentSlug: "access-agent",
+      kind: "secret",
+    }));
+
+    const { companyId, agent } = await importAsNewCompany(exported, {
+      "agent:access-agent:access.API_KEY": "imported-access-key",
+    });
+    const importedAccessKey = (agent.adapterConfig as Record<string, unknown>)["access.API_KEY"] as {
+      type: string;
+      secretId: string;
+    };
+    expect(importedAccessKey.type).toBe("secret_ref");
+    expect(importedAccessKey.secretId).not.toBe(sourceSecret.id);
+    expect(agent.adapterConfig).not.toHaveProperty("env.access.API_KEY");
+
+    const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, importedAccessKey.secretId));
+    expect(secret?.companyId).toBe(companyId);
+    const bindings = await db
+      .select()
+      .from(companySecretBindings)
+      .where(and(
+        eq(companySecretBindings.companyId, companyId),
+        eq(companySecretBindings.targetType, "agent"),
+        eq(companySecretBindings.targetId, agent.id),
+      ));
+    expect(bindings.map((binding) => binding.configPath)).toContain("access.API_KEY");
+  });
 });
