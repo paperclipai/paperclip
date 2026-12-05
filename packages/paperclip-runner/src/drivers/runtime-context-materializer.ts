@@ -377,6 +377,8 @@ async function managedCodexProviderConfig(sourceHome?: string | null): Promise<s
   return `model_provider = "paperclip"\n[model_providers.paperclip]\nname = "Paperclip connection"\nbase_url = ${JSON.stringify(provider.base_url)}\nwire_api = "responses"\nrequires_openai_auth = false\n${provider.env_key ? 'env_key = "PAPERCLIP_AI_PROVIDER_KEY"\n' : ""}${isOpenRouterUrl(provider.base_url) ? openRouterCodexHeaders() : ""}`;
 }
 
+const preparingCodexHomes = new Set<string>();
+
 export async function prepareIsolatedCodexHome(input: {
   observability?: import("./agent-observability.js").ProviderObservabilityLaunch;
   context: NativeRuntimeContextSnapshot | null;
@@ -384,14 +386,33 @@ export async function prepareIsolatedCodexHome(input: {
   sourceCodexHome?: string | null;
   apiKey?: string | null;
 }): Promise<void> {
-  await materializeNativeRuntimeSkills(
-    input.context,
-    join(input.codexHome, "skills"),
-  );
-
-  const providerConfig = await managedCodexProviderConfig(input.sourceCodexHome);
-  await writeIsolatedCodexConfig(input, providerConfig);
-  await writeIsolatedCodexAuth(input, providerConfig);
+  const home = resolve(input.codexHome);
+  if (preparingCodexHomes.has(home)) {
+    throw new Error("isolated Codex home preparation is already in progress");
+  }
+  preparingCodexHomes.add(home);
+  const skillsHome = join(home, "skills");
+  let published: Awaited<ReturnType<typeof lstat>> | undefined;
+  try {
+    await materializeNativeRuntimeSkills(input.context, skillsHome);
+    published = await lstat(skillsHome);
+    const providerConfig = await managedCodexProviderConfig(input.sourceCodexHome);
+    await writeIsolatedCodexConfig(input, providerConfig);
+    await writeIsolatedCodexAuth(input, providerConfig);
+  } catch (error) {
+    if (published) {
+      const owned = published;
+      await (async () => {
+        const current = await lstat(skillsHome);
+        if (current.isDirectory() && current.dev === owned.dev && current.ino === owned.ino) {
+          await releaseMaterializedNativeRuntimeSkills(skillsHome);
+        }
+      })().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    preparingCodexHomes.delete(home);
+  }
 }
 
 async function writeIsolatedCodexConfig(input: CodexAuthInput, providerConfig: string): Promise<void> {
