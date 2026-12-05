@@ -103,6 +103,7 @@ export interface HeartbeatExecutionConfigurationInput {
     pinnedSkillTest?: { key: string; versionId: string } | null;
     /** Restart recovery is reconnecting to this run's live remote Runner. */
     adoptingLiveRunner?: boolean;
+    reattachingLiveRunner?: boolean;
   };
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
@@ -335,6 +336,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             binding: aiBinding,
             pluginWorkerManager: input.services.pluginWorkerManager,
             config: { ...cached.resolvedConfig },
+            currentRunId: input.task.reattachingLiveRunner ? undefined : run.id,
           }));
           onManagedAiRuntimeAcquired(managedAiRuntime);
         } catch (error) {
@@ -638,6 +640,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         binding: aiBinding,
         pluginWorkerManager: input.services.pluginWorkerManager,
         config: { ...resolvedConfig },
+        currentRunId: input.task.reattachingLiveRunner ? undefined : run.id,
       })).then(runtime => {
         onManagedAiRuntimeAcquired(runtime);
         return { kind: "managed" as const, runtime };

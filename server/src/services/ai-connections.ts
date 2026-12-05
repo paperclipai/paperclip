@@ -1,3 +1,5 @@
+import { claudeAccessTokenOf } from "./claude-oauth-credential.js";
+import { claudeExchangePendingFor, refreshClaudeSubscription, type ClaudeRefreshOptions } from "./claude-subscription-refresh.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -598,7 +600,7 @@ export function aiConnectionService(db: Db) {
     }
     return { ...row, provider };
   }
-  async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
+  async function credentialRaw(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
     if (metadata.routing?.kind === "plugin") {
       throw unprocessable("Plugin-managed AI connections obtain runtime credentials through their plugin.", {
@@ -668,9 +670,20 @@ export function aiConnectionService(db: Db) {
     if (!latest || latest.status !== "active") throw unprocessable("Reconnect this AI account");
     if (latest.latestVersion !== secret.latestVersion) {
       if (retry >= 2) throw unprocessable("AI credentials are changing. Retry this execution.", { code: "ai_connection_busy" });
-      return credential(row, retry + 1, audit);
+      return credentialRaw(row, retry + 1, audit);
     }
     return value;
+  }
+  const renewsOnUse = (row: Parameters<typeof credentialRaw>[0]) => {
+    const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
+    return metadata.provider === "anthropic" && metadata.method === "subscription";
+  };
+  const runtimeCredentialReleased = async (row: Parameters<typeof credentialRaw>[0]) => {
+    if (renewsOnUse(row)) await credential(row).catch(() => undefined);
+  };
+  async function credential(row: Parameters<typeof credentialRaw>[0], retry = 0, audit?: Parameters<typeof credentialRaw>[2], options: ClaudeRefreshOptions = {}): Promise<string> {
+    if (!renewsOnUse(row)) return credentialRaw(row, retry, audit);
+    return refreshClaudeSubscription(db, row, (tx, selected) => aiConnectionService(tx).credentialRaw(selected, retry, audit), options);
   }
   async function save(
     companyId: string,
@@ -1139,9 +1152,9 @@ export function aiConnectionService(db: Db) {
     return pending.value;
   }
 
-  async function runtimeCredential(row: Parameters<typeof credential>[0]) {
+  async function runtimeCredential(row: Parameters<typeof credential>[0], options: ClaudeRefreshOptions = {}) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    if (!metadata.success || !["openai", "google"].includes(metadata.data.provider) || metadata.data.method !== "subscription") return credential(row);
+    if (!metadata.success || !["openai", "google"].includes(metadata.data.provider) || metadata.data.method !== "subscription") return credential(row, 0, undefined, options);
     if (!(await quotaCredentialRecovery(row.connection.companyId, row.grant.id).read())) return credential(row);
     let savingReplacement = false;
     return withAccountHomeSecretMutationLock(undefined, row.connection.companyId, async () => {
@@ -1182,7 +1195,7 @@ export function aiConnectionService(db: Db) {
           eq(companySecrets.id, ref.secretId), eq(companySecrets.companyId, row.connection.companyId),
         )).for("update", { noWait: true });
         const selected = { connection: row.connection, grant };
-        const current = await aiConnectionService(tx as unknown as Db).credential(selected);
+        const current = await aiConnectionService(tx as unknown as Db).credentialRaw(selected);
         const pending = await recoverQuotaCredentialInTransaction(tx as unknown as Db, selected, current, () => {
           savingReplacement = true;
         });
@@ -1243,9 +1256,10 @@ export function aiConnectionService(db: Db) {
         await tx.select({ id: companySecrets.id }).from(companySecrets).where(and(
           eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, ref.secretId),
         )).for("update");
-        const value = await aiConnectionService(tx as unknown as Db).credential({ connection, grant });
-        const generation = createHash("sha256").update(value).digest("hex").slice(0, 16);
+        const value = await aiConnectionService(tx as unknown as Db).credentialRaw({ connection, grant });
+        const generation = createHash("sha256").update(metadata.data.provider === "anthropic" && metadata.data.method === "subscription" ? claudeAccessTokenOf(value) : value).digest("hex").slice(0, 16);
         if (attribution.identity !== `${grant.id}:${attribution.responsibleUserId ?? "shared"}:${generation}`) return;
+        if (claudeExchangePendingFor(input.companyId, grant.id, value)) return;
         // A quota exchange may have consumed this run's token before a failed
         // database commit. Save its working replacement instead of revoking it.
         recovered = await recoverQuotaCredentialInTransaction(tx as unknown as Db, { connection, grant }, value) !== null;
@@ -1285,7 +1299,7 @@ export function aiConnectionService(db: Db) {
           eq(companySecrets.id, ref.secretId), eq(companySecrets.companyId, companyId),
         )).for("update", { noWait: true });
         if (!secret) throw new Error("credentials_unavailable");
-        const current = await aiConnectionService(tx as unknown as Db).credential({ connection: row.connection, grant });
+        const current = await aiConnectionService(tx as unknown as Db).credentialRaw({ connection: row.connection, grant });
         if (replacement) {
           // A lost commit response is reconciled from the authoritative secret.
           // Reconnect, revocation and a competing saved generation always win.
@@ -1454,5 +1468,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, credentialRaw, runtimeCredential, runtimeCredentialReleased, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

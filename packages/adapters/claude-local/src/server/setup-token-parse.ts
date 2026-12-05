@@ -177,7 +177,7 @@ const TRAILING_PUNCTUATION_RE = /[)\].,;:!]+$/;
 // The line that introduces the URL. The Claude login UI prints this phrase right
 // before the URL. The parser anchors the URL search on this phrase, so a URL far
 // from the login context cannot bind.
-const URL_PREAMBLE_RE = /the url below to sign in/i;
+const URL_PREAMBLE_RE = /the url below to sign in|if the browser didn't open, visit:/i;
 
 // The browser-code prompt on a dedicated line. The line starts with the exact
 // prompt phrase. The line can end with the input caret `>` and masked echo `*`
