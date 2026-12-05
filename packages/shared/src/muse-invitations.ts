@@ -7,6 +7,7 @@ export interface MuseBinding {
   id: string; generation: number; revision: number;
   status: "pairing" | "connected" | "ready" | "revoked";
   paired: boolean; receiverDetected: boolean; backgroundReplyVerified: boolean;
+  receiverContactStale: boolean;
   pairingExpiresAt: string | null; challengeExpiresAt: string | null;
   lastReceiverContactAt: string | null; lastWorkerActivityAt: string | null; lastVerifiedReplyAt: string | null;
   credentialState: "pending" | "active" | "expired" | "revoked"; refreshExpiresAt: string | null;

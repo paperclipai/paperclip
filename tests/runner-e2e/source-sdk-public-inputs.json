@@ -324,7 +324,7 @@
     "packages/shared/src/memory-connectors.test.ts": "a0cfd02a7915d6ef2d975df2e7ba8f7d0ef159af",
     "packages/shared/src/memory-connectors.ts": "c224910a12bcfda947bd560384887325a70a4720",
     "packages/shared/src/money.ts": "156663aa931e5227fe22d813d1e3faa7173c94c6",
-    "packages/shared/src/muse-invitations.ts": "fe464a54c374d5621137225773cb2635c2e3eb01",
+    "packages/shared/src/muse-invitations.ts": "a1e913888d095335d7799e7a2e46da007dd5e26e",
     "packages/shared/src/muse-protocol.test.ts": "6dbb45d82a5ff73953003d7304d6a356cb72521d",
     "packages/shared/src/muse-protocol.ts": "56f3121fd1972bb9c84db0f6696449557111ace9",
     "packages/shared/src/network-bind.ts": "eeda9c5028670dc928115c7355ea9e2df2551cb1",
