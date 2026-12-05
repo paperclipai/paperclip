@@ -15689,9 +15689,11 @@ export function issueRoutes(
       }
       let interruptedRunId: string | null = null;
       let reassignmentHandoffComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
+      let reassignmentHandoffCommentDisposable = false;
       const discardReassignmentHandoffComment = async () => {
-        if (!reassignmentHandoffComment) return;
+        if (!reassignmentHandoffCommentDisposable || !reassignmentHandoffComment) return;
         const commentId = reassignmentHandoffComment.id;
+        reassignmentHandoffCommentDisposable = false;
         reassignmentHandoffComment = null;
         try {
           await svc.removeComment(commentId, actor.agentId ?? undefined);
@@ -16242,10 +16244,7 @@ export function issueRoutes(
                 lock: true,
               });
             }
-            res.once("finish", () => {
-              if (res.statusCode < 400) return;
-              void discardReassignmentHandoffComment();
-            });
+            const handoffCommentWriteStartedAtMs = Date.now();
             reassignmentHandoffComment = await svc.addComment(
               id,
               commentBody,
@@ -16276,6 +16275,12 @@ export function issueRoutes(
                   : undefined,
               },
             );
+            const handoffCommentCreatedAtMs = new Date(
+              reassignmentHandoffComment.createdAt,
+            ).getTime();
+            reassignmentHandoffCommentDisposable =
+              !Number.isNaN(handoffCommentCreatedAtMs) &&
+              handoffCommentCreatedAtMs >= handoffCommentWriteStartedAtMs - 1_000;
           }
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {
@@ -16313,6 +16318,7 @@ export function issueRoutes(
               ["running", "queued"].includes(current.status) &&
               parseObject(current.resultJson).reassignmentStopRequested === true;
             if (!finishedWithoutRetry && !stopDurablyRequested) {
+              await discardReassignmentHandoffComment();
               throw conflict(
                 "The active agent run could not be stopped before reassignment",
                 {
@@ -16609,6 +16615,7 @@ export function issueRoutes(
             { deferForOtherTask: true },
           );
         if (reopenOutcome === null) {
+          await discardReassignmentHandoffComment();
           return;
         }
         // Install the guard only when this request set the reopen-pending flag. A
@@ -16768,12 +16775,15 @@ export function issueRoutes(
             "issue update rejected with 422",
           );
         }
+        await discardReassignmentHandoffComment();
         throw err;
       }
       if (!issue) {
+        await discardReassignmentHandoffComment();
         res.status(404).json({ error: "Issue not found" });
         return;
       }
+      reassignmentHandoffCommentDisposable = false;
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
       await flushIssuePostCommitActions(postCommitIssueActions);
@@ -17355,16 +17365,17 @@ export function issueRoutes(
           return saved;
         };
         if (!comment && reassignmentHandoffComment) {
-          comment = reassignmentHandoffComment;
+          const savedHandoffComment = reassignmentHandoffComment;
+          comment = savedHandoffComment;
           if (actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)) {
             await db.transaction((tx) => enqueueFastResponse(tx as unknown as Db, {
               companyId: issue.companyId,
               issueId: issue.id,
               agentId: issue.assigneeAgentId,
               responsibleUserId: actor.actorId,
-              sourceCommentId: reassignmentHandoffComment.id,
-              sourceKey: `comment:${reassignmentHandoffComment.id}`,
-              acceptedAt: new Date(reassignmentHandoffComment.createdAt),
+              sourceCommentId: savedHandoffComment.id,
+              sourceKey: `comment:${savedHandoffComment.id}`,
+              acceptedAt: new Date(savedHandoffComment.createdAt),
             }));
           }
         } else {

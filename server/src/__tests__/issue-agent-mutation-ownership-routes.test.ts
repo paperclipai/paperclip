@@ -3198,6 +3198,7 @@ describe("agent issue mutation checkout ownership", () => {
         issueId,
         companyId,
         body,
+        createdAt: new Date().toISOString(),
       }));
     });
 
