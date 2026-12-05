@@ -50,6 +50,7 @@ import {
   createInvalidationBatcher,
   createMultiLaneBatcher,
   excludingQueryKeys,
+  type InvalidationBatcher,
   type MultiLaneInvalidationBatcher,
 } from "../lib/query-invalidation-batcher";
 import {
@@ -2483,40 +2484,67 @@ function handleLiveEvent(
 
 type LiveInvalidationLane = "fast" | "ambient" | "calmAttention";
 
+interface LiveInvalidationBatcher extends MultiLaneInvalidationBatcher<LiveInvalidationLane> {
+  /**
+   * Returns a view of this batcher for one live event, routing `attention`
+   * keys either to the calm off-surface lane or directly to the fast lane
+   * (explicitly superseding any queued off-surface attention timer).
+   */
+  forEvent: (useCalmAttention: boolean) => InvalidationBatcher;
+}
+
 function createLiveInvalidationBatcher(
   queryClient: QueryClient,
   companyId: string | null,
   ambientSpacingMs: number = AMBIENT_INVALIDATION_SPACING_MS,
   options: {
     calmAttentionSpacingMs?: number;
-    shouldUseCalmAttention?: () => boolean;
   } = {},
-): MultiLaneInvalidationBatcher<LiveInvalidationLane> {
+): LiveInvalidationBatcher {
+  const fastLane = createInvalidationBatcher(queryClient);
+  const ambientLane = createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs });
   const calmAttentionLane = createInvalidationBatcher(queryClient, undefined, {
     minSpacingMs: options.calmAttentionSpacingMs ?? OFF_SURFACE_ATTENTION_SPACING_MS,
   });
-  return createMultiLaneBatcher<LiveInvalidationLane>(
+  const baseBatcher = createMultiLaneBatcher<LiveInvalidationLane>(
     {
-      fast: createInvalidationBatcher(queryClient),
-      ambient: createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs }),
+      fast: fastLane,
+      ambient: ambientLane,
       calmAttention: calmAttentionLane,
     },
-    (filters) => {
-      const queryKey = filters.queryKey;
-      if (!queryKey) return "fast";
-      if (isAttentionQueryKey(companyId, queryKey)) {
-        if (options.shouldUseCalmAttention?.()) {
-          return "calmAttention";
-        }
-        // A direct or on-surface attention refresh supersedes any queued
-        // off-surface refresh and restarts its spacing window.
-        calmAttentionLane.clearPending?.();
-        calmAttentionLane.markBaseline?.(Date.now());
-        return "fast";
-      }
-      return isAmbientCompanyQueryKey(companyId, queryKey) ? "ambient" : "fast";
-    },
+    (filters) => (filters.queryKey && isAmbientCompanyQueryKey(companyId, filters.queryKey) ? "ambient" : "fast"),
   );
+  const scheduleForMode = (useCalmAttention: boolean): InvalidationBatcher["schedule"] => (filters, invalidateOptions) => {
+    const queryKey = filters.queryKey;
+    if (queryKey && isAttentionQueryKey(companyId, queryKey)) {
+      if (useCalmAttention) {
+        return calmAttentionLane.schedule(filters, invalidateOptions);
+      }
+      // A direct or on-surface attention refresh supersedes any queued
+      // off-surface refresh and restarts its spacing window.
+      calmAttentionLane.clearPending?.();
+      calmAttentionLane.markBaseline?.(Date.now());
+      return fastLane.schedule(filters, invalidateOptions);
+    }
+    return baseBatcher.schedule(filters, invalidateOptions);
+  };
+  const directView: InvalidationBatcher = {
+    schedule: scheduleForMode(false),
+    flush: baseBatcher.flush,
+    markBaseline: baseBatcher.markBaseline,
+    dispose: baseBatcher.dispose,
+  };
+  const calmView: InvalidationBatcher = {
+    schedule: scheduleForMode(true),
+    flush: baseBatcher.flush,
+    markBaseline: baseBatcher.markBaseline,
+    dispose: baseBatcher.dispose,
+  };
+  return {
+    ...baseBatcher,
+    schedule: directView.schedule,
+    forEvent: (useCalmAttention) => (useCalmAttention ? calmView : directView),
+  };
 }
 
 function resolveLiveCompanyId(
@@ -2636,7 +2664,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   });
   const pathnameRef = useRef(location.pathname);
   const searchRef = useRef(location.search ?? "");
-  const calmAttentionForCurrentEventRef = useRef(false);
   const wasOnAttentionSurfaceRef = useRef(isAttentionSurfaceLocation(location.pathname, location.search ?? ""));
   const { data: session, status: sessionStatus } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -2678,13 +2705,15 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   // projections use a slower lane, so a busy company does not refetch them on
   // every batch while a task is open.
   const invalidationBatcher = useMemo(
-    () => createLiveInvalidationBatcher(queryClient, liveCompanyId, AMBIENT_INVALIDATION_SPACING_MS, {
-      shouldUseCalmAttention: () => calmAttentionForCurrentEventRef.current,
-    }),
+    () => createLiveInvalidationBatcher(queryClient, liveCompanyId, AMBIENT_INVALIDATION_SPACING_MS),
     [queryClient, liveCompanyId],
   );
-  const coalescingClient = useMemo(
-    () => createCoalescingQueryClient(queryClient, invalidationBatcher),
+  const directCoalescingClient = useMemo(
+    () => createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent(false)),
+    [queryClient, invalidationBatcher],
+  );
+  const calmCoalescingClient = useMemo(
+    () => createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent(true)),
     [queryClient, invalidationBatcher],
   );
   useEffect(() => () => invalidationBatcher.dispose(), [invalidationBatcher]);
@@ -2834,25 +2863,21 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (!getPageVisibility().visible) return;
-          calmAttentionForCurrentEventRef.current =
+          const useCalmAttention =
             !isAttentionSurfaceLocation(pathnameRef.current, searchRef.current) &&
             !isDirectAttentionLiveEvent(parsed);
-          try {
-            handleLiveEvent(
-              coalescingClient,
-              liveCompanyId,
-              pathnameRef.current,
-              parsed,
-              pushToast,
-              gateRef.current,
-              {
-                userId: currentActorRef.current.userId,
-                agentId: currentActorRef.current.agentId,
-              },
-            );
-          } finally {
-            calmAttentionForCurrentEventRef.current = false;
-          }
+          handleLiveEvent(
+            useCalmAttention ? calmCoalescingClient : directCoalescingClient,
+            liveCompanyId,
+            pathnameRef.current,
+            parsed,
+            pushToast,
+            gateRef.current,
+            {
+              userId: currentActorRef.current.userId,
+              agentId: currentActorRef.current.agentId,
+            },
+          );
           // Fan the raw event out to component subscribers after cache
           // handling so any reader sees fresh query data.
           dispatchLiveEventToSubscribers(
@@ -2908,7 +2933,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     visible,
     invalidationBatcher,
     queryClient,
-    coalescingClient,
+    directCoalescingClient,
+    calmCoalescingClient,
     liveCompanyId,
     pushToast,
     canConnectSocket,

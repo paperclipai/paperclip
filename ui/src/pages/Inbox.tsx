@@ -44,6 +44,7 @@ import {
   resolveInboxOptionalRevealBlockers,
   type MineRevealSources,
 } from "../lib/inbox-mine-reveal-sources";
+import { readHeartbeatRunIssueId } from "../lib/live-invalidation-policy";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useDialogActions } from "../context/DialogContext";
 import { useIssueExternalObjectSummaries } from "../hooks/useIssueExternalObjects";
@@ -330,17 +331,7 @@ function approvalStatusLabel(status: Approval["status"]): string {
 }
 
 function readIssueIdFromRun(run: HeartbeatRun): string | null {
-  if (run.issueId) return run.issueId;
-  const context = run.contextSnapshot;
-  if (!context) return null;
-
-  const issueId = context["issueId"];
-  if (typeof issueId === "string" && issueId.length > 0) return issueId;
-
-  const taskId = context["taskId"];
-  if (typeof taskId === "string" && taskId.length > 0) return taskId;
-
-  return null;
+  return readHeartbeatRunIssueId(run);
 }
 
 function nonEmptyLabel(value: string | null | undefined): string | null {

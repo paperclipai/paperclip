@@ -5,7 +5,6 @@ import {
   OFF_SURFACE_ATTENTION_SPACING_MS,
   createCoalescingQueryClient,
   createInvalidationBatcher,
-  createLaneRoutingBatcher,
   createMultiLaneBatcher,
   excludingQueryKeys,
 } from "./query-invalidation-batcher";
@@ -239,16 +238,18 @@ describe("createInvalidationBatcher with minimum spacing", () => {
   });
 });
 
-describe("createLaneRoutingBatcher", () => {
+describe("createMultiLaneBatcher", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
   it("routes ambient keys to the spaced lane and every other filter to the fast lane", async () => {
     const { client, calls } = fakeClient();
-    const batcher = createLaneRoutingBatcher(
-      createInvalidationBatcher(client, 300),
-      createInvalidationBatcher(client, 300, { minSpacingMs: 5000 }),
-      (queryKey) => queryKey[0] === "issues" && queryKey[1] === "c1",
+    const batcher = createMultiLaneBatcher(
+      {
+        fast: createInvalidationBatcher(client, 300),
+        ambient: createInvalidationBatcher(client, 300, { minSpacingMs: 5000 }),
+      },
+      (filters) => (filters.queryKey?.[0] === "issues" && filters.queryKey?.[1] === "c1" ? "ambient" : "fast"),
     );
     batcher.schedule({ queryKey: ["issues", "c1"] });
     await vi.advanceTimersByTimeAsync(300);
@@ -349,13 +350,15 @@ describe("createCoalescingQueryClient", () => {
     expect(realInvalidate).toHaveBeenCalledTimes(1);
   });
 
-  it("forwards cancelRefetch: false through coalescing and lane-routing batchers without aborting in-flight reads", () => {
+  it("forwards cancelRefetch: false through coalescing and multi-lane batchers without aborting in-flight reads", () => {
     const realInvalidate = vi.fn(() => Promise.resolve());
     const real = { invalidateQueries: realInvalidate } as unknown as QueryClient;
-    const batcher = createLaneRoutingBatcher(
-      createInvalidationBatcher(real, 300),
-      createInvalidationBatcher(real, 300, { minSpacingMs: AMBIENT_INVALIDATION_SPACING_MS }),
-      (queryKey) => queryKey[0] === "issues",
+    const batcher = createMultiLaneBatcher(
+      {
+        fast: createInvalidationBatcher(real, 300),
+        ambient: createInvalidationBatcher(real, 300, { minSpacingMs: AMBIENT_INVALIDATION_SPACING_MS }),
+      },
+      (filters) => (filters.queryKey?.[0] === "issues" ? "ambient" : "fast"),
     );
     const proxied = createCoalescingQueryClient(real, batcher);
 

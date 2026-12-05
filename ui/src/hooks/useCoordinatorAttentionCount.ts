@@ -2,6 +2,8 @@ import { useEffect } from "react";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { attentionApi } from "@/api/attention";
+import { toCompanyRelativePath } from "@/lib/company-routes";
+import { isAttentionSurfaceLocation } from "@/lib/live-invalidation-policy";
 import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
@@ -13,12 +15,15 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
   const { userId } = useCoordinatorWorkspaceEnabled();
   const location = useLocation();
   const canRead = enabled && !!companyId && !!userId;
-  const feedPage = location.pathname.endsWith("/decisions");
-  const taskPage = location.pathname.endsWith("/issues") && new URLSearchParams(location.search).get("view") === "needs_attention";
+  const search = location.search ?? "";
+  const relativePath = toCompanyRelativePath(location.pathname);
+  const onAttentionSurface = isAttentionSurfaceLocation(location.pathname, search);
+  const feedPage = onAttentionSurface && (relativePath === "/decisions" || relativePath.startsWith("/decisions/"));
+  const taskPage = onAttentionSurface && !feedPage;
   const attention = useQuery({ queryKey: coordinatorAttentionQueryKey(companyId!, userId, "mine"),
     queryFn: () => attentionApi.list(companyId!, { all: true, view: "mine" }), enabled: false });
   const summary = useQuery({ queryKey: coordinatorAttentionSummaryQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !feedPage && !taskPage,
+    queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !onAttentionSurface,
     staleTime: OFF_SURFACE_ATTENTION_SPACING_MS });
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });

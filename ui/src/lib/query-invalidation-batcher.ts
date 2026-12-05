@@ -349,33 +349,6 @@ export function createCoalescingQueryClient(
   });
 }
 
-/**
- * Route invalidations to one of two batchers by query key. `isAmbient` selects
- * the slower lane (see `AMBIENT_INVALIDATION_SPACING_MS`). Every other filter,
- * including one without a query key, uses the fast lane.
- */
-export function createLaneRoutingBatcher(
-  fast: InvalidationBatcher,
-  ambient: InvalidationBatcher,
-  isAmbient: (queryKey: readonly unknown[]) => boolean,
-): InvalidationBatcher {
-  return {
-    schedule: (filters, options) =>
-      (filters.queryKey && isAmbient(filters.queryKey) ? ambient : fast).schedule(filters, options),
-    flush: async () => {
-      await Promise.all([fast.flush(), ambient.flush()]);
-    },
-    markBaseline: (at?: number) => {
-      fast.markBaseline?.(at);
-      ambient.markBaseline?.(at);
-    },
-    dispose: () => {
-      fast.dispose();
-      ambient.dispose();
-    },
-  };
-}
-
 export interface MultiLaneInvalidationBatcher<Lane extends string> extends InvalidationBatcher {
   flushLane: (lane: Lane) => Promise<void>;
   markBaseline: (at?: number) => void;

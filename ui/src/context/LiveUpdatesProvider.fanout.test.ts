@@ -291,11 +291,9 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     let pathname = "/DEMO/issues";
     let search = "?view=mine";
-    let calmAttentionForCurrentEvent = false;
-    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY, undefined, {
-      shouldUseCalmAttention: () => calmAttentionForCurrentEvent,
-    });
-    const coalescingClient = createCoalescingQueryClient(client, batcher);
+    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY);
+    const directClient = createCoalescingQueryClient(client, batcher.forEvent(false));
+    const calmClient = createCoalescingQueryClient(client, batcher.forEvent(true));
     const counters: Record<string, Counter> = {};
     const read = <T,>(name: string, data: T) => {
       counters[name] ??= vi.fn(async () => data);
@@ -357,22 +355,18 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
     let seq = 0;
     const deliver = (type: string, payload: Record<string, unknown>) => {
       const event = { id: ++seq, companyId: COMPANY, type, createdAt: new Date().toISOString(), payload };
-      calmAttentionForCurrentEvent =
+      const useCalmAttention =
         !__liveUpdatesTestUtils.isAttentionSurfaceLocation(pathname, search) &&
         !__liveUpdatesTestUtils.isDirectAttentionLiveEvent(event);
-      try {
-        __liveUpdatesTestUtils.handleLiveEvent(
-          coalescingClient,
-          COMPANY,
-          pathname,
-          event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
-          () => null,
-          gate,
-          ACTOR,
-        );
-      } finally {
-        calmAttentionForCurrentEvent = false;
-      }
+      __liveUpdatesTestUtils.handleLiveEvent(
+        useCalmAttention ? calmClient : directClient,
+        COMPANY,
+        pathname,
+        event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
+        () => null,
+        gate,
+        ACTOR,
+      );
     };
 
     // Immediate post-open tick at t=1.2s must NOT trigger a 1s double-refetch wave.

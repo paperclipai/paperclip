@@ -305,6 +305,19 @@ const FAILURE_OR_RETRY_RUN_STATUSES = new Set([
 ]);
 
 /**
+ * Extract the owning task/issue id from a heartbeat run record, checking the
+ * explicit `issueId` column first and falling back to `contextSnapshot`.
+ */
+export function readHeartbeatRunIssueId(run: {
+  issueId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
+}): string | null {
+  if (typeof run.issueId === "string" && run.issueId.length > 0) return run.issueId;
+  const context = readRecord(run.contextSnapshot);
+  return readString(context?.issueId) ?? readString(context?.taskId);
+}
+
+/**
  * Whether a heartbeat run lifecycle event can change the cached combined Mine
  * inbox snapshot (`GET /companies/:id/inbox/mine`). Live running indicators on
  * Mine rows come from `liveRuns(companyId)`, not `inbox/mine`.
@@ -331,16 +344,10 @@ export function shouldRefreshInboxMineForHeartbeat(
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string")
     : undefined;
 
-  const readRunIssueId = (run: InboxMineSnapshot["failureRuns"][number]): string | null => {
-    if (typeof run.issueId === "string" && run.issueId.length > 0) return run.issueId;
-    const context = readRecord(run.contextSnapshot);
-    return readString(context?.issueId) ?? readString(context?.taskId);
-  };
-
   const matchesFailureRun = snapshots.some((snapshot) =>
     Array.isArray(snapshot.failureRuns) && snapshot.failureRuns.some((run) =>
       (agentId !== null && run.agentId === agentId) ||
-      (issueId !== null && readRunIssueId(run) === issueId),
+      (issueId !== null && readHeartbeatRunIssueId(run) === issueId),
     ),
   );
   if (matchesFailureRun) return true;
