@@ -72,3 +72,14 @@ The helper checks the actual child runtime, writes each pair immediately, and re
 Initial offline install lacked a cached tarball; frozen network install passed. The first test import lacked built plugin-sdk; its existing build helper resolved that. The intentionally failing same-endpoint regression is retained. A Date-only benchmark clock failed to settle. A corrected run passed but lost console metrics, so it supplies no numbers. The next retained run used inherited Node 26; it is superseded and is not the table above. The final run checked the actual Node 24 child, verified its file sink, and retained each pair immediately. An early broad check inherited global pnpm 11 and failed its version-switch signature fetch; the corrected checks use the pinned Node 24/pnpm 9 PATH. These setup failures are not reported as verification passes.
 
 The first full typecheck found an existing direct-worker fixture that omits the endpoint hint. The hint type now explicitly permits omission, and dispatch falls back to the existing task key. A sandbox IPC restriction required rerunning the pinned typecheck with local socket access.
+
+
+## Run-scoped candidate discovery
+
+A worker or completion-outbox hint with a run ID first checks the scoped run
+and finalization. A live or already published run ends there. Sources that pass
+use the same evidence query as issue-wide discovery and the idle-sleep snapshot.
+The query checks the accepted result selected by each finalization before it
+applies the 100-row page limit. The recovery transaction takes the existing
+locks and rechecks authority before publishing. A successful publication also
+records its receipt, so the worker can finish without a further evidence read.

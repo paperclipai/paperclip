@@ -20,7 +20,7 @@ import { createIdleSleepDiagnostics, type IdleSleepDiagnosticSink, type IdleSlee
 import { verifiedResourceCleanup } from "./cleanup-verification-proof.js";
 import { companyHoldMismatch } from "../modules/agent-lifecycle/index.js";
 import { pendingBudgetRunCancellationExistsQuery } from "./heartbeat/budget-cancellation.js";
-import { nativeResponsePresentationPendingQuery } from "./native-runtime/native-response-presentation-query.js";
+import { nativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { passiveIdleConversation } from "./conversation-idle-proof.js";
 import { idleChatHistoryChecks } from "./chat-channels/idle-history-proof.js";
 import { idleToolActionHistoryChecks } from "./tool-action-idle-proof.js";
@@ -459,7 +459,7 @@ export async function readIdleSleepSafety(
       checks.push(workCheck("agents.company_hold", sql`SELECT 1 FROM agents JOIN companies ON companies.id = agents.company_id
         WHERE ${companyHoldMismatch()}`));
       checks.push(workCheck("heartbeat_runs.budget_cancellation", pendingBudgetRunCancellationExistsQuery()));
-      checks.push(workCheck("native_response_presentation", nativeResponsePresentationPendingQuery()));
+      checks.push(workCheck("native_response_presentation", nativeResponsePresentationCandidates(tx)));
       // Only the current worker's owned runtime drain can exempt a plugin.
       // Missing workers, old SDKs, and newly installed plugins still block.
       checks.push(workCheck("plugins", quietPlugins.length === 0

@@ -42,21 +42,55 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
-  it("reuses one named statement for run-scoped response recovery", async () => {
+  it("checks terminal sources before loading evidence and reuses both prepared reads", async () => {
     const prepared = createDb(external ?? database!.connectionString, { prepare: true, maxConnections: 1 });
     try {
+      const f = await fixture(true, { succeed: false });
       const worker = nativeResponsePresentationWork(prepared);
-      const scope = { companyId: randomUUID(), issueId: randomUUID() };
-      await worker.load({ ...scope, runId: randomUUID() });
-      await worker.load({ ...scope, runId: randomUUID() });
+      const reads = () => prepared.$client.unsafe<{ evidence: boolean; binds: number; executions: number }[]>(
+        `select position('status_decision_effects' in statement) > 0 as evidence, cardinality(parameter_types) as binds,
+          (generic_plans + custom_plans)::int as executions from pg_prepared_statements
+          where position($1 in statement) > 0 order by evidence`, ["native_run_finalizations"], { prepare: false });
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await worker.load({ ...f.input, runId: randomUUID() })).toEqual([]);
+      expect(await reads()).toEqual([{ evidence: false, binds: 3, executions: 2 }]);
 
-      const statements = await prepared.$client.unsafe(
-        "select (generic_plans + custom_plans)::int as executions from pg_prepared_statements where position($1 in statement) > 0",
-        ["pending_native_response"], { prepare: false },
-      );
-      expect(statements).toEqual([{ executions: 2 }]);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      const [found] = await worker.load(f.input);
+      expect(found?.id).toBe(f.runId);
+      expect(await worker.check(found)).toBeNull();
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await reads()).toEqual(expect.arrayContaining([
+        { evidence: false, binds: 3, executions: 4 }, { evidence: true, binds: 5, executions: 2 },
+      ]));
+      expect(await comments(f.runId)).toHaveLength(1);
     } finally {
       await prepared.$client.end();
+    }
+  });
+
+  it("uses a complete accepted outcome for the terminal pair and requires agreement on disposition", async () => {
+    const f = await fixture();
+    const work = nativeResponsePresentationWork(db);
+    const [saved] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.runId));
+    const terminal = { ...saved.resultJson.terminal as object, runTerminalState: "failed", turnTerminalState: "failed" };
+    const outcome = { schema: "paperclip.native-accepted-outcome.v1", cause: "transient_provider_refusal_after_finish",
+      runTerminalState: "succeeded", turnTerminalState: "completed" };
+    const update = (acceptedOutcome: unknown, disposition: string) => db.update(nativeRunResults)
+      .set({ resultJson: { ...saved.resultJson, terminal: { ...terminal, reportedWorkDisposition: disposition }, acceptedOutcome } })
+      .where(eq(nativeRunResults.id, saved.id));
+    try {
+      for (const invalid of [null, { ...outcome, cause: "other" }, { ...outcome, turnTerminalState: "failed" }]) {
+        await update(invalid, "done");
+        expect(await work.load(f.input)).toEqual([]);
+      }
+      await update(outcome, "yielded");
+      expect(await work.load(f.input)).toEqual([]);
+      await update(outcome, "done");
+      expect(await work.load(f.input)).toMatchObject([{ id: f.runId }]);
+    } finally {
+      await db.update(nativeRunResults).set({ resultJson: saved.resultJson }).where(eq(nativeRunResults.id, saved.id));
+      await recoverCommittedNativeChatResponse(db, f.input);
     }
   });
 

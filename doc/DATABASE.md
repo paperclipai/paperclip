@@ -201,8 +201,8 @@ setting unset, ORM queries keep their existing unprepared behavior and tagged
 SQL uses the driver default. With `false`, preparation stays disabled.
 
 With `true`, a database client and its private pools prepare at most 1,000
-distinct SQL texts. Each text can contain up to 12,288 UTF-16 code units
-(JavaScript string length). Longer texts run unprepared. A transaction-mode pooler
+distinct SQL texts, and never a text longer than 8 KB; other texts run
+unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
 SQL text across clients, so after a migration changes a column type, the
 pooler's statement for an affected text keeps failing with `cached plan must

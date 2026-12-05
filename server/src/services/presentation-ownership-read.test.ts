@@ -282,7 +282,7 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
         expect(child.parentSpanContext?.spanId).toBe(root.spanContext().spanId);
       }
       if (lane !== "direct") expect(spans.filter(span => span.name === "response.resolve"))
-        .toHaveLength(lane === "discovery and worker" ? 3 : 2);
+        .toHaveLength(lane === "discovery and worker" ? 2 : 1);
       expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(f.reply);
       const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, f.run.id));
       expect(comments).toHaveLength(1);

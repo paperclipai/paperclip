@@ -1,7 +1,7 @@
 type Method = (this: unknown, ...args: unknown[]) => unknown;
 
 export const PREPARED_QUERY_TEXT_LIMIT = 1_000;
-export const PREPARED_QUERY_TEXT_MAX_LENGTH = 12_288;
+export const PREPARED_QUERY_TEXT_MAX_LENGTH = 8_192;
 
 export type PreparedQueryStats = {
   texts: number;
