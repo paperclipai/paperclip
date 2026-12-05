@@ -182,12 +182,13 @@ export function resolveClaudeAcpBillingIdentity(
 ): { provider: string; biller: string; billingType: AdapterBillingType; preferRequestedModel?: true } {
   const connection = resolveManagedApiKeyBilling(ctx.config);
   if (connection) return connection;
-  const envConfig = parseObject(parseObject(ctx.config).env);
+  const config = parseObject(ctx.config);
+  const envConfig = parseObject(config.env);
   const target = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
     legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
   });
-  const considerHostEnv = target?.kind !== "remote";
+  const considerHostEnv = target?.kind !== "remote" && !config.managedAiConnection;
   const readEnvValue = (key: string): string => {
     const fromConfig = envConfig[key];
     if (typeof fromConfig === "string" && fromConfig.trim()) return fromConfig.trim();
