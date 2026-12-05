@@ -35,23 +35,43 @@ type WaitRun = Pick<typeof heartbeatRuns.$inferSelect,
 
 /** The columns of one inherited review. The single read and the batch read
  * select the same columns. */
-const inheritedReviewFields = {
+function inheritedReviewFields<T extends typeof chatGitHubReviews | ReturnType<typeof latestGitHubReviewSubquery>>(reviews: T) {
+  return {
+    id: reviews.id, endpointId: reviews.endpointId,
+    state: reviews.state, repository: reviews.repository,
+    repositoryId: reviews.repositoryId, headSha: reviews.headSha,
+    reviewedCommit: sql<unknown>`${reviews.assessment}->'reviewedCommit'`, reviewRunId: reviews.runId,
+    connectionEnabled: toolConnections.enabled, connectionStatus: toolConnections.status,
+    reviewAgentId: heartbeatRuns.agentId, reviewCompanyId: heartbeatRuns.companyId,
+    resourceRepository: chatEndpointResources.providerResourceId,
+    resourceRepositoryId: sql<string | null>`${chatEndpointResources.metadata}->>'providerRepositoryId'`,
+    pullNumber: reviews.pullNumber, thread: chatConversations.externalThreadId,
+  };
+}
+
+const latestReviewColumns = {
   id: chatGitHubReviews.id, endpointId: chatGitHubReviews.endpointId,
   state: chatGitHubReviews.state, repository: chatGitHubReviews.repository,
   repositoryId: chatGitHubReviews.repositoryId, headSha: chatGitHubReviews.headSha,
-  reviewedCommit: sql<unknown>`${chatGitHubReviews.assessment}->'reviewedCommit'`, reviewRunId: chatGitHubReviews.runId,
-  connectionEnabled: toolConnections.enabled, connectionStatus: toolConnections.status,
-  reviewAgentId: heartbeatRuns.agentId, reviewCompanyId: heartbeatRuns.companyId,
-  resourceRepository: chatEndpointResources.providerResourceId,
-  resourceRepositoryId: sql<string | null>`${chatEndpointResources.metadata}->>'providerRepositoryId'`,
-  pullNumber: chatGitHubReviews.pullNumber, thread: chatConversations.externalThreadId,
+  assessment: chatGitHubReviews.assessment, runId: chatGitHubReviews.runId,
+  pullNumber: chatGitHubReviews.pullNumber, createdAt: chatGitHubReviews.createdAt,
 };
+
+function latestGitHubReviewSubquery(db: Db, companyId: string) {
+  return db.select(latestReviewColumns).from(chatGitHubReviews)
+    .where(and(eq(chatGitHubReviews.companyId, companyId),
+      eq(chatGitHubReviews.endpointId, chatEndpoints.id),
+      eq(chatGitHubReviews.issueId, chatConversations.issueId)))
+    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id)).limit(1)
+    .as("latest_github_review");
+}
 
 const inheritedReviewQueries = new WeakMap<Db, ReturnType<typeof prepareInheritedReviewQuery>>();
 
 function prepareInheritedReviewQuery(db: Db) {
-  return db.select(inheritedReviewFields).from(chatMessageLinks)
+  return db.select(inheritedReviewFields(chatGitHubReviews)).from(chatMessageLinks)
     .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId),
+      eq(chatConversations.endpointId, chatMessageLinks.endpointId),
       eq(chatConversations.companyId, sql.placeholder("companyId")), eq(chatConversations.issueId, sql.placeholder("issueId"))))
     .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId),
       eq(chatEndpoints.companyId, sql.placeholder("companyId")), eq(chatEndpoints.provider, "github"),
@@ -86,35 +106,51 @@ function inheritedReviewKey(key: InheritedReviewKey) {
   return `${key.commentId}:${key.issueId}:${key.agentId}`;
 }
 
-/** The latest review for each (source comment, task, agent) key of one
- * company. For each key this is the row of the single prepared read: the same
- * joins and filters, and DISTINCT ON keeps the first row in the same order. */
+const requestedReviewKey = sql.identifier("inherited_review_key");
+const requestedKeyCommentId = sql`${requestedReviewKey}."comment_id"`;
+const requestedKeyIssueId = sql`${requestedReviewKey}."issue_id"`;
+const requestedKeyAgentId = sql`${requestedReviewKey}."agent_id"`;
+
 async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: InheritedReviewKey[]) {
-  const unique = (values: string[]) => [...new Set(values)];
+  const commentIds: string[] = [];
+  const issueIds: string[] = [];
+  const agentIds: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const key of keys) {
+    const id = inheritedReviewKey(key);
+    if (seenKeys.has(id)) continue;
+    seenKeys.add(id);
+    commentIds.push(key.commentId);
+    issueIds.push(key.issueId);
+    agentIds.push(key.agentId);
+  }
+  const byKey = new Map<string, InheritedReviewRow>();
+  if (!commentIds.length) return byKey;
+
+  const latestReview = latestGitHubReviewSubquery(db, companyId);
+
   const rows = await db.selectDistinctOn([chatMessageLinks.commentId, chatConversations.issueId, chatEndpoints.assignedAgentId], {
-    ...inheritedReviewFields,
+    ...inheritedReviewFields(latestReview),
     keyCommentId: chatMessageLinks.commentId, keyIssueId: chatConversations.issueId, keyAgentId: chatEndpoints.assignedAgentId,
   }).from(chatMessageLinks)
+    .innerJoin(sql`unnest(${sql.param(commentIds)}::uuid[], ${sql.param(issueIds)}::uuid[], ${sql.param(agentIds)}::uuid[]) as ${requestedReviewKey}("comment_id", "issue_id", "agent_id")`,
+      eq(chatMessageLinks.commentId, requestedKeyCommentId))
     .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId),
-      eq(chatConversations.companyId, companyId),
-      sql`${chatConversations.issueId} = any(${sql.param(unique(keys.map(key => key.issueId)))}::uuid[])`))
+      eq(chatConversations.endpointId, chatMessageLinks.endpointId),
+      eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, requestedKeyIssueId)))
     .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId),
       eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.provider, "github"),
-      sql`${chatEndpoints.assignedAgentId} = any(${sql.param(unique(keys.map(key => key.agentId)))}::uuid[])`))
+      eq(chatEndpoints.assignedAgentId, requestedKeyAgentId)))
     .leftJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId),
       eq(toolConnections.companyId, companyId)))
     .innerJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId),
       eq(chatEndpointResources.companyId, companyId), eq(chatEndpointResources.endpointId, chatEndpoints.id)))
-    .innerJoin(chatGitHubReviews, and(eq(chatGitHubReviews.endpointId, chatEndpoints.id),
-      eq(chatGitHubReviews.companyId, companyId), eq(chatGitHubReviews.issueId, chatConversations.issueId)))
-    .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, chatGitHubReviews.runId))
-    .where(and(eq(chatMessageLinks.companyId, companyId),
-      sql`${chatMessageLinks.commentId} = any(${sql.param(unique(keys.map(key => key.commentId)))}::uuid[])`,
-      eq(chatMessageLinks.direction, "inbound")))
+    .crossJoinLateral(latestReview)
+    .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, latestReview.runId))
+    .where(and(eq(chatMessageLinks.companyId, companyId), eq(chatMessageLinks.direction, "inbound")))
     .orderBy(chatMessageLinks.commentId, chatConversations.issueId, chatEndpoints.assignedAgentId,
-      desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id));
-  // The array filters can also match a mix of two keys. Only exact keys are read.
-  const byKey = new Map<string, InheritedReviewRow>();
+      desc(latestReview.createdAt), desc(latestReview.id));
+
   for (const { keyCommentId, keyIssueId, keyAgentId, ...review } of rows) {
     if (keyCommentId && keyIssueId && keyAgentId) {
       byKey.set(inheritedReviewKey({ commentId: keyCommentId, issueId: keyIssueId, agentId: keyAgentId }), review);

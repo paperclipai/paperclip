@@ -105,6 +105,7 @@ const apiPrefixes: Record<string, string> = {
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
+  "recent-tasks.ts": "/api",
   "summary-slots.ts": "/api",
   "status-cards.ts": "/api",
   "tailscale-connections.ts": "/api",
@@ -513,6 +514,7 @@ describe("openapi routes", () => {
     ["get", "/api/agents/{id}/runtime-state"],
     ["post", "/api/agents/{id}/runtime-state/reset-session"],
     ["get", "/api/agents/{id}/task-sessions"],
+    ["post", "/api/issues/{id}/stalled-review-decision"],
   ])("documents %s %s as board-only", (method, path) => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[path][method];

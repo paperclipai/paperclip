@@ -420,7 +420,7 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:41234/?state=bad&code=abc");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { submitButton.click(); });
     await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("does not match"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=bad&code=abc");
@@ -432,13 +432,13 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(retryInput, "http://127.0.0.1:41234/?state=good&code=xyz");
       retryInput!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit redirect URL") as HTMLButtonElement;
+    const retrySubmit = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement;
     await act(async () => { retrySubmit.click(); });
     await vi.waitFor(() => expect(container.textContent).toContain("Finishing sign-in"));
     expect(submitCode).toHaveBeenCalledWith("http://127.0.0.1:41234/?state=good&code=xyz");
   });
 
-  it("prompts for an authorization code with a Submit code button for antigravity.google/oauth-callback", async () => {
+  it("prompts for an authorization code with a Submit button for antigravity.google/oauth-callback", async () => {
     const submitCode = vi.fn().mockResolvedValueOnce(undefined);
     const container = await render(
       <LocalProviderLoginInstructions
@@ -459,7 +459,7 @@ describe("session replay", () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "4/0code-value");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit code") as HTMLButtonElement | undefined;
+    const submitButton = Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Submit") as HTMLButtonElement | undefined;
     expect(submitButton).toBeDefined();
     await act(async () => { submitButton!.click(); });
     expect(submitCode).toHaveBeenCalledWith("4/0code-value");
@@ -520,19 +520,20 @@ describe("session replay", () => {
   it("hides the inline error retry link only when primaryHandlesRetry is enabled", async () => {
     const failedLogin = {
       ...login,
+      isolated: true,
       status: "expired" as const,
       error: "Google sign-in did not complete. Start sign-in again.",
     };
     const standalone = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect login={failedLogin} />,
     );
-    expect(standalone.textContent).toContain("Start sign-in again");
+    expect(standalone.textContent).toContain("Restart sign-in");
 
     const footerOwned = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect primaryHandlesRetry login={failedLogin} />,
     );
     expect(footerOwned.textContent).toContain("Google sign-in did not complete.");
-    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Start sign-in again")).toBeUndefined();
+    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")).toBeUndefined();
   });
 
   it("maps local/hosted sign-in state to the expected primary footer CTA", () => {

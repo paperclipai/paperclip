@@ -743,8 +743,10 @@ export class AcpxRuntimeHost {
               ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
               preserveToolNames: options.assignedMcpTransport === "prp",
               preloadClaudeTaskTools: options.agent === "claude",
-              // The Antigravity CLI checks tool schemas with RE2 and refuses its whole toolbox otherwise.
-              ...(options.agent === "antigravity" ? { schemaPatternDialect: "re2" as const } : {}),
+              // The Antigravity CLI checks tool schemas with RE2 and packs MCP tool
+              // declarations smallest-first under a ~40 KB budget, dropping large
+              // schemas like `paperclip_finish` / `paperclip_block` unless compacted.
+              ...(options.agent === "antigravity" ? { schemaPatternDialect: "re2" as const, compactToolSchemas: true } : {}),
             }),
             resource: "tool_bridge",
             releaseLate: (lateToolBridge) => lateToolBridge.close(),

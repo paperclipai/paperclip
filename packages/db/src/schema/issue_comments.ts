@@ -61,6 +61,9 @@ export const issueComments = pgTable(
       table.createdByRunId, table.companyId, table.issueId, table.authorAgentId,
     ).where(sql`${table.authorType} = 'agent' AND ${table.metadata}->>'authorizationReason' = 'allow_chat_run_presentation'`),
     companyIdx: index("issue_comments_company_idx").on(table.companyId),
+    companyCreatedAtIdx: index("issue_comments_company_created_at_idx")
+      .on(table.companyId, table.createdAt)
+      .concurrently(),
     companyIssueCreatedAtIdx: index("issue_comments_company_issue_created_at_idx").on(
       table.companyId,
       table.issueId,

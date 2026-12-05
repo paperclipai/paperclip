@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -907,6 +908,17 @@ async function resolveInteractionOnIssue(
     if (!updatedInteraction) {
       throw conflict("Interaction is already resolved", {
         code: "interaction_already_resolved",
+      });
+    }
+
+    // In a chat, the owner's one-line answer or confirmation decision is a
+    // chat turn. Skipping a question card is not, the same as cancelling it.
+    if (!actor.agentId && !(isAsk && nextStatus === "rejected")) {
+      await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+        issueId: issue.id,
+        actor: { userId: actor.userId },
+        commentIds: [comment!.id],
+        interactionId: updatedInteraction.id,
       });
     }
 

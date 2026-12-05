@@ -204,3 +204,245 @@ describe("ambient invalidation lane", () => {
     expect(isAmbientCompanyQueryKey(null, queryKeys.issues.list(COMPANY))).toBe(false);
   });
 });
+
+describe("issues?view=mine 60-second busy-company fan-out", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-09T12:00:00.000Z"));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps static/derived reads at 1 request and bounds ambient refetches across a 60s active-runs visit", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const live = liveWiring(client);
+    const counters: Record<string, Counter> = {};
+    const read = <T,>(name: string, data: T) => {
+      counters[name] ??= vi.fn(async () => data);
+      return counters[name] as unknown as () => Promise<T>;
+    };
+    const stale = { staleTime: 30_000 };
+    const agentsFixture = [
+      { id: "agent-0", name: "Agent 0", status: "idle" },
+      { id: "agent-1", name: "Agent 1", status: "idle" },
+      { id: "agent-2", name: "Agent 2", status: "idle" },
+      { id: "agent-3", name: "Agent 3", status: "idle" },
+    ];
+    const unsubscribes = [
+      observe(client, { queryKey: [...queryKeys.issues.listMineByMe(COMPANY), "index", 100, "viewer"], queryFn: read("inboxMine", []), ...stale }),
+      observe(client, { queryKey: queryKeys.issues.summaryBatch(COMPANY, "viewer", ["live-0", "live-1", "live-2", "live-3"]), queryFn: read("summaries", []), ...stale }),
+      observe(client, { queryKey: queryKeys.agents.list(COMPANY), queryFn: read("agents", agentsFixture), ...stale }),
+      observe(client, { queryKey: queryKeys.issues.labels(COMPANY), queryFn: read("labels", [{ id: "l1", name: "bug" }]), ...stale }),
+      observe(client, { queryKey: queryKeys.issues.onboardingFirstTask(COMPANY), queryFn: read("onboardingFirstTask", []), staleTime: 5 * 60_000 }),
+      observe(client, { queryKey: [...queryKeys.issues.list(COMPANY), "visible-row-details", ["live-0", "live-1", "live-2", "live-3"]], queryFn: read("visibleRowDetails", []), ...stale }),
+      observe(client, { queryKey: queryKeys.cloud.stacks, queryFn: read("cloudStacks", { stacks: [] }), staleTime: 5 * 60_000 }),
+      observe(client, { queryKey: queryKeys.access.companyUserDirectory(COMPANY), queryFn: read("userDirectory", { users: [] }), ...stale }),
+    ];
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Simulate initial healthy socket open reconciliation 300ms after mount.
+    await vi.advanceTimersByTimeAsync(300);
+    await client.invalidateQueries({
+      type: "active",
+      predicate: (query) => __liveUpdatesTestUtils.shouldReconcileOnInitialHealthyOpen(COMPANY, query),
+    }, { cancelRefetch: false });
+
+    // Deliver 60 seconds of 4 active live tasks emitting run ticks, agent.status, and comments.
+    const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
+    let seq = 0;
+    const deliver = (type: string, payload: Record<string, unknown>) =>
+      __liveUpdatesTestUtils.handleLiveEvent(live.client, COMPANY, "/issues?view=mine", {
+        id: ++seq, companyId: COMPANY, type, createdAt: new Date().toISOString(), payload,
+      } as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3], () => null, gate, ACTOR);
+
+    const timers = [
+      setInterval(() => deliver("heartbeat.run.status", {
+        runId: `run-${seq % 4}`, agentId: `agent-${seq % 4}`, issueId: `live-${seq % 4}`, status: "running",
+      }), 1_500),
+      setInterval(() => deliver("agent.status", {
+        agentId: `agent-${seq % 4}`, status: seq % 2 === 0 ? "running" : "idle",
+      }), 2_000),
+      setInterval(() => deliver("activity.logged", {
+        entityType: "issue", entityId: `live-${seq % 4}`, action: "issue.comment_added", actorType: "agent", actorId: `agent-${seq % 4}`,
+      }), 1_200),
+    ];
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    timers.forEach((timer) => clearInterval(timer));
+    unsubscribes.forEach((unsubscribe) => unsubscribe());
+    live.dispose();
+    client.clear();
+
+    const counts = Object.fromEntries(Object.entries(counters).map(([name, fn]) => [name, fn.mock.calls.length]));
+    console.info("issues?view=mine 60s fan-out (connected, 4 live tasks)", JSON.stringify(counts));
+
+    // Static / derived reads never refetch during steady-state live activity.
+    expect(counts.labels).toBe(1);
+    expect(counts.onboardingFirstTask).toBe(1);
+    expect(counts.visibleRowDetails).toBe(1);
+    expect(counts.cloudStacks).toBe(1);
+    expect(counts.userDirectory).toBe(1);
+    // Ambient company lists: mount + initial healthy open + at most 1 per 10s window (~7-8 max).
+    expect(counts.inboxMine).toBeLessThanOrEqual(8);
+    expect(counts.summaries).toBeLessThanOrEqual(8);
+    expect(counts.agents).toBeLessThanOrEqual(8);
+  });
+
+  it("eliminates the 1s post-reload duplicate wave and calms 90s /issues?view=mine background refetches while keeping direct attention & /decisions immediate", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let pathname = "/DEMO/issues";
+    let search = "?view=mine";
+    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY);
+    const directClient = createCoalescingQueryClient(client, batcher.forEvent(false));
+    const calmClient = createCoalescingQueryClient(client, batcher.forEvent(true));
+    const counters: Record<string, Counter> = {};
+    const read = <T,>(name: string, data: T) => {
+      counters[name] ??= vi.fn(async () => data);
+      return counters[name] as unknown as () => Promise<T>;
+    };
+    const agentsFixture = [
+      { id: "agent-1", name: "Agent 1", status: "running" },
+      { id: "agent-2", name: "Agent 2", status: "running" },
+    ];
+    const liveRunsFixture = [
+      { ...liveRun, id: "run-1", agentId: "agent-1", issueId: "live-1", status: "running" },
+      { ...liveRun, id: "run-2", agentId: "agent-2", issueId: "live-2", status: "running" },
+    ];
+    const mineSnapshot = {
+      userId: "viewer",
+      issues: [{ id: "live-1", interruption: null }, { id: "live-2", interruption: null }],
+      contextIssues: [],
+      failureRuns: [],
+      failureIssueIds: [],
+    };
+
+    const mineContextKey = [...queryKeys.issues.list(COMPANY), "mine-context", "viewer"] as const;
+    const mineQueryKey = [...queryKeys.issues.listMineByMe(COMPANY), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"] as const;
+    const inboxMineRead = vi.fn(async () => {
+      client.setQueryData(mineContextKey, mineSnapshot);
+      return mineSnapshot.issues;
+    });
+    counters.inboxMine = inboxMineRead;
+
+    const unsubscribes = [
+      observe(client, { queryKey: mineQueryKey, queryFn: inboxMineRead, staleTime: 30_000 }),
+      observe(client, { queryKey: queryKeys.issues.summaryBatch(COMPANY, "viewer", ["live-1", "live-2"]), queryFn: read("summaries", []), staleTime: 30_000 }),
+      observe(client, { queryKey: queryKeys.agents.list(COMPANY), queryFn: read("agents", agentsFixture), staleTime: 30_000 }),
+      observe(client, { queryKey: queryKeys.liveRuns(COMPANY), queryFn: read("liveRuns", liveRunsFixture), staleTime: 30_000 }),
+      observe(client, { queryKey: [...queryKeys.attention(COMPANY), "viewer", "summary"], queryFn: read("attentionSummary", { deskBadgeCount: 1 }), staleTime: 45_000 }),
+    ];
+    // Mount fetches complete at t=500ms.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(counters.inboxMine).toHaveBeenCalledTimes(1);
+    expect(counters.summaries).toHaveBeenCalledTimes(1);
+    expect(counters.agents).toHaveBeenCalledTimes(1);
+    expect(counters.liveRuns).toHaveBeenCalledTimes(1);
+    expect(counters.attentionSummary).toHaveBeenCalledTimes(1);
+
+    // 1 second after mount: initial healthy socket open + immediate live tick.
+    await vi.advanceTimersByTimeAsync(500);
+    const openAt = Date.now();
+    batcher.markBaseline(openAt);
+    await client.invalidateQueries({
+      type: "active",
+      predicate: (query) => __liveUpdatesTestUtils.shouldReconcileOnInitialHealthyOpen(COMPANY, query, {
+        now: openAt,
+        isRestoredSavedRead: false,
+        onAttentionSurface: __liveUpdatesTestUtils.isAttentionSurfaceLocation(pathname, search),
+      }),
+    }, { cancelRefetch: false });
+
+    const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
+    let seq = 0;
+    const deliver = (type: string, payload: Record<string, unknown>) => {
+      const event = { id: ++seq, companyId: COMPANY, type, createdAt: new Date().toISOString(), payload };
+      const useCalmAttention =
+        !__liveUpdatesTestUtils.isAttentionSurfaceLocation(pathname, search) &&
+        !__liveUpdatesTestUtils.isDirectAttentionLiveEvent(event);
+      __liveUpdatesTestUtils.handleLiveEvent(
+        useCalmAttention ? calmClient : directClient,
+        COMPANY,
+        pathname,
+        event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
+        () => null,
+        gate,
+        ACTOR,
+      );
+    };
+
+    // Immediate post-open tick at t=1.2s must NOT trigger a 1s double-refetch wave.
+    await vi.advanceTimersByTimeAsync(200);
+    deliver("heartbeat.run.queued", { runId: "run-1", agentId: "agent-1" });
+    deliver("heartbeat.run.status", { runId: "run-1", agentId: "agent-1", issueId: "live-1", status: "running", recentSubtaskParentIds: [] });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const postReloadCounts = Object.fromEntries(Object.entries(counters).map(([name, fn]) => [name, fn.mock.calls.length]));
+    console.info("issues?view=mine post-reload (t=2.2s)", JSON.stringify(postReloadCounts));
+    expect(postReloadCounts).toEqual({
+      inboxMine: 1,
+      summaries: 1,
+      agents: 1,
+      liveRuns: 1,
+      attentionSummary: 1,
+    });
+
+    // 45 seconds of pure heartbeat activity (2 live tasks emitting coalesced queued ticks,
+    // unchanged running heartbeats, and agent.status updates — no issue mutations):
+    // ALL FIVE endpoints stay at 1 request!
+    const heartbeatTimers = [
+      setInterval(() => deliver("heartbeat.run.queued", { runId: seq % 2 === 0 ? "run-1" : "run-2", agentId: seq % 2 === 0 ? "agent-1" : "agent-2" }), 2_500),
+      setInterval(() => deliver("heartbeat.run.status", { runId: seq % 2 === 0 ? "run-1" : "run-2", agentId: seq % 2 === 0 ? "agent-1" : "agent-2", issueId: seq % 2 === 0 ? "live-1" : "live-2", status: "running", recentSubtaskParentIds: [] }), 3_000),
+      setInterval(() => deliver("agent.status", { agentId: seq % 2 === 0 ? "agent-1" : "agent-2", status: "running" }), 4_000),
+    ];
+    await vi.advanceTimersByTimeAsync(45_000);
+    const heartbeatOnlyCounts = Object.fromEntries(Object.entries(counters).map(([name, fn]) => [name, fn.mock.calls.length]));
+    console.info("issues?view=mine 45s heartbeat-only (2 live tasks)", JSON.stringify(heartbeatOnlyCounts));
+    expect(heartbeatOnlyCounts).toEqual({
+      inboxMine: 1,
+      summaries: 1,
+      agents: 1,
+      liveRuns: 1,
+      attentionSummary: 1,
+    });
+
+    // Next 45 seconds also include periodic unrelated issue updates every 5s while browsing /DEMO/issues?view=mine:
+    // agents, live-runs, and summaries stay at 1; attention/summary stays calm (<=2 across 90s vs ~10x before).
+    const issueUpdateTimer = setInterval(
+      () => deliver("activity.logged", { entityType: "issue", entityId: `unrelated-${seq % 3}`, action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] }),
+      5_000,
+    );
+    await vi.advanceTimersByTimeAsync(43_000);
+    heartbeatTimers.forEach((timer) => clearInterval(timer));
+    clearInterval(issueUpdateTimer);
+
+    const ninetySecCounts = Object.fromEntries(Object.entries(counters).map(([name, fn]) => [name, fn.mock.calls.length]));
+    console.info("issues?view=mine 90s steady-state (2 live tasks + issue updates)", JSON.stringify(ninetySecCounts));
+
+    // Off-surface attention/summary calms from ~10x to <=2 across 90s (mount + at most 1 per 45s window).
+    expect(ninetySecCounts.attentionSummary).toBeLessThanOrEqual(2);
+    // Agents, live-runs, and summaries stay at 1 (no heartbeat churn on known agents/runs/non-task queued ticks).
+    expect(ninetySecCounts.agents).toBe(1);
+    expect(ninetySecCounts.liveRuns).toBe(1);
+    expect(ninetySecCounts.summaries).toBe(1);
+
+    // Direct attention event (approval / thread interaction) still refreshes attention/summary within 300ms
+    // AND supersedes any queued off-surface calmAttention timer so no ghost refetch fires 45s later.
+    const attentionBeforeDirect = counters.attentionSummary.mock.calls.length;
+    deliver("activity.logged", { entityType: "issue", entityId: "unrelated-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" });
+    deliver("activity.logged", { entityType: "approval", entityId: "app-1", action: "approval.created", actorType: "agent", actorId: "agent-1" });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(counters.attentionSummary).toHaveBeenCalledTimes(attentionBeforeDirect + 1);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(counters.attentionSummary).toHaveBeenCalledTimes(attentionBeforeDirect + 1);
+
+    // On /decisions, generic run/issue events flush attention immediately (300ms fast lane).
+    pathname = "/DEMO/decisions";
+    search = "";
+    const attentionOnDecisions = counters.attentionSummary.mock.calls.length;
+    deliver("activity.logged", { entityType: "issue", entityId: "live-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(counters.attentionSummary).toHaveBeenCalledTimes(attentionOnDecisions + 1);
+
+    unsubscribes.forEach((unsubscribe) => unsubscribe());
+    batcher.dispose();
+    client.clear();
+  });
+});

@@ -346,11 +346,13 @@ export function captureOnboardingLaunchClicked(input: {
 
 export function captureAgentChatMessageSent(
   surface: AgentChatSurface,
-  meta?: { companyId?: string | null },
+  meta?: { companyId?: string | null; chatId?: string; messageId?: string },
 ): void {
   const companyId = normalizeCompanyId(meta?.companyId);
   sendEvent({
     event: ONBOARDING_TELEMETRY_EVENTS.chatMessageSent,
+    ...(meta?.chatId && UUID_RE.test(meta.chatId) ? { chatId: meta.chatId } : {}),
+    ...(meta?.messageId && UUID_RE.test(meta.messageId) ? { messageId: meta.messageId } : {}),
     ...(companyId ? { companyId } : {}),
     surface,
   });
