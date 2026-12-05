@@ -1,8 +1,9 @@
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { companies, createDb, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { withWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import request from "supertest";
@@ -381,7 +382,7 @@ describe("project env routes", () => {
     const database = {
       select: () => query(),
       update,
-      transaction: async (effect: (tx: unknown) => unknown) => effect({ update, select: () => ({ from: () => ({ where: () => ({ for: async () => [{ id: "project-1" }] }) }) }) }),
+      transaction: async (effect: (tx: unknown) => unknown) => effect({ execute: vi.fn(), update, select: () => ({ from: () => ({ where: () => ({ for: async () => [{ id: "project-1" }] }) }) }) }),
     };
     const app = await createApp(database);
     const server = app.listen(0, "127.0.0.1");
@@ -411,7 +412,7 @@ describe("project env routes", () => {
     }
   });
 
-  it.skipIf(!embeddedPostgresSupport.supported)("does not replace an unexpired deletion claim when status is not deleting", async () => {
+  it.skipIf(!embeddedPostgresSupport.supported)("waits for the project source lock and preserves an unexpired deletion claim", async () => {
     const database = await startEmbeddedPostgresTestDatabase("paperclip-deletion-claim-");
     try {
       const db = createDb(database.connectionString);
@@ -423,7 +424,24 @@ describe("project env routes", () => {
       }).returning();
       mockProjectService.getById.mockResolvedValue(buildProject(project));
       const app = await createApp(db as unknown as Record<string, any>);
-      const response = await request(app).delete(`/api/projects/${project.id}?deleteFiles=true`);
+      let pendingDelete!: Promise<request.Response>;
+      try {
+        await withWorkspaceSourceLocks(db, { companyId, projectIds: [project.id] }, async () => {
+          pendingDelete = request(app).delete(`/api/projects/${project.id}?deleteFiles=true`).then((result) => result);
+          await expect.poll(async () => {
+            const [row] = await db.execute(sql`select exists (
+              select from pg_locks where locktype = 'advisory' and not granted
+                and database = (select oid from pg_database where datname = current_database())
+            ) as waiting`);
+            return row?.waiting;
+          }).toBe(true);
+          expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+          expect(mockProjectService.remove).not.toHaveBeenCalled();
+        });
+      } finally {
+        await pendingDelete;
+      }
+      const response = await pendingDelete;
       expect(response.status, JSON.stringify(response.body)).toBe(409);
       expect(response.body.error).toContain("already in progress");
       expect(mockProjectService.remove).not.toHaveBeenCalled();
@@ -464,7 +482,7 @@ describe("project env routes", () => {
     }));
     const database = {
       update,
-      transaction: async (effect: (tx: unknown) => unknown) => effect({ update, select: () => ({ from: () => ({ where: () => ({ for: async () => [{ id: "project-1" }] }) }) }) }),
+      transaction: async (effect: (tx: unknown) => unknown) => effect({ execute: vi.fn(), update, select: () => ({ from: () => ({ where: () => ({ for: async () => [{ id: "project-1" }] }) }) }) }),
       select: () => ({
         from: () => ({
           where: () => {

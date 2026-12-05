@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { activityLog, executionWorkspaces, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
+import { managedProjectSourceLockKey } from "../services/workspace-source-lock.js";
 import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
@@ -875,6 +876,12 @@ export function projectRoutes(db: Db) {
       companyId: project.companyId,
       projectWorkspaceId: workspace.id,
     });
+    if ((action === "start" || action === "restart") && project.status === "deleting") {
+      throw conflict("Project is being deleted; workspace runtime services cannot start.", {
+        code: "project_deleting",
+        projectId: project.id,
+      });
+    }
 
     const workspaceCwd = workspace.cwd;
     if (!workspaceCwd) {
@@ -1171,6 +1178,8 @@ export function projectRoutes(db: Db) {
       const claimToken = randomUUID();
       deletionClaimToken = claimToken;
       const claimed = await db.transaction(async (tx) => {
+        const sourceKey = managedProjectSourceLockKey(existing.companyId, existing.id);
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${sourceKey}, 0))`);
         await tx.select({ id: projects.id }).from(projects).where(eq(projects.id, existing.id)).for("update");
         await svc.assertDeletionAllowed(existing, tx);
         return tx
@@ -1213,7 +1222,7 @@ export function projectRoutes(db: Db) {
       }, PROJECT_DELETION_CLAIM_RENEW_MS);
       renewal.unref?.();
       try {
-        await stopProjectDeletionActivity(existing);
+        await stopProjectDeletionActivity(await svc.getById(existing.id));
         await renewalInFlight;
         const stillClaimed = await db
           .select({ id: projects.id, expiresAt: projects.deletionClaimExpiresAt })
