@@ -1,13 +1,34 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, inboxDismissals } from "@paperclipai/db";
-import type { AttentionFeed, AttentionSummary, Issue } from "@paperclipai/shared";
+import {
+  agents,
+  approvals,
+  authUsers,
+  budgetIncidents,
+  budgetPolicies,
+  companies,
+  companyMemberships,
+  createDb,
+  decisionQueues,
+  decisionRetention,
+  decisionTriage,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  inboxDismissals,
+  issueComments,
+  issueThreadInteractions,
+  issues,
+  projects,
+} from "@paperclipai/db";
+import type { AttentionFeed, AttentionSummary, AttentionTaskIndex, Issue } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
 
 // Every classification the routes run is also run by the pre-fix
@@ -53,6 +74,7 @@ vi.mock("../services/recovery/issue-graph-liveness.js", async (importOriginal) =
 const { errorHandler } = await import("../middleware/index.js");
 const { attentionRoutes } = await import("../routes/attention.js");
 const { issueRoutes } = await import("../routes/issues.js");
+const { listAttentionExhaustedRuns } = await import("../services/attention-exhausted-runs.js");
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -210,5 +232,435 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
 
     expect(shadow.mismatches).toEqual([]);
     expect(shadow.reviewsClassified).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("keeps /attention/summary and /attention/tasks strictly read-only, bounded, and equivalent under historical noise", async () => {
+    const companyId = randomUUID();
+    const viewerId = "summary-ro-viewer";
+    const inactiveOwnerId = "summary-ro-inactive";
+    const now = Date.now();
+    const windowStart = new Date(now - 2 * 86_400_000);
+    const windowEnd = new Date(now + 28 * 86_400_000);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Summary Read Only Co",
+      issuePrefix: "SRO",
+      requireBoardApprovalForNewAgents: false,
+      defaultDecisionOwnerUserId: inactiveOwnerId,
+      budgetOwnerUserId: viewerId,
+    });
+    for (const id of [viewerId, inactiveOwnerId]) {
+      await db.insert(authUsers).values({
+        id,
+        name: id,
+        email: `${id}@example.test`,
+        createdAt: new Date(now),
+        updatedAt: new Date(now),
+      }).onConflictDoNothing();
+    }
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: viewerId, status: "active", membershipRole: "owner" },
+      { companyId, principalType: "user", principalId: inactiveOwnerId, status: "suspended", membershipRole: "member" },
+    ]);
+
+    const workerId = randomUUID();
+    await db.insert(agents).values({
+      id: workerId,
+      companyId,
+      name: "SRO Worker",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
+
+    const activeProjectId = randomUUID();
+    const inactiveProjectId = randomUUID();
+    await db.insert(projects).values([
+      { id: activeProjectId, companyId, name: "Active Owner Project", status: "in_progress", decisionOwnerUserId: viewerId },
+      { id: inactiveProjectId, companyId, name: "Inactive Owner Project", status: "in_progress", decisionOwnerUserId: inactiveOwnerId },
+    ]);
+
+    // Deep 4-level agent-created chain under a human-created root to exercise
+    // both the initial depth 0+1+2 join and the depth >= 3 fallback loop.
+    const chainIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(issues).values(chainIds.map((id, idx) => ({
+      id,
+      companyId,
+      issueNumber: idx + 1,
+      identifier: `SRO-${idx + 1}`,
+      title: `Chain ${idx}`,
+      status: idx === 4 ? "in_progress" : "todo",
+      priority: "medium",
+      parentId: idx === 0 ? null : chainIds[idx - 1]!,
+      originKind: idx === 0 ? "manual" : "agent",
+      createdByUserId: idx === 0 ? viewerId : null,
+      createdByAgentId: idx === 0 ? null : workerId,
+      assigneeAgentId: workerId,
+      projectId: inactiveProjectId,
+    })));
+
+    // Project-owner escalated review + archived review + future-snoozed review + expired-snoozed review.
+    const projectReviewId = randomUUID();
+    const archivedReviewId = randomUUID();
+    const snoozedReviewId = randomUUID();
+    const expiredSnoozeReviewId = randomUUID();
+    const openRunIssueId = randomUUID();
+    const doneRunIssues = Array.from({ length: 50 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      issueNumber: 20 + idx,
+      identifier: `SRO-${20 + idx}`,
+      title: `Closed ${idx}`,
+      status: idx % 2 === 0 ? "done" : "cancelled",
+      priority: "medium",
+      assigneeAgentId: workerId,
+    }));
+    await db.insert(issues).values([
+      {
+        id: projectReviewId,
+        companyId,
+        issueNumber: 10,
+        identifier: "SRO-10",
+        title: "Stalled review on project with active owner",
+        status: "in_review",
+        priority: "medium",
+        assigneeAgentId: workerId,
+        projectId: activeProjectId,
+      },
+      {
+        id: archivedReviewId,
+        companyId,
+        issueNumber: 11,
+        identifier: "SRO-11",
+        title: "Archived retention review",
+        status: "in_review",
+        priority: "medium",
+        assigneeUserId: viewerId,
+      },
+      {
+        id: snoozedReviewId,
+        companyId,
+        issueNumber: 12,
+        identifier: "SRO-12",
+        title: "Future snoozed review",
+        status: "in_review",
+        priority: "medium",
+        assigneeUserId: viewerId,
+      },
+      {
+        id: expiredSnoozeReviewId,
+        companyId,
+        issueNumber: 13,
+        identifier: "SRO-13",
+        title: "Expired snoozed review",
+        status: "in_review",
+        priority: "medium",
+        assigneeUserId: viewerId,
+      },
+      {
+        id: openRunIssueId,
+        companyId,
+        issueNumber: 14,
+        identifier: "SRO-14",
+        title: "Open issue with exhausted run",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: workerId,
+      },
+      ...doneRunIssues,
+    ]);
+
+    // Active question on depth-4 leaf + historical answered question (must be filtered in SQL).
+    const activeQuestionId = randomUUID();
+    const historicalQuestionId = randomUUID();
+    await db.insert(issueThreadInteractions).values([
+      {
+        id: activeQuestionId,
+        companyId,
+        issueId: chainIds[4]!,
+        kind: "ask_user_questions",
+        status: "pending",
+        createdByAgentId: workerId,
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "q1", prompt: "Proceed?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } as never,
+        createdAt: new Date(now - 10_000),
+        updatedAt: new Date(now - 10_000),
+      },
+      {
+        id: historicalQuestionId,
+        companyId,
+        issueId: chainIds[4]!,
+        kind: "ask_user_questions",
+        status: "pending",
+        createdByAgentId: workerId,
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "q0", prompt: "Old?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } as never,
+        createdAt: new Date(now - 300_000),
+        updatedAt: new Date(now - 300_000),
+      },
+    ]);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: chainIds[4]!,
+      authorUserId: viewerId,
+      body: "Answered earlier.",
+      createdAt: new Date(now - 120_000),
+      updatedAt: new Date(now - 120_000),
+    });
+
+    // 50 historical exhausted runs on closed issues + 1 active open-issue run + 1 unkeyed run.
+    const openRunId = randomUUID();
+    const unkeyedRunId = randomUUID();
+    const closedRuns = doneRunIssues.map((issue, idx) => ({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      status: "failed" as const,
+      issueId: issue.id,
+      contextSnapshot: { issueId: issue.id },
+      error: `Historical failure ${idx}`,
+      createdAt: new Date(now - (100 + idx) * 60_000),
+      updatedAt: new Date(now - (100 + idx) * 60_000),
+      finishedAt: new Date(now - (100 + idx) * 60_000),
+    }));
+    const allRuns = [
+      ...closedRuns,
+      {
+        id: openRunId,
+        companyId,
+        agentId: workerId,
+        status: "failed" as const,
+        issueId: openRunIssueId,
+        contextSnapshot: { issueId: openRunIssueId },
+        error: "Active exhausted error",
+        createdAt: new Date(now - 50_000),
+        updatedAt: new Date(now - 50_000),
+        finishedAt: new Date(now - 50_000),
+      },
+      {
+        id: unkeyedRunId,
+        companyId,
+        agentId: workerId,
+        status: "failed" as const,
+        issueId: null,
+        contextSnapshot: {},
+        error: "Unkeyed exhausted error",
+        createdAt: new Date(now - 40_000),
+        updatedAt: new Date(now - 40_000),
+        finishedAt: new Date(now - 40_000),
+      },
+    ];
+    await db.insert(heartbeatRuns).values(allRuns);
+    await db.insert(heartbeatRunEvents).values(allRuns.map((run) => ({
+      companyId,
+      runId: run.id,
+      agentId: workerId,
+      seq: 1,
+      eventType: "lifecycle",
+      message: "Bounded retry exhausted after 3 attempts",
+      createdAt: run.createdAt,
+    })));
+
+    // Open budget incidents: hard stop (paired with override approval), soft >= 85%, soft < 85%.
+    const policyHardId = randomUUID();
+    const policySoftHighId = randomUUID();
+    const policySoftLowId = randomUUID();
+    const overrideApprovalId = randomUUID();
+    await db.insert(budgetPolicies).values([
+      { id: policyHardId, companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 1000 },
+      { id: policySoftHighId, companyId, scopeType: "agent", scopeId: workerId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 1000 },
+      { id: policySoftLowId, companyId, scopeType: "project", scopeId: activeProjectId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 1000 },
+    ]);
+    await db.insert(approvals).values({
+      id: overrideApprovalId,
+      companyId,
+      type: "budget_override_required",
+      status: "pending",
+      payload: { title: "Budget override" },
+    });
+    await db.insert(budgetIncidents).values([
+      {
+        companyId,
+        policyId: policyHardId,
+        scopeType: "company",
+        scopeId: companyId,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        windowStart,
+        windowEnd,
+        thresholdType: "hard",
+        amountLimit: 1000,
+        amountObserved: 1050,
+        status: "open",
+        approvalId: overrideApprovalId,
+      },
+      {
+        companyId,
+        policyId: policySoftHighId,
+        scopeType: "agent",
+        scopeId: workerId,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        windowStart,
+        windowEnd,
+        thresholdType: "soft",
+        amountLimit: 1000,
+        amountObserved: 900,
+        status: "open",
+      },
+      {
+        companyId,
+        policyId: policySoftLowId,
+        scopeType: "project",
+        scopeId: activeProjectId,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        windowStart,
+        windowEnd,
+        thresholdType: "soft",
+        amountLimit: 1000,
+        amountObserved: 800,
+        status: "open",
+      },
+    ]);
+
+    // Seed archived retention + future/expired triage snooze without materializing any queues.
+    await db.insert(decisionRetention).values({
+      companyId,
+      sourceKind: "review",
+      sourceId: archivedReviewId,
+      sourceActivityAt: new Date(now - 60_000),
+      archivedAt: new Date(now - 30_000),
+      archivedReason: "operator_archive",
+      archivedByType: "user",
+      archivedByUserId: viewerId,
+    });
+    await db.insert(decisionTriage).values([
+      {
+        companyId,
+        sourceKind: "review",
+        sourceId: snoozedReviewId,
+        setByType: "user",
+        setByUserId: viewerId,
+        snoozedUntil: new Date(now + 86_400_000),
+      },
+      {
+        companyId,
+        sourceKind: "review",
+        sourceId: expiredSnoozeReviewId,
+        setByType: "user",
+        setByUserId: viewerId,
+        snoozedUntil: new Date(now - 86_400_000),
+      },
+    ]);
+
+    // Verify SQL pre-filter drops all 50 closed-issue runs while preserving open + unkeyed.
+    const filteredRuns = await listAttentionExhaustedRuns(db, companyId, { excludeClosedIssues: true, compact: true });
+    expect(filteredRuns.map((row) => row.id).sort()).toEqual([openRunId, unkeyedRunId].sort());
+    expect(filteredRuns.every((row) => row.error === null && row.exhaustionMessage === null)).toBe(true);
+
+    // Measure cold /attention/summary and /attention/tasks through a freshly metered client.
+    const meteredDb = createDb(tempDb!.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, tempDb!.connectionString);
+    try {
+      const meteredApp = express();
+      meteredApp.use((req, _res, next) => {
+        (req as unknown as { actor: unknown }).actor = {
+          type: "board",
+          source: "session",
+          userId: viewerId,
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        };
+        next();
+      });
+      meteredApp.use("/api", attentionRoutes(meteredDb));
+      meteredApp.use(errorHandler);
+
+      meter.startLog();
+      const beforeSummary = meter.read();
+      const summaryRes = await request(meteredApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
+      const afterSummary = meter.read();
+      const summaryLog = meter.stopLog();
+
+      meter.startLog();
+      const beforeTasks = meter.read();
+      const tasksRes = await request(meteredApp).get(`/api/companies/${companyId}/attention/tasks`).expect(200);
+      const afterTasks = meter.read();
+      const tasksLog = meter.stopLog();
+
+      const assertReadOnly = (label: string, deltaTx: number, deltaWaits: number, log: typeof summaryLog) => {
+        expect(deltaTx, `${label} transactions`).toBe(0);
+        expect(deltaWaits, `${label} waits`).toBeLessThanOrEqual(20);
+        const writes = log.filter((entry) =>
+          /^\s*(insert|update|delete|begin|commit)\b/i.test(entry.sql) || /\bfor\s+update\b/i.test(entry.sql),
+        );
+        expect(writes, `${label} write/lock statements`).toEqual([]);
+      };
+
+      assertReadOnly("summary", afterSummary.transactions - beforeSummary.transactions, afterSummary.waits - beforeSummary.waits, summaryLog);
+      assertReadOnly("taskIndex", afterTasks.transactions - beforeTasks.transactions, afterTasks.waits - beforeTasks.waits, tasksLog);
+
+      // Neither /attention/summary nor /attention/tasks should materialize queues or retention rows.
+      const queuesAfterSummary = await db.select().from(decisionQueues).where(eq(decisionQueues.companyId, companyId));
+      expect(queuesAfterSummary).toEqual([]);
+      const retentionAfterSummary = await db.select().from(decisionRetention).where(eq(decisionRetention.companyId, companyId));
+      expect(retentionAfterSummary).toHaveLength(1);
+
+      // Now read the canonical full feed and assert 100% semantic equivalence.
+      const feedRes = await request(meteredApp).get(`/api/companies/${companyId}/attention?all=true`).expect(200);
+      const summary = summaryRes.body as AttentionSummary;
+      const taskIndex = tasksRes.body as AttentionTaskIndex;
+      const feed = feedRes.body as AttentionFeed;
+
+      expect(summary.totalCount).toBe(feed.totalCount);
+      expect(summary.deskBadgeCount).toBe(feed.deskBadgeCount);
+      expect(summary.viewCounts).toEqual(feed.viewCounts);
+      expect(summary.countsBySourceKind).toEqual(feed.countsBySourceKind);
+      expect(summary.waitingCount).toBe(feed.waitingCount);
+      expect(summary.nextSnoozeAt).toBe(feed.nextSnoozeAt);
+
+      expect(taskIndex.totalCount).toBe(feed.totalCount);
+      expect(taskIndex.viewCounts).toEqual(feed.viewCounts);
+      expect(taskIndex.countsBySourceKind).toEqual(feed.countsBySourceKind);
+      const expectedTaskIds = [...new Set(feed.items.flatMap((item) =>
+        item.relatedIssue ? [item.relatedIssue.id] : item.subject.kind === "issue" ? [item.subject.id] : [],
+      ))].sort();
+      expect([...taskIndex.taskIds].sort()).toEqual(expectedTaskIds);
+
+      // Verify specific edge-case items made it into (or were excluded from) both views.
+      const feedSubjectIds = new Set(feed.items.map((item) => item.subject.id));
+      expect(feedSubjectIds.has(activeQuestionId)).toBe(true);
+      expect(feedSubjectIds.has(historicalQuestionId)).toBe(false);
+      expect(feedSubjectIds.has(archivedReviewId)).toBe(false);
+      expect(feedSubjectIds.has(snoozedReviewId)).toBe(false);
+      expect(feedSubjectIds.has(expiredSnoozeReviewId)).toBe(true);
+      expect(feedSubjectIds.has(projectReviewId)).toBe(true);
+      expect(feedSubjectIds.has(openRunId)).toBe(true);
+      expect(feedSubjectIds.has(unkeyedRunId)).toBe(true);
+      expect(summary.countsBySourceKind.budget_alert).toBe(2);
+      // Deep depth-4 question resolves instigator to viewerId (mine), project review resolves to active project owner (mine).
+      expect(feed.items.find((item) => item.subject.id === activeQuestionId)?.audience).toEqual({
+        kind: "user",
+        userId: viewerId,
+        reason: "instigator",
+      });
+      expect(feed.items.find((item) => item.subject.id === projectReviewId)?.audience).toEqual({
+        kind: "user",
+        userId: viewerId,
+        reason: "project_owner",
+      });
+      // Budget hard stop routes to active budgetOwnerUserId (while still appearing in company).
+      expect(feed.items.find((item) => item.sourceKind === "budget_alert" && item.subject.metadata?.thresholdType === "hard")?.audience).toEqual({
+        kind: "user",
+        userId: viewerId,
+        reason: "budget_owner",
+        alsoInCompany: true,
+      });
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
   }, 60_000);
 });
