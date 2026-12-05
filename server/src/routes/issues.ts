@@ -50,6 +50,12 @@ import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
+import {
+  createIssueListTiming,
+  createIssueSummariesTiming,
+  type IssueListPhaseDurations,
+  type IssueListViewDimension,
+} from "../services/issue-list-timing.js";
 import { createInboxMineTiming, type InboxMinePhaseDurations } from "../services/inbox-mine-timing.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
@@ -3215,11 +3221,13 @@ type IssueListPreparedResponse =
       etag: string;
       cacheControl: string;
       pagination?: IssueListPagination;
+      serverTimingPhases?: IssueListPhaseDurations;
     }
   | {
       kind: "full";
       body: unknown[];
       pagination?: IssueListPagination;
+      serverTimingPhases?: IssueListPhaseDurations;
     };
 
 function setIssueListPaginationHeaders(res: Response, pagination: IssueListPagination | undefined) {
@@ -4786,6 +4794,18 @@ export function issueRoutes(
           )
         : input.activeRecoveryAction;
     if (!activeRecoveryAction) return null;
+
+    // Read projections only cancel stale recovery actions after the source task
+    // reaches a terminal status. Short-circuit open tasks before querying
+    // native finalization ownership.
+    if (
+      input.trigger === "read_projection" &&
+      input.issue.status !== "done" &&
+      input.issue.status !== "cancelled" &&
+      input.blockedToTodoRecovery !== true
+    ) {
+      return activeRecoveryAction;
+    }
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(db, activeRecoveryAction)) {
       return activeRecoveryAction;
@@ -8554,37 +8574,55 @@ export function issueRoutes(
       res.status(403).json({ error: "Navigation summaries require board authentication" });
       return;
     }
-    const readCondition = await issueReadSqlCondition(db, req.actor);
-    const rows = await listIssueSummaries(db, companyId, parsed.data.ids, readCondition);
-    const visible = await filterIssuesForActor(req, rows);
+    const timing = createIssueSummariesTiming({
+      navigation: Boolean(parsed.data.navigation),
+      idCount: parsed.data.ids.length,
+    });
+    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      actorCanReadCompanyScope(req, companyId),
+    ]));
+    const rows = await timing.time("summaries", () =>
+      listIssueSummaries(db, companyId, parsed.data.ids, readCondition),
+    );
+    const visible = canReadCompanyScope
+      ? rows
+      : await timing.time("filter", () => filterIssuesForActor(req, rows));
     const visibleIds = new Set(visible.map((row) => row.id));
     // Blocked rows carry glyph-only blocker state so every task view resolves
     // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
     const [navigation, blockerAttention] = await Promise.all([
       parsed.data.navigation
-        ? listIssueNavigationState(
-            db,
-            companyId,
-            visible.map((row) => row.id),
-            readCondition,
-            getActorInfo(req).actorId,
+        ? timing.time("navigation", () =>
+            listIssueNavigationState(
+              db,
+              companyId,
+              visible.map((row) => row.id),
+              readCondition,
+              getActorInfo(req).actorId,
+            ),
           )
         : Promise.resolve(null),
-      listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
-        const readable = new Set<string>();
-        const remaining: string[] = [];
-        for (const id of ids) {
-          if (visibleIds.has(id)) readable.add(id);
-          else remaining.push(id);
-        }
-        if (remaining.length > 0) {
-          const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
-          for (const row of await filterIssuesForActor(req, authzRows)) {
-            readable.add(row.id);
+      timing.time("blocker_attention", () =>
+        listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
+          const readable = new Set<string>();
+          const remaining: string[] = [];
+          for (const id of ids) {
+            if (visibleIds.has(id)) readable.add(id);
+            else remaining.push(id);
           }
-        }
-        return readable;
-      }),
+          if (remaining.length > 0) {
+            const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+            const allowedRows = canReadCompanyScope
+              ? authzRows
+              : await filterIssuesForActor(req, authzRows);
+            for (const row of allowedRows) {
+              readable.add(row.id);
+            }
+          }
+          return readable;
+        }),
+      ),
     ]);
     const summaries: IssueSummary[] = visible.map((row) => {
       const attention = blockerAttention.get(row.id);
@@ -8602,6 +8640,7 @@ export function issueRoutes(
       };
     });
     res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Server-Timing", timing.header());
     res.json(summaries);
   });
 
@@ -8802,27 +8841,105 @@ export function issueRoutes(
     companyId: string,
     listFilters: IssueFilters,
     view: string | undefined,
-    options: { reportPagination?: boolean; listOptions?: IssueListOptions; canReadCompanyScope?: boolean } = {},
+    options: {
+      reportPagination?: boolean;
+      listOptions?: IssueListOptions;
+      canReadCompanyScope?: boolean;
+      timing?: ReturnType<typeof createIssueListTiming>;
+    } = {},
   ): Promise<IssueListPreparedResponse> {
+    const timing = options.timing;
+    const time = <T>(
+      phase: Parameters<ReturnType<typeof createIssueListTiming>["time"]>[0],
+      read: () => Promise<T>,
+    ): Promise<T> => (timing ? timing.time(phase, read) : read());
     const compactView = view === "compact" || view === "index" || view === "rows";
-    const canReadCompanyScope = options.canReadCompanyScope ?? await actorCanReadCompanyScope(req, companyId);
+    const canReadCompanyScope = options.canReadCompanyScope ?? await time("access", () => actorCanReadCompanyScope(req, companyId));
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
     // raw page's cursor and has-more state would reveal tasks it cannot read.
     const pageLimit = options.reportPagination && canReadCompanyScope && typeof listFilters.limit === "number"
       ? listFilters.limit
       : null;
+
+    type DownstreamEnrichment = {
+      interruptions: Awaited<ReturnType<typeof taskInterruptionPresentations>>;
+      handoffStates: Awaited<ReturnType<typeof listSuccessfulRunHandoffStates>>;
+      recoveryActionByIssue: Awaited<ReturnType<typeof recoveryActionsSvc.listActiveForIssues>>;
+      channelPaths: Map<string, string> | null;
+    };
+    const startDownstreamEnrichment = (
+      targetRows: Array<{
+        id: string;
+        companyId: string;
+        status: string;
+        assigneeAgentId: string | null;
+        projectId: string | null;
+        channelId?: string | null;
+      }>,
+    ): Promise<DownstreamEnrichment> => {
+      const targetIds = targetRows.map((issue) => issue.id);
+      if (targetIds.length === 0) {
+        return Promise.resolve({
+          interruptions: new Map(),
+          handoffStates: new Map(),
+          recoveryActionByIssue: new Map(),
+          channelPaths: compactView ? null : new Map(),
+        });
+      }
+      return Promise.all([
+        time("interruptions", () => taskInterruptionPresentations(db, companyId, targetRows)),
+        time("handoff", () => listSuccessfulRunHandoffStates(db, companyId, targetIds)),
+        time("recovery", () => recoveryActionsSvc.listActiveForIssues(companyId, targetIds)),
+        compactView
+          ? Promise.resolve(null)
+          : time("channels", () => resolveVisibleChannelPathsForIssues(req, companyId, targetRows)),
+      ]).then(([interruptions, handoffStates, recoveryActionByIssue, channelPaths]) => ({
+        interruptions,
+        handoffStates,
+        recoveryActionByIssue,
+        channelPaths,
+      }));
+    };
+
+    const overlappedDownstream: { promise: Promise<DownstreamEnrichment> | null } = { promise: null };
     // Probe one row past the page so a capped response can say more exist.
     // Compact projections (`toCompactIssue`) never include `displayStatus`, so skip
     // its correlated subqueries when rendering compact/index/rows views.
-    const listOptions: IssueListOptions | undefined = compactView
-      ? { ...options.listOptions, omitDisplayStatus: true }
-      : options.listOptions;
-    const probedResult = await svc.list(
-      companyId,
-      pageLimit === null ? listFilters : { ...listFilters, limit: pageLimit + 1 },
-      listOptions,
-    );
+    const baseListOptions: IssueListOptions = {
+      ...options.listOptions,
+      ...(compactView ? { omitDisplayStatus: true } : {}),
+      ...(options.listOptions?.timePhase ? {} : timing ? { timePhase: timing.listPhases } : {}),
+      // When company scope is already enforced in SQL (`readCondition`), overlap
+      // independent Wave 4 reads (interruptions/handoff/recovery/channels) with
+      // `svc.list`'s Wave 3 enrichment queries as soon as the page rows arrive.
+      ...(canReadCompanyScope && view !== "index"
+        ? {
+            onPageRows: (probedPageRows) => {
+              const targetRows =
+                pageLimit !== null && probedPageRows.length > pageLimit
+                  ? probedPageRows.slice(0, pageLimit)
+                  : probedPageRows;
+              const promise = startDownstreamEnrichment(targetRows);
+              promise.catch(() => {});
+              overlappedDownstream.promise = promise;
+            },
+          }
+        : {}),
+    };
+    let probedResult: Awaited<ReturnType<typeof svc.list>>;
+    try {
+      probedResult = await time("list", () =>
+        svc.list(
+          companyId,
+          pageLimit === null ? listFilters : { ...listFilters, limit: pageLimit + 1 },
+          baseListOptions,
+        ),
+      );
+    } catch (error) {
+      overlappedDownstream.promise?.catch(() => {});
+      throw error;
+    }
     const hasMore = pageLimit !== null && probedResult.length > pageLimit;
     const rawResult = hasMore ? probedResult.slice(0, pageLimit!) : probedResult;
     // An id cursor is valid only when the query is ordered by id alone.
@@ -8837,37 +8954,60 @@ export function issueRoutes(
       nextOffset: hasMore && !listFilters.afterId ? (listFilters.offset ?? 0) + pageLimit : null,
       nextAfterId: hasMore && cursorOrder ? rawResult[rawResult.length - 1]?.id ?? null : null,
     };
-    const visibleRows = canReadCompanyScope
-      ? rawResult
-      : await filterIssuesForActor(req, rawResult);
-    const result = await redactIssueRelationEdgesOnRows(req, companyId, visibleRows);
+    let visibleRows: typeof rawResult;
+    try {
+      visibleRows = canReadCompanyScope
+        ? rawResult
+        : await time("filter", () => filterIssuesForActor(req, rawResult));
+    } catch (error) {
+      overlappedDownstream.promise?.catch(() => {});
+      throw error;
+    }
+    let result: typeof visibleRows;
+    try {
+      result = await time("redact_edges", () => redactIssueRelationEdgesOnRows(req, companyId, visibleRows));
+    } catch (error) {
+      overlappedDownstream.promise?.catch(() => {});
+      throw error;
+    }
     if (view === "index") {
       const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
-      return { kind: "compact", body, etag: compactIssueListEtag(body), cacheControl: "private, must-revalidate", pagination };
+      return {
+        kind: "compact",
+        body,
+        etag: compactIssueListEtag(body),
+        cacheControl: "private, must-revalidate",
+        pagination,
+        serverTimingPhases: timing?.phases(),
+      };
     }
-    const issueIds = result.map((issue) => issue.id);
-    if (compactView) {
-      const [interruptions, handoffStates, recoveryActionByIssue] = await Promise.all([
-        taskInterruptionPresentations(db, companyId, result),
-        listSuccessfulRunHandoffStates(db, companyId, issueIds),
-        recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
-      ]);
+    const {
+      interruptions,
+      handoffStates,
+      recoveryActionByIssue,
+      channelPaths,
+    } = await (overlappedDownstream.promise ?? startDownstreamEnrichment(result));
+    const issuesWithActiveRecovery = result.filter((issue) => recoveryActionByIssue.has(issue.id));
+    if (issuesWithActiveRecovery.length > 0) {
       const actor = getActorInfo(req);
-      await Promise.all(
-        result.map(async (issue) => {
-          const activeRecoveryAction =
-            recoveryActionByIssue.get(issue.id) ?? null;
-          if (!activeRecoveryAction) return;
-          const revalidated = await revalidateActiveSourceRecoveryForRead({
-            issue,
-            trigger: "read_projection",
-            actor,
-            activeRecoveryAction,
-          });
-          if (revalidated) recoveryActionByIssue.set(issue.id, revalidated);
-          else recoveryActionByIssue.delete(issue.id);
-        }),
+      await time("revalidate_recovery", () =>
+        Promise.all(
+          issuesWithActiveRecovery.map(async (issue) => {
+            const activeRecoveryAction = recoveryActionByIssue.get(issue.id) ?? null;
+            if (!activeRecoveryAction) return;
+            const revalidated = await revalidateActiveSourceRecoveryForRead({
+              issue,
+              trigger: "read_projection",
+              actor,
+              activeRecoveryAction,
+            });
+            if (revalidated) recoveryActionByIssue.set(issue.id, revalidated);
+            else recoveryActionByIssue.delete(issue.id);
+          }),
+        ),
       );
+    }
+    if (compactView) {
       const compactResult = result.map((issue) =>
         ({ ...toCompactIssue({
           ...issue,
@@ -8882,40 +9022,21 @@ export function issueRoutes(
         etag: compactIssueListEtag(compactResult),
         cacheControl: "private, must-revalidate",
         pagination,
+        serverTimingPhases: timing?.phases(),
       };
     }
-    const [interruptions, handoffStates, recoveryActionByIssue, channelPaths] = await Promise.all([
-      taskInterruptionPresentations(db, companyId, result),
-      listSuccessfulRunHandoffStates(db, companyId, issueIds),
-      recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
-      resolveVisibleChannelPathsForIssues(req, companyId, result),
-    ]);
-    const actor = getActorInfo(req);
-    await Promise.all(
-      result.map(async (issue) => {
-        const activeRecoveryAction =
-          recoveryActionByIssue.get(issue.id) ?? null;
-        if (!activeRecoveryAction) return;
-        const revalidated = await revalidateActiveSourceRecoveryForRead({
-          issue,
-          trigger: "read_projection",
-          actor,
-          activeRecoveryAction,
-        });
-        if (revalidated) recoveryActionByIssue.set(issue.id, revalidated);
-        else recoveryActionByIssue.delete(issue.id);
-      }),
-    );
+    const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
     return {
       kind: "full",
       body: result.map((issue) => ({
         ...stripIssueClaimTokenHash(issue),
-        channelPath: issue.channelId ? (channelPaths.get(issue.channelId) ?? null) : null,
+        channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
         activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
         interruption: interruptions.get(issue.id) ?? null,
       })),
       pagination,
+      serverTimingPhases: timing?.phases(),
     };
   }
 
@@ -9262,6 +9383,16 @@ export function issueRoutes(
         ? parseCanonicalKvLabelFilters(req.query.kvLabel)
         : undefined;
     const offset = parsedOffset ?? 0;
+    const viewDimension: IssueListViewDimension =
+      view === "index" || view === "rows" || view === "compact" ? view : "full";
+    const timing = createIssueListTiming({
+      view: viewDimension,
+      hasIds: Boolean(issueIds?.length),
+    });
+    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      actorCanReadCompanyScope(req, companyId),
+    ]));
 
     const listFilters: IssueFilters = {
       issueIds,
@@ -9270,7 +9401,7 @@ export function issueRoutes(
       kvLabelFilters,
       oneChildPerParent,
       listProjection: view === "index" || view === "rows" ? view : undefined,
-      readCondition: await issueReadSqlCondition(db, req.actor),
+      readCondition,
       attention: attention === "blocked" ? "blocked" : undefined,
       status: req.query.status as string | string[] | undefined,
       displayStatus: req.query.displayStatus as string | string[] | undefined,
@@ -9344,11 +9475,23 @@ export function issueRoutes(
       allowTtlCache: view === "compact" && !inboxArchive,
       diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        return prepareIssueListForActor(req, companyId, listFilters, view, { reportPagination: true });
+        return prepareIssueListForActor(req, companyId, listFilters, view, {
+          reportPagination: true,
+          canReadCompanyScope,
+          timing,
+        });
       },
     });
 
     res.setHeader("X-Paperclip-Request-Cache", coordinated.cacheStatus);
+    res.setHeader(
+      "Server-Timing",
+      timing.header(
+        coordinated.response && coordinated.response.kind !== "inbox"
+          ? coordinated.response.serverTimingPhases
+          : undefined,
+      ),
+    );
     if (!coordinated.response) {
       const body = {
         error: "Too many concurrent issue-list requests for this actor/client",

@@ -237,7 +237,7 @@ function compactDecisionNote(interaction: IssueThreadInteraction, prompts: Reado
 }
 
 function CompactDecisionNote({ note }: { note: string | null }) {
-  return note ? <p data-decision-note className="text-sm text-muted-foreground">{note}</p> : null;
+  return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{note}</PromptText></div> : null;
 }
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
@@ -3205,8 +3205,9 @@ function RequestConfirmationCard({
           {/* The card header no longer names the request, so its title is the
               ask and the prompt the one line under it. */}
           <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
-          {compactAsk !== interaction.payload.prompt ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{interaction.payload.prompt}</PromptText></div>
-            : <CompactDecisionNote note={compactDecisionNote(interaction, [interaction.payload.prompt, interaction.payload.detailsMarkdown])} />}
+          <CompactDecisionNote note={compactAsk !== interaction.payload.prompt
+            ? interaction.payload.prompt
+            : compactDecisionNote(interaction, [interaction.payload.prompt, interaction.payload.detailsMarkdown])} />
           <DecisionPanel>
             {!artifactRow && target && isDisplayableRequestConfirmationTarget(target) ? (
               <NeedsYouPanelRow icon={<FileText />} title={requestConfirmationTargetLabel(target)} meta={targetMeta} href={targetHref ?? undefined} />
@@ -4566,7 +4567,7 @@ export function IssueThreadInteractionCard({
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
-          {interaction.summary && !summaryIsRepeated && !bodyNamesDecision && !connectionAuthorization && interaction.kind !== "connection_intent" ? <p className="text-sm text-muted-foreground">{interaction.summary}</p> : null}
+          {interaction.summary && !summaryIsRepeated && !bodyNamesDecision && !connectionAuthorization && interaction.kind !== "connection_intent" ? <CompactDecisionNote note={interaction.summary} /> : null}
           {interaction.status === "pending" ? <div className={addressedElsewhere && !audienceStated ? undefined : "sr-only"}><InteractionAudienceLine audience={audience} variant="compact" /></div> : null}
         </> : <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1 basis-64">
@@ -4625,9 +4626,9 @@ export function IssueThreadInteractionCard({
                 reader is the person who may consent. Rendering the summary here
                 as well would be the second body PAP-17859 removed. */}
             {interaction.summary && !connectionAuthorization && interaction.kind !== "connection_intent" ? (
-              <p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">
-                {interaction.summary}
-              </p>
+              <div className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">
+                <PromptText>{interaction.summary}</PromptText>
+              </div>
             ) : null}
             {interaction.status === "pending" ? (
               <InteractionAudienceLine audience={audience} className="mt-3" />

@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNotNull, or, type SQL } from "drizzle-orm";
+import { and, eq, gte, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionSourceKind } from "@paperclipai/shared";
@@ -198,7 +198,7 @@ export function groupedSourcePredicate(
     const ids = [...idSet];
     for (let start = 0; start < ids.length; start += SOURCE_PREDICATE_CHUNK_SIZE) {
       const chunk = ids.slice(start, start + SOURCE_PREDICATE_CHUNK_SIZE);
-      clauses.push(and(eq(sourceKindColumn, kind), inArray(sourceIdColumn, chunk))!);
+      clauses.push(and(eq(sourceKindColumn, kind), sql`${sourceIdColumn} = any(${sql.param(chunk)}::text[])`)!);
     }
   }
   if (clauses.length === 0) return undefined;

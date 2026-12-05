@@ -1,7 +1,120 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot } from "@paperclipai/shared";
+import { toCompanyRelativePath } from "./company-routes";
 import { isLiveReconciledQuery, startsWithQueryKey } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
+
+/**
+ * Company-scoped query families whose data is a company-wide list or
+ * projection: task lists and summaries, the agent list, run lists, badges,
+ * the dashboard, costs and the company activity feed. Many events in a busy
+ * company change them, and no single task view depends on them for its own
+ * state. Task detail, comments, runs and other per-entity keys are not listed.
+ */
+export const AMBIENT_COMPANY_QUERY_ROOTS: ReadonlySet<string> = new Set([
+  "issues",
+  "agents",
+  "heartbeats",
+  "live-runs",
+  "dashboard",
+  "sidebar-badges",
+  "costs",
+  "activity",
+]);
+
+/**
+ * How recently an ambient company query or off-surface summary must have
+ * fetched in this document for the initial healthy socket open to treat it as
+ * fresh instead of triggering an immediate duplicate refetch wave.
+ */
+export const INITIAL_HEALTHY_OPEN_FRESH_MS = 10_000;
+
+export function isAmbientCompanyQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
+  return !!companyId && queryKey[1] === companyId
+    && typeof queryKey[0] === "string" && AMBIENT_COMPANY_QUERY_ROOTS.has(queryKey[0]);
+}
+
+export function isAttentionQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
+  return !!companyId && queryKey[0] === "attention" && queryKey[1] === companyId;
+}
+
+export function isAttentionSummaryQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
+  return isAttentionQueryKey(companyId, queryKey) && queryKey[queryKey.length - 1] === "summary";
+}
+
+/** Whether the route renders the shared `/decisions` attention feed query. */
+export function isAttentionFeedLocation(pathname: string): boolean {
+  return toCompanyRelativePath(pathname) === "/decisions";
+}
+
+/** Whether the route renders the shared `/issues?view=needs_attention` task index query. */
+export function isAttentionTasksLocation(pathname: string, search: string = ""): boolean {
+  if (toCompanyRelativePath(pathname) !== "/issues" || !search) return false;
+  try {
+    return new URLSearchParams(search).get("view") === "needs_attention";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Routes where the user is actively viewing Decisions, a decision queue, or
+ * Needs Attention and expects immediate fast-lane live updates for every
+ * attention-affecting event.
+ */
+export function isAttentionSurfaceLocation(pathname: string, search: string = ""): boolean {
+  if (isAttentionFeedLocation(pathname) || isAttentionTasksLocation(pathname, search)) {
+    return true;
+  }
+  return toCompanyRelativePath(pathname).startsWith("/decisions/");
+}
+
+const DIRECT_ATTENTION_ENTITY_TYPES = new Set([
+  "decision",
+  "approval",
+  "join_request",
+  "budget_incident",
+  "budget_policy",
+]);
+
+const DIRECT_ATTENTION_ACTIONS = new Set([
+  "inbox.dismissed",
+  "inbox.snoozed",
+  "inbox.restored",
+  "issue.status_decision_recorded",
+  "issue.provider_limit_retry_settled",
+  "issue.recovery_action_resolved",
+  "issue.retry_requested",
+]);
+
+/**
+ * Whether a live event directly mutates an attention item (approval,
+ * interaction, join request, decision, budget stop, claim/transfer/close, or
+ * dismissal) as opposed to a generic run or task lifecycle tick. Off-surface
+ * views flush direct attention events on the fast lane and space generic
+ * events on the calm off-surface attention lane.
+ */
+export function isDirectAttentionLiveEvent(event: {
+  type: string;
+  payload?: Record<string, unknown>;
+}): boolean {
+  if (event.type !== "activity.logged") return false;
+  const payload = readRecord(event.payload);
+  if (!payload) return false;
+  const entityType = readString(payload.entityType);
+  const action = readString(payload.action);
+  const details = readRecord(payload.details);
+  return (
+    (entityType !== null && DIRECT_ATTENTION_ENTITY_TYPES.has(entityType)) ||
+    (action !== null && (
+      action.startsWith("attention.") ||
+      action.startsWith("issue.thread_interaction_") ||
+      DIRECT_ATTENTION_ACTIONS.has(action)
+    )) ||
+    typeof details?.handledForUserId === "string" ||
+    (action === "issue.updated" && readString(details?.source) === "native_status_decision")
+  );
+}
 
 const VISIBLE_ROW_DETAIL_DIRECT_ACTIVITY_ACTIONS = new Set([
   "issue.recovery_action_resolved",
@@ -170,13 +283,143 @@ export function applyAgentStatusToList(
 }
 
 /**
+ * Whether a heartbeat run lifecycle event (`heartbeat.run.queued` /
+ * `heartbeat.run.status`) needs to refetch the company-wide `/agents` list.
+ * `agent.status` events already patch status in place via `applyAgentStatusToList`,
+ * and `entityType === "agent"` activity events refresh roster metadata. Only
+ * refetch when the user is on `/agents` (which displays `lastHeartbeatAt`) or
+ * when the agent is missing from the cached roster.
+ */
+export function shouldRefreshAgentsListForHeartbeat(
+  queryClient: Pick<QueryClient, "getQueryData">,
+  companyId: string,
+  payload: Record<string, unknown>,
+  pathname?: string,
+): boolean {
+  if (pathname && toCompanyRelativePath(pathname).startsWith("/agents")) return true;
+  const agentId = readString(payload.agentId);
+  if (!agentId) return true;
+  if (typeof queryClient.getQueryData !== "function") return true;
+  const existing = queryClient.getQueryData<Agent[]>(queryKeys.agents.list(companyId));
+  if (!Array.isArray(existing)) return true;
+  return !existing.some((agent) => agent.id === agentId);
+}
+
+const FAILURE_OR_RETRY_RUN_STATUSES = new Set([
+  "scheduled_retry",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
+
+/**
+ * Extract the owning task/issue id from a heartbeat run record, checking the
+ * explicit `issueId` column first and falling back to `contextSnapshot`.
+ */
+export function readHeartbeatRunIssueId(run: {
+  issueId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
+}): string | null {
+  if (typeof run.issueId === "string" && run.issueId.length > 0) return run.issueId;
+  const context = readRecord(run.contextSnapshot);
+  return readString(context?.issueId) ?? readString(context?.taskId);
+}
+
+/**
+ * Whether a heartbeat run lifecycle event can change the cached combined Mine
+ * inbox snapshot (`GET /companies/:id/inbox/mine`). Live running indicators on
+ * Mine rows come from `liveRuns(companyId)`, not `inbox/mine`.
+ */
+export function shouldRefreshInboxMineForHeartbeat(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  companyId: string,
+  payload: Record<string, unknown>,
+  eventType: "heartbeat.run.queued" | "heartbeat.run.status" = "heartbeat.run.status",
+): boolean {
+  const status = readString(payload.status) ?? (eventType === "heartbeat.run.queued" ? "queued" : null);
+  if (status && FAILURE_OR_RETRY_RUN_STATUSES.has(status)) return true;
+  if (typeof queryClient.getQueriesData !== "function") return true;
+
+  const snapshots = queryClient
+    .getQueriesData<InboxMineSnapshot>({ queryKey: [...queryKeys.issues.list(companyId), "mine-context"] })
+    .map(([, data]) => data)
+    .filter((data): data is InboxMineSnapshot => !!data && Array.isArray(data.issues));
+  if (snapshots.length === 0) return true;
+
+  const agentId = readString(payload.agentId);
+  const issueId = readString(payload.issueId);
+  const parentIds = Array.isArray(payload.recentSubtaskParentIds)
+    ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string")
+    : undefined;
+
+  const matchesFailureRun = snapshots.some((snapshot) =>
+    Array.isArray(snapshot.failureRuns) && snapshot.failureRuns.some((run) =>
+      (agentId !== null && run.agentId === agentId) ||
+      (issueId !== null && readHeartbeatRunIssueId(run) === issueId),
+    ),
+  );
+  if (matchesFailureRun) return true;
+
+  // `heartbeat.run.queued` from the server omits `issueId`; live badge updates
+  // flow through `liveRuns` and the subsequent `heartbeat.run.status` carries
+  // `issueId` and `recentSubtaskParentIds`.
+  if (eventType === "heartbeat.run.queued" && !issueId) {
+    return false;
+  }
+
+  if (!parentIds) return true;
+  const parentSet = new Set(parentIds);
+  const parentInMine = parentSet.size > 0 && snapshots.some((snapshot) =>
+    snapshot.issues.some((issue) => parentSet.has(issue.id)),
+  );
+  if (parentInMine) return true;
+
+  if (status === "running") {
+    return issueId !== null && snapshots.some((snapshot) =>
+      snapshot.issues.some((issue) => issue.id === issueId && issue.interruption != null),
+    );
+  }
+
+  if (status === "succeeded" && issueId !== null) {
+    return snapshots.some((snapshot) =>
+      snapshot.issues.some((issue) => issue.id === issueId) ||
+      (Array.isArray(snapshot.contextIssues) && snapshot.contextIssues.some((issue) => issue.id === issueId)),
+    );
+  }
+
+  return true;
+}
+
+function isInitialOpenFreshSkippableQuery(
+  companyId: string,
+  queryKey: readonly unknown[],
+  onAttentionSurface: boolean,
+): boolean {
+  return (
+    isAmbientCompanyQueryKey(companyId, queryKey) ||
+    (!onAttentionSurface && isAttentionQueryKey(companyId, queryKey)) ||
+    isAttentionSummaryQueryKey(companyId, queryKey) ||
+    startsWithQueryKey(queryKey, queryKeys.projects.all(companyId)) ||
+    startsWithQueryKey(queryKey, ["approvals", companyId]) ||
+    startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId))
+  );
+}
+
+/**
  * Predicate for the first healthy socket open right after mount (never for
- * reconnects or tab returns). Keeps live company lists reconciled while
- * skipping static or derived reads that just loaded during page boot.
+ * reconnects or tab returns). Keeps per-entity and stale queries reconciled
+ * while skipping static, derived, in-flight, and freshly booted company-wide
+ * reads that just loaded during page boot.
  */
 export function shouldReconcileOnInitialHealthyOpen(
   companyId: string,
-  query: { queryKey: readonly unknown[]; state: { data: unknown } },
+  query: {
+    queryKey: readonly unknown[];
+    state: { data: unknown; dataUpdatedAt?: number; fetchStatus?: string };
+  },
+  options?: { now?: number; isRestoredSavedRead?: boolean; onAttentionSurface?: boolean },
 ): boolean {
   if (!isLiveReconciledQuery(query)) return false;
   const { queryKey } = query;
@@ -194,6 +437,19 @@ export function shouldReconcileOnInitialHealthyOpen(
       return readString(record?.originKind) === ONBOARDING_FIRST_TASK_ORIGIN_KIND
         && record?.status !== "done" && record?.status !== "cancelled";
     })) {
+      return false;
+    }
+  }
+  if (query.state.fetchStatus === "fetching") return false;
+  const updatedAt = query.state.dataUpdatedAt;
+  if (
+    isInitialOpenFreshSkippableQuery(companyId, queryKey, options?.onAttentionSurface ?? false) &&
+    typeof updatedAt === "number" &&
+    updatedAt > 0 &&
+    !options?.isRestoredSavedRead
+  ) {
+    const ageMs = (options?.now ?? Date.now()) - updatedAt;
+    if (ageMs >= 0 && ageMs < INITIAL_HEALTHY_OPEN_FRESH_MS) {
       return false;
     }
   }

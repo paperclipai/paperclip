@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import { attentionRoutes } from "../routes/attention.js";
+import { errorHandler } from "../middleware/index.js";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
+import { issueService } from "../services/issues.js";
+import { hydrateSuccessfulRunHandoffLiveness } from "../services/successful-run-handoff-state.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
 import { documentService } from "../services/documents.js";
@@ -454,6 +460,450 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(updated.get(key)?.sourceActivityAt.toISOString()).toBe(updatedAt);
     } finally {
       txSpy.mockRestore();
+    }
+  });
+
+  it("paginates cleanly across multi-batch private rows and approval timestamp cutoffs in both sort orders", async () => {
+    vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const publicIssueId = randomUUID();
+    const privateIssueId = randomUUID();
+    const viewerId = "history-batch-viewer";
+    const otherUserId = "history-batch-other";
+    await db.insert(companies).values({ id: companyId, name: "History Batch Privacy", issuePrefix: "HBP" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Batch Agent", role: "engineer", adapterType: "codex_local" });
+    await db.insert(issues).values([
+      { id: publicIssueId, companyId, identifier: "HBP-1", title: "Public task", createdByUserId: viewerId },
+      { id: privateIssueId, companyId, identifier: "HBP-2", title: "Private task", visibility: "private", createdByUserId: otherUserId },
+    ]);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId });
+
+    const base = Date.parse("2026-10-20T12:00:00.000Z");
+    const at = (minuteOffset: number) => new Date(base + minuteOffset * 60_000);
+
+    // Seed 4 private interactions newer than 3 readable interactions, 2 private
+    // decisions newer than 1 readable decision, and 4 private approvals ahead of
+    // 2 readable approvals (one inside and one strictly outside the page-1 cutoff).
+    const readableInteractionIds = [randomUUID(), randomUUID(), randomUUID()];
+    const readableDecisionId = randomUUID();
+    const readableApprovalNewerId = randomUUID();
+    const readableApprovalOlderId = randomUUID();
+    const privateApprovalIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+
+    await db.insert(issueThreadInteractions).values([
+      ...[20, 19, 18, 17].map((offset) => ({
+        companyId, issueId: privateIssueId, kind: "ask_user_questions" as const, status: "answered" as const,
+        title: `Private Q ${offset}`, resolvedByUserId: viewerId, resolvedAt: at(offset),
+        payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] },
+      })),
+      { id: readableInteractionIds[0]!, companyId, issueId: publicIssueId, kind: "ask_user_questions", status: "answered",
+        title: "Public Q 1", resolvedByUserId: viewerId, resolvedAt: at(12), payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] } },
+      { id: readableInteractionIds[1]!, companyId, issueId: publicIssueId, kind: "ask_user_questions", status: "answered",
+        title: "Public Q 2", resolvedByUserId: viewerId, resolvedAt: at(10), payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] } },
+      { id: readableInteractionIds[2]!, companyId, issueId: publicIssueId, kind: "ask_user_questions", status: "answered",
+        title: "Public Q 3", resolvedByUserId: viewerId, resolvedAt: at(6), payload: { version: 1 as const, questions: [] }, result: { version: 1 as const, answers: [] } },
+    ]);
+    await db.insert(decisions).values([
+      ...[16, 15].map((offset) => ({
+        companyId, originIssueId: privateIssueId, originAgentId: agentId, originRunId: runId,
+        title: `Private D ${offset}`, body: "Choose", options: [{ id: "yes", label: "Yes", effects: [] }],
+        chosenOptionId: "yes", status: "decided" as const, decidedAt: at(offset), expiresAt: at(offset),
+        decidedByUserId: viewerId, signedSpec: "test", targetSnapshots: {},
+      })),
+      { id: readableDecisionId, companyId, originIssueId: publicIssueId, originAgentId: agentId, originRunId: runId,
+        title: "Public D 1", body: "Choose", options: [{ id: "yes", label: "Yes", effects: [] }],
+        chosenOptionId: "yes", status: "decided", decidedAt: at(8), expiresAt: at(8),
+        decidedByUserId: viewerId, signedSpec: "test", targetSnapshots: {} },
+    ]);
+    await db.insert(approvals).values([
+      ...privateApprovalIds.map((id, idx) => ({
+        id, companyId, type: "request_board_approval", status: "approved",
+        requestedByAgentId: agentId, decidedByUserId: viewerId, decidedAt: at(25 - idx),
+        payload: { title: `Private A ${idx}`, issueId: privateIssueId },
+      })),
+      { id: readableApprovalNewerId, companyId, type: "request_board_approval", status: "approved",
+        requestedByAgentId: agentId, decidedByUserId: viewerId, decidedAt: at(11),
+        payload: { title: "Public A newer", issueId: publicIssueId } },
+      { id: readableApprovalOlderId, companyId, type: "request_board_approval", status: "approved",
+        requestedByAgentId: agentId, decidedByUserId: viewerId, decidedAt: at(2),
+        payload: { title: "Public A older", issueId: publicIssueId } },
+    ]);
+    await db.insert(issueApprovals).values([
+      ...privateApprovalIds.map((approvalId) => ({ companyId, issueId: privateIssueId, approvalId })),
+      { companyId, issueId: publicIssueId, approvalId: readableApprovalNewerId },
+      { companyId, issueId: publicIssueId, approvalId: readableApprovalOlderId },
+    ]);
+
+    const service = decisionHistoryService(db);
+    const actor = { type: "board" as const, userId: viewerId, ignoreInstanceAdmin: true, authorizingUserId: viewerId };
+    const expectedNewest = [
+      readableInteractionIds[0]!,
+      readableApprovalNewerId,
+      readableInteractionIds[1]!,
+      readableDecisionId,
+      readableInteractionIds[2]!,
+      readableApprovalOlderId,
+    ];
+
+    for (const sort of ["newest", "oldest"] as const) {
+      const full = await service.list(companyId, { actor, userId: viewerId, scope: "mine", sort, limit: 100 });
+      const expected = sort === "newest" ? expectedNewest : [...expectedNewest].reverse();
+      expect(full.items.map((item) => item.sourceId), `${sort} full list`).toEqual(expected);
+
+      const paged: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await service.list(companyId, { actor, userId: viewerId, scope: "mine", sort, limit: 2, cursor });
+        paged.push(...page.items.map((item) => item.sourceId));
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      expect(paged, `${sort} cursor-paginated list`).toEqual(expected);
+    }
+  });
+
+  it("emits Server-Timing phases without raw identifiers on /attention/history and includes handled-for budget receipts", async () => {
+    const companyId = randomUUID();
+    const policyId = randomUUID();
+    const approvalId = randomUUID();
+    const incidentId = randomUUID();
+    const viewerId = "history-timing-viewer";
+    const otherUserId = "history-timing-actor";
+    await db.insert(companies).values({
+      id: companyId, name: "History Timing Co", issuePrefix: "HTC", budgetOwnerUserId: viewerId,
+    });
+    await db.insert(budgetPolicies).values({
+      id: policyId, companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents",
+      windowKind: "calendar_month_utc", amount: 1000, warnPercent: 80, hardStopEnabled: true, notifyEnabled: true, isActive: true,
+    });
+    await db.insert(approvals).values({
+      id: approvalId, companyId, type: "budget_override_required", status: "approved",
+      decidedByUserId: otherUserId, decidedAt: new Date("2026-10-25T10:00:00.000Z"),
+      payload: { title: "Budget hard stop" },
+    });
+    await db.insert(budgetIncidents).values({
+      id: incidentId, companyId, policyId, scopeType: "company", scopeId: companyId, metric: "billed_cents",
+      windowKind: "calendar_month_utc", windowStart: new Date("2026-10-01T00:00:00.000Z"),
+      windowEnd: new Date("2026-11-01T00:00:00.000Z"), thresholdType: "hard",
+      amountLimit: 1000, amountObserved: 1200, status: "resolved", approvalId,
+      resolvedAt: new Date("2026-10-25T10:00:00.000Z"),
+    });
+    await db.insert(activityLog).values({
+      companyId, actorType: "user", actorId: otherUserId, action: "budget.incident_resolved",
+      entityType: "budget_incident", entityId: incidentId,
+      details: {
+        handledForUserId: viewerId,
+        receipt: {
+          outcome: "limit_raised", sourceKind: "budget_alert", sourceId: incidentId,
+          issueId: null, title: "Budget hard stop", actorUserId: otherUserId,
+        },
+      },
+      createdAt: new Date("2026-10-25T10:00:00.000Z"),
+    });
+
+    const app = express();
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = {
+        type: "board", source: "session", userId: viewerId, companyIds: [companyId], isInstanceAdmin: false,
+      };
+      next();
+    });
+    app.use("/api", attentionRoutes(db));
+    app.use(errorHandler);
+
+    const handledRes = await request(app)
+      .get(`/api/companies/${companyId}/attention/history?scope=mine&handledForMe=true&limit=20`)
+      .expect(200);
+    expect(handledRes.body.items).toHaveLength(1);
+    expect(handledRes.body.items[0]).toMatchObject({
+      sourceKind: "approval",
+      sourceId: approvalId,
+      handledForUserId: viewerId,
+    });
+    const handledTiming = String(handledRes.headers["server-timing"] ?? "");
+    expect(handledTiming).toContain("paperclip_attention_history;dur=");
+    expect(handledTiming).toContain("history_bootstrap;dur=");
+    expect(handledTiming).toContain("history_scope_inputs;dur=");
+    expect(handledTiming).toContain("history_approvals;dur=");
+    expect(handledTiming).toContain("history_handled_for;dur=");
+    expect(handledTiming).not.toContain(companyId);
+    expect(handledTiming).not.toContain(viewerId);
+    expect(handledTiming).not.toContain(approvalId);
+
+    const mineRes = await request(app)
+      .get(`/api/companies/${companyId}/attention/history?scope=mine&limit=20`)
+      .expect(200);
+    expect(mineRes.body.items.map((item: { sourceId: string }) => item.sourceId)).toContain(approvalId);
+    const mineTiming = String(mineRes.headers["server-timing"] ?? "");
+    expect(mineTiming).toContain("history_interactions;dur=");
+    expect(mineTiming).toContain("history_decisions;dur=");
+    expect(mineTiming).toContain("history_approvals;dur=");
+  });
+
+  it("uses the UTC millisecond history and active-wake partial indexes under generic prepared plans without full-history sorts", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const altIssueId = randomUUID();
+    const blockedId = randomUUID();
+    const recoveryActionId = randomUUID();
+    const userId = "generic-plan-viewer";
+    const baseMs = Date.parse("2025-06-01T12:00:00.000Z");
+
+    await db.insert(companies).values({ id: companyId, name: "Plan Co", issuePrefix: "PLN" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Plan Agent", role: "engineer", status: "active" });
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Main task", status: "in_progress", identifier: "PLN-1", createdByUserId: userId, assigneeAgentId: agentId },
+      { id: altIssueId, companyId, title: "Alt task", status: "in_progress", identifier: "PLN-2", createdByUserId: userId, assigneeAgentId: agentId },
+      { id: blockedId, companyId, title: "Blocked task", status: "blocked", identifier: "PLN-3", createdByUserId: userId, assigneeAgentId: agentId },
+    ]);
+    await db.$client`
+      insert into issues (id, company_id, title, status, priority, identifier, created_by_user_id, assignee_agent_id)
+      select gen_random_uuid(), ${companyId}, 'Filler task ' || g, 'in_progress', 'medium', 'PLN-' || (g + 3), ${userId}, ${agentId}
+      from generate_series(1, 200) g
+    `;
+    await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: blockedId, type: "blocks" });
+    await db.insert(issueRecoveryActions).values({
+      id: recoveryActionId,
+      companyId,
+      sourceIssueId: issueId,
+      kind: "resume",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: agentId,
+      cause: "stalled",
+      fingerprint: "generic-plan-fp",
+      nextAction: "resume",
+    });
+
+    // Seed resolved history (including same-millisecond microsecond ties) + pending rows
+    await db.$client`
+      with company_issues as (
+        select id, row_number() over (order by id) - 1 as idx, count(*) over () as total
+        from issues
+        where company_id = ${companyId}
+      )
+      insert into issue_thread_interactions (id, company_id, issue_id, kind, status, title, payload, resolved_at, resolved_by_user_id, created_at, updated_at)
+      select
+        gen_random_uuid(),
+        ${companyId},
+        ci.id,
+        'ask_user_questions',
+        case when g <= 25 then 'pending' else 'answered' end,
+        'Interaction ' || g,
+        '{}'::jsonb,
+        case
+          when g <= 25 then null
+          when g <= 35 then ${new Date(baseMs).toISOString()}::timestamptz + ((g * 23) || ' microseconds')::interval
+          else ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval) + ((g % 999) || ' microseconds')::interval
+        end,
+        case when g <= 25 then null else ${userId} end,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      from generate_series(1, 2025) g
+      join company_issues ci on ci.idx = (g % ci.total)
+    `;
+    await db.$client`
+      insert into approvals (id, company_id, type, status, payload, decided_at, decided_by_user_id, created_at, updated_at)
+      select
+        gen_random_uuid(),
+        ${companyId},
+        'hire_agent',
+        case when g <= 25 then 'pending' else 'approved' end,
+        '{"title":"Approve"}'::jsonb,
+        case
+          when g <= 25 then null
+          when g <= 35 then ${new Date(baseMs).toISOString()}::timestamptz + ((g * 19) || ' microseconds')::interval
+          else ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval) + ((g % 999) || ' microseconds')::interval
+        end,
+        case when g <= 25 then null else ${userId} end,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      from generate_series(1, 2025) g
+    `;
+    await db.$client`
+      insert into agent_wakeup_requests (id, company_id, agent_id, source, status, payload, requested_at, created_at, updated_at)
+      select
+        gen_random_uuid(),
+        ${companyId},
+        ${agentId},
+        'on_demand',
+        case when g <= 15 then 'queued' else 'completed' end,
+        case
+          when g <= 5 then jsonb_build_object('issueId', ${issueId}::text, 'recoveryActionId', ${recoveryActionId}::text)
+          when g <= 10 then jsonb_build_object('issueId', ${issueId}::text)
+          when g <= 15 then jsonb_build_object('taskId', ${altIssueId}::text)
+          when g <= 1015 then '{}'::jsonb
+          else jsonb_build_object('issueId', gen_random_uuid()::text, 'recoveryActionId', gen_random_uuid()::text)
+        end,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      from generate_series(1, 3015) g
+    `;
+    await db.$client`analyze issues, issue_thread_interactions, approvals, agent_wakeup_requests`;
+
+    const connStr = externalUrl ?? temp!.connectionString;
+    const planDb = createDb(connStr, { maxConnections: 1 });
+    try {
+      type Captured = { query: string; params: unknown[] };
+      const captureCalls = async <T>(fn: () => Promise<T>): Promise<{ result: T; queries: Captured[] }> => {
+        const queries: Captured[] = [];
+        const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
+        const origUnsafe = client.unsafe.bind(client);
+        client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
+          if (typeof query === "string") {
+            queries.push({ query, params: Array.isArray(params) ? params : [] });
+          }
+          return origUnsafe(query, params, opts);
+        };
+        try {
+          return { result: await fn(), queries };
+        } finally {
+          client.unsafe = origUnsafe;
+        }
+      };
+
+      type PlanNode = { type: string; index?: string; relation?: string; sortKey?: string[]; loops?: number };
+      const flattenPlan = (node: Record<string, unknown>, out: PlanNode[] = []): PlanNode[] => {
+        out.push({
+          type: String(node["Node Type"] ?? ""),
+          index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
+          relation: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
+          sortKey: Array.isArray(node["Sort Key"]) ? node["Sort Key"].map(String) : undefined,
+          loops: typeof node["Actual Loops"] === "number" ? node["Actual Loops"] : undefined,
+        });
+        if (Array.isArray(node.Plans)) {
+          for (const child of node.Plans) flattenPlan(child as Record<string, unknown>, out);
+        }
+        return out;
+      };
+
+      const explainGeneric = async (captured: Captured): Promise<PlanNode[]> => {
+        const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
+        try {
+          await planDb.$client.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
+          const [meta] = await planDb.$client`
+            select parameter_types::text[] as parameter_types
+            from pg_prepared_statements
+            where name = ${stmtName}
+          `;
+          const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+          const argsSql = captured.params
+            .map((val, idx) => {
+              const typ = paramTypes[idx] ?? "text";
+              if (val === null || val === undefined) return `NULL::${typ}`;
+              if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+              if (Array.isArray(val)) {
+                return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+              }
+              return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+            })
+            .join(", ");
+          const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+          const [explained] = await planDb.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+          const root = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+          return flattenPlan(root);
+        } finally {
+          await planDb.$client.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+          await planDb.$client.unsafe("SET plan_cache_mode = auto");
+        }
+      };
+
+      const actor = { type: "board" as const, userId, isInstanceAdmin: true, companyIds: [companyId] };
+      const historySvc = decisionHistoryService(planDb);
+
+      const newest = await captureCalls(() => historySvc.list(companyId, { actor, userId, scope: "all", limit: 10, sort: "newest" }));
+      expect(newest.result.items).toHaveLength(10);
+      expect(newest.result.nextCursor).toBeTruthy();
+
+      const cursorPage = await captureCalls(() =>
+        historySvc.list(companyId, { actor, userId, scope: "all", limit: 10, sort: "newest", cursor: newest.result.nextCursor! }),
+      );
+      expect(cursorPage.result.items).toHaveLength(10);
+      expect(new Set([...newest.result.items, ...cursorPage.result.items].map((i) => i.id)).size).toBe(20);
+
+      const oldest = await captureCalls(() => historySvc.list(companyId, { actor, userId, scope: "all", limit: 10, sort: "oldest" }));
+      expect(oldest.result.items).toHaveLength(10);
+
+      const sincePage = await captureCalls(() =>
+        historySvc.list(companyId, {
+          actor,
+          userId,
+          scope: "all",
+          limit: 10,
+          sort: "newest",
+          since: new Date(baseMs - 60_000).toISOString(),
+        }),
+      );
+      expect(sincePage.result.items).toHaveLength(10);
+
+      for (const [label, queries] of [
+        ["newest", newest.queries],
+        ["cursor", cursorPage.queries],
+        ["oldest", oldest.queries],
+        ["since", sincePage.queries],
+      ] as const) {
+        const interactionQuery = queries.find((q) => q.query.includes('from "issue_thread_interactions"'));
+        expect(interactionQuery, `${label} interaction query`).toBeDefined();
+        const interactionNodes = await explainGeneric(interactionQuery!);
+        expect(interactionNodes.some((n) => n.index === "issue_thread_interactions_company_resolved_at_idx"), `${label} interaction index`).toBe(true);
+        expect(interactionNodes.filter((n) => n.type === "Sort" || n.type === "Incremental Sort"), `${label} interaction sorts`).toEqual([]);
+
+        const approvalQuery = queries.find((q) => q.query.includes('from "approvals"'));
+        expect(approvalQuery, `${label} approval query`).toBeDefined();
+        const approvalNodes = await explainGeneric(approvalQuery!);
+        expect(approvalNodes.some((n) => n.index === "approvals_company_history_resolved_idx"), `${label} approval index`).toBe(true);
+        const approvalMainSorts = approvalNodes.filter(
+          (n) => (n.type === "Sort" || n.type === "Incremental Sort") && !n.sortKey?.every((k) => k.includes("first_link")),
+        );
+        expect(approvalMainSorts, `${label} approval main sorts`).toEqual([]);
+      }
+
+      const pendingHandoff = {
+        state: "required" as const,
+        required: true,
+        hasLiveContinuation: false,
+        sourceRunId: null,
+        correctiveRunId: null,
+        assigneeAgentId: agentId,
+        detectedProgressSummary: null,
+        createdAt: new Date(baseMs).toISOString(),
+      };
+      const handoff = await captureCalls(() =>
+        hydrateSuccessfulRunHandoffLiveness(
+          planDb,
+          companyId,
+          new Map([
+            [issueId, pendingHandoff],
+            [altIssueId, pendingHandoff],
+          ]),
+        ),
+      );
+      const handoffWakeQuery = handoff.queries.find((q) => q.query.includes('from "agent_wakeup_requests"'));
+      expect(handoffWakeQuery).toBeDefined();
+      const handoffWakeNodes = await explainGeneric(handoffWakeQuery!);
+      expect(handoffWakeNodes.some((n) => n.index === "agent_wakeup_requests_company_active_issue_idx")).toBe(true);
+      expect(handoffWakeNodes.some((n) => n.type === "Seq Scan" && n.relation === "agent_wakeup_requests")).toBe(false);
+
+      const blockerList = await captureCalls(() =>
+        issueService(planDb).list(companyId, {
+          issueIds: [blockedId, issueId],
+          includeBlockedBy: true,
+          includeBlockedInboxAttention: true,
+        }),
+      );
+      const recoveryWakeQuery = blockerList.queries.find(
+        (q) => q.query.includes('from "agent_wakeup_requests"') && q.query.includes("recoveryActionId"),
+      );
+      expect(recoveryWakeQuery).toBeDefined();
+      const recoveryWakeNodes = await explainGeneric(recoveryWakeQuery!);
+      expect(recoveryWakeNodes.some((n) => n.index === "agent_wakeup_requests_company_active_recovery_action_idx")).toBe(true);
+      expect(recoveryWakeNodes.some((n) => n.type === "Seq Scan" && n.relation === "agent_wakeup_requests")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
     }
   });
 });

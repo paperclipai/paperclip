@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
-  activityLog, agents, companies, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects,
+  activityLog, agents, chatConversations, chatEndpoints, companies, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
@@ -207,5 +207,101 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     await compare(companyId, { ...base, sortField: "created", sortDir: "asc", limit: 100 });
     await compare(companyId, { ...base, sortField: "created", sortDir: "desc", limit: 3, offset: 1 });
     await compare(companyId, { ...base, sortField: undefined, sortDir: undefined, limit: 100 });
+  });
+
+  it("orders general updated-desc index pages identically to the full scan across comments, logs, ties, offsets, pre-1970 timestamps, waiting Slack threads, and private issues", async () => {
+    const companyId = randomUUID();
+    const userId = `upd-${randomUUID()}`;
+    const otherUserId = `upd-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Updated candidates", issuePrefix: `U${companyId.slice(0, 6).toUpperCase()}` });
+    const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Worker", adapterType: "process", status: "active" }).returning();
+    const [appRow] = await ctx.db.insert(toolApplications).values({ companyId, name: "Slack", type: "chat" }).returning();
+    const connId = randomUUID();
+    await ctx.db.insert(toolConnections).values({ id: connId, companyId, applicationId: appRow!.id, uid: connId, name: "Slack", transport: "chat_sdk", connectionPurpose: "channel" });
+    const endpointId = randomUUID();
+    await ctx.db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId: connId, provider: "slack", publicId: endpointId, assignedAgentId: agent!.id, status: "active" });
+
+    const add = async (title: string, values: Partial<typeof issues.$inferInsert> = {}) => {
+      const [row] = await ctx.db.insert(issues).values({
+        companyId, title, status: "todo", createdByUserId: userId,
+        createdAt: at(0), updatedAt: at(10), ...values,
+      }).returning();
+      return row!.id;
+    };
+
+    const boostedByComment = await add("boosted by comment", { updatedAt: at(5) });
+    const boostedByLog = await add("boosted by canonical log", { updatedAt: at(6) });
+    const notBoostedByReadAudit = await add("local read audit only", { updatedAt: at(7) });
+    const tiedA = await add("tied A", { updatedAt: at(120) });
+    const tiedB = await add("tied B", { updatedAt: at(120) });
+    const tiedC = await add("tied C", { updatedAt: at(120) });
+    const preEpoch = await add("pre-1970", { updatedAt: new Date("1969-12-31T23:59:00Z") });
+    const waitingSlackIdle = await add("waiting slack idle", { status: "in_review", assigneeAgentId: agent!.id, updatedAt: at(500) });
+    const waitingSlackPendingExec = await add("waiting slack pending exec", {
+      status: "in_review", assigneeAgentId: agent!.id, updatedAt: at(490),
+      executionState: { status: "pending" } as never,
+    });
+    const privateOtherId = randomUUID();
+    await add("private to other", {
+      id: privateOtherId, visibility: "private", privacyRootIssueId: privateOtherId,
+      createdByUserId: otherUserId, responsibleUserId: otherUserId, updatedAt: at(600),
+    });
+    for (let i = 0; i < 12; i++) {
+      await add(`bulk-${i}`, { updatedAt: at(20 + i * 5) });
+    }
+
+    await ctx.db.insert(chatConversations).values([
+      { companyId, endpointId, issueId: waitingSlackIdle, externalConversationId: "C1", externalThreadId: "t-idle", externalLabel: "#idle", state: "waiting" },
+      { companyId, endpointId, issueId: waitingSlackPendingExec, externalConversationId: "C1", externalThreadId: "t-exec", externalLabel: "#exec", state: "waiting" },
+    ]);
+    await ctx.db.insert(issueComments).values({
+      companyId, issueId: boostedByComment, authorUserId: userId, body: "fresh reply", createdAt: at(550),
+    });
+    await ctx.db.insert(activityLog).values([
+      { companyId, entityType: "issue", entityId: boostedByLog, actorType: "user", actorId: userId, action: "issue.updated", createdAt: at(540) },
+      { companyId, entityType: "issue", entityId: notBoostedByReadAudit, actorType: "user", actorId: userId, action: "issue.read_marked", createdAt: at(590) },
+      { companyId, entityType: "issue", entityId: "not-a-uuid", actorType: "user", actorId: userId, action: "issue.updated", createdAt: at(595) },
+      { companyId, entityType: "issue", entityId: "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", actorType: "user", actorId: userId, action: "issue.updated", createdAt: at(596) },
+    ]);
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board", source: "cloud_tenant", userId, authorizingUserId: userId, isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+    const baseFilters: IssueFilters = {
+      readCondition, listProjection: "index", sortField: "updated", sortDir: "desc", includeRoutineExecutions: true,
+    };
+
+    // Full-scan oracle (limit: undefined bypasses selectUpdatedCandidatePage).
+    const fullScan = await svc.list(companyId, baseFilters);
+    const fullIds = fullScan.map((row) => row.id);
+    expect(fullIds[0]).toBe(boostedByComment);
+    expect(fullIds[1]).toBe(boostedByLog);
+    expect(fullIds).toContain(waitingSlackPendingExec);
+    expect(fullIds).toContain(preEpoch);
+    expect(fullIds).not.toContain(waitingSlackIdle);
+    expect(fullIds).not.toContain(privateOtherId);
+    expect(fullIds.indexOf(notBoostedByReadAudit)).toBeGreaterThan(fullIds.indexOf(tiedA));
+
+    // Top-K cutoff path with page pressure, ties across boundary, and non-zero offset.
+    for (const [offset, limit] of [[0, 5], [2, 6], [0, 30]] as const) {
+      const paged = await svc.list(companyId, { ...baseFilters, offset, limit });
+      const expected = fullScan.slice(offset, offset + limit);
+      expect(paged.map((row) => row.id), `offset=${offset} limit=${limit}`).toEqual(expected.map((row) => row.id));
+      expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(expected)));
+    }
+    expect([tiedA, tiedB, tiedC].every((id) => fullIds.includes(id))).toBe(true);
+
+    // updatedSince filters on issues.updated_at >= since, while still ranking matched rows by lastActivityAt.
+    const freshWithComment = await add("fresh updatedAt boosted by comment", { updatedAt: at(485) });
+    await ctx.db.insert(issueComments).values({
+      companyId, issueId: freshWithComment, authorUserId: userId, body: "newer reply", createdAt: at(580),
+    });
+    const since = at(480).toISOString();
+    const fullSince = await svc.list(companyId, { ...baseFilters, updatedSince: since });
+    const pagedSince = await svc.list(companyId, { ...baseFilters, updatedSince: since, limit: 20 });
+    expect(pagedSince.map((row) => row.id)).toEqual(fullSince.map((row) => row.id));
+    expect(JSON.parse(JSON.stringify(pagedSince))).toEqual(JSON.parse(JSON.stringify(fullSince)));
+    expect(pagedSince.map((row) => row.id)).toEqual([freshWithComment, waitingSlackPendingExec]);
   });
 });
