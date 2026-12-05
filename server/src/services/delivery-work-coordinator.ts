@@ -54,8 +54,8 @@ export function createDeliveryWorkCoordinator(input: {
         if (workerStopped) return;
         const at = deadline ?? Date.now() + delay;
         if (scheduledAt !== null && scheduledAt <= at) return;
-        scheduledAt = at;
         scheduler.schedule(queue, at, start);
+        scheduledAt = at;
       }
       function start() {
         if (workerStopped || running) return;
@@ -86,15 +86,23 @@ export function createDeliveryWorkCoordinator(input: {
             schedule(delay === 0 && !input.canRun() ? task.retryMs : delay, delay > 0 ? next : undefined);
           }
         }).catch(error => {
-          schedule(task.retryMs);
           let failure = error;
+          let scheduled = false;
           try {
             const scopedRetry = runFailed && task.nextRunAtOnError;
             const next = input.canRun() ? (scopedRetry ? scopedRetry() : task.nextRunAt?.()) : null;
-            if (next != null && (scopedRetry || next > Date.now())) schedule(0, Math.max(Date.now(), next));
+            if (scopedRetry && next != null) {
+              schedule(0, Math.max(Date.now(), next));
+              scheduled = true;
+            } else {
+              schedule(task.retryMs);
+              scheduled = true;
+              if (next != null && next > Date.now()) schedule(0, next);
+            }
           } catch (deadlineError) {
             failure = new AggregateError([error, deadlineError], "Delivery failure deadline could not be read");
           }
+          if (!scheduled || databaseWorkPending(input.owner, queue)) schedule(task.retryMs);
           // Logging must never turn a recoverable sweep failure into an
           // unhandled rejection or prevent other queues from running.
           try { if (!workerStopped) input.onError(failure, queue); } catch { /* Recovery remains scheduled. */ }
