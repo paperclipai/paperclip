@@ -7,6 +7,7 @@ import { runningProcesses } from "../../adapters/index.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
+  registerPreparationAbortController,
   reportAdapterStopIfUnsettled,
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
@@ -1158,6 +1159,32 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await createHeartbeatRunControl(db, deps).cancelInvocationsForAgentsInternal([agent.id, "", agent.id], "pause")).toEqual({ agentIds: [agent.id], runsCancelled: 0, wakeupsCancelled: 2 });
     const persisted = await db.select().from(agentWakeupRequests);
     expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "cancelled", "claimed", "queued", "queued"]);
+  });
+
+  it("aborts an in-flight preparation controller immediately when cancelling a preparing run", async () => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      status: "running",
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+    }).returning();
+    const prepController = new AbortController();
+    const unregister = registerPreparationAbortController(run.id, prepController);
+    try {
+      const deps = callbacks(db);
+      const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
+        run.id,
+        "Cancelled by a board operator",
+        { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" } },
+      );
+      expect(cancelled).toMatchObject({ id: run.id, status: "cancelled" });
+      expect(prepController.signal.aborted).toBe(true);
+      expect((prepController.signal.reason as Error).message).toBe("Cancelled by a board operator");
+    } finally {
+      unregister();
+    }
   });
 
 });

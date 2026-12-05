@@ -4194,7 +4194,21 @@ describe("composer Stop", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("switches Stop to Send with text, whitespace back to Stop, without interrupting on keyboard submit", async () => {
+  it("keeps Stop available alongside Send while typing a draft and preserves the draft when stopping", async () => {
+    const onStop = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} />);
+    typeText("it's your job");
+    expect(sendButton().disabled).toBe(false);
+    expect(stopButton()?.title).toBe("Stop response");
+    flushSync(() => stopButton()!.click());
+    await flushAsync();
+    expect(onStop).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("it's your job");
+  });
+
+  it("keeps Send enabled with text alongside Stop, returns to single Stop on whitespace, without interrupting on keyboard submit", async () => {
     const onStop = vi.fn(async () => {});
     const onAdd = vi.fn(async () => {});
     render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" />);
@@ -4203,7 +4217,7 @@ describe("composer Stop", () => {
     expect(onStop).not.toHaveBeenCalled();
     expect(onAdd).not.toHaveBeenCalled();
     typeText("Check mobile too.");
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(false);
     flushSync(() => sendButton().click());
     await flushAsync();
@@ -4211,6 +4225,7 @@ describe("composer Stop", () => {
     expect(onStop).not.toHaveBeenCalled();
     typeText(" \n ");
     expect(stopButton()?.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
   });
 
   it("blocks duplicate stops and preserves text typed while stopping", async () => {
@@ -4255,19 +4270,19 @@ describe("composer Stop", () => {
     expect(sendButton().getAttribute("aria-label")).toBe("Save queued message");
   });
 
-  it.each([false, true])("keeps attachments in send mode after upload (failed=%s)", async (failed) => {
+  it.each([false, true])("keeps attachments in send mode after upload while keeping Stop available (failed=%s)", async (failed) => {
     let resolve!: (value: never) => void;
     let reject!: (error: Error) => void;
     const onAttachImage = vi.fn(() => new Promise<never>((done, fail) => { resolve = done; reject = fail; }));
     render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} onAttachImage={onAttachImage} />);
     pasteFiles([new File(["notes"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(true);
     if (failed) reject(new Error("Upload failed"));
     else resolve({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" } as never);
     await flushAsync();
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(failed);
   });
 });
