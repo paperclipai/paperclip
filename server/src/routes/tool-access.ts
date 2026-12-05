@@ -2593,6 +2593,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
     if (aiConnectionRouterPluginKey(existing)) throw badRequest("Update this connection pool through its pool settings.");
+    if (existing.transport === "mcp_remote" && req.body.credentialSecretRefs !== undefined && !await isToolConnectionManagerQuiet(req, existing.companyId)) {
+      const [organizationGrant] = await db
+        .select({ id: connectionGrants.id })
+        .from(connectionGrants)
+        .where(and(
+          eq(connectionGrants.companyId, existing.companyId),
+          eq(connectionGrants.connectionId, existing.id),
+          eq(connectionGrants.kind, "organization"),
+          eq(connectionGrants.status, "active"),
+        ))
+        .limit(1);
+      if (organizationGrant) throw forbidden(ORGANIZATION_GRANT_DENIAL_REASON);
+    }
     const connection = await svc.updateConnection(existing.id, req.body, connectionRequestContext(req));
     const lifecycleChanges = classifyConnectionUpdate(
       { enabled: existing.enabled, config: existing.config },
