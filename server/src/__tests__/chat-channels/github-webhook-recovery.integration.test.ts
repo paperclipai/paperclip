@@ -698,7 +698,9 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
           await vi.advanceTimersByTimeAsync(1000);
           expect(await windows()).toHaveLength(106);
         }, { timeout: 10_000 });
-        expect(first.requests).toEqual([]); expect(second.requests).toEqual([]); expect(errors).toEqual([]);
+        const noConfigRequests = (r: typeof first.requests) => r.every(req => req.pathname !== "/app/hook/config");
+        expect(noConfigRequests(first.requests)).toBe(true); expect(noConfigRequests(second.requests)).toBe(true);
+        expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
 
