@@ -11,6 +11,7 @@ import { agentService } from "./agents.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logActivity } from "./activity-log.js";
+import { logger } from "../middleware/logger.js";
 import { aiConnectionService } from "./ai-connections.js";
 import {
   aiConnectionBindingSchema,
@@ -1594,6 +1595,45 @@ export function connectionIntentService(db: Db) {
     }
   }
 
+  async function requestForFailedAuthRun(runId: string, earlierFailures?: string[]) {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
+    const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
+    const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId),
+      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${context.issue.id}`,
+    )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+    if (latest?.id !== run.id) return null;
+    const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
+    if (!agent) return null;
+    const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+    const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+    if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
+    const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
+    const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
+    const binding = router ? managed?.binding : saved ?? aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, run);
+    if (!binding) return null;
+    const attribution = record(run.contextSnapshot?.aiConnection);
+    // The recorded account is authoritative for routed/proxy connections:
+    // a driver's provider name can identify the upstream protocol instead.
+    if (!attribution && !isAiAuthenticationRepairable(run, binding.provider)) return null;
+    if (attribution && attribution.provider !== binding.provider) return null;
+    if ((saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {
+      const outcome = await aiConnectionService(db).markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
+        runStartedAt: run.startedAt ?? run.createdAt,
+        attribution: attribution as unknown as AiConnectionAttribution & { identity: string },
+        onLatched: earlierFailures ? ids => earlierFailures.push(...ids.filter(id => id !== run.id)) : undefined });
+      if (outcome === "below_threshold" || outcome === "stale_generation" || outcome === "recovered") return null;
+    }
+    const unavailable = record(record(run.resultJson)?.configurationIncomplete);
+    const repairConnectionId = !(saved || managed) ? undefined
+      : attribution && typeof attribution.connectionId === "string" ? attribution.connectionId
+        : unavailable?.reason === "ai_connection_unavailable" && typeof unavailable.connectionId === "string"
+          ? await repairableAiConnectionId(run.companyId, binding.provider, unavailable.connectionId) : undefined;
+    if (!repairConnectionId) return requestWithContext(context, binding.provider, { purpose: "ai" });
+    return lockedSharedAiRepair(context, binding.provider, repairConnectionId);
+  }
+
   return {
     validate: (claims: ConnectionRunClaims) => loadRunContext(claims),
     requestForQueuedAgentSetup,
@@ -1604,41 +1644,14 @@ export function connectionIntentService(db: Db) {
     requestChatHandoff,
     // Controller-only entry point. Runtime tokens still require a running run.
     requestForRunAuthFailure: async (runId: string) => {
-      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
-      const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
-      const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, run.companyId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${context.issue.id}`,
-      )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-      if (latest?.id !== run.id) return null;
-      const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
-      if (!agent) return null;
-      const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
-      const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
-      if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
-      const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
-      const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
-      const binding = router ? managed?.binding : saved ?? aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, run);
-      if (!binding) return null;
-      const attribution = record(run.contextSnapshot?.aiConnection);
-      // The recorded account is authoritative for routed/proxy connections:
-      // a driver's provider name can identify the upstream protocol instead.
-      if (!attribution && !isAiAuthenticationRepairable(run, binding.provider)) return null;
-      if (attribution && attribution.provider !== binding.provider) return null;
-      if ((saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {
-        const outcome = await aiConnectionService(db).markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
-          runStartedAt: run.startedAt ?? run.createdAt,
-          attribution: attribution as unknown as AiConnectionAttribution & { identity: string } });
-        if (outcome === "below_threshold" || outcome === "stale_generation" || outcome === "recovered") return null;
+      const earlierFailures: string[] = [];
+      const card = await requestForFailedAuthRun(runId, earlierFailures);
+      for (const earlierRunId of earlierFailures) {
+        await requestForFailedAuthRun(earlierRunId).catch(error => {
+          logger.warn({ err: error, runId: earlierRunId }, "Could not request AI repair for an earlier failed run");
+        });
       }
-      const unavailable = record(record(run.resultJson)?.configurationIncomplete);
-      const repairConnectionId = !(saved || managed) ? undefined
-        : attribution && typeof attribution.connectionId === "string" ? attribution.connectionId
-          : unavailable?.reason === "ai_connection_unavailable" && typeof unavailable.connectionId === "string"
-            ? await repairableAiConnectionId(run.companyId, binding.provider, unavailable.connectionId) : undefined;
-      if (!repairConnectionId) return requestWithContext(context, binding.provider, { purpose: "ai" });
-      return lockedSharedAiRepair(context, binding.provider, repairConnectionId);
+      return card;
     },
     requestForUnavailableAiConnection: async (claims: ConnectionRunClaims, provider: string, connectionId: string) => {
       const context = await loadRunContext(claims);

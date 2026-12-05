@@ -1131,6 +1131,7 @@ export function aiConnectionService(db: Db) {
     agentId?: string;
     runStartedAt: Date;
     attribution: AiConnectionAttribution & { identity: string };
+    onLatched?: (failedRunIds: string[]) => void;
   }): Promise<AiAuthenticationFailureOutcome> {
     return withAccountHomeSecretMutationLock(undefined, input.companyId, async () => {
       let recovered = false;
@@ -1212,6 +1213,7 @@ export function aiConnectionService(db: Db) {
           return;
         }
         outcome = "latched";
+        input.onLatched?.([...observed].filter(id => id !== "probe:current"));
         await tx.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: new Date() })
           .where(eq(connectionGrants.id, grant.id));
         await tx.update(toolConnections).set({ healthStatus: "error", healthMessage: "Sign in again to restore this AI connection.", updatedAt: new Date() })

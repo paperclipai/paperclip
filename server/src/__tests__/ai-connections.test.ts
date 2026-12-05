@@ -2131,6 +2131,25 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       return { ...f, identity };
     }
 
+    it("links an earlier task's below-threshold failure once a later task latches, and wakes both on reconnect", async () => {
+      const f = await fleet("earlier-task", 2);
+      const identity = await f.attribution(f.agentIds[0]!);
+      const [first, second] = f.tasks as [typeof f.tasks[number], typeof f.tasks[number]];
+      first.runId = await f.failedRun(first.agentId, first.issueId, identity);
+      expect(await connectionIntentService(db).requestForRunAuthFailure(first.runId)).toBeNull();
+      expect(await f.cardsFor([first.issueId])).toEqual([]);
+      second.runId = await f.failedRun(second.agentId, second.issueId, identity);
+      expect(await connectionIntentService(db).requestForRunAuthFailure(second.runId)).toMatchObject({ state: "needs_user_action" });
+      const cards = await f.cardsFor([first.issueId, second.issueId]);
+      expect(cards).toHaveLength(1);
+      const linked = ((cards[0]!.payload as { linkedIssues?: Array<{ issueId: string }> }).linkedIssues ?? []).map(entry => entry.issueId);
+      expect([cards[0]!.issueId, ...linked].sort()).toEqual([first.issueId, second.issueId].sort());
+      await f.reconnect();
+      await connectionIntentService(db).complete(cards[0]!.id, f.account.connectionId, f.userId);
+      const wakeup = await f.deliverAll([cards[0]!.id]);
+      expect(wakeup.mock.calls.map(([agentId]) => agentId).sort()).toEqual([...f.agentIds].sort());
+    });
+
     it("raises exactly one card for concurrent failures across agents and links every affected task", async () => {
       const f = await latchedFleet("dedup", 3);
       const results = await Promise.all(f.tasks.map(task => connectionIntentService(db).requestForRunAuthFailure(task.runId!)));
