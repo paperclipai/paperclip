@@ -169,6 +169,23 @@ function scaffoldingStart(content: string, forms: readonly string[], lineForms: 
   return -1;
 }
 
+const INVOKED_NAME_PATTERNS = [
+  // DSML `<｜DSML｜ invoke name="…">` and `<function_calls><invoke name="…">`.
+  /invoke\s+name\s*=\s*"([^"]+)"/g,
+  /<tool_call>\s*\{\s*"name"\s*:\s*"([^"]+)"/g,
+];
+
+/**
+ * The tool names that textual call markup invokes, in order. Markup whose
+ * calls cannot be read (closing tags alone, say) yields no names.
+ */
+export function toolCallMarkupNames(markup: string): string[] {
+  const names: Array<{ at: number; name: string }> = [];
+  for (const pattern of INVOKED_NAME_PATTERNS)
+    for (const match of markup.matchAll(pattern)) names.push({ at: match.index ?? 0, name: match[1]!.trim() });
+  return names.sort((left, right) => left.at - right.at).map(({ name }) => name);
+}
+
 export function containsToolCallMarkup(content: string): boolean {
   return toolCallMarkupStart(content) >= 0;
 }
