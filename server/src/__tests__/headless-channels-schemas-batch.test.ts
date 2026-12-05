@@ -4,6 +4,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   authUsers,
   boardEvents,
@@ -30,7 +31,10 @@ import {
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { executeCoalescedChannelPost } from "../services/headless-post-group-commit.js";
+import { claimTask } from "../services/headless-task-queue.js";
+import { assignTask } from "../services/headless-task-workflows.js";
 import { issueService } from "../services/issues.js";
+import { withRequestActor } from "../services/request-actor-context.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -2174,5 +2178,161 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(staleCheckAfterWait.body.details.latestCommentId).toBe(
       waitingResults[waitingResults.length - 1]!.comment.id,
     );
+  });
+
+  it("13. records each queued caller's API key on coalesced posts and replies, not the key of the request that drains the queue", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(
+      actorMiddleware(db, {
+        deploymentMode: "authenticated",
+        resolveSession: async (req) => {
+          const uid = req.header("x-test-user-id");
+          if (!uid) return null;
+          return {
+            session: { id: `sess-${uid}`, userId: uid },
+            user: { id: uid, name: uid, email: `${uid}@example.test` },
+          };
+        },
+      }),
+    );
+    app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+    app.use(errorHandler);
+
+    const generalRes = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "general" })
+      .expect(201);
+
+    const sessionActor = await resolveHeadlessActor(
+      db,
+      {
+        actor: {
+          type: "board",
+          userId: ownerUserId,
+          source: "session",
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        },
+        header: () => undefined,
+      } as any,
+      companyId,
+      { deploymentMode: "authenticated", requiredAction: "post" },
+    );
+    const keyA = randomUUID();
+    const keyB = randomUUID();
+    const drainingKey = randomUUID();
+    const actorFor = (keyId: string | null) => ({ ...sessionActor, keyId });
+    const makePostInput = (title: string, keyId: string | null) => ({
+      actor: actorFor(keyId),
+      channelPath: "general",
+      requestedStatus: "backlog" as const,
+      resolvedTitle: title,
+      resolvedDescription: null,
+      projectIdInput: undefined,
+      board: false,
+      priority: "medium" as const,
+      forInput: undefined,
+      assigneeAgentIdInput: undefined,
+      mergedKvLabels: {},
+      tagLabelsInput: [],
+      validatedBlocks: [],
+      resolvedResultSchemaRef: null,
+    });
+
+    const posts = await withRequestActor(
+      { type: "board", userId: ownerUserId, keyId: drainingKey, source: "board_key" },
+      () => Promise.all([
+        executeCoalescedChannelPost(db, companyId, makePostInput("Keyed post A", keyA)),
+        executeCoalescedChannelPost(db, companyId, makePostInput("Keyed post B", keyB)),
+        executeCoalescedChannelPost(db, companyId, makePostInput("Session post", null)),
+      ]),
+    );
+
+    const targetIssue = {
+      id: posts[0].issue.id,
+      identifier: posts[0].issue.identifier,
+      companyId,
+      channelId: generalRes.body.id as string,
+      kvLabels: {},
+    };
+    const makeCommentInput = (bodyText: string, keyId: string | null) => ({
+      actor: actorFor(keyId),
+      targetIssue,
+      channelPath: "general",
+      authorUserId: ownerUserId,
+      bodyText,
+      mergedKvLabels: {},
+      validatedBlocks: [],
+      internal: false,
+    });
+    const replies = await withRequestActor(
+      { type: "board", userId: ownerUserId, keyId: drainingKey, source: "board_key" },
+      () => Promise.all([
+        executeCoalescedHeadlessComment(db, companyId, makeCommentInput("Keyed reply B", keyB)),
+        executeCoalescedHeadlessComment(db, companyId, makeCommentInput("Session reply", null)),
+      ]),
+    );
+
+    const rows = await db
+      .select({ entityId: activityLog.entityId, action: activityLog.action, apiKeyId: activityLog.apiKeyId, details: activityLog.details })
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+    const postKey = (issueId: string) =>
+      rows.filter((r) => r.entityId === issueId && r.action !== "issue.comment_added").map((r) => r.apiKeyId);
+    const replyKey = (commentId: string) =>
+      rows.filter((r) => r.action === "issue.comment_added" && (r.details as { commentId?: string } | null)?.commentId === commentId).map((r) => r.apiKeyId);
+
+    expect(postKey(posts[0].issue.id)).toEqual([keyA]);
+    expect(postKey(posts[1].issue.id)).toEqual([keyB]);
+    expect(postKey(posts[2].issue.id)).toEqual([null]);
+    expect(replyKey(replies[0].comment.id)).toEqual([keyB]);
+    expect(replyKey(replies[1].comment.id)).toEqual([null]);
+    expect(rows.some((r) => r.apiKeyId === drainingKey)).toBe(false);
+  });
+
+  it("14. records the caller's API key on task claims and assignments written outside a request context", async () => {
+    const sessionActor = await resolveHeadlessActor(
+      db,
+      {
+        actor: {
+          type: "board",
+          userId: ownerUserId,
+          source: "session",
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        },
+        header: () => undefined,
+      } as any,
+      companyId,
+      { deploymentMode: "authenticated", requiredAction: "tasks.claim" },
+    );
+    const claimKey = randomUUID();
+    const assignKey = randomUUID();
+    const [prefixRow] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
+    const [toClaim, toAssign] = await db
+      .insert(issues)
+      .values([1, 2].map((n) => ({
+        companyId,
+        title: `Keyed task ${n}`,
+        status: "todo",
+        scope: "board" as const,
+        priority: "medium",
+        issueNumber: 9000 + n,
+        identifier: `${prefixRow!.issuePrefix}-${9000 + n}`,
+      })))
+      .returning();
+
+    const claim = await claimTask(db, companyId, { ...sessionActor, keyId: claimKey }, { issueId: toClaim!.id, leaseSec: 30 });
+    expect(claim?.issue.id).toBe(toClaim!.id);
+    await assignTask(db, toAssign!.id, { ...sessionActor, keyId: assignKey }, { assigneeAgentId: reviewerAgentId });
+
+    const rows = await db
+      .select({ entityId: activityLog.entityId, action: activityLog.action, apiKeyId: activityLog.apiKeyId })
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+    expect(rows.filter((r) => r.action === "issue.claimed").map((r) => [r.entityId, r.apiKeyId])).toEqual([[toClaim!.id, claimKey]]);
+    expect(rows.filter((r) => r.action === "issue.assigned").map((r) => [r.entityId, r.apiKeyId])).toEqual([[toAssign!.id, assignKey]]);
   });
 });
