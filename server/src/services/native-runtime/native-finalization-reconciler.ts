@@ -175,9 +175,15 @@ export async function claimNativeSessionResumptions(input: {
         eq(heartbeatRuns.nativeIssueId, issue.id),
       )).for("update").limit(1);
       if (!run || !coordinator || run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null) return false;
-      if (await retireSupersededNativeRetry(tx as unknown as Db, {
+      const retiredSuperseded = await retireSupersededNativeRetry(tx as unknown as Db, {
         run, coordinator, issueExecutionRunId: issue.executionRunId, now,
-      })) return false;
+      });
+      if (retiredSuperseded) {
+        if (isNewTerminalRunFailure(run, retiredSuperseded)) {
+          terminalRunToEmit = retiredSuperseded;
+        }
+        return false;
+      }
       if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return false;
       const row = { run, coordinator };
       if (

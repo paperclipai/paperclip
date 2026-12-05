@@ -67,6 +67,14 @@ updates:
       - dependency-name: "@types/node"
         update-types:
           - "version-update:semver-major"
+      # @cloudflare/sandbox 1.0 removes the Sandbox Durable Object class and
+      # getSandbox(), which the Cloudflare bridge template is built on. Moving to
+      # 1.0 also needs a new wrangler config, a new container image, and a deploy
+      # that operators cannot roll back. Stay on 0.x until that migration is
+      # planned with operator docs; do it by hand, not through Dependabot.
+      - dependency-name: "@cloudflare/sandbox"
+        update-types:
+          - "version-update:semver-major"
 
   # Daytona is the only provider with its own lockfile. The release build and the
   # Daytona end-to-end job install it frozen, so the shared workspace above leaves

@@ -102,6 +102,14 @@ Tasks have parentage. Every task exists in service of a parent task, all the way
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
 
+A native agent that stops for a human decision must save an answerable request
+and cite its receipt in the blocker report. A comment that says “decision needed”
+does not create a question. The request must require a human response and resume
+the work after the answer. Agents can reuse a current request, linked approval,
+or open decision. Muse's first-party task catalog also supports these durable
+human-input requests. Answered, dismissed, expired, and unrelated requests do
+not justify another wait.
+
 Task lists load additional pages as you scroll, with a **Load more tasks** button
 available as well. This applies to personal views, including Mine, Recent, Unread,
 Everything, and Blocked, and to organization views and their board layouts.
@@ -127,7 +135,11 @@ an existing item in Recents does not move it to the top; items re-sort only
 when new activity occurs. Any task a person opens is eligible for their Recents,
 including routine, channel, and agent-created tasks. When a person runs a
 routine manually, the task that run creates goes to the top of their Recents at
-once, before they open it. Neither of these adds the task to Mine.
+once, before they open it. Neither of these adds the task to Mine. The server
+keeps each person’s recent tasks per company (the newest 200), so every browser
+and device shows the same list in the same order, and a change on one client
+reaches the others through live updates. The first visit after this change
+imports the list that the browser kept locally.
 
 Standard Recents also shows recent chats and projects.
 The Coordinator sidebar pins **Plugins** above **More** by default. Users can
