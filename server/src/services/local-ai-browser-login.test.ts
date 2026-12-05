@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
@@ -170,6 +170,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
     expect(login.error).toMatch(/requires Python 3.*Install Python 3/);
+    await expect(login.abort()).resolves.toBeUndefined();
     expect(JSON.stringify(login)).not.toContain(process.env.PATH);
   });
 
@@ -238,9 +239,11 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     let pid = 0;
     await vi.waitFor(async () => { pid = Number(await readFile(path.join(home, "login.pid"), "utf8")); expect(pid).toBeGreaterThan(0); });
-    login.abort();
+    vi.spyOn(ChildProcess.prototype, "kill").mockImplementationOnce(function (this: ChildProcess) { this.emit("error", new Error("kill EPERM")); return false; });
+    await expect(login.abort()).rejects.toThrow("kill EPERM");
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
   });
 
   it("cancels Claude while waiting for its browser code and terminates the provider", async () => {
@@ -254,9 +257,9 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("anthropic", home);
     await vi.waitFor(() => expect(login.authorizationUrl).toBeDefined());
     const pid = Number(await readFile(path.join(home, "login.pid"), "utf8"));
-    login.abort();
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
     await expect(readFile(path.join(home, ".credentials.json"))).rejects.toThrow();
   });
 
