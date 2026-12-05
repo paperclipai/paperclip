@@ -932,7 +932,8 @@ Choose the input control from the answer you need: use a **text field** for a na
 
 Omit `addresseeUserId` for ordinary questions.
 Agent Chat uses its conversation owner automatically. On ordinary tasks, explicitly set `addresseeUserId` only when a particular person must answer, using their exact Paperclip user ID, including any prefix. The server validates that the named user can respond in the company before saving the interaction. A chat question cannot name a different user.
-For agent-directed questions, set `addresseeAgentId`. Do not infer permissions from a title or reporting line. Use confirmations for concrete yes/no decisions, not comment-then-confirm steps for open input.
+For agent-directed questions, set `addresseeAgentId`. Do not infer permissions from a title or reporting line.
+Use confirmations for concrete yes/no decisions, not comment-then-confirm steps for open input.
 
 **Text answer (copy this complete payload)**
 
@@ -962,7 +963,8 @@ POST /api/issues/{issueId}/interactions
 
 **Multiple choice**
 
-Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions. Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry.
+Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions.
+Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry.
 
 ```json
 POST /api/issues/{issueId}/interactions
