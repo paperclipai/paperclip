@@ -20,13 +20,14 @@ import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
  */
 export function cloudInferenceInternalProxyRoutes(
   controller: CloudTrialInferenceController = getDefaultCloudTrialInferenceController(),
+  db?: Db,
 ) {
   const router = Router();
 
   router.all("/v1/*subpath", async (req, res) => {
     const rawSubpath = (req.params as Record<string, string | string[]>).subpath;
     const subpath = Array.isArray(rawSubpath) ? rawSubpath.join("/") : rawSubpath ?? "";
-    await controller.proxyOpenRouterRequest(req, res, subpath);
+    await controller.proxyOpenRouterRequest(req, res, subpath, db);
   });
 
   return router;

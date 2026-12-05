@@ -80,7 +80,7 @@ import { authorizationService, canActorReadApproval, issueReadSqlCondition, type
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
-import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
+import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
@@ -658,24 +658,33 @@ async function enrichAttentionItems(
 ) {
   if (items.length === 0) return items;
   const sourceIds = [...new Set(items.map((item) => item.subject.id))];
-  const queueRows = !includeQueues ? [] : await db
-    .select({
-      sourceKind: decisionQueueItems.sourceKind,
-      sourceId: decisionQueueItems.sourceId,
-      key: decisionQueues.key,
-      title: decisionQueues.title,
-      retentionDays: decisionQueues.retentionDays,
-    })
-    .from(decisionQueueItems)
-    .innerJoin(decisionQueues, and(
-      eq(decisionQueueItems.queueId, decisionQueues.id),
-      eq(decisionQueues.companyId, companyId),
-    ))
-    .where(and(
-      eq(decisionQueueItems.companyId, companyId),
-      inArray(decisionQueueItems.sourceId, sourceIds),
-    ))
-    .orderBy(asc(decisionQueues.title), asc(decisionQueues.key));
+  const [queueRows, triageRows] = await Promise.all([
+    !includeQueues ? Promise.resolve([]) : db
+      .select({
+        sourceKind: decisionQueueItems.sourceKind,
+        sourceId: decisionQueueItems.sourceId,
+        key: decisionQueues.key,
+        title: decisionQueues.title,
+        retentionDays: decisionQueues.retentionDays,
+      })
+      .from(decisionQueueItems)
+      .innerJoin(decisionQueues, and(
+        eq(decisionQueueItems.queueId, decisionQueues.id),
+        eq(decisionQueues.companyId, companyId),
+      ))
+      .where(and(
+        eq(decisionQueueItems.companyId, companyId),
+        inArray(decisionQueueItems.sourceId, sourceIds),
+      ))
+      .orderBy(asc(decisionQueues.title), asc(decisionQueues.key)),
+    db
+      .select()
+      .from(decisionTriage)
+      .where(and(
+        eq(decisionTriage.companyId, companyId),
+        inArray(decisionTriage.sourceId, sourceIds),
+      )),
+  ]);
   const queuesBySource = new Map<string, AttentionQueueRef[]>();
   const retentionDaysBySource = new Map<string, number[]>();
   for (const row of queueRows) {
@@ -689,14 +698,6 @@ async function enrichAttentionItems(
       retentionDaysBySource.set(key, values);
     }
   }
-
-  const triageRows = await db
-    .select()
-    .from(decisionTriage)
-    .where(and(
-      eq(decisionTriage.companyId, companyId),
-      inArray(decisionTriage.sourceId, sourceIds),
-    ));
   const triageBySource = new Map(triageRows.map((row) => [
     sourceKey(row.sourceKind as AttentionSourceKind, row.sourceId),
     row,
@@ -1901,13 +1902,19 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const visibleInteractionRows = collapsePendingConfirmationsToNewest(boardInteractionRows, await loadNewestSettledConfirmationAt(
         db, companyId, boardInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId),
       )).filter(row => row.active);
+      const planConfirmationIssueIds = summaryOnly
+        ? []
+        : visibleInteractionRows
+          .filter((row) => row.kind === "request_confirmation" && isPlanDocumentTarget(readRecord(row.payload)))
+          .map((row) => row.issueId);
       const [interactionIssueMap, interactionImageMap, interactionPlanDocumentMap] = await Promise.all([
         // A pending human request remains actionable in a persistent chat even
         // though its idle container is intentionally absent from work queues.
         loadIssues(visibleInteractionRows.map((row) => row.issueId), true),
         loadImages(db, companyId, visibleInteractionRows.map((row) => row.issueId), readCondition),
-        summaryOnly ? Promise.resolve(new Map<string, PlanDocumentSummary>())
-          : planDocumentMap(db, companyId, visibleInteractionRows.map((row) => row.issueId), readCondition),
+        planConfirmationIssueIds.length === 0
+          ? Promise.resolve(new Map<string, PlanDocumentSummary>())
+          : planDocumentMap(db, companyId, planConfirmationIssueIds, readCondition),
       ]);
 
       for (const interaction of visibleInteractionRows) {
@@ -2938,7 +2945,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
     taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string }): Promise<AttentionItem[]> => {
       if (issueIds.length === 0) return [];
       const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
-      return feed.items;
+      if (feed.items.length === 0) return [];
+      const interactionById = await issueThreadInteractionService(db).listByIds(
+        companyId,
+        feed.items.map((item) => item.subject.id),
+      );
+      return feed.items.map((item) => {
+        const interaction = interactionById.get(item.subject.id);
+        return interaction ? { ...item, interaction } : item;
+      });
     },
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor"> = {}): Promise<AttentionSummary> => {
       const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {

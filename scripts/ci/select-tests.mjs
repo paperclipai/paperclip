@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -8,24 +8,9 @@ import { activeNightlySuitesForEnv } from "./nightly-only-suites.mjs";
 import { productInputs } from "../../.github/scripts/ci-inputs.mjs";
 import { mergeDiff } from "../../.github/scripts/ci-diff.mjs";
 import { selectProjects } from "./select-projects.mjs";
+import { selectionEligibility } from "./selection-eligibility.mjs";
 
-export function selectionEligibility(plan, root = process.cwd()) {
-  if (plan?.version !== 1 || plan.mode !== "enabled" || plan.forceReason) return "Full/shadow/forced task plan";
-  if (!Array.isArray(plan.changed) || !plan.changed.length) return "Incomplete comparison";
-  const changed = productInputs(plan.changed);
-  if (!changed.length) return "Documentation-only diff";
-  for (const file of changed) {
-    // Business modules can contain "config"/"setup" in their names. The graph
-    // separately tracks actual setup and configuration dependencies.
-    if (!/^(?:ui\/src|server\/src|cli\/src|packages\/.+\/src)\/.+\.[cm]?[jt]sx?$/.test(file)
-      || /(?:^|\/)(?:vite|vitest)\.(?:config|setup)\.[cm]?[jt]sx?$|\.d\.[cm]?ts$/i.test(file)
-      || file.split("/").includes("..")) return `Broad input: ${file}`;
-    try {
-      if (!lstatSync(path.join(root, file)).isFile()) return `Non-regular source: ${file}`;
-    } catch { return `Deleted or missing source: ${file}`; }
-  }
-  return null;
-}
+export { selectionEligibility };
 
 function runnerInventory(group) {
   const args = group === "serialized" ? ["--mode", "serialized", "--shard-index", "0", "--shard-count", "1"]

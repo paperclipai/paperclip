@@ -153,13 +153,22 @@ type AssignedCatalog = Readonly<{
 }>;
 type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
 type SharedCatalogEntry = { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
+type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
 
 export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
+export const ASSIGNED_CATALOG_RETAIN_ENTRIES = 64;
+export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
+export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 60_000;
+export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
+export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
 
 const sharedCatalogs = new Map<string, SharedCatalogEntry>();
+const retainedCatalogs = new Map<string, RetainedCatalogEntry>();
 const pendingCatalogs = new Map<string, Promise<AssignedCatalog>>();
+const loggedCatalogWarnings = new Map<string, number>();
 let sharedCatalogBytes = 0;
+let retainedCatalogBytes = 0;
 const collectedSessions = new FinalizationRegistry<() => void>(release => release());
 const collectedCatalogs = new FinalizationRegistry<{ key: string; catalog: WeakRef<AssignedCatalog> }>(({ key, catalog }) => {
   if (sharedCatalogs.get(key)?.catalog === catalog) forgetSharedCatalog(key);
@@ -170,10 +179,72 @@ function forgetSharedCatalog(key: string): void {
   if (!entry) return;
   sharedCatalogs.delete(key);
   sharedCatalogBytes -= entry.bytes;
+  const catalog = entry.catalog.deref();
+  if (catalog) collectedCatalogs.unregister(catalog);
+}
+
+function forgetRetainedCatalog(key: string): void {
+  const entry = retainedCatalogs.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  retainedCatalogs.delete(key);
+  retainedCatalogBytes -= entry.bytes;
+}
+
+function pruneRetainedCatalogs(now = Date.now()): void {
+  for (const [key, entry] of retainedCatalogs) {
+    if (entry.expiresAt <= now) forgetRetainedCatalog(key);
+  }
+}
+
+function takeRetainedCatalog(key: string, identity: string): AssignedCatalog | undefined {
+  pruneRetainedCatalogs(Date.now());
+  const entry = retainedCatalogs.get(key);
+  if (!entry || entry.catalog.identity !== identity) return undefined;
+  forgetRetainedCatalog(key);
+  return entry.catalog;
+}
+
+function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+  if (catalog.bytes > ASSIGNED_CATALOG_RETAIN_BYTES) return;
+  const now = Date.now();
+  pruneRetainedCatalogs(now);
+  forgetRetainedCatalog(key);
+  const timer = setTimeout(() => {
+    if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
+  }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
+  timer.unref?.();
+  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer });
+  retainedCatalogBytes += catalog.bytes;
+  for (const oldest of retainedCatalogs.keys()) {
+    if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
+    forgetRetainedCatalog(oldest);
+  }
+}
+
+function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string): boolean {
+  const now = Date.now();
+  const warningKey = JSON.stringify([gatewayPublicId, catalogKey]);
+  const previous = loggedCatalogWarnings.get(warningKey);
+  if (previous !== undefined && now >= previous && now - previous < ASSIGNED_CATALOG_WARNING_DEDUP_MS) {
+    loggedCatalogWarnings.delete(warningKey);
+    loggedCatalogWarnings.set(warningKey, previous);
+    return false;
+  }
+  loggedCatalogWarnings.delete(warningKey);
+  loggedCatalogWarnings.set(warningKey, now);
+  while (loggedCatalogWarnings.size > ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES) {
+    loggedCatalogWarnings.delete(loggedCatalogWarnings.keys().next().value!);
+  }
+  return true;
 }
 
 export function assignedCatalogCacheStats(): { entries: number; bytes: number } {
   return { entries: sharedCatalogs.size, bytes: sharedCatalogBytes };
+}
+
+export function assignedRetainedCatalogCacheStats(): { entries: number; bytes: number } {
+  return { entries: retainedCatalogs.size, bytes: retainedCatalogBytes };
 }
 
 function deepFreeze<T>(value: T): T {
@@ -248,24 +319,61 @@ function sharedAssignedCatalog(key: string, identity: string): AssignedCatalog |
 }
 
 function shareAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+  if (retainedCatalogs.has(key)) forgetRetainedCatalog(key);
   if (catalog.bytes > ASSIGNED_CATALOG_CACHE_BYTES) return;
   forgetSharedCatalog(key);
   const reference = new WeakRef(catalog);
   sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0 });
   sharedCatalogBytes += catalog.bytes;
-  collectedCatalogs.register(catalog, { key, catalog: reference });
+  collectedCatalogs.unregister(catalog);
+  collectedCatalogs.register(catalog, { key, catalog: reference }, catalog);
   for (const oldest of sharedCatalogs.keys()) {
     if (sharedCatalogs.size <= ASSIGNED_CATALOG_CACHE_ENTRIES && sharedCatalogBytes <= ASSIGNED_CATALOG_CACHE_BYTES) break;
     forgetSharedCatalog(oldest);
   }
 }
 
+function createSessionRelease(key: string, holder: SharedCatalogEntry) {
+  let released = false;
+  return {
+    release: (retain: AssignedCatalog) => {
+      if (released) return;
+      released = true;
+      holder.holders -= 1;
+      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) {
+        forgetSharedCatalog(key);
+        retainAssignedCatalog(key, retain);
+      }
+    },
+    drop: () => {
+      if (released) return;
+      released = true;
+      holder.holders -= 1;
+      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
+    },
+  };
+}
+
 async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
   const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
     [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
-  if (!companyId) return { catalog: await buildAssignedCatalog(identity, listing), release: () => {} };
+  if (!companyId) {
+    return {
+      catalog: await buildAssignedCatalog(identity, listing),
+      key: undefined as string | undefined,
+      release: (_retain: AssignedCatalog) => {},
+      drop: () => {},
+    };
+  }
   const key = sha256(identity);
   let catalog = sharedAssignedCatalog(key, identity);
+  if (!catalog) {
+    const retained = takeRetainedCatalog(key, identity);
+    if (retained) {
+      catalog = retained;
+      shareAssignedCatalog(key, catalog);
+    }
+  }
   const pending = catalog ? undefined : pendingCatalogs.get(key);
   if (pending) {
     const joined = await pending;
@@ -279,21 +387,14 @@ async function resolveAssignedCatalog(companyId: string | undefined, listing: re
     } finally {
       if (pendingCatalogs.get(key) === building) pendingCatalogs.delete(key);
     }
-    if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
   }
+  if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
   const holder = sharedCatalogs.get(key);
-  if (!holder || holder.catalog.deref() !== catalog) return { catalog, release: () => {} };
+  if (!holder || holder.catalog.deref() !== catalog) {
+    return { catalog, key, release: (_retain: AssignedCatalog) => {}, drop: () => {} };
+  }
   holder.holders += 1;
-  let released = false;
-  return {
-    catalog,
-    release: () => {
-      if (released) return;
-      released = true;
-      holder.holders -= 1;
-      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
-    },
-  };
+  return { catalog, key, ...createSessionRelease(key, holder) };
 }
 
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
@@ -328,15 +429,17 @@ export async function createAssignedMcpTools(input: {
       tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk }),
     });
   }
-  const { catalog, release } = await resolveAssignedCatalog(input.companyId, listing);
+  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
   const { tools, unavailable, unchecked } = catalog;
-  if (unavailable.length > 0) {
-    logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
-      "assigned MCP tools whose input schema the Runner cannot validate are not offered");
-  }
-  if (unchecked.length > 0) {
-    logger.warn({ gatewayPublicId: input.gatewayPublicId, unchecked },
-      "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
+  if ((unavailable.length > 0 || unchecked.length > 0) && shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity))) {
+    if (unavailable.length > 0) {
+      logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
+        "assigned MCP tools whose input schema the Runner cannot validate are not offered");
+    }
+    if (unchecked.length > 0) {
+      logger.warn({ gatewayPublicId: input.gatewayPublicId, unchecked },
+        "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
+    }
   }
   const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
   // OpenCode's HTTP bridge returns at most 64K JSON characters. Leave room
@@ -490,9 +593,9 @@ export async function createAssignedMcpTools(input: {
     },
     close(): void {
       collectedSessions.unregister(assigned);
-      release();
+      release(catalog);
     },
   };
-  collectedSessions.register(assigned, release, assigned);
+  collectedSessions.register(assigned, drop, assigned);
   return assigned;
 }

@@ -1,7 +1,10 @@
-import { afterTransactionCommit } from "@paperclipai/db";
+import { and, eq, ne, notInArray, sql } from "drizzle-orm";
+import { afterTransactionCommit, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
+  ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  type AgentChatSurface,
   type IssueUnblockDescriptor,
 } from "@paperclipai/shared";
 import {
@@ -15,7 +18,7 @@ import {
   type TelemetryClient,
 } from "@paperclipai/shared/telemetry";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient } from "../telemetry.js";
+import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 
 export type TelemetryActorKind = "user" | "agent" | "system";
@@ -41,6 +44,91 @@ function emitAfterCommit(
       if (client) withTelemetryActor({ companyId, person }, () => emit(client));
     } catch (err) {
       logger.warn({ err, event }, "failed to emit product telemetry");
+    }
+  });
+}
+
+/**
+ * Cloud-only event for the moment a person starts a chat with an agent: their
+ * first message, or their first answer to a question card (such as the
+ * onboarding welcome card), in that chat. Opening or preparing a chat is not
+ * enough, because onboarding prepares the chat before the person launches it.
+ * `task.created` skips chats on purpose, so without this event a person who
+ * only chats has no server-side "chat started" step.
+ */
+export const CHAT_STARTED_EVENT = "chat.started";
+
+type ChatTurnStore = Pick<Db, "select">;
+
+/**
+ * Call inside the transaction that has just written a person's chat message
+ * or question answer, passing the ids it wrote. When that write is the chat
+ * owner's first turn in the chat, this emits `chat.started` once the
+ * transaction commits. It locks the chat's issue row first (a no-op for
+ * callers that already hold it), so two concurrent first turns cannot both
+ * count. Agent, run, and system writes, other people's writes, and cancelled
+ * or skipped question cards never count.
+ *
+ * It goes through the Cloud direct PostHog path only, so it does nothing on
+ * self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The properties
+ * hold no free text: only the chat surface and the agent id that
+ * `agent.task_run` also carries.
+ */
+export async function emitChatStartedIfFirstOwnerTurn(
+  tx: ChatTurnStore,
+  input: {
+    issueId: string;
+    actor: { userId?: string | null; agentId?: string | null; runId?: string | null; systemId?: string | null };
+    /** Owner comments this transaction wrote in the chat. */
+    commentIds?: string[];
+    /** The question card this transaction answered. */
+    interactionId?: string;
+  },
+): Promise<void> {
+  const { actor, issueId } = input;
+  if (!actor.userId || actor.agentId || actor.runId || actor.systemId) return;
+  const [chat] = await tx.select({
+    companyId: issues.companyId,
+    originKind: issues.originKind,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+  }).from(issues).where(eq(issues.id, issueId)).for("update");
+  if (!chat?.conversationAgentId || chat.conversationUserId !== actor.userId) return;
+  const person = resolveTelemetryPerson({ taskCreatedByUserId: chat.conversationUserId });
+  if (!person) return;
+  const commentIds = input.commentIds ?? [];
+  const [priorMessage] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, chat.companyId),
+    eq(issueComments.issueId, issueId),
+    eq(issueComments.authorType, "user"),
+    eq(issueComments.authorUserId, person.userId),
+    ...(commentIds.length > 0 ? [notInArray(issueComments.id, commentIds)] : []),
+    // A headless skip of a question card writes a user comment that only
+    // records the skip (its id is in the card's result). It is not a chat
+    // turn. Comments linked from other cards, such as a real message that
+    // resolved a confirmation card, still count.
+    sql`not exists (select 1 from ${issueThreadInteractions} skipped
+      where skipped.company_id = ${chat.companyId}::uuid and skipped.issue_id = ${issueId}::uuid
+        and skipped.kind = 'ask_user_questions' and skipped.status = 'rejected'
+        and skipped.result->>'commentId' = ${issueComments.id}::text)`,
+  )).limit(1);
+  if (priorMessage) return;
+  const [priorAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, chat.companyId),
+    eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "answered"),
+    eq(issueThreadInteractions.resolvedByUserId, person.userId),
+    ...(input.interactionId ? [ne(issueThreadInteractions.id, input.interactionId)] : []),
+  )).limit(1);
+  if (priorAnswer) return;
+  const surface: AgentChatSurface = chat.originKind === ONBOARDING_CHAT_ORIGIN_KIND ? "onboarding_chat" : "agent_chat";
+  const properties = { surface, agent_id: chat.conversationAgentId };
+  const context = { userId: person.userId, companyId: chat.companyId };
+  afterTransactionCommit(() => {
+    try {
+      trackCloudPostHogEvent(CHAT_STARTED_EVENT, properties, context);
+    } catch (err) {
+      logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
     }
   });
 }

@@ -27,6 +27,7 @@ import { Link } from "@/lib/router";
 import type { AppDetailSectionProps } from "./types";
 import { RevokeGrantDialog } from "./IdentitiesSection";
 import { GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
+import { oauthStartFailureMessage } from "@/features/connections/oauthFailureMessages";
 import { describeError } from "@/api/errors";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
 
@@ -41,6 +42,7 @@ export function AdvancedPanel({
   credentialUnavailableMessage = "You don't have permission to replace this identity's credential.",
   appToggleDisabled,
   onToggleApp,
+  changeAuthHref = null,
   identityGrant = null,
   identityCurrentUserId = null,
   identityProviderName,
@@ -56,6 +58,7 @@ export function AdvancedPanel({
   credentialUnavailableMessage?: string;
   appToggleDisabled: boolean;
   onToggleApp: () => void;
+  changeAuthHref?: string | null;
   identityGrant?: ConnectionGrant | null;
   identityCurrentUserId?: string | null;
   identityProviderName?: string;
@@ -67,6 +70,19 @@ export function AdvancedPanel({
   return (
     <div className="space-y-4 border-t border-border pt-8">
       <TechnicalDetails connection={connection} />
+      {changeAuthHref ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 py-1">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-foreground">Sign-in method</p>
+            <p className="text-xs text-muted-foreground">
+              Switch between browser sign-in, an API key, custom headers, or no sign-in.
+            </p>
+          </div>
+          <Button size="sm" variant="outline" asChild>
+            <Link to={changeAuthHref}>Change sign-in method</Link>
+          </Button>
+        </div>
+      ) : null}
       <DangerZone
         appName={appName}
         connection={connection}
@@ -153,6 +169,8 @@ export function ReconnectCard({
   galleryEntry,
   onReconnected,
   onReconnect,
+  onSignInStarted,
+  changeAuthHref = null,
   canReconnect = true,
   reconnectUnavailableMessage,
 }: {
@@ -160,17 +178,21 @@ export function ReconnectCard({
   galleryEntry: AppDefinition | null;
   onReconnected: () => void;
   onReconnect?: () => void;
+  onSignInStarted?: () => void;
+  changeAuthHref?: string | null;
   canReconnect?: boolean;
   reconnectUnavailableMessage?: string;
 }) {
   const { pushToast } = useToast();
   const authorization = useAuthorizationWindow();
   const workspaceGate = useGoogleWorkspaceServiceGate();
+  const [startError, setStartError] = useState<string | null>(null);
   const reconnectOAuth = useMutation({
     // Reconnect is not a new identity choice. Personal-only connections must
     // put the replacement token back on the signed-in user's existing grant;
     // shared and legacy fallback connections keep using the organization slot.
     mutationFn: (workspaceServices?: GoogleWorkspaceServiceSelection) => {
+      setStartError(null);
       const services = workspaceServices ? { workspaceServices } : {};
       return connection.credentialPolicy === "per_user"
         ? toolsApi.startOAuth(connection.id, { asCurrentUser: true, ...services })
@@ -179,19 +201,24 @@ export function ReconnectCard({
     onSuccess: async (start) => {
       try {
         await authorization.open(start);
+        onSignInStarted?.();
       } catch (error) {
+        const message = oauthStartFailureMessage(error, describeError(error).body);
+        setStartError(message);
         pushToast({
           title: "Couldn’t start sign-in",
-          body: describeError(error).body,
+          body: message,
           tone: "error",
         });
       }
     },
     onError: (error) => {
       authorization.cancel();
+      const message = oauthStartFailureMessage(error, describeError(error).body);
+      setStartError(message);
       pushToast({
         title: "Couldn’t start sign-in",
-        body: describeError(error).body,
+        body: message,
         tone: "error",
       });
     },
@@ -225,14 +252,15 @@ export function ReconnectCard({
           {methodUnavailable ? "Connection no longer supported" : oauth ? "Reconnect required" : "This app needs reconnecting"}
         </h2>
         <p className="mt-0.5 text-sm text-amber-800 dark:text-amber-200">
-          {methodUnavailable
-            ? "Add a supported connection from Connectors, then remove this connection."
-            : connection.healthMessage?.trim() || (oauth
-            ? "Authorization expired or was revoked. Sign in again to restore access."
-            : "The key stopped working. Paste a new one to get it back online.")}
+          {startError
+            ?? (methodUnavailable
+              ? "Add a supported connection from Connectors, then remove this connection."
+              : connection.healthMessage?.trim() || (oauth
+                ? "Authorization expired or was revoked. Sign in again to restore access."
+                : "The key stopped working. Paste a new one to get it back online."))}
         </p>
       </div>
-      <div className="shrink-0">
+      <div className="flex flex-wrap items-center gap-2">
         {!canReconnect ? (
           <p className="text-sm text-amber-800 dark:text-amber-200">
             {reconnectUnavailableMessage ?? "You don't have permission to reconnect this identity."}
@@ -275,6 +303,11 @@ export function ReconnectCard({
         ) : (
           <ReconnectForm connection={connection} galleryEntry={galleryEntry} onReconnected={onReconnected} />
         )}
+        {canReconnect && changeAuthHref ? (
+          <Button size="sm" variant="outline" asChild>
+            <Link to={changeAuthHref}>Change sign-in method</Link>
+          </Button>
+        ) : null}
       </div>
     </div>
   );
@@ -413,7 +446,11 @@ function ReconnectForm({
   );
 }
 
-function TechnicalDetails({ connection }: { connection: ToolConnection }) {
+export function TechnicalDetails({
+  connection,
+}: {
+  connection: ToolConnection;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <Collapsible open={open} onOpenChange={setOpen} asChild>

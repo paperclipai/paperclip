@@ -1,5 +1,11 @@
 export const CHANNEL_PATH_REGEX = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
 
+export const CLAIMABLE_TASK_STATUSES = ["todo", "backlog", "in_review"] as const;
+export type ClaimableTaskStatus = (typeof CLAIMABLE_TASK_STATUSES)[number];
+
+export const TASK_CLAIM_ASSIGNEE_MODES = ["unassigned", "me", "any"] as const;
+export type TaskClaimAssigneeMode = (typeof TASK_CLAIM_ASSIGNEE_MODES)[number];
+
 export interface NormalizedChannelPath {
   path: string;
   isSubtreePrefix: boolean;

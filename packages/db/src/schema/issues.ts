@@ -267,5 +267,8 @@ export const issues = pgTable(
           and ${table.claimTokenHash} is not null`,
       )
       .concurrently(),
+    companyIssueNumberIdx: index("issues_company_issue_number_idx")
+      .on(table.companyId, table.issueNumber)
+      .concurrently(),
   }),
 );

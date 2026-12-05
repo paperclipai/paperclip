@@ -63,6 +63,14 @@ function createApp(
 }
 
 describe("GET /health", () => {
+  it("exposes only valid deployment model preferences to the onboarding client", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_ONBOARDING_MODELS: '{"example_local":["preferred","compatible"]}',
+    });
+    const res = await request(app).get("/health");
+    expect(res.body.onboardingModels).toEqual({ example_local: ["preferred", "compatible"] });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockReadPersistedDevServerStatus.mockReturnValue(undefined);

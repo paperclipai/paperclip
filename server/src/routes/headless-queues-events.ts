@@ -6,7 +6,8 @@ import {
   type BoardEventView,
   type DeploymentMode,
 } from "@paperclipai/shared";
-import { badRequest, notFound, unauthorized } from "../errors.js";
+import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
@@ -25,11 +26,25 @@ import {
   renewTaskClaim,
 } from "../services/headless-task-queue.js";
 import {
+  assignTask,
+  cancelTask,
+  handoffTask,
+  reopenTask,
+} from "../services/headless-task-workflows.js";
+import {
+  listTaskDependencies,
+  mutateTaskDependencies,
+} from "../services/headless-task-dependencies.js";
+import {
+  dispatchManagedChannelPoolBestEffort,
+  dispatchManagedChannelPoolsForCompletedIssueBestEffort,
+} from "../services/headless-channel-admin.js";
+import {
   approveOnIssue,
   cancelSchedule,
   confirmOnIssue,
   createSchedule,
-  eventMatchesFiltersAndAccess,
+  filterBoardEventsBatchForSubscriber,
   getCurrentCompanyMaxEventSeq,
   listSchedules,
   parseBoardEventFilters,
@@ -175,6 +190,41 @@ export function headlessQueuesEventsRoutes(
   const deploymentMode = opts?.deploymentMode;
   const heartbeat = opts?.heartbeat ?? heartbeatService(db);
 
+  async function assertCanAssignTask(
+    txOrDb: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
+    req: Request,
+    issue: Awaited<ReturnType<typeof resolveIssueByIdOrIdentifier>>,
+    targetAssigneeAgentId?: string | null,
+  ) {
+    const effectiveAssigneeAgentId =
+      targetAssigneeAgentId !== undefined ? targetAssigneeAgentId : issue.assigneeAgentId;
+    const effectiveAssigneeUserId =
+      targetAssigneeAgentId !== undefined ? null : issue.assigneeUserId;
+    const decision = await authorizationService(txOrDb as unknown as Db).decide({
+      actor: req.actor,
+      action: "tasks:assign",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: effectiveAssigneeAgentId,
+        assigneeUserId: effectiveAssigneeUserId,
+      },
+      scope: {
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: effectiveAssigneeAgentId,
+        assigneeUserId: effectiveAssigneeUserId,
+      },
+    });
+    if (!decision.allowed) {
+      throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+  }
+
   const buildWakeHandler = () => async (wake: {
     companyId: string;
     issueId: string;
@@ -278,6 +328,12 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );
+    if (issue.channelId) {
+      await dispatchManagedChannelPoolBestEffort(db, issue.companyId, issue.channelId, {
+        heartbeat,
+        actor,
+      });
+    }
     res.json(result);
   });
 
@@ -296,6 +352,13 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );
+    await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
+      db,
+      issue.companyId,
+      result.id,
+      result.channelId,
+      { heartbeat, actor },
+    );
     res.json(result);
   });
 
@@ -308,6 +371,117 @@ export function headlessQueuesEventsRoutes(
       "tasks.fail",
     );
     const result = await failTaskClaim(
+      db,
+      issue.id,
+      actor,
+      req.body,
+      req.header("x-paperclip-claim-token") ?? undefined,
+    );
+    res.json(result);
+  });
+
+  router.post("/issues/:id/assign", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.assign",
+    );
+    const result = await assignTask(db, issue.id, actor, req.body, {
+      heartbeat,
+      authorizeTargetAssignee: (tx, targetAgentId) =>
+        assertCanAssignTask(tx, req, issue, targetAgentId),
+    });
+    res.json(result);
+  });
+
+  router.post("/issues/:id/handoff", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.handoff",
+    );
+    const result = await handoffTask(
+      db,
+      issue.id,
+      actor,
+      req.body,
+      req.header("x-paperclip-claim-token") ?? undefined,
+      {
+        heartbeat,
+        authorizeTargetAssignee: (tx, targetAgentId) =>
+          assertCanAssignTask(tx, req, issue, targetAgentId),
+      },
+    );
+    res.json(result);
+  });
+
+  router.post("/issues/:id/cancel", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.cancel",
+    );
+    const result = await cancelTask(
+      db,
+      issue.id,
+      actor,
+      req.body,
+      req.header("x-paperclip-claim-token") ?? undefined,
+    );
+    if (result.channelId) {
+      await dispatchManagedChannelPoolBestEffort(db, issue.companyId, result.channelId, {
+        heartbeat,
+        actor,
+      });
+    }
+    res.json(result);
+  });
+
+  router.post("/issues/:id/reopen", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.reopen",
+    );
+    if (issue.status === "done" || issue.status === "cancelled") {
+      await assertCanAssignTask(db, req, issue);
+    }
+    const result = await reopenTask(db, issue.id, actor, req.body, {
+      heartbeat,
+    });
+    res.json(result);
+  });
+
+  router.get("/issues/:id/dependencies", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "read",
+      "issue:read",
+    );
+    const result = await listTaskDependencies(db, issue.id, actor);
+    res.json(result);
+  });
+
+  router.post("/issues/:id/dependencies", async (req, res) => {
+    const { issue, actor } = await resolveIssueAndActor(
+      db,
+      req,
+      req.params.id as string,
+      deploymentMode,
+      "tasks.dependencies",
+    );
+    const result = await mutateTaskDependencies(
       db,
       issue.id,
       actor,
@@ -488,48 +662,57 @@ export function headlessQueuesEventsRoutes(
     let replaying = true;
     let lastSentSeq = parsedFilters.afterSeq;
     const buffered: BoardEventView[] = [];
-    const issueLabelCache = new Map<
-      string,
-      { kvLabels: Record<string, string>; tagLabels: string[] }
-    >();
+    const pendingLiveEvents: BoardEventView[] = [];
+    let drainingLive = false;
+    const drainLiveEvents = async () => {
+      if (drainingLive || closed) return;
+      drainingLive = true;
+      try {
+        while (!closed && pendingLiveEvents.length > 0) {
+          const rawBatch = pendingLiveEvents.splice(0, 256);
+          const unseenBatch = rawBatch.filter((ev) => ev.seq > lastSentSeq);
+          if (unseenBatch.length === 0) continue;
 
-    // Serialize live filter checks and writes so SSE frames preserve order.
-    let writeChain = Promise.resolve();
+          const matched = await filterBoardEventsBatchForSubscriber(
+            db,
+            companyId,
+            actor,
+            unseenBatch,
+            parsedFilters,
+            req.actor,
+            undefined,
+            pendingLiveEvents,
+          );
+          if (closed) break;
 
-    const deliverEvent = async (ev: BoardEventView) => {
-      if (ev.type === "labels.changed" && ev.issueId) {
-        issueLabelCache.delete(ev.issueId);
+          const frames: string[] = [];
+          for (const ev of matched) {
+            if (ev.seq <= lastSentSeq) continue;
+            lastSentSeq = ev.seq;
+            frames.push(formatSseFrame(ev));
+          }
+          if (frames.length > 0 && !closed) {
+            res.write(frames.join(""));
+          }
+        }
+      } catch (err) {
+        void err;
+      } finally {
+        drainingLive = false;
+        if (!closed && pendingLiveEvents.length > 0) {
+          void drainLiveEvents();
+        }
       }
-      if (closed || ev.seq <= lastSentSeq) return;
-      // Evaluate channel access fresh on live events so revoked channel membership applies immediately.
-      const matches = await eventMatchesFiltersAndAccess(
-        db,
-        companyId,
-        actor,
-        ev,
-        parsedFilters,
-        undefined,
-        issueLabelCache,
-        undefined,
-        req.actor,
-      );
-      if (closed || !matches || ev.seq <= lastSentSeq) return;
-      lastSentSeq = ev.seq;
-      res.write(formatSseFrame(ev));
     };
 
     const unsubscribe = subscribeCompanyBoardEvents(companyId, (ev) => {
       if (closed) return;
-      if (ev.type === "labels.changed" && ev.issueId) {
-        issueLabelCache.delete(ev.issueId);
-      }
       if (replaying) {
         buffered.push(ev);
         return;
       }
-      writeChain = writeChain
-        .then(() => deliverEvent(ev))
-        .catch(() => {});
+      pendingLiveEvents.push(ev);
+      void drainLiveEvents();
     });
 
     const keepaliveTimer = setInterval(() => {
@@ -579,13 +762,14 @@ export function headlessQueuesEventsRoutes(
         parsedFilters.afterSeq = maxSeq;
         lastSentSeq = maxSeq;
       }
-      replaying = false;
-
       if (!closed && buffered.length > 0) {
         buffered.sort((a, b) => a.seq - b.seq);
-        for (const ev of buffered) {
-          await deliverEvent(ev);
-        }
+        pendingLiveEvents.push(...buffered);
+      }
+      replaying = false;
+
+      if (!closed && pendingLiveEvents.length > 0) {
+        await drainLiveEvents();
       }
     } catch {
       cleanup();

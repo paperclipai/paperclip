@@ -201,6 +201,9 @@ export async function openAntigravityAcpRuntime(
   if (options.profile.agent !== "antigravity") {
     throw new Error("The Antigravity ACP runtime serves only the Antigravity profile");
   }
+  if (options.mode !== undefined) {
+    throw new Error("The Antigravity ACP runtime serves only ordinary turns without a provider mode");
+  }
   options.signal?.throwIfAborted();
   const requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const readbackTimeoutMs = dependencies.readbackTimeoutMs ?? DEFAULT_READBACK_TIMEOUT_MS;
@@ -559,7 +562,6 @@ export async function openAntigravityAcpRuntime(
   return {
     async identity(): Promise<AcpxRuntimePortIdentity> {
       return {
-        mode: "persistent",
         acpxRecordId: `antigravity-cli:${options.providerSessionKey}`,
         backendSessionId: sessionId,
         agentSessionId: sessionId,

@@ -150,7 +150,7 @@ suite("durable plugin task credential handoff", () => {
       payload: { schema: "paperclip.auth.credentials.updated.v1", provider: "codex", bindingId: "harness-auth", revision: 1, detection: "credential_store" },
     };
     const notification = { companyId: f.companyId, agentId: f.agentId, runnerInstanceId, normalizedSessionId,
-      event, synchronizeCredentials: f.synchronize };
+      event, liveWriteback: { provider: "codex", synchronize: f.synchronize } };
     f.failExport(true);
     await expect(appendNativeCredentialUpdate(db, notification)).rejects.toThrow();
     expect(await f.credential()).toBe(auth("fixture-original"));

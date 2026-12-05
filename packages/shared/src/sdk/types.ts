@@ -3,9 +3,12 @@ import type {
   BoardEventType,
   BoardEventView,
   BatchCreateIssuesResult,
+  ChannelMemberInput,
+  ChannelMemberView,
   ChannelPage,
   ChannelPostInput,
   ChannelView,
+  ClaimableTaskStatus,
   ClientScopes,
   CommentView,
   CompanySchemaView,
@@ -20,9 +23,18 @@ import type {
   SchemaBlock,
   SchedulePostInput,
   ScheduleView,
+  TaskAssignInput,
+  TaskCancelInput,
+  TaskClaimAssigneeMode,
   TaskClaimView,
   TaskCompleteInput,
+  TaskDependenciesMutationInput,
+  TaskDependenciesView,
+  TaskHandoffInput,
+  TaskReleaseInput,
+  TaskReopenInput,
   ThreadDetailView,
+  UpdateChannelInput,
   WhoAmIView,
 } from "../headless/index.js";
 
@@ -120,6 +132,9 @@ export interface TaskClaimOptions {
   projectId?: string;
   label?: string | string[];
   labels?: string[];
+  status?: ClaimableTaskStatus | ClaimableTaskStatus[];
+  statuses?: ClaimableTaskStatus[];
+  assignee?: TaskClaimAssigneeMode;
   lease?: string | number;
   leaseSec?: number;
   wait?: string | number;
@@ -163,7 +178,12 @@ export interface ClaimedTask {
   leaseExpiresAt: string;
   cursor: string;
   renew(lease?: string | number): Promise<TaskClaimView>;
-  release(comment?: string): Promise<{ released: boolean; cursor: string }>;
+  release(
+    commentOrOpts?: string | Omit<TaskReleaseInput, "claimToken" | "claimEpoch">,
+  ): Promise<{ released: boolean; cursor: string }>;
+  handoff(
+    opts: Omit<TaskHandoffInput, "claimToken" | "claimEpoch">,
+  ): Promise<HeadlessIssueView>;
   complete(
     opts?: string | Omit<TaskCompleteInput, "claimToken" | "claimEpoch">,
   ): Promise<HeadlessIssueView>;
@@ -194,6 +214,21 @@ export interface PaperclipHandle {
       path: string,
       opts?: Omit<CreateChannelInput, "path">,
     ): Promise<ChannelView>;
+    update(
+      path: string,
+      opts: Omit<UpdateChannelInput, "channel">,
+    ): Promise<ChannelView>;
+    members: {
+      list(channel: string): Promise<ChannelMemberView[]>;
+      add(
+        channel: string,
+        member: Omit<ChannelMemberInput, "channel">,
+      ): Promise<ChannelMemberView>;
+      remove(
+        channel: string,
+        member: Omit<ChannelMemberInput, "channel">,
+      ): Promise<{ removed: boolean }>;
+    };
   };
   post(
     channel: string,
@@ -235,6 +270,28 @@ export interface PaperclipHandle {
       idOrReadyQuery?: string | TaskClaimOptions,
       opts?: TaskClaimOptions,
     ): Promise<ClaimedTask | null>;
+    assign(
+      id: string,
+      assigneeOrOpts: string | null | TaskAssignInput,
+      maybeOpts?: Omit<TaskAssignInput, "assignee">,
+    ): Promise<HeadlessIssueView>;
+    handoff(
+      id: string,
+      opts: TaskHandoffInput,
+    ): Promise<HeadlessIssueView>;
+    cancel(
+      id: string,
+      reasonOrOpts?: string | TaskCancelInput,
+    ): Promise<HeadlessIssueView>;
+    reopen(
+      id: string,
+      opts?: TaskReopenInput,
+    ): Promise<HeadlessIssueView>;
+    dependencies(id: string): Promise<TaskDependenciesView>;
+    updateDependencies(
+      id: string,
+      mutation: TaskDependenciesMutationInput,
+    ): Promise<TaskDependenciesView>;
   };
   ask(
     id: string,

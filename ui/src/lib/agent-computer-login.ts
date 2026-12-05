@@ -51,3 +51,17 @@ export function useAgentComputerLogin(input: {
   if (agent && settled && agentComputerAwaitsHire(agent, environmentId, instanceDefaultEnvironmentId)) return { ready: true, ownComputer: false };
   return { ready: false, ownComputer: false };
 }
+
+type LoginHost = { environmentId: string | null; requiresAgent: boolean; agentId?: string; ready: boolean; canLogin: boolean };
+
+/** Keep the admitted PTY target through this attempt, even if the draft or capability query updates. */
+export function useLoginAttemptHost(scope: string, active: boolean, admit: boolean, candidate: LoginHost): LoginHost {
+  const [attempt, setAttempt] = useState<{ scope: string; host: LoginHost } | null>(null);
+  if (active && attempt?.scope === scope) return attempt.host;
+  if (active && admit && candidate.ready && candidate.canLogin && candidate.environmentId) {
+    setAttempt({ scope, host: candidate });
+  } else if (attempt) {
+    setAttempt(null);
+  }
+  return candidate;
+}

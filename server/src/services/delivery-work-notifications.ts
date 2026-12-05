@@ -167,6 +167,7 @@ export const DELIVERY_QUEUES = {
   nativeCheckpointExpiration: "native-checkpoint-expiration",
   claimLeaseExpiry: "claim-lease-expiry",
   scheduledBoardPosts: "scheduled-board-posts",
+  managedChannelPools: "managed-channel-pools",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

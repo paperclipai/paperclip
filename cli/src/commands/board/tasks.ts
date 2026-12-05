@@ -4,14 +4,19 @@ import type { Command } from "commander";
 import { ISSUE_PRIORITIES, type IssuePriority, type IssueStatus } from "@paperclipai/shared";
 import {
   CHANNEL_PATH_REGEX,
+  CLAIMABLE_TASK_STATUSES,
   parseDurationMs,
   PaperclipError,
+  TASK_CLAIM_ASSIGNEE_MODES,
   type BatchCreateIssuesResult,
+  type ClaimableTaskStatus,
   type HeadlessIssueView,
   type PlanTaskInput,
+  type TaskClaimAssigneeMode,
   type TaskClaimView,
   type ThreadDetailView,
 } from "@paperclipai/shared/sdk";
+import { registerTaskWorkflowCommands } from "./tasks-workflows.js";
 import {
   addBoardClientOptions,
   collectOption,
@@ -65,6 +70,9 @@ interface TasksClaimOptions extends BoardCommonOptions {
   channel?: string;
   label?: string[];
   project?: string;
+  status?: string[];
+  assignee?: string;
+  mine?: boolean;
   lease?: string;
   wait?: string;
   includeUntrusted?: boolean;
@@ -82,6 +90,10 @@ interface TasksRenewOptions extends BoardCommonOptions {
 interface TasksReleaseOptions extends BoardCommonOptions {
   comment?: string;
   message?: string;
+  channel?: string;
+  label?: string[];
+  unset?: string[];
+  status?: string;
 }
 
 interface TasksCompleteOptions extends BoardCommonOptions {
@@ -102,6 +114,7 @@ interface TasksFailOptions extends BoardCommonOptions {
 interface TasksBlockOptions extends BoardCommonOptions {
   reason?: string;
   message?: string;
+  needs?: string[];
 }
 
 function isIssueRef(value: string): boolean {
@@ -224,18 +237,39 @@ async function performClaim(
     throw new Error("Pass either a specific task <id> or --ready/--channel, not both.");
   }
 
+  const claimStatuses = splitCsvValues(opts.status);
+  for (const s of claimStatuses) {
+    if (!CLAIMABLE_TASK_STATUSES.includes(s as ClaimableTaskStatus)) {
+      throw new Error(
+        `Invalid claim --status "${s}": expected one of ${CLAIMABLE_TASK_STATUSES.join(", ")}`,
+      );
+    }
+  }
+  const rawAssignee = opts.mine ? "me" : opts.assignee?.trim().toLowerCase();
+  if (
+    rawAssignee !== undefined &&
+    !TASK_CLAIM_ASSIGNEE_MODES.includes(rawAssignee as TaskClaimAssigneeMode)
+  ) {
+    throw new Error(
+      `Invalid --assignee "${opts.assignee}": expected one of ${TASK_CLAIM_ASSIGNEE_MODES.join(", ")}`,
+    );
+  }
+
   const claim = await resolved.client.tasks.claim(
     id ?? {
       ready: true,
       ...(readyChannel ? { channel: readyChannel } : {}),
       ...(opts.project ? { projectId: opts.project } : {}),
       ...(opts.label && opts.label.length > 0 ? { label: opts.label } : {}),
+      ...(claimStatuses.length > 0 ? { statuses: claimStatuses as ClaimableTaskStatus[] } : {}),
+      ...(rawAssignee ? { assignee: rawAssignee as TaskClaimAssigneeMode } : {}),
       ...(opts.lease ? { lease: opts.lease } : {}),
       ...(opts.wait ? { wait: opts.wait } : {}),
       ...(opts.includeUntrusted ? { includeUntrusted: true } : {}),
     },
     id
       ? {
+          ...(claimStatuses.length > 0 ? { statuses: claimStatuses as ClaimableTaskStatus[] } : {}),
           ...(opts.lease ? { lease: opts.lease } : {}),
           ...(opts.wait ? { wait: opts.wait } : {}),
         }
@@ -814,6 +848,9 @@ export function registerBoardTaskCommands(program: Command): void {
       .option("--channel <channel>", "Channel or prefix/ queue to claim from (implies --ready)")
       .option("--label <expr>", "Filter by label expression (repeatable)", collectOption, [])
       .option("--project <id-or-slug>", "Filter by project ID or slug")
+      .option("--status <status>", "Claimable status filter (todo, backlog, in_review; repeatable)", collectOption, [])
+      .option("--assignee <mode>", "Assignee filter (unassigned, me, any; default: unassigned)")
+      .option("--mine", "Shorthand for --assignee me (claim tasks assigned to you)")
       .option("--lease <dur>", "Lease duration (e.g. 5m, 60s)")
       .option("--wait <dur>", "Wait up to duration if queue is empty (e.g. 10m, 5s)")
       .option("--include-untrusted", "Include tasks marked untrusted on wildcard --ready claims")
@@ -874,6 +911,9 @@ export function registerBoardTaskCommands(program: Command): void {
       .option("--channel <channel>", "Channel or prefix/ queue to claim from (implies --ready)")
       .option("--label <expr>", "Filter by label expression (repeatable)", collectOption, [])
       .option("--project <id-or-slug>", "Filter by project ID or slug")
+      .option("--status <status>", "Claimable status filter (todo, backlog, in_review; repeatable)", collectOption, [])
+      .option("--assignee <mode>", "Assignee filter (unassigned, me, any; default: unassigned)")
+      .option("--mine", "Shorthand for --assignee me (claim tasks assigned to you)")
       .option("--lease <dur>", "Lease duration (e.g. 5m, 60s)")
       .option("--wait <dur>", "Wait up to duration if queue is empty (e.g. 10m, 5s)")
       .option("--result <text>", "Completion message when command exits 0 without settling itself")
@@ -957,6 +997,10 @@ export function registerBoardTaskCommands(program: Command): void {
       .argument("[comment...]", "Optional release note")
       .option("--comment <text>", "Optional release note")
       .option("-m, --message <text>", "Alias for --comment")
+      .option("--channel <path>", "Atomically move task to another channel on release")
+      .option("--label <k=v>", "Atomically set key=value label(s) on release (repeatable)", collectOption, [])
+      .option("--unset <key>", "Atomically unset label key(s) on release (repeatable)", collectOption, [])
+      .option("--status <status>", "Target status on release (todo, backlog, in_review; default: todo)")
       .action(async (id: string, commentParts: string[], opts: TasksReleaseOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
@@ -969,6 +1013,17 @@ export function registerBoardTaskCommands(program: Command): void {
           })!;
           const positional = commentParts.length > 0 ? commentParts.join(" ") : undefined;
           const comment = opts.comment ?? opts.message ?? positional;
+          const { kvLabels } = parseLabelsList(opts.label);
+          let targetStatus: ClaimableTaskStatus | undefined;
+          if (opts.status) {
+            const s = opts.status.trim().toLowerCase();
+            if (!CLAIMABLE_TASK_STATUSES.includes(s as ClaimableTaskStatus)) {
+              throw new Error(
+                `Invalid --status "${opts.status}": expected one of ${CLAIMABLE_TASK_STATUSES.join(", ")}`,
+              );
+            }
+            targetStatus = s as ClaimableTaskStatus;
+          }
           const result = await resolved.requestJson<{ released: boolean; cursor: string }>(
             `/api/issues/${encodeURIComponent(id)}/claim/release`,
             {
@@ -978,6 +1033,10 @@ export function registerBoardTaskCommands(program: Command): void {
                 claimToken: claim.claimToken,
                 ...(claim.claimEpoch !== undefined ? { claimEpoch: claim.claimEpoch } : {}),
                 ...(comment !== undefined ? { comment } : {}),
+                ...(opts.channel ? { channel: opts.channel } : {}),
+                ...(Object.keys(kvLabels).length > 0 ? { labels: kvLabels } : {}),
+                ...(opts.unset && opts.unset.length > 0 ? { unsetLabels: opts.unset } : {}),
+                ...(targetStatus ? { status: targetStatus } : {}),
               }),
             },
           );
@@ -986,7 +1045,9 @@ export function registerBoardTaskCommands(program: Command): void {
             console.log(JSON.stringify(result, null, 2));
             return;
           }
-          console.log(`${pc.yellow("Released")} ${pc.cyan(id)} back to todo (${result.cursor})`);
+          console.log(
+            `${pc.yellow("Released")} ${pc.cyan(id)} back to ${targetStatus ?? "todo"} (${result.cursor})`,
+          );
         } catch (err) {
           handleBoardError(err, opts);
         }
@@ -1118,18 +1179,20 @@ export function registerBoardTaskCommands(program: Command): void {
   addBoardClientOptions(
     tasksCmd
       .command("block")
-      .description("Mark a task as blocked with a reason (releasing any active pool lease)")
+      .description("Mark a task as blocked with a reason, or park it waiting on --needs dependencies")
       .argument("<id>", "Issue identifier or UUID")
       .argument("[reason...]", "Blocking reason")
       .option("--reason <text>", "Blocking reason")
       .option("-m, --message <text>", "Alias for --reason")
+      .option("--needs <id>", "Add blocker dependency ID/identifier and release lease to wait in todo (repeatable)", collectOption, [])
       .action(async (id: string, reasonParts: string[], opts: TasksBlockOptions) => {
         try {
           const resolved = resolveBoardClient(opts);
           const positional = reasonParts.length > 0 ? reasonParts.join(" ") : undefined;
           const reason = (opts.reason ?? opts.message ?? positional)?.trim();
-          if (!reason) {
-            throw new Error("Specify a blocking reason via positional <reason> or --reason <text>.");
+          const needs = splitCsvValues(opts.needs);
+          if (!reason && needs.length === 0) {
+            throw new Error("Specify a blocking reason or at least one --needs <id> dependency.");
           }
           const companyId = await resolved.resolveCompanyId();
           const claim = resolveClaimCredentials({
@@ -1138,6 +1201,27 @@ export function registerBoardTaskCommands(program: Command): void {
             activeProfile: resolved.profile,
             requireClaim: false,
           });
+
+          if (needs.length > 0) {
+            const deps = await resolved.client.tasks.updateDependencies(id, {
+              add: needs,
+              releaseLease: true,
+              ...(claim ? { claimToken: claim.claimToken } : {}),
+              ...(claim?.claimEpoch !== undefined ? { claimEpoch: claim.claimEpoch } : {}),
+              ...(reason ? { comment: reason } : {}),
+            });
+            if (claim) {
+              deleteClaimRecord(companyId, id);
+            }
+            if (resolved.json) {
+              console.log(JSON.stringify(deps, null, 2));
+              return;
+            }
+            console.log(
+              `${pc.yellow("Waiting")} ${pc.cyan(deps.identifier)} on ${needs.join(", ")} (${deps.cursor})`,
+            );
+            return;
+          }
 
           let updated: HeadlessIssueView;
           if (claim) {
@@ -1149,7 +1233,7 @@ export function registerBoardTaskCommands(program: Command): void {
                 body: JSON.stringify({
                   claimToken: claim.claimToken,
                   ...(claim.claimEpoch !== undefined ? { claimEpoch: claim.claimEpoch } : {}),
-                  reason,
+                  reason: reason!,
                   requeue: false,
                 }),
               },
@@ -1163,7 +1247,7 @@ export function registerBoardTaskCommands(program: Command): void {
                 body: JSON.stringify({ status: "blocked" }),
               },
             );
-            await resolved.client.reply(id, reason);
+            await resolved.client.reply(id, reason!);
           }
 
           if (resolved.json) {
@@ -1202,4 +1286,6 @@ export function registerBoardTaskCommands(program: Command): void {
         }
       }),
   );
+
+  registerTaskWorkflowCommands(tasksCmd);
 }

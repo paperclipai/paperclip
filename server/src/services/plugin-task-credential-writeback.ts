@@ -65,17 +65,45 @@ export async function syncPluginTaskCredentialHandoff(
   if (!lease.metadata?.[key]) return;
   const handoff = handoffSchema.parse(lease.metadata[key]);
   if (handoff.state === "complete") return;
-  const outcome = await writeBackCredentials(db, scope.companyId, handoff, fetchCredential);
+  if (handoff.provider === "antigravity" && lease.metadata.runnerTaskExecutionStopped === true) return;
+  const outcome = await writeBackCredentials(db, scope, lease.metadata, handoff, fetchCredential);
   if (outcome === "no_credentials") throw new Error("Plugin task credential snapshot unavailable");
   return outcome;
 }
 
 async function writeBackCredentials(
   db: Db,
-  companyId: string,
+  scope: Scope,
+  metadata: Record<string, unknown>,
   handoff: z.infer<typeof handoffSchema>,
   fetchCredential: (accountIdentity: string) => Promise<PluginEnvironmentTaskCredential | null>,
 ) {
+  const { companyId } = scope;
+  const provider = handoff.provider ?? "codex";
+  if (provider === "antigravity") {
+    const base = handoff.binding.google?.credentialSha256;
+    if (!base) throw new Error("Plugin task Google credential authority unavailable");
+    const previous = metadata.runnerTaskGoogleCredentialHash;
+    return syncManagedAntigravityCredential(db, companyId, handoff.binding, async () => {
+      const credential = await fetchCredential(handoff.accountIdentity);
+      if (credential === null) return null;
+      if (credential.type !== "auth-file" || credential.provider !== provider) throw new Error("Plugin task credential provider mismatch");
+      return credential.content;
+    }, {
+      expectedHash: typeof previous === "string" ? previous : base,
+      advance: async (database, nextHash) => {
+        const updated = await database.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskGoogleCredentialHash: nextHash })}::jsonb`,
+        }).where(and(
+          eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, scope.leaseId),
+          sql`${environmentLeases.metadata}->${key} = ${JSON.stringify(handoff)}::jsonb`,
+          sql`coalesce(${environmentLeases.metadata}->>'runnerTaskExecutionStopped', 'false') = ${metadata.runnerTaskExecutionStopped === true ? "true" : "false"}`,
+          sql`${environmentLeases.metadata}->>'runnerTaskGoogleCredentialHash' is not distinct from ${previous ?? null}`,
+        )).returning({ id: environmentLeases.id });
+        if (!updated.length) throw new Error("Plugin task Google credential authority changed");
+      },
+    });
+  }
   if (handoff.binding.google) return syncManagedAntigravityCredential(db, companyId, handoff.binding, async () => {
     const credential = await fetchCredential(handoff.accountIdentity);
     if (credential === null) return null;
@@ -84,7 +112,6 @@ async function writeBackCredentials(
     if (!value) throw new Error("Plugin task credential provider mismatch");
     return value;
   });
-  const provider = handoff.provider ?? "codex";
   return syncManagedAiCredentials(db, companyId, handoff.binding, provider, async () => {
     const credential = await fetchCredential(handoff.accountIdentity);
     if (credential === null) return null;
@@ -108,7 +135,7 @@ export async function settlePluginTaskCredentialHandoff(
     throw new Error("Plugin task credential process termination is unconfirmed");
   }
   const outcome = dispatched
-    ? await writeBackCredentials(db, scope.companyId, handoff, fetchCredential)
+    ? await writeBackCredentials(db, scope, metadata, handoff, fetchCredential)
     : "not_dispatched";
   const settled = { ...handoff, state: "complete" as const, outcome };
   const completed = await db.update(environmentLeases).set({
