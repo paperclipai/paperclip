@@ -21830,6 +21830,8 @@ describe("classifyRisk", () => {
       "notion-create-view",
       "notion-update-view",
       "notion-create-comment",
+      "notion-create-attachment",
+      "notion-create-file-upload",
     ];
 
     for (const toolName of readTools) expect(notionRisk(toolName)).toBe("read");
