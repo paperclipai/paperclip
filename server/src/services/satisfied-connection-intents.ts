@@ -3,19 +3,37 @@ import { notifyChatConfirmationResolution } from "./chat-confirmation-notificati
 import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interaction-publications.js";
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
-import { and, asc, eq, gt, inArray, isNull, notInArray, or } from "drizzle-orm";
-import { approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
-import { isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import { isAiAuthenticationRepairable, isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 
-type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId">
-  & Partial<Pick<typeof issues.$inferSelect, "responsibleUserId">>;
+type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId" | "responsibleUserId">;
 type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
+
+/** The same recovery must own both automatic retirement and reopening a block. */
+export async function currentAiBlockedTaskRecovery(db: Db, task: Pick<Task, "id" | "companyId" | "status">, sourceRunId: string | null | undefined) {
+  if (task.status !== "blocked" || !sourceRunId) return null;
+  const [latest] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, task.companyId),
+    sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${task.id}`,
+  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (latest?.id !== sourceRunId || latest.status !== "failed" || !isAiConnectionConfigurationFailure(latest)) return null;
+  // Restricted chat keeps its original retry authorization and delivery path.
+  const [restrictedChat] = await db.select({ id: chatConversations.id }).from(chatConversations)
+    .innerJoin(chatEndpoints, eq(chatEndpoints.id, chatConversations.endpointId))
+    .where(and(eq(chatConversations.companyId, task.companyId), eq(chatConversations.issueId, task.id),
+      eq(chatEndpoints.externalExecutionPolicy, "restricted"))).limit(1);
+  if (restrictedChat) return null;
+  const recovery = await issueRecoveryActionService(db).getActiveForIssue(task.companyId, task.id);
+  return recovery?.cause === "configuration_incomplete" && recovery.evidence.latestRunId === latest.id ? recovery : null;
+}
 
 /** Verify existing access only. This never installs tools, grants access, or adopts an identity. */
 async function findAvailableConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
@@ -78,7 +96,8 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
     if (membership?.status !== "active" || !membership.membershipRole || membership.membershipRole === "viewer") return null;
   }
   if (payload.purpose === "ai") {
-    if (!intent.sourceRunId || (task.responsibleUserId && task.responsibleUserId !== intent.addresseeUserId)) return null;
+    if (!intent.sourceRunId || task.responsibleUserId === undefined
+      || (task.responsibleUserId && task.responsibleUserId !== intent.addresseeUserId)) return null;
     const [source] = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, task.companyId),
       eq(heartbeatRuns.agentId, payload.requestingAgentId),
@@ -88,6 +107,7 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
     if (!source || source.status !== "failed" || source.responsibleUserId !== intent.addresseeUserId
       || (source.nativeIssueId ?? source.contextSnapshot?.issueId ?? source.contextSnapshot?.taskId) !== task.id
       || !isAiAuthenticationRepairable(source)) return null;
+    if (task.status === "blocked" && !await currentAiBlockedTaskRecovery(db, task, source.id)) return null;
     return connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
       agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug,
       purpose: "ai", sourceRunId: intent.sourceRunId });

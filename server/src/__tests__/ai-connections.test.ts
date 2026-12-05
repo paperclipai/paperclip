@@ -3321,6 +3321,24 @@ describe("AI connection recovery delivery", () => {
     expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(task.status).toBe(scenario === "closed task" ? "done" : "blocked");
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("pending");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId))).toEqual([]);
+  });
+
+  it.each(["newer failure", "different blocker"] as const)("settles retired AI delivery when a %s arrives after retirement", async scenario => {
+    const f = await staleRepairFixture("blocked");
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    if (scenario === "newer failure") await db.insert(heartbeatRuns).values({ companyId, agentId: f.id, status: "failed",
+      contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() + 1000) });
+    else await db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed" }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const wakeup = vi.fn();
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(f.interactionId);
+    expect((await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId)))[0].deliveredAt).not.toBeNull();
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("blocked");
   });
 
   it.each(["default", "agent binding", "install", "enable", "audience"] as const)("rechecks stale AI repair after %s transaction settlement", async repair => {

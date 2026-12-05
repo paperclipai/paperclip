@@ -82,6 +82,8 @@ continuation. Manual blocks, closed tasks, and reassignment remain protected.
 A blocked task resumes only when that same failed run still owns its active AI
 configuration recovery action. Accounts that still need explicit adoption retain
 their setup request.
+If another failure or blocker takes over after retirement, the obsolete delivery
+settles without waking the task.
 After an explicit provider change, an expired request for the old provider does
 not constrain the new selection. Pending requests and access checks for the
 current provider still block continuation when required.
