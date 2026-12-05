@@ -52,6 +52,64 @@ test("quick clicks keep both task tabs, the last click active, and the main task
   }
 });
 
+test("a cross-company side conversation refreshes newly created and resolved requests", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const current = await read(await request.post("/api/companies", { data: { name: "Current conversation company" } }));
+  const other = await read(await request.post("/api/companies", { data: { name: "Related conversation company" } }));
+  const create = (companyId: string, title: string) =>
+    request.post(`/api/companies/${companyId}/issues`, { data: { title } }).then(read);
+  const main = await create(current.id, "Main task");
+  const source = await create(other.id, "Related requests");
+  const mainPath = `/${current.issuePrefix}/issues/${main.identifier}`;
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open related requests](/${other.issuePrefix}/issues/${source.identifier})`,
+  } }));
+  await page.goto(mainPath);
+  const endpoint = `/api/issues/${source.id}/interactions`;
+  const initial = page.waitForResponse(response =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === endpoint);
+  await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related requests" }).first().click();
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  await expect(side).toBeVisible();
+  expect(await (await initial).json()).toEqual([]);
+  const card = await read(await request.post(endpoint, { data: {
+    kind: "request_confirmation",
+    title: "Confirm a later request",
+    continuationPolicy: "none",
+    payload: { version: 1, prompt: "Is the task ready?", acceptLabel: "Accept later request" },
+  } }));
+  const pending = side.getByRole("button", { name: "Open request: Confirm a later request" });
+  await expect(pending).toBeVisible({ timeout: 12_000 });
+  await pending.click();
+  const accept = side.getByRole("button", { name: "Accept later request", exact: true });
+  await expect(accept).toBeVisible();
+  await read(await request.post(`${endpoint}/${card.id}/accept`, { data: {} }));
+  await expect(accept).toBeHidden({ timeout: 12_000 });
+  await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+});
+
+test("a side conversation submits the native swarm command to the related task", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const company = await read(await request.post("/api/companies", { data: { name: "Side command company" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, { data: { title } }).then(read);
+  const main = await create("Main task");
+  const source = await create("Related task");
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open related task](/${company.issuePrefix}/issues/${source.identifier})`,
+  } }));
+  await page.goto(`/${company.issuePrefix}/issues/${main.identifier}`);
+  await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related task" }).first().click();
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  const routePath = `/api/issues/${source.id}/comments`;
+  await page.route(`**${routePath}`, route => route.request().method() === "POST"
+    ? route.fulfill({ status: 409, json: { error: "The test held the command before dispatch." } })
+    : route.continue());
+  const sent = page.waitForRequest(req => req.method() === "POST" && new URL(req.url()).pathname === routePath);
+  await side.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]').fill("/swarm Compare the sample reports");
+  await side.getByTestId("task-chat-composer-send").click();
+  expect((await sent).postDataJSON()).toMatchObject({ body: "Compare the sample reports", nativeCommand: "swarm" });
+});
+
 for (const [layout, decision] of [
   ["desktop", "accepted"],
   ["mobile", "accepted"],
@@ -202,6 +260,7 @@ test("a related folder and its files stay in the sidebar and use the source work
   try {
     await mkdir(join(directory, "notes"));
     await writeFile(join(directory, "notes", "readme.md"), "# Source workspace content");
+    await writeFile(join(directory, "notes", "trace.txt"), "First line\nSecond line\nThird line");
     const project = await read(await request.post(`/api/companies/${company.id}/projects`, { data: {
       name: "Related project",
       workspace: { name: "Related workspace", sourceType: "non_git_path", cwd: directory, isPrimary: true },
@@ -215,6 +274,8 @@ test("a related folder and its files stay in the sidebar and use the source work
     const post = (id: string, body: string) => request.post(`/api/issues/${id}/comments`, { data: { body } }).then(read);
     await post(main.id, `[Open related task](${sourcePath})`);
     await post(source.id, "[Browse notes](workspace-file:?path=notes&kind=directory&workspace=project)");
+    await post(source.id, "[Open line one](workspace-file:?path=notes%2Ftrace.txt&workspace=project&line=1)\n\n" +
+      "[Open line three](workspace-file:?path=notes%2Ftrace.txt&workspace=project&line=3)");
     const settings = await read(await request.get("/api/instance/settings/experimental"));
     await page.route("**/api/instance/settings/experimental", route =>
       route.fulfill({ json: { ...settings, enableExperimentalFileViewer: true } }));
@@ -236,6 +297,14 @@ test("a related folder and its files stay in the sidebar and use the source work
     await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
     await page.locator(`[id="side-panel-tab-files:${source.id}"]`).click();
     await expect(page.getByText("readme.md", { exact: true }).last()).toBeVisible();
+    const conversationTab = page.locator(`[id="side-panel-tab-conversation:${source.id}"]`);
+    await conversationTab.click();
+    await side.getByText("Open line one", { exact: true }).click();
+    await expect(page.locator('[data-line-selected="true"][data-line-number="1"]')).toBeVisible();
+    await conversationTab.click();
+    await side.getByText("Open line three", { exact: true }).click();
+    await expect(page.locator('[data-line-selected="true"][data-line-number="3"]')).toBeVisible();
+    await expect(page.getByRole("tab", { name: "notes/trace.txt", exact: true })).toHaveCount(1);
     await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
   } finally {
     await rm(directory, { recursive: true, force: true });

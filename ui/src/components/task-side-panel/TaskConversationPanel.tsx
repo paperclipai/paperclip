@@ -40,9 +40,10 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const container = useRef<HTMLDivElement>(null);
   const [responseId, setResponseId] = useState<string | undefined>(target?.interactionId);
   const hasLiveConnection = useHasCompanyLiveConnection(companyId);
+  const conversationRefetchInterval = hasLiveConnection ? false : 5000;
   const comments = useQuery({
     ...getIssueRecentCommentsQueryOptions(client, id),
-    refetchInterval: hasLiveConnection ? false : 5000,
+    refetchInterval: conversationRefetchInterval,
   });
   const recentComments = comments.data?.comments ?? EMPTY_COMMENTS;
   const earlier = useConversationHistoryPages(id, Boolean(comments.data), comments.data?.oldestCommentId, recentComments);
@@ -65,6 +66,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const interactions = useQuery({
     queryKey: queryKeys.issues.interactions(id),
     queryFn: () => issuesApi.listInteractions(id),
+    refetchInterval: conversationRefetchInterval,
   });
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
@@ -224,8 +226,8 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
               openInteraction={target?.interactionId && requestId !== undefined ? { id: target.interactionId, requestId } : undefined}
               initialHistoryPending={comments.isPending || interactions.isPending}
               draftKey={`paperclip:issue-comment-draft:${id}`}
-              onAdd={async (body, reopen, _reassignment, attachmentIds, requestId) => {
-                await issuesApi.addComment(id, body, reopen, undefined, attachmentIds, requestId);
+              onAdd={async (body, reopen, _reassignment, attachmentIds, requestId, _runSettings, nativeCommand) => {
+                await issuesApi.addComment(id, body, reopen, undefined, attachmentIds, requestId, nativeCommand);
                 await refresh();
               }}
               onAcceptInteraction={(card, selectedClientKeys, selectedOptionIds) =>

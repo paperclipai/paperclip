@@ -715,7 +715,9 @@ function TaskSidePanelForScope({
 
   function openConversationFile({ id, companyId }: TaskPanelFileSource, file: Parameters<typeof taskPanelWorkspaceFileTab>[0]) {
     markInteracted();
-    controller.openTab(taskPanelWorkspaceFileTab({ ...file, source: { id, companyId } }));
+    const tab = taskPanelWorkspaceFileTab({ ...file, source: { id, companyId } });
+    controller.openTab(tab);
+    controller.updateTab(tab.id, { payload: tab.payload });
     if (viewer.state || viewer.browse) viewer.close();
   }
 
