@@ -16,6 +16,9 @@ import {
   createDb,
   heartbeatRuns,
   issues,
+  managedAgentProfiles,
+  routines,
+  routineTriggers,
   secretAccessEvents,
   toolAccessAuditEvents,
   toolApplications,
@@ -26,6 +29,7 @@ import {
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolOauthStates,
+  toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
@@ -180,6 +184,8 @@ describeEmbeddedPostgres("tool connection removal", () => {
     await db.delete(secretAccessEvents);
     await db.delete(companySecretBindings);
     await db.delete(companySecretVersions);
+    await db.delete(managedAgentProfiles);
+    await db.delete(routines);
     await db.delete(companySecrets);
     await db.delete(activityLog);
     await db.delete(toolAccessAuditEvents);
@@ -218,7 +224,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
       access: { agentIds: [agentId] },
     }, { actorType: "user", actorId: "board-user" });
     await service.putConnectionInstalls(connected.connectionId, {
-      installs: [{ targetType: "agent", targetId: agentId, enabled: true }],
+      installs: [{ targetType: "agent", targetId: agentId }],
     }, { actorType: "user", actorId: "board-user" });
     return { service, connectionId: connected.connectionId, readEntry, profile: finished.profile };
   }
@@ -245,7 +251,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
     await expect(secretService(db).resolveSecretValue(company.id, secretIds[0]!, "latest", {
       consumerType: "tool_connection",
       consumerId: connectionId,
-      configPath: `credentials.headers.${HEADER.name}`,
+      configPath: `headers.${HEADER.name}`,
       actorType: "system",
     })).resolves.toBe(HEADER.value);
     await expect(policy.decide({
@@ -278,7 +284,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
       await expect(secretService(db).resolveSecretValue(company.id, secretId, "latest", {
         consumerType: "tool_connection",
         consumerId: connectionId,
-        configPath: `credentials.headers.${HEADER.name}`,
+        configPath: `headers.${HEADER.name}`,
         actorType: "system",
       })).rejects.toMatchObject({ status: 404 });
     }
@@ -399,6 +405,26 @@ describeEmbeddedPostgres("tool connection removal", () => {
     expect(issuance!.path).toBe("oauth_access");
   });
 
+  it.each(["managed-profile", "routine-trigger"])("retains a credential referenced directly by a %s", async (consumer) => {
+    installMcpFixture(HEADER);
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { service, connectionId } = await connectHeaderApp(company.id, agent.id);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    const secretId = connection!.credentialRefs[0]!.secretId;
+    if (consumer === "managed-profile") {
+      await db.insert(managedAgentProfiles).values({ companyId: company.id, profileKey: "shared", displayName: "Shared",
+        anthropicAgentId: "fixture", agentVersion: "1", environmentId: "fixture", apiKeySecretId: secretId });
+    } else {
+      const [routine] = await db.insert(routines).values({ companyId: company.id, title: "Shared" }).returning();
+      await db.insert(routineTriggers).values({ companyId: company.id, routineId: routine!.id, kind: "webhook", secretId });
+    }
+    const removed = await service.archiveConnection(connectionId, company.id);
+    expect(removed.removal.secretsRetainedShared).toBe(1);
+    expect((await db.select().from(companySecrets).where(eq(companySecrets.id, secretId)))[0]!.status).toBe("active");
+    await expect(secretService(db).resolveSecretValue(company.id, secretId, "latest")).resolves.toBe(HEADER.value);
+  });
+
   it("leaves another consumer's credential in place", async () => {
     installMcpFixture(HEADER);
     const company = await createCompany(db);
@@ -441,8 +467,13 @@ describeEmbeddedPostgres("tool connection removal", () => {
     const otherConnection = await service.createConnection(company.id, {
       applicationId: otherApplication!.id,
       name: `Other connection ${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "tool",
       transport: "mcp_remote",
+      authKind: "none",
+      ownership: "customer",
+      connectionKind: "managed",
       config: { url: MCP_URL },
+      transportConfig: { url: MCP_URL },
       credentialSecretRefs: [
         { secretId: alsoUsedSecret.id, versionSelector: "latest", configPath: "credentials.shared", required: false, label: "Shared key" },
       ],
@@ -513,7 +544,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
     await expect(secretService(db).resolveSecretValue(company.id, secretIds[0]!, "latest", {
       consumerType: "tool_connection",
       consumerId: connectionId,
-      configPath: `credentials.headers.${HEADER.name}`,
+      configPath: `headers.${HEADER.name}`,
       actorType: "system",
     })).rejects.toMatchObject({ status: 404 });
     // The ref survives the failure on purpose: it is the only pointer a retry
@@ -573,6 +604,79 @@ describeEmbeddedPostgres("tool connection removal", () => {
     // a non-active profile with no entries is what the policy engine ignores.
     expect(profileAfter).toMatchObject({ status: "archived", defaultAction: "deny" });
     expect(await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, profile.id))).toEqual([]);
+    const [tokenAfter] = await db.select().from(toolMcpGatewayTokens).where(eq(toolMcpGatewayTokens.id, token!.id));
+    expect(tokenAfter!.revokedAt).not.toBeNull();
+  });
+
+  it("cleans up connection-intent profiles and policies on removal and revokes tokens for gateway-bound intent profiles", async () => {
+    installMcpFixture(HEADER);
+    const company = await createCompany(db);
+    const agentA = await createAgent(db, company.id);
+    const agentB = await createAgent(db, company.id);
+    const { service, connectionId } = await connectHeaderApp(company.id, agentA.id);
+    const [catalogEntry] = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connectionId));
+
+    const [plainIntent] = await db.insert(toolProfiles).values({
+      companyId: company.id,
+      profileKey: `connection-intent:${connectionId}:${agentA.id}`,
+      name: `connection-intent:${connectionId}:${agentA.id}`,
+      status: "active",
+      defaultAction: "deny",
+      metadata: { source: "connection_intent", connectionId, agentId: agentA.id },
+    }).returning();
+    const [gatewayIntent] = await db.insert(toolProfiles).values({
+      companyId: company.id,
+      profileKey: `connection-intent:${connectionId}:${agentB.id}`,
+      name: `connection-intent:${connectionId}:${agentB.id}`,
+      status: "active",
+      defaultAction: "deny",
+      metadata: { source: "connection_intent", connectionId, agentId: agentB.id },
+    }).returning();
+    await db.insert(toolProfileEntries).values([plainIntent!, gatewayIntent!].map((p) => ({
+      companyId: company.id,
+      profileId: p.id,
+      selectorType: "catalog_entry" as const,
+      effect: "include" as const,
+      connectionId,
+      catalogEntryId: catalogEntry!.id,
+    })));
+    await db.insert(toolProfileBindings).values([
+      { companyId: company.id, profileId: plainIntent!.id, targetType: "agent", targetId: agentA.id, priority: 100 },
+      { companyId: company.id, profileId: gatewayIntent!.id, targetType: "agent", targetId: agentB.id, priority: 100 },
+    ]);
+    await db.insert(toolPolicies).values([agentA, agentB].map((a) => ({
+      companyId: company.id,
+      name: `connection-intent:${a.id}:${catalogEntry!.id}`,
+      policyType: "require_approval" as const,
+      priority: 0,
+      enabled: true,
+      selectors: { connectionId, catalogEntryId: catalogEntry!.id },
+      conditions: { actor: { agentId: a.id } },
+      config: { source: "connection_intent", connectionId, agentId: a.id },
+    })));
+    const [gateway] = await db.insert(toolMcpGateways).values({
+      companyId: company.id,
+      name: `Intent Gateway ${randomUUID().slice(0, 8)}`,
+      slug: `igw-${randomUUID().slice(0, 8)}`,
+      profileId: gatewayIntent!.id,
+      status: "active",
+    }).returning();
+    const [token] = await db.insert(toolMcpGatewayTokens).values({
+      companyId: company.id,
+      gatewayId: gateway!.id,
+      name: "intent-client",
+      tokenHash: randomUUID().replace(/-/g, "").padEnd(64, "0"),
+    }).returning();
+
+    const removed = await service.archiveConnection(connectionId, company.id);
+
+    expect(removed.removal.gatewayTokensRevoked).toBe(1);
+    expect(await db.select().from(toolProfiles).where(eq(toolProfiles.id, plainIntent!.id))).toEqual([]);
+    const [archivedIntent] = await db.select().from(toolProfiles).where(eq(toolProfiles.id, gatewayIntent!.id));
+    expect(archivedIntent).toMatchObject({ status: "archived", defaultAction: "deny" });
+    expect(await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, gatewayIntent!.id))).toEqual([]);
+    expect(await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.profileId, gatewayIntent!.id))).toEqual([]);
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, company.id))).toEqual([]);
     const [tokenAfter] = await db.select().from(toolMcpGatewayTokens).where(eq(toolMcpGatewayTokens.id, token!.id));
     expect(tokenAfter!.revokedAt).not.toBeNull();
   });
@@ -659,16 +763,18 @@ describeEmbeddedPostgres("tool connection removal", () => {
       name: archived!.name,
       credentialValues: { [`headers.${HEADER.name}`]: HEADER.value },
     });
-    // Same connection identity, brand new credential.
-    expect(reconnected.connectionId).toBe(connectionId);
-    const [after] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    // A new connection under the same app, with a brand new credential. The
+    // removed connection stays archived with its history.
+    expect(reconnected.connectionId).not.toBe(connectionId);
+    expect(reconnected.application.id).toBe(archived!.applicationId);
+    const [stillArchived] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(stillArchived).toMatchObject({ status: "archived", credentialSecretRefs: archived!.credentialSecretRefs });
+    const [after] = await db.select().from(toolConnections).where(eq(toolConnections.id, reconnected.connectionId));
     expect(after!.credentialSecretRefs.length).toBeGreaterThan(0);
     const reconnectedSecretIds = after!.credentialSecretRefs.map((ref) => ref.secretId);
     // Not one of the revoked secrets came back.
     for (const secretId of originalSecretIds) expect(reconnectedSecretIds).not.toContain(secretId);
-    // A fresh connect recreates the deny-by-default profile, but does not restore installs.
-    await expect(db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connectionId}`)))
-      .resolves.toHaveLength(1);
-    expect(await service.listConnectionInstalls(connectionId, company.id)).toEqual([]);
+    // A fresh connect does not restore the removed connection's installs.
+    expect(await service.listConnectionInstalls(reconnected.connectionId, company.id)).toEqual([]);
   });
 });

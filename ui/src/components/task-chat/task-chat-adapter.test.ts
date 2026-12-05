@@ -6,6 +6,52 @@ import {
 } from "./task-chat-adapter";
 
 describe("commentsToTaskChatItems", () => {
+  it("preserves distinct human IDs, photos and viewer ownership, including after a profile refresh", () => {
+    const comments = ["alex", "sam"].map(authorUserId => ({
+      id: `comment-${authorUserId}`, authorType: "user", authorUserId,
+      authorAgentId: null, body: "A human message", createdAt: "2026-10-09T20:42:00Z",
+    } as unknown as IssueChatComment));
+    const userProfileMap = new Map([
+      ["alex", { label: "Alex Morgan", image: "/alex.png" }],
+      ["sam", { label: "Sam Rivera", image: "/sam.png" }],
+    ]);
+    expect(commentsToTaskChatItems(comments, { currentUserId: "alex", userProfileMap })).toMatchObject([
+      { authorUserId: "alex", authorName: "Alex Morgan", authorAvatarUrl: "/alex.png", isCurrentUser: true },
+      { authorUserId: "sam", authorName: "Sam Rivera", authorAvatarUrl: "/sam.png", isCurrentUser: false },
+    ]);
+    expect(commentsToTaskChatItems(comments, { currentUserId: "sam", userProfileMap })).toMatchObject([
+      { authorUserId: "alex", isCurrentUser: false },
+      { authorUserId: "sam", isCurrentUser: true },
+    ]);
+    expect(commentsToTaskChatItems(comments, { currentUserId: "alex" })).toMatchObject([
+      { authorName: "You", isCurrentUser: true, authorAvatarUrl: null },
+      { authorName: "User", isCurrentUser: false, authorAvatarUrl: null },
+    ]);
+    // Directory hydration changes presentation without changing canonical message IDs.
+    expect(commentsToTaskChatItems(comments, { currentUserId: "alex", userProfileMap })[1]).toMatchObject({
+      id: "comment-sam", authorName: "Sam Rivera", authorAvatarUrl: "/sam.png",
+    });
+  });
+
+  it("does not infer ownership from matching names or an unresolved viewer", () => {
+    const comment = { id: "other", authorType: "user", authorUserId: "other", body: "Hello" } as IssueChatComment;
+    expect(commentsToTaskChatItems([comment], {
+      currentUserId: "me", userLabelMap: new Map([["me", "Alex"], ["other", "Alex"]]),
+    })[0]).toMatchObject({ authorName: "Alex", isCurrentUser: false });
+    expect(commentsToTaskChatItems([comment])[0]).toMatchObject({ authorName: "User", isCurrentUser: false });
+  });
+  it("carries inbound channel attribution into the human bubble", () => {
+    expect(commentsToTaskChatItems([{
+      id: "photon-comment",
+      body: "From my phone",
+      authorType: "user",
+      authorUserId: "local-board",
+      metadata: { version: 1, sourceChannel: "imessage-photon", sections: [] },
+      createdAt: "2026-09-12T12:00:00Z",
+    } as unknown as IssueChatComment])).toMatchObject([{
+      author: "human", sourceChannel: "imessage-photon", text: "From my phone",
+    }]);
+  });
   it("classifies a recovered local-board comment as an agent bubble", () => {
     const items = commentsToTaskChatItems([{
       id: "c-recovered",
@@ -126,7 +172,9 @@ describe("commentsToTaskChatItems", () => {
     expect(agent.presentation).toBeUndefined();
     expect(agent.metadata).toBeUndefined();
     expect(agent.runAgentId).toBeUndefined();
-    expect(agent.createdAtIso).toBeUndefined();
+    // All durable messages retain their source time for the Coordinator
+    // relative footer; the classic preformatted timestamp remains unchanged.
+    expect(agent.createdAtIso).toBe("2026-08-07T09:01:00.000Z");
   });
 
   it("keeps the regular comment time for a causally repositioned steered follow-up", () => {
@@ -150,6 +198,26 @@ describe("commentsToTaskChatItems", () => {
     expect(item).toMatchObject({
       kind: "message",
       timestamp: formatTaskChatTimestamp(createdAt),
+    });
+  });
+
+  it("preserves human identity for steered and ordinary messages", () => {
+    const comment = {
+      id: "steered-by-colleague", body: "Check the latest result.",
+      authorType: "user", authorUserId: "colleague", steeredIntoRunId: "run-1",
+      createdAt: "2026-09-04T14:09:33.000Z",
+    } as unknown as IssueChatComment;
+    const ctx = {
+      currentUserId: "viewer",
+      userProfileMap: new Map([["colleague", { label: "Sam Rivera", image: "/api/assets/sam/content" }]]),
+    };
+    for (const steeredIntoRunId of ["run-1", null]) {
+      expect(commentsToTaskChatItems([{ ...comment, steeredIntoRunId }], ctx)[0]).toMatchObject({
+        authorName: "Sam Rivera", authorAvatarUrl: "/api/assets/sam/content", isCurrentUser: false,
+      });
+    }
+    expect(commentsToTaskChatItems([{ ...comment, authorUserId: "viewer" }], ctx)[0]).toMatchObject({
+      isCurrentUser: true,
     });
   });
 
@@ -266,5 +334,83 @@ describe("commentsToTaskChatItems", () => {
     if (item.kind !== "message") throw new Error("expected message item");
     expect(item.presentation).toBeUndefined();
     expect(item.metadata).toBeUndefined();
+  });
+
+  it("renders fast_response acknowledgements as agent messages instead of New session markers", () => {
+    const items = commentsToTaskChatItems([
+      {
+        id: "fast-gen-0",
+        body: "Sure, I’ll pull the latest information for you right away.",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        origin: "fast_response",
+        conversationSessionGeneration: 0,
+        createdAt: "2026-09-02T13:01:00.000Z",
+      } as unknown as IssueChatComment,
+      {
+        id: "session-reset-1",
+        body: "/new",
+        authorType: "user",
+        authorUserId: "user-1",
+        authorAgentId: null,
+        origin: "comment",
+        conversationSessionGeneration: 1,
+        createdAt: "2026-09-02T13:02:00.000Z",
+      } as unknown as IssueChatComment,
+      {
+        id: "fast-gen-1",
+        body: "On it, checking now.",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        origin: "fast_response",
+        conversationSessionGeneration: 1,
+        createdAt: "2026-09-02T13:03:00.000Z",
+      } as unknown as IssueChatComment,
+    ]);
+
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({
+      id: "fast-gen-0",
+      kind: "message",
+      author: "agent",
+      origin: "fast_response",
+      text: "Sure, I’ll pull the latest information for you right away.",
+    });
+    expect(items[1]).toMatchObject({
+      id: "session-reset-1",
+      kind: "marker",
+      variant: "session_start",
+      label: "New session",
+      detail: "Earlier messages and files are still available.",
+    });
+    expect(items[2]).toMatchObject({
+      id: "fast-gen-1",
+      kind: "message",
+      author: "agent",
+      origin: "fast_response",
+      text: "On it, checking now.",
+    });
+  });
+
+  it("does not render a generation-0 comment as a New session marker", () => {
+    const [item] = commentsToTaskChatItems([
+      {
+        id: "comment-gen-0",
+        body: "Still in the initial session.",
+        authorType: "user",
+        authorUserId: "user-1",
+        authorAgentId: null,
+        origin: "comment",
+        conversationSessionGeneration: 0,
+        createdAt: "2026-09-02T13:04:00.000Z",
+      } as unknown as IssueChatComment,
+    ]);
+
+    expect(item).toMatchObject({
+      id: "comment-gen-0",
+      kind: "message",
+      author: "human",
+      text: "Still in the initial session.",
+    });
   });
 });

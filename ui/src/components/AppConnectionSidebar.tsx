@@ -1,6 +1,6 @@
 import { ChevronLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { humanizeConnectionDisplayName } from "@paperclipai/shared";
+import { aiConnectionRouterPluginKey, aiConnectionRouterSlug, humanizeConnectionDisplayName } from "@paperclipai/shared";
 import type { ToolApplication, ToolConnection } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { toolsApi } from "@/api/tools";
@@ -9,13 +9,10 @@ import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   APP_TABS,
-  BROKER_ONLY_APP_TABS,
-  CONNECTED_ONLY_APP_TABS,
   appApplicationTabHref,
   appTabHref,
   type AppTabKey,
 } from "@/pages/apps/app-tabs";
-import { isComposioBrokerConnection } from "@/pages/apps/composio-services";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import {
   appApplicationSourceSlug,
@@ -27,14 +24,16 @@ import {
   type AppGalleryDisplayEntry,
 } from "@/pages/apps/app-definition-display";
 import { SidebarNavItem } from "./SidebarNavItem";
+import { MobileContextualNav } from "./MobileContextualNav";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 type AppDetailSidebarProps =
   | { kind: "connection"; connectionId: string }
   | { kind: "application"; applicationId: string };
 
-export function AppDetailSidebar(props: AppDetailSidebarProps) {
+function useAppDetailNavigation(props: AppDetailSidebarProps) {
   const { selectedCompanyId } = useCompany();
-  const { isMobile, setSidebarOpen } = useSidebar();
 
   const connectionQuery = useQuery({
     queryKey: queryKeys.tools.connection(props.kind === "connection" ? props.connectionId : "__none__"),
@@ -56,15 +55,8 @@ export function AppDetailSidebar(props: AppDetailSidebarProps) {
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
-  const attentionQuery = useQuery({
-    queryKey: queryKeys.apps.attention(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listAppsAttention(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-    refetchInterval: 30_000,
-  });
-
   const connection = connectionQuery.data;
-  const isBroker = isComposioBrokerConnection(connection);
+  const poolPluginKey = connection && aiConnectionRouterPluginKey(connection);
   const applicationId = props.kind === "application" ? props.applicationId : connection?.applicationId;
   const application = (applicationsQuery.data?.applications ?? []).find((app) => app.id === applicationId) ?? null;
   const appConnections = props.kind === "application"
@@ -81,12 +73,41 @@ export function AppDetailSidebar(props: AppDetailSidebarProps) {
     ?? appConnectionSourceSlug(connection)
     ?? (logoEntry ? appDefinitionSlug(logoEntry) : null);
   const reviewConnectionId = connection?.id ?? previousConnection?.id ?? null;
-  const attentionItem = reviewConnectionId
-    ? attentionQuery.data?.apps.find((app) => app.connection.id === reviewConnectionId)
-    : null;
+  const reviewCountsQuery = useQuery({
+    queryKey: queryKeys.apps.connectionReviewCounts(selectedCompanyId ?? "__none__", reviewConnectionId ?? "__none__"),
+    queryFn: () => toolsApi.getConnectionReviewCounts(reviewConnectionId!),
+    enabled: !!selectedCompanyId && !!reviewConnectionId,
+    refetchInterval: 30_000,
+  });
   const reviewCount =
-    (attentionItem?.pendingActionRequestCount ?? 0) +
-    ((attentionItem?.quarantinedCatalogEntryCount ?? 0) > 0 ? 1 : 0);
+    (reviewCountsQuery.data?.pendingActionRequestCount ?? 0) +
+    ((reviewCountsQuery.data?.quarantinedCatalogEntryCount ?? 0) > 0 ? 1 : 0);
+
+  const visibleTabs = APP_TABS
+    .filter((tab) => !poolPluginKey || tab.key === "permissions")
+    .map((tab) => ({
+      key: tab.key,
+      to: tabHref(props, tab.key),
+      label: poolPluginKey ? "Settings" : tab.label,
+      icon: tab.icon,
+      end: true,
+      badge: tab.key === "review" && reviewCount > 0 ? reviewCount : undefined,
+      badgeTone: "danger" as const,
+      badgeLabel: "needing review",
+    }));
+
+  return {
+    appName,
+    brandKey,
+    logoEntry,
+    applicationsPending: applicationsQuery.isPending,
+    visibleTabs,
+  };
+}
+
+export function AppDetailSidebar(props: AppDetailSidebarProps) {
+  const { isMobile, setSidebarOpen } = useSidebar();
+  const { appName, brandKey, logoEntry, applicationsPending, visibleTabs } = useAppDetailNavigation(props);
 
   return (
     <aside className="flex h-full min-h-0 w-full flex-col border-r border-border bg-background">
@@ -106,26 +127,26 @@ export function AppDetailSidebar(props: AppDetailSidebarProps) {
             name={appName}
             brandKey={brandKey}
             logoUrl={appDefinitionLogoUrl(logoEntry)}
-            allowRemoteFallback={!applicationsQuery.isPending}
+            allowRemoteFallback={!applicationsPending}
             darkLogoUrl={appDefinitionDarkLogoUrl(logoEntry)}
             size={28}
           />
-          <span className="flex-1 truncate text-sm font-bold text-foreground">{appName}</span>
+          <span className={cn("flex-1 truncate text-sm font-bold text-foreground", ANALYTICS_MASK_CLASS)}>{appName}</span>
         </div>
       </div>
 
       <nav className="scrollbar-auto-hide min-h-0 flex-1 overflow-y-auto px-3 py-2">
         <div className="flex flex-col gap-0.5">
-          {APP_TABS.filter((tab) => visibleTab(tab.key, props.kind, isBroker)).map((tab) => (
+          {visibleTabs.map((tab) => (
             <SidebarNavItem
               key={tab.key}
-              to={tabHref(props, tab.key)}
+              to={tab.to}
               label={tab.label}
               icon={tab.icon}
-              end
-              badge={tab.key === "review" && reviewCount > 0 ? reviewCount : undefined}
-              badgeTone="danger"
-              badgeLabel="needing review"
+              end={tab.end}
+              badge={tab.badge}
+              badgeTone={tab.badgeTone}
+              badgeLabel={tab.badgeLabel}
             />
           ))}
         </div>
@@ -134,13 +155,17 @@ export function AppDetailSidebar(props: AppDetailSidebarProps) {
   );
 }
 
-function visibleTab(
-  tab: AppTabKey,
-  kind: AppDetailSidebarProps["kind"],
-  isBroker: boolean,
-): boolean {
-  if (kind !== "connection" && CONNECTED_ONLY_APP_TABS.has(tab)) return false;
-  return !BROKER_ONLY_APP_TABS.has(tab) || isBroker;
+export function AppDetailMobileNav(props: AppDetailSidebarProps) {
+  const { appName, visibleTabs } = useAppDetailNavigation(props);
+  if (visibleTabs.length <= 1) return null;
+
+  return (
+    <MobileContextualNav
+      surface="app-detail"
+      ariaLabel={`${appName} navigation`}
+      groups={[{ key: "tabs", items: visibleTabs }]}
+    />
+  );
 }
 
 function tabHref(props: AppDetailSidebarProps, tab: AppTabKey): string {
@@ -154,6 +179,8 @@ function galleryEntryFor(
   connection: ToolConnection | undefined,
   application: ToolApplication | undefined,
 ): AppGalleryDisplayEntry | null {
+  const router = connection && aiConnectionRouterPluginKey(connection);
+  if (router) return apps.find(app => appDefinitionSlug(app) === aiConnectionRouterSlug(router)) ?? null;
   const sourceSlug = appApplicationSourceSlug(application) ?? appConnectionSourceSlug(connection);
   if (sourceSlug) {
     const keyed = apps.find((app) => appDefinitionSlug(app) === sourceSlug);
