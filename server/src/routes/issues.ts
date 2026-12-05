@@ -16278,9 +16278,13 @@ export function issueRoutes(
             const handoffCommentCreatedAtMs = new Date(
               reassignmentHandoffComment.createdAt,
             ).getTime();
-            reassignmentHandoffCommentDisposable =
+            reassignmentHandoffCommentDisposable = true;
+            if (
               !Number.isNaN(handoffCommentCreatedAtMs) &&
-              handoffCommentCreatedAtMs >= handoffCommentWriteStartedAtMs - 1_000;
+              handoffCommentCreatedAtMs < handoffCommentWriteStartedAtMs - 2_000
+            ) {
+              reassignmentHandoffCommentDisposable = false;
+            }
           }
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {

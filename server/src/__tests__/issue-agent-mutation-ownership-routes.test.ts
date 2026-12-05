@@ -3261,6 +3261,25 @@ describe("agent issue mutation checkout ownership", () => {
       );
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
+
+    it("does not roll back a pre-existing handoff comment returned by addComment", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
+      mockIssueService.addComment.mockImplementation(async (_id: string, body: string) => ({
+        id: "comment-handoff",
+        issueId,
+        companyId,
+        body,
+        createdAt: new Date(Date.now() - 60_000).toISOString(),
+      }));
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(mockIssueService.removeComment).not.toHaveBeenCalled();
+    });
   });
 
   describe("board reassignment whose run stop settles after the request", () => {
