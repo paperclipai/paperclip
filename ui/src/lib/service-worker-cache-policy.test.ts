@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 
-function worker(development = false) {
+function worker(development = false, scopePath = "/sw.js") {
   const handlers = new Map<string, (event: unknown) => void>();
   const put = vi.fn();
   const match = vi.fn();
@@ -11,7 +11,7 @@ function worker(development = false) {
   const fetch = vi.fn().mockResolvedValue(new Response("public asset"));
   const source = readFileSync(new URL("../../public/sw.js", import.meta.url), "utf8");
   vm.runInNewContext(development ? source : source.replace("__PAPERCLIP_BUILD_ID__", "fixture-production"), {
-    self: { location: { origin: "https://example.test" }, addEventListener: (type: string, fn: (event: unknown) => void) => handlers.set(type, fn) },
+    self: { location: { origin: "https://example.test", pathname: scopePath }, addEventListener: (type: string, fn: (event: unknown) => void) => handlers.set(type, fn) },
     URL, Response, fetch, caches: { keys: async () => ["paperclip-old", "paperclip-current"], open: async () => ({ put, delete: remove, match }), match },
   });
   const request = (cache: RequestCache = "default", pathname = "/extension/history") => {
@@ -56,6 +56,21 @@ describe("service worker privacy boundaries", () => {
     const response = await w.request().mock.calls[0]![0];
     expect(await response.text()).toBe("personal content");
     expect(w.put).not.toHaveBeenCalled();
+  });
+  it("caches a build asset requested beneath a base path", async () => {
+    const w = worker(false, "/_paperclip/sw.js");
+    w.fetch.mockResolvedValue(new Response("public asset", { headers: { "cache-control": "public, max-age=31536000, immutable" } }));
+
+    await w.request("default", "/_paperclip/assets/index-ABCDEFGH.js").mock.calls[0]![0];
+
+    expect(w.put).toHaveBeenCalled();
+  });
+
+  it("still bypasses its own API namespace beneath a base path", () => {
+    const w = worker(false, "/_paperclip/sw.js");
+
+    expect(w.request("default", "/_paperclip/api/companies")).not.toHaveBeenCalled();
+    expect(w.fetch).not.toHaveBeenCalled();
   });
   it("keeps public asset offline caching", async () => {
     const w = worker();

@@ -64,6 +64,8 @@ import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 
 const OTHER_ANSWER_ID = "__paperclip_other__";
 
@@ -1745,7 +1747,7 @@ function requestConfirmationTargetHref({
     return `/issues/${target.issueId ?? interaction.issueId}${buildDocumentAnnotationHash({ documentKey: target.key, revisionId: target.revisionId, interactionId: interaction.id, threadId: null, commentId: null })}`;
   }
   if (target.type === "issue_attachment") {
-    return `/api/attachments/${encodeURIComponent(target.attachmentId)}/content`;
+    return withBasePath(`/api/attachments/${encodeURIComponent(target.attachmentId)}/content`, appBasePath);
   }
   const safeTargetHref = target.href ? normalizeRequestConfirmationTargetHref(target.href) : null;
   if (safeTargetHref) return safeTargetHref;

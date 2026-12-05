@@ -76,6 +76,60 @@ Paperclip now treats **bind** as a separate concern from auth:
 | `tailnet` | Listen on a detected Tailscale IP | Tailscale-only access |
 | `custom` | Listen on an explicit host/IP | advanced interface-specific setups |
 
+## Base Path
+
+Set `PAPERCLIP_BASE_PATH` to serve Paperclip under a subpath of a shared host, for
+example `https://example.com/_paperclip/`.
+
+The server removes the base path from every request before any route, policy or path
+check sees it. The application therefore runs as if it were at the site root, and
+every `/api/...` rule keeps working. WebSocket upgrades do not pass through that
+chain, so the server strips them separately, before any upgrade handler reads the
+URL.
+
+A request that does not carry the base path passes through untouched. The MCP
+ingress and its `/.well-known/...` discovery documents therefore stay reachable at
+the host root as well as under the base path. Those endpoints still advertise
+host-root URLs, so proxy them at the host root for remote MCP clients.
+
+The server also rewrites the asset URLs in `index.html`, rewrites `start_url`,
+`scope` and the icon paths in `site.webmanifest`, and publishes the base path to the
+browser in a `paperclip-base-path` meta tag. The client reads that tag once, and uses
+it for the router, for `fetch`, for WebSocket connections, for the service worker, for
+plugin frames and for asset links. Agents receive a runtime API URL that already
+carries the base path.
+
+```
+PAPERCLIP_BASE_PATH=/_paperclip
+```
+
+Rules:
+
+- Leave the value unset, empty, or `/` to serve Paperclip at the site root. This is the
+  default and nothing changes.
+- A leading slash is optional. A trailing slash is removed.
+- A segment may contain only letters, digits, dot, dash, underscore and tilde.
+- The first segment may not be a path the server already serves at the site root:
+  `api`, `assets`, `fonts`, `mcp`, `dot-mcp`, `.well-known` or `_plugins`.
+- The server refuses to start if the value is not a valid path. A relative segment, a
+  query string, a fragment, a backslash, whitespace, or a full URL is rejected.
+
+One build serves any base path, because the server applies the base path at request
+time. You do not rebuild the UI to change it.
+
+Configure the proxy to pass the subpath through unchanged. Do not strip it:
+
+```nginx
+location /_paperclip/ {
+    proxy_pass http://127.0.0.1:3100;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
 ## 3. Security Policy
 
 ## `local_trusted`

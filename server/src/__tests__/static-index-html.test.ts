@@ -62,4 +62,47 @@ describe("static SPA fallback HTML", () => {
     expect(res.text).toContain("/assets/index-new.js");
     expect(res.text).not.toContain("/assets/index-old.js");
   });
+  it("serves assets and the published base path under a reverse-proxy subpath", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-base-path-"));
+    tempDirs.push(tempDir);
+    fs.writeFileSync(
+      path.join(tempDir, "index.html"),
+      [
+        "<html><head>",
+        "<!-- PAPERCLIP_BASE_PATH_START -->",
+        "<!-- PAPERCLIP_BASE_PATH_END -->",
+        '<link rel="icon" href="/favicon.ico" />',
+        '<script type="module" src="/assets/index.js"></script>',
+        "</head><body></body></html>",
+      ].join("\n"),
+      "utf8",
+    );
+    vi.stubEnv("PAPERCLIP_BASE_PATH", "/_paperclip");
+
+    const app = express();
+    app.use("/_paperclip", (_req, res) => {
+      res.status(200).set("Content-Type", "text/html").end(readBrandedStaticIndexHtml(tempDir));
+    });
+
+    const res = await request(app).get("/_paperclip/MOB/issues/MOB-9");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('src="/_paperclip/assets/index.js"');
+    expect(res.text).toContain('href="/_paperclip/favicon.ico"');
+    expect(res.text).toContain('<meta name="paperclip-base-path" content="/_paperclip" />');
+  });
+
+  it("leaves the document at the site root when no base path is configured", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-base-path-root-"));
+    tempDirs.push(tempDir);
+    fs.writeFileSync(
+      path.join(tempDir, "index.html"),
+      '<html><head><script type="module" src="/assets/index.js"></script></head><body></body></html>',
+      "utf8",
+    );
+    vi.stubEnv("PAPERCLIP_BASE_PATH", undefined);
+
+    expect(readBrandedStaticIndexHtml(tempDir)).toContain('src="/assets/index.js"');
+    expect(readBrandedStaticIndexHtml(tempDir)).not.toContain("paperclip-base-path");
+  });
 });

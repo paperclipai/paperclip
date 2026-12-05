@@ -1,3 +1,5 @@
+import { appBasePath } from "@/lib/base-path-boot";
+import { withBasePath } from "@/lib/base-path";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { ArtifactUploadContent, type ArtifactUploadEntry } from "@/components/artifacts/ArtifactUploadControls";
@@ -290,7 +292,7 @@ function MarkdownWorkProductRow({
                 </button>
               ) : null}
               <a
-                href={metadata.openPath}
+                href={withBasePath(metadata.openPath, appBasePath)}
                 target="_blank"
                 rel="noreferrer"
                 aria-label={`Open raw ${workProduct.title}`}
@@ -300,7 +302,7 @@ function MarkdownWorkProductRow({
                 <ExternalLink className="h-3 w-3" />
               </a>
               <a
-                href={metadata.downloadPath}
+                href={withBasePath(metadata.downloadPath, appBasePath)}
                 aria-label={`Download ${workProduct.title}`}
                 title="Download"
                 className={face ? ROW_ACTION_CLASS : "shrink-0 py-1.5 pr-2 pl-0.5 text-muted-foreground hover:text-foreground"}
