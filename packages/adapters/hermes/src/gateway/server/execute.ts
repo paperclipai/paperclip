@@ -441,6 +441,7 @@ const USAGE_LIMIT_MESSAGE_RE = /\busage[-_\s]?limit(?:\s+has\s+been)?\s+reached\
 const RETRY_AFTER_HINT_RE = /retry[-_\s]?after[:\s]+(\d+)\s*s?\b/i;
 
 const HERMES_GATEWAY_QUOTA_FALLBACK_SEC = 60;
+const MAX_TEXT_RETRY_AFTER_SEC = 45 * 24 * 60 * 60;
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
@@ -482,6 +483,17 @@ function hasProviderQuotaSignal(message: string | null | undefined): boolean {
   return CODEX_QUOTA_MESSAGE_RE.test(message) || USAGE_LIMIT_MESSAGE_RE.test(message);
 }
 
+function extractQuotaRetryHint(message: string | null | undefined, now = Date.now()): string | null {
+  if (!message) return null;
+  const explicit = CODEX_QUOTA_MESSAGE_RE.exec(message);
+  const hint = RETRY_AFTER_HINT_RE.exec(message);
+  const rawSeconds = (explicit && explicit[1]) ?? (hint && hint[1]) ?? null;
+  if (rawSeconds === null) return null;
+  const seconds = Number.parseInt(rawSeconds, 10);
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > MAX_TEXT_RETRY_AFTER_SEC) return null;
+  return toSafeIsoTimestamp(now + seconds * 1000);
+}
+
 function detectProviderQuotaExhaustion(
   message: string | null | undefined,
   now = Date.now(),
@@ -494,17 +506,8 @@ function detectProviderQuotaExhaustion(
     HTTP_429_MESSAGE_RE.test(trimmed) ||
     USAGE_LIMIT_MESSAGE_RE.test(trimmed);
   if (!isQuotaExhausted) return null;
-  const explicit = CODEX_QUOTA_MESSAGE_RE.exec(trimmed);
-  const hint = RETRY_AFTER_HINT_RE.exec(trimmed);
-  const rawSeconds = (explicit && explicit[1]) ?? (hint && hint[1]) ?? null;
-  let seconds: number | null = null;
-  if (rawSeconds !== null) {
-    const parsed = Number.parseInt(rawSeconds, 10);
-    if (Number.isFinite(parsed) && parsed > 0) seconds = parsed;
-  }
-  if (seconds === null) seconds = HERMES_GATEWAY_QUOTA_FALLBACK_SEC;
   const retryNotBefore =
-    toSafeIsoTimestamp(now + seconds * 1000) ??
+    extractQuotaRetryHint(trimmed, now) ??
     toSafeIsoTimestamp(now + HERMES_GATEWAY_QUOTA_FALLBACK_SEC * 1000);
   return { errorCode: "hermes_gateway_rate_limited", errorFamily: "provider_quota", retryNotBefore };
 }
@@ -512,6 +515,7 @@ function detectProviderQuotaExhaustion(
 export const __providerQuotaInternals = {
   parseHermesRetryAfterHeader,
   detectProviderQuotaExhaustion,
+  extractQuotaRetryHint,
   extractQuotaSignalFromBody,
 };
 
@@ -871,7 +875,14 @@ export function mapFinalResultForTest(input: {
   const effectiveErrorCode = quotaOverride?.errorCode
     ?? (terminalClassification.gatewayShutdown ? "hermes_gateway_run_failed" : mapped.errorCode);
   const effectiveErrorFamily = quotaOverride?.errorFamily ?? terminalClassification.errorFamily;
-  const effectiveRetryNotBefore = terminalClassification.retryNotBefore ?? quotaOverride?.retryNotBefore ?? null;
+  const classifiedQuotaRetryNotBefore =
+    !quotaOverride && terminalClassification.errorFamily === "provider_quota" && !terminalClassification.retryNotBefore
+      ? extractQuotaRetryHint(rawErrorMessage)
+      : null;
+  const effectiveRetryNotBefore = terminalClassification.retryNotBefore
+    ?? quotaOverride?.retryNotBefore
+    ?? classifiedQuotaRetryNotBefore
+    ?? null;
   const resultStatus = terminalClassification.gatewayShutdown ? "interrupted" : input.terminal.status;
   return {
     exitCode: mapped.exitCode,

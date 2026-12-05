@@ -1441,6 +1441,40 @@ describe("mapFinalResultForTest", () => {
     expect(result.retryNotBefore).toBe(new Date(now + 60 * 1000).toISOString());
   });
 
+  it("keeps the message retry-after on a failure the terminal classifier already marks as provider quota", () => {
+    const now = new Date("2026-09-04T00:00:00Z").getTime();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const result = mapFinalResultForTest({
+      terminal: {
+        runId: "run-classified-quota",
+        status: "failed",
+        payload: { status: "failed", error: "usage limit reached; retry after 4825s" },
+      },
+      outputChunks: [],
+      sessionKey: "session-key",
+      strategy: "issue",
+    });
+    expect(result.errorFamily).toBe("provider_quota");
+    expect(result.retryNotBefore).toBe(new Date(now + 4825 * 1000).toISOString());
+  });
+
+  it("ignores a message retry-after more than 45 days out", () => {
+    const now = new Date("2026-09-04T00:00:00Z").getTime();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const map = (runId: string, error: string) => mapFinalResultForTest({
+      terminal: { runId, status: "failed", payload: { status: "failed", error } },
+      outputChunks: [],
+      sessionKey: "session-key",
+      strategy: "issue",
+    });
+    const overridden = map("run-quota-far", "Codex provider quota exhausted (429); retry after 3888001s.");
+    expect(overridden.errorFamily).toBe("provider_quota");
+    expect(overridden.retryNotBefore).toBe(new Date(now + 60 * 1000).toISOString());
+    const classified = map("run-classified-far", "usage limit reached; retry after 3888001s");
+    expect(classified.errorFamily).toBe("provider_quota");
+    expect(classified.retryNotBefore).toBeUndefined();
+  });
+
   it("leaves unrelated terminal failures untouched", () => {
     const result = mapFinalResultForTest({
       terminal: {
@@ -1532,6 +1566,14 @@ describe("detectProviderQuotaExhaustion", () => {
       errorFamily: "provider_quota",
       retryNotBefore: new Date(now + 60 * 1000).toISOString(),
     });
+  });
+
+  it("accepts a message retry-after up to 45 days and drops a longer one", () => {
+    const now = new Date("2026-09-04T00:00:00Z").getTime();
+    const { extractQuotaRetryHint } = __providerQuotaInternals;
+    expect(extractQuotaRetryHint("quota exhausted (429); retry after 3888000s", now))
+      .toBe(new Date(now + 3_888_000 * 1000).toISOString());
+    expect(extractQuotaRetryHint("quota exhausted (429); retry after 3888001s", now)).toBeNull();
   });
 
   it("extracts an explicit retry-after from the Codex quota message", () => {
