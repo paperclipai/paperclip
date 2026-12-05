@@ -8,6 +8,10 @@ import { normalizeIssueExecutionPolicy } from "../services/issue-execution-polic
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 
+vi.mock("../services/task-workspace-access.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/task-workspace-access.js")>()),
+  assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
+}));
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
 }));

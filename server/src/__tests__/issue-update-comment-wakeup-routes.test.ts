@@ -3,6 +3,10 @@ import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../services/task-workspace-access.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/task-workspace-access.js")>()),
+  assertAssigneeCanAccessTaskUpdate: vi.fn(async () => undefined),
+}));
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(async () => undefined),
   publishActivity: vi.fn(),
