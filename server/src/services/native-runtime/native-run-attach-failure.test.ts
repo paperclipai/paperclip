@@ -29,9 +29,13 @@ describe("deterministic run.attach failure classification", () => {
   it.each([
     "run.attach requires the same settled ACPX provider profile and session",
     "ACPX run.attach changed runtime context outside a new authenticated run",
+    "ACPX agent must name a known immutable profile",
+    "ACPX provider descriptor does not match a qualified immutable profile",
+    "ACPX descriptor identity conflicts with the durable runner identity",
     "run.attach authority changed an immutable session binding",
     "run.attach cannot change the durable Codex provider profile",
     "run.attach cannot change protected launch arguments",
+    "run.attach tool contract could not be rebound: schema mismatch",
     "managed run.attach changed the session identity",
     "Kimi run.attach requires exact trusted candidate admission",
   ])("classifies profile/session run.attach refusal as permanent native_provider_state_incompatible: %s", (message) => {
