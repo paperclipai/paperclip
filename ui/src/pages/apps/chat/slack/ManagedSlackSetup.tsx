@@ -108,11 +108,14 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
   }
   const autoStarted = useRef(false);
   useEffect(() => {
-    // Only fresh setup can start itself. Declines, uncertain creation, and saved
-    // registration recovery require an explicit action and never recreate an app.
+    // Only fresh setup with no saved workspace can auto-start OAuth. When at
+    // least one workspace is already connected, pause so the user can confirm
+    // the target workspace or choose "Connect another Slack workspace".
+    // Declines, uncertain creation, and saved registration recovery also
+    // require an explicit action and never recreate an app.
     if (!autoStart || autoStarted.current || disabled || !choices.data?.managedAvailable
       || choices.isFetching || (choicesView.kind === "error") || started || endpoint.setup?.slackManagerError
-      || workspaces.length > 1) return;
+      || workspaces.length > 0) return;
     autoStarted.current = true;
     void run(connect);
   });
