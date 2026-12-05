@@ -50,6 +50,44 @@ async function readOrigin(cwd: string): Promise<string | null> {
   }).catch(() => null);
 }
 
+const defaultPorts: Record<string, string> = { "https:": "443", "http:": "80", "ssh:": "22", "git:": "9418" };
+
+type RepositoryIdentity = { protocol: string; host: string; port: string | null; path: string };
+
+function repositoryIdentity(value: string): RepositoryIdentity | null {
+  const url = value.trim();
+  const scpLike = url.includes("://") ? null : /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(url);
+  let protocol: string;
+  let host: string;
+  let port: string | null = null;
+  let repositoryPath: string;
+  if (scpLike) {
+    protocol = "ssh:";
+    host = scpLike[1]!;
+    repositoryPath = scpLike[2]!;
+  } else {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return null; }
+    if (!(parsed.protocol in defaultPorts) || parsed.search || parsed.hash) return null;
+    protocol = parsed.protocol;
+    host = parsed.hostname;
+    port = parsed.port && parsed.port !== defaultPorts[parsed.protocol] ? parsed.port : null;
+    repositoryPath = parsed.pathname;
+  }
+  const normalizedPath = repositoryPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
+  return host && normalizedPath ? { protocol, host: host.toLowerCase(), port, path: normalizedPath } : null;
+}
+
+function isSameRepository(origin: string | null, savedRepoUrl: string): boolean {
+  if (origin === null) return false;
+  if (origin === savedRepoUrl.trim()) return true;
+  const actual = repositoryIdentity(origin);
+  const saved = repositoryIdentity(savedRepoUrl);
+  if (!actual || !saved || actual.host !== saved.host || actual.path !== saved.path) return false;
+  if (actual.port === null && saved.port === null) return true;
+  return actual.protocol === saved.protocol && actual.port === saved.port;
+}
+
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {
   const directory = await exec("git", ["rev-parse", "--path-format=absolute", flag], {
     cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
@@ -163,7 +201,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
       const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: existing, repoRoot: owner, expectedBranchName: null });
       if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
       if (!inspection.valid || !await hasLinkedWorktreeStorage(existing, owner)) continue;
-      if (workspace.repoUrl && await readOrigin(owner) !== workspace.repoUrl.trim()) {
+      if (workspace.repoUrl && !isSameRepository(await readOrigin(owner), workspace.repoUrl)) {
         repositoryMismatch = true;
         continue;
       }
@@ -181,7 +219,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   // primary is never a fallback for a missing historical worktree.
   let failedInspection: ManagedGitInspectionDiagnostic | null = null;
   for (const candidate of knownRoots) {
-    if (workspace.repoUrl && await readOrigin(candidate) !== workspace.repoUrl.trim()) continue;
+    if (workspace.repoUrl && !isSameRepository(await readOrigin(candidate), workspace.repoUrl)) continue;
     const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: candidate, repoRoot: candidate, expectedBranchName: null });
     if (inspection.valid) return candidate;
     if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
@@ -194,7 +232,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
     const materialized = await input.materializeOriginalRepository();
     const owner = await canonicalDirectory(materialized);
     const expectedRoots = await roots();
-    if (owner && expectedRoots.has(owner) && await readOrigin(owner) === workspace.repoUrl.trim()) return owner;
+    if (owner && expectedRoots.has(owner) && isSameRepository(await readOrigin(owner), workspace.repoUrl)) return owner;
   }
   fail(workspace, "source_repository_unavailable");
 }
