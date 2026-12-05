@@ -47,7 +47,7 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { probeAiConnectionUsage } from "./ai-connection-usage.js";
+import { cachedUsageObservation, probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 
@@ -250,7 +250,8 @@ export function aiConnectionService(db: Db) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     const value = await credential(row);
-    return { ...identity, ...await probeAiConnectionUsage(metadata, value) };
+    const key = JSON.stringify([companyId, row.connection.id, row.grant.id, row.grant.updatedAt.toISOString(), metadata.provider, metadata.method, createHash("sha256").update(value).digest("hex")]);
+    return { ...identity, ...await cachedUsageObservation(key, () => probeAiConnectionUsage(metadata, value)) };
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
     audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {
