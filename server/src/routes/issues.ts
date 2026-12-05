@@ -21,7 +21,7 @@ import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
-import { listIssueNavigationState, listIssueSummaries } from "../services/issue-summaries.js";
+import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
@@ -8517,16 +8517,35 @@ export function issueRoutes(
     const readCondition = await issueReadSqlCondition(db, req.actor);
     const rows = await listIssueSummaries(db, companyId, parsed.data.ids, readCondition);
     const visible = await filterIssuesForActor(req, rows);
-    const navigation = parsed.data.navigation ? await listIssueNavigationState(
-      db, companyId, visible.map(row => row.id), readCondition,
-      getActorInfo(req).actorId,
-    ) : null;
+    const visibleIds = new Set(visible.map((row) => row.id));
     // Blocked rows carry glyph-only blocker state so every task view resolves
     // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
-    const blockerAttention = await listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => new Set(
-      (await filterIssuesForActor(req, await listIssueSummaries(db, companyId, ids, await issueReadSqlCondition(db, req.actor))))
-        .map((row) => row.id),
-    ));
+    const [navigation, blockerAttention] = await Promise.all([
+      parsed.data.navigation
+        ? listIssueNavigationState(
+            db,
+            companyId,
+            visible.map((row) => row.id),
+            readCondition,
+            getActorInfo(req).actorId,
+          )
+        : Promise.resolve(null),
+      listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
+        const readable = new Set<string>();
+        const remaining: string[] = [];
+        for (const id of ids) {
+          if (visibleIds.has(id)) readable.add(id);
+          else remaining.push(id);
+        }
+        if (remaining.length > 0) {
+          const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+          for (const row of await filterIssuesForActor(req, authzRows)) {
+            readable.add(row.id);
+          }
+        }
+        return readable;
+      }),
+    ]);
     const summaries: IssueSummary[] = visible.map((row) => {
       const attention = blockerAttention.get(row.id);
       return {
