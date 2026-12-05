@@ -79,8 +79,10 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
     window.addEventListener("focus", onFocus);
     return () => { disposed = true; window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
   }, [authorizationRequested, busy, client, endpoint.id, choices.refetch, onSaved, authorizationWindow.cancel, authorizationWindow.windowRef]);
+  const autoStarted = useRef(false);
   async function run(action: () => Promise<void>) {
     if (inFlight.current) return;
+    autoStarted.current = true;
     inFlight.current = true; setBusy(true); onBusy(true); setError(null);
     try { await action(); }
     catch (failure) { authorizationWindow.cancel(); setError(sanitizedSetupErrorMessage(failure, {})); await Promise.allSettled([choices.refetch(), chatEndpointsApi.get(endpoint.id).then(onSaved)]); }
@@ -106,14 +108,18 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
     if (result.authorization) await authorizationWindow.open(result.authorization);
     else authorizationWindow.cancel();
   }
-  const autoStarted = useRef(false);
   useEffect(() => {
-    // Only fresh setup can start itself. Declines, uncertain creation, and saved
-    // registration recovery require an explicit action and never recreate an app.
+    // Only fresh setup with no saved workspace can auto-start OAuth. When at
+    // least one workspace is already connected, consume auto-start and pause so
+    // the user can confirm the target workspace or choose "Connect another
+    // Slack workspace" without a later refresh re-triggering OAuth. Declines,
+    // errors, uncertain creation, and saved registration recovery also require
+    // an explicit action and never recreate an app or re-open OAuth.
     if (!autoStart || autoStarted.current || disabled || !choices.data?.managedAvailable
       || choices.isFetching || (choicesView.kind === "error") || started || endpoint.setup?.slackManagerError
-      || workspaces.length > 1) return;
+      || busy || Boolean(error) || authorizationRequested) return;
     autoStarted.current = true;
+    if (workspaces.length > 0) return;
     void run(connect);
   });
   const setupError = (code: string) => code === "slack_manifest_update_pending"

@@ -9,7 +9,7 @@ import type {
   HarnessSession,
   PersistedHarnessSession,
 } from "../contracts/harness-driver.js";
-import { OpenCodeServerDriver } from "../drivers/opencode/opencode-server-driver.js";
+import { OpenCodeServerDriver, openCodeSessionNewestTurnPage } from "../drivers/opencode/opencode-server-driver.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
 import {
   openCodeProxyCompletionContract,
@@ -441,6 +441,12 @@ async function handle(message: RpcMessage): Promise<void> {
             : [],
         },
       };
+      break;
+    case "thread/turns/list":
+      // runnerd asks only after a resume, to prove that a turn start whose
+      // outcome a timeout or a process loss hid never reached OpenCode.
+      if (!session) throw new Error("OpenCode thread is not open");
+      result = await openCodeSessionNewestTurnPage(session);
       break;
     default:
       throw new Error(`Unsupported OpenCode proxy method ${message.method}`);
