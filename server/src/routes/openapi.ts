@@ -194,6 +194,8 @@ import {
   adjustCostSchema,
   // Sidebar
   upsertSidebarOrderPreferenceSchema,
+  recordRecentTaskSchema,
+  importRecentTasksSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
@@ -7538,6 +7540,48 @@ registry.registerPath({
     body: jsonBody(upsertSidebarOrderPreferenceSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/recent-tasks/me",
+  tags: ["sidebar"],
+  summary: "List your sidebar Recents for a company, newest first",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/recent-tasks/me",
+  tags: ["sidebar"],
+  summary: "Record a task in your sidebar Recents",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(recordRecentTaskSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/recent-tasks/me/import",
+  tags: ["sidebar"],
+  summary: "Import Recents that a browser kept locally",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(importRecentTasksSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/recent-tasks/me/{issueId}",
+  tags: ["sidebar"],
+  summary: "Remove a task from your sidebar Recents",
+  request: { params: z.object({ companyId: z.string(), issueId: z.string() }) },
+  responses: { 204: r.noContent, 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 const primaryAgentPreferenceResponse = z.object({
