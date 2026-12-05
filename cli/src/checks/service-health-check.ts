@@ -9,10 +9,10 @@ import {
   resolveServiceShimPath,
   type ServiceManagerDetection,
 } from "../services/service-manager.js";
-import { buildLocalHealthUrl } from "../utils/health-url.js";
+import { probeLocalHealth } from "../utils/health-url.js";
 import type { CheckResult } from "./index.js";
 
-type HealthResult = { ok: boolean; version: string | null; error?: string };
+type HealthResult = { ok: boolean; version: string | null; deploymentMode?: string | null; error?: string };
 type ServiceCheckDependencies = {
   detect: (instanceId: string) => Promise<ServiceManagerDetection>;
   probe: (config: PaperclipConfig) => Promise<HealthResult>;
@@ -20,24 +20,13 @@ type ServiceCheckDependencies = {
 };
 
 async function probeHealth(config: PaperclipConfig): Promise<HealthResult> {
-  try {
-    const response = await fetch(buildLocalHealthUrl(config.server.host, config.server.port), {
-      signal: AbortSignal.timeout(2_000),
-    });
-    const body = (await response.json()) as {
-      status?: unknown;
-      serverVersion?: unknown;
-      version?: unknown;
-    };
-    const version = typeof body.serverVersion === "string"
-      ? body.serverVersion
-      : typeof body.version === "string"
-        ? body.version
-        : null;
-    return { ok: response.ok && body.status === "ok", version };
-  } catch (error) {
-    return { ok: false, version: null, error: error instanceof Error ? error.message : String(error) };
-  }
+  const result = await probeLocalHealth(config.server.host, config.server.port);
+  return {
+    ok: result.ok,
+    version: result.serverVersion,
+    deploymentMode: result.deploymentMode,
+    ...(result.error ? { error: result.error } : {}),
+  };
 }
 
 export async function serviceHealthChecks(
@@ -125,6 +114,8 @@ export async function serviceHealthChecks(
   try {
     expectedVersion = readInstallManifest()?.version ?? null;
   } catch {}
+  const redactedAuthenticatedVersion =
+    health.ok && health.version === null && health.deploymentMode === "authenticated";
   results.push(
     !health.ok
       ? {
@@ -133,7 +124,7 @@ export async function serviceHealthChecks(
           message: health.error ?? "Health endpoint did not report ok",
           repairHint: "Inspect `paperclipai service status` and `paperclipai service logs`",
         }
-      : expectedVersion && health.version !== expectedVersion
+      : expectedVersion && health.version !== expectedVersion && !redactedAuthenticatedVersion
         ? {
             name: "Service version",
             status: "fail",
@@ -144,7 +135,9 @@ export async function serviceHealthChecks(
           ? {
               name: "Service health",
               status: "pass",
-              message: `Healthy${health.version ? ` at version ${health.version}` : ""}`,
+              message: redactedAuthenticatedVersion
+                ? `Healthy (version redacted in authenticated mode${expectedVersion ? `; managed install is ${expectedVersion}` : ""})`
+                : `Healthy${health.version ? ` at version ${health.version}` : ""}`,
             }
           : {
               name: "Service health",

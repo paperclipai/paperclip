@@ -6,10 +6,10 @@ import { readConfig, resolveConfigPath } from "../config/store.js";
 import { resolvePaperclipInstanceId, resolvePaperclipInstanceRoot } from "../config/home.js";
 import { detectServiceManager, type ServiceManager, type ServiceStatus } from "../services/service-manager.js";
 import { ensureServiceShim } from "../onboard-service.js";
-import { buildLocalHealthUrl } from "../utils/health-url.js";
+import { probeLocalHealth, type LocalHealthResult } from "../utils/health-url.js";
 
 type CommonOptions = { instance?: string; json?: boolean };
-type HealthResult = { ok: boolean; serverVersion: string | null; error?: string };
+type HealthResult = LocalHealthResult;
 
 function output(value: unknown, json: boolean | undefined): void {
   if (json) console.log(JSON.stringify(value, null, 2));
@@ -24,29 +24,43 @@ async function resolveManager(opts: CommonOptions): Promise<ServiceManager | nul
   return null;
 }
 
-function healthUrl(instanceId: string): string {
-  process.env.PAPERCLIP_INSTANCE_ID = instanceId;
-  const config = readConfig(resolveConfigPath());
-  return buildLocalHealthUrl(config?.server.host, config?.server.port ?? 3100);
-}
-
 async function probeHealth(instanceId: string): Promise<HealthResult> {
   try {
-    const response = await fetch(healthUrl(instanceId), { signal: AbortSignal.timeout(2_000) });
-    const body = await response.json() as { status?: unknown; serverVersion?: unknown; version?: unknown };
-    return { ok: response.ok && body.status === "ok", serverVersion: typeof body.serverVersion === "string" ? body.serverVersion : typeof body.version === "string" ? body.version : null };
+    process.env.PAPERCLIP_INSTANCE_ID = instanceId;
+    const config = readConfig(resolveConfigPath());
+    return await probeLocalHealth(config?.server.host, config?.server.port ?? 3100);
   } catch (error) {
-    return { ok: false, serverVersion: null, error: error instanceof Error ? error.message : String(error) };
+    return {
+      ok: false,
+      serverVersion: null,
+      deploymentMode: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
-async function waitForHealth(instanceId: string, expectedVersion: string | null, timeoutMs = 60_000): Promise<HealthResult> {
+function isRedactedAuthenticatedHealth(health: HealthResult): boolean {
+  return health.serverVersion === null && health.deploymentMode === "authenticated";
+}
+
+export async function waitForHealth(
+  instanceId: string,
+  expectedVersion: string | null,
+  timeoutMs = 60_000,
+  probe: (id: string) => Promise<HealthResult> = probeHealth,
+  pollMs = 500,
+): Promise<HealthResult> {
   const deadline = Date.now() + timeoutMs;
-  let last: HealthResult = { ok: false, serverVersion: null };
+  let last: HealthResult = { ok: false, serverVersion: null, deploymentMode: null };
   while (Date.now() < deadline) {
-    last = await probeHealth(instanceId);
-    if (last.ok && (!expectedVersion || last.serverVersion === expectedVersion)) return last;
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    last = await probe(instanceId);
+    if (
+      last.ok
+      && (!expectedVersion || last.serverVersion === expectedVersion || isRedactedAuthenticatedHealth(last))
+    ) {
+      return last;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   throw new Error(`Paperclip service did not become healthy${expectedVersion ? ` at version ${expectedVersion}` : ""}: ${last.error ?? `reported ${last.serverVersion ?? "no version"}`}`);
 }
