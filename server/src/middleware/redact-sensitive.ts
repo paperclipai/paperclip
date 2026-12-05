@@ -35,6 +35,7 @@ const SENSITIVE_KEYS = new Set<string>([
   // the durable half: the path list in http-log-redaction.ts only ever covers
   // shapes someone has already seen leak.
   "credentialvalues",
+  "mcpjson",
   "password",
   "currentpassword",
   "newpassword",

@@ -231,7 +231,9 @@ export function createHttpLogger(baseLogger: Logger) {
             ...value,
             err: { type: "Error", message: "Chat webhook request failed" },
           }
-        : value;
+        : isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
+          ? { ...value, err: { type: "Error", message: "Secret-sensitive request failed" } }
+          : value;
     },
     customProps(req, res) {
       if (res.statusCode >= 400) {
