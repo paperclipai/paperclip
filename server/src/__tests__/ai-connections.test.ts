@@ -1937,6 +1937,32 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(await t.latches()).toBe(1);
     });
 
+    it("raises a card for an earlier task's below-threshold failure once a later task latches the connection", async () => {
+      const t = await setup("earlier-task", 2);
+      const [firstAgent, secondAgent] = t.agentIds as [string, string];
+      const intents = connectionIntentService(db);
+      const first = await t.run(firstAgent, "failed", "claude_auth_required", await t.attributionFor(firstAgent));
+      expect(await intents.requestForRunAuthFailure(first.runId)).toBeNull();
+      expect(await t.cards(first.issueId)).toEqual([]);
+      const second = await t.run(secondAgent, "failed", "claude_auth_required", await t.attributionFor(secondAgent));
+      const card = await intents.requestForRunAuthFailure(second.runId);
+      expect(card).toMatchObject({ state: "needs_user_action", service: "anthropic" });
+      expect(await t.latches()).toBe(1);
+      const [earlierCard] = await t.cards(first.issueId);
+      expect(earlierCard).toMatchObject({ status: "pending", sourceRunId: first.runId });
+      await service.save(companyId, t.userId, { provider: "anthropic", method: "api_key", ownership: "personal", name: "Threshold earlier-task",
+        connectionId: t.account.connectionId, apiKey: "fixture", agentIds: t.agentIds, allAgents: false }, "fixture-threshold-earlier-task-repaired");
+      const wakeup = vi.fn(async (_agentId, opts) => {
+        await db.insert(agentWakeupRequests).values({ companyId, agentId: _agentId, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+        return null;
+      });
+      for (const interactionId of [earlierCard!.id, card!.interactionId!]) {
+        await intents.complete(interactionId, t.account.connectionId, t.userId);
+        await connectionIntentDeliveryService(db, { wakeup } as never).deliver(interactionId);
+      }
+      expect(wakeup.mock.calls.map(([agentId]) => agentId).sort()).toEqual([firstAgent, secondAgent].sort());
+    });
+
     it("resets the count after a successful run", async () => {
       const t = await setup("reset");
       const attribution = await t.attributionFor(t.agentIds[0]!);
