@@ -22,13 +22,15 @@ import { StatusIcon } from "./StatusIcon";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Identity } from "./Identity";
-import type { Issue, IssueStatus } from "@paperclipai/shared";
+import type { Issue, IssueDisplayStatus, IssueStatus, Project } from "@paperclipai/shared";
 import { AlertTriangle } from "lucide-react";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
 import { collectSubtreeLiveCounts } from "../lib/liveIssueIds";
 import { cn } from "../lib/utils";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { brandChipBadge } from "@/lib/status-colors";
+import { HorizontalScrollViewport } from "./HorizontalScrollViewport";
 
 export const KANBAN_BOARD_HIGH_VOLUME_THRESHOLD = 100;
 export const KANBAN_COLUMN_PAGE_SIZE_OPTIONS = [10, 25, 50] as const;
@@ -42,11 +44,12 @@ export const boardStatuses = [
   "backlog",
   "todo",
   "in_progress",
+  "monitoring",
   "in_review",
   "blocked",
   "done",
   "cancelled",
-] as const satisfies readonly IssueStatus[];
+] as const satisfies readonly IssueDisplayStatus[];
 
 const defaultKanbanColumnTone = {
   rail: "border-border bg-muted/20",
@@ -61,7 +64,7 @@ const defaultKanbanColumnTone = {
 // Every column carries a status-hued tint (matching the app-wide status
 // vocabulary: gray backlog, amber todo, blue in-progress, violet review,
 // red blocked, green done) so no column reads as accidentally unstyled.
-export const kanbanColumnTones: Partial<Record<IssueStatus, typeof defaultKanbanColumnTone>> = {
+export const kanbanColumnTones: Partial<Record<IssueDisplayStatus, typeof defaultKanbanColumnTone>> = {
   backlog: {
     rail: "border-border bg-muted/30",
     railOver: "bg-muted/50 ring-1 ring-neutral-400/25",
@@ -127,8 +130,8 @@ export const kanbanColumnTones: Partial<Record<IssueStatus, typeof defaultKanban
   },
 };
 
-export function getKanbanColumnTone(status: IssueStatus) {
-  return kanbanColumnTones[status] ?? defaultKanbanColumnTone;
+export function getKanbanColumnTone(status: IssueDisplayStatus) {
+  return kanbanColumnTones[status === "monitoring" ? "in_progress" : status] ?? defaultKanbanColumnTone;
 }
 
 function statusLabel(status: string): string {
@@ -137,9 +140,10 @@ function statusLabel(status: string): string {
 
 export function resolveKanbanTargetStatus(overId: string, issues: Issue[]): IssueStatus | null {
   if ((boardStatuses as readonly string[]).includes(overId)) {
-    return overId as IssueStatus;
+    return overId === "monitoring" ? null : overId as IssueStatus;
   }
-  return issues.find((issue) => issue.id === overId)?.status ?? null;
+  const target = issues.find((issue) => issue.id === overId);
+  return target?.displayStatus === "monitoring" ? null : target?.status ?? null;
 }
 
 interface Agent {
@@ -150,11 +154,15 @@ interface Agent {
 interface KanbanBoardProps {
   issues: Issue[];
   agents?: Agent[];
+  projectById?: ReadonlyMap<string, Pick<Project, "name" | "color">>;
+  showProjects?: boolean;
   liveIssueIds?: Set<string>;
   compactCards?: boolean;
   collapsedStatuses?: string[];
   initialVisibleCount?: number;
   revealIncrement?: number;
+  /** Proposed clipping indicators, with a single horizontal scroll owner. */
+  showOverflowFades?: boolean;
   onUpdateIssue: (id: string, data: Record<string, unknown>) => void;
 }
 
@@ -164,6 +172,7 @@ function KanbanColumn({
   status,
   issues,
   agents,
+  projectById,
   liveIssueIds,
   subtreeLiveCounts,
   compactCards = false,
@@ -172,9 +181,10 @@ function KanbanColumn({
   revealIncrement,
   onShowMore,
 }: {
-  status: IssueStatus;
+  status: IssueDisplayStatus;
   issues: Issue[];
   agents?: Agent[];
+  projectById?: KanbanBoardProps["projectById"];
   liveIssueIds?: Set<string>;
   subtreeLiveCounts?: ReadonlyMap<string, number>;
   compactCards?: boolean;
@@ -183,7 +193,7 @@ function KanbanColumn({
   revealIncrement: number;
   onShowMore: () => void;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: status });
+  const { setNodeRef, isOver } = useDroppable({ id: status, disabled: status === "monitoring" });
 
   const isEmpty = issues.length === 0;
   const visibleIssues = collapsed ? [] : issues.slice(0, visibleCount);
@@ -241,6 +251,7 @@ function KanbanColumn({
               key={issue.id}
               issue={issue}
               agents={agents}
+              project={issue.projectId ? projectById?.get(issue.projectId) : undefined}
               isLive={liveIssueIds?.has(issue.id)}
               subtreeLiveCount={subtreeLiveCounts?.get(issue.id) ?? 0}
               compact={compactCards}
@@ -272,6 +283,7 @@ function KanbanColumn({
 function KanbanCard({
   issue,
   agents,
+  project,
   isLive,
   subtreeLiveCount = 0,
   isOverlay,
@@ -280,6 +292,7 @@ function KanbanCard({
 }: {
   issue: Issue;
   agents?: Agent[];
+  project?: Pick<Project, "name" | "color">;
   isLive?: boolean;
   subtreeLiveCount?: number;
   isOverlay?: boolean;
@@ -308,6 +321,7 @@ function KanbanCard({
   return (
     <Card
       ref={setNodeRef}
+      data-issue-row-details={issue.id}
       style={style}
       {...attributes}
       {...listeners}
@@ -376,6 +390,16 @@ function KanbanCard({
             );
           })()}
         </div>
+        {project ? (
+          <Badge variant="outline" className={cn(brandChipBadge.gray, "mt-2 max-w-full min-w-0")} title={project.name}>
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ backgroundColor: project.color ?? "var(--muted-foreground)" }}
+            />
+            <span className="truncate">{project.name}</span>
+          </Badge>
+        ) : null}
       </Link>
     </Card>
   );
@@ -386,11 +410,14 @@ function KanbanCard({
 export function KanbanBoard({
   issues,
   agents,
+  projectById,
+  showProjects = false,
   liveIssueIds,
   compactCards = false,
   collapsedStatuses = [],
   initialVisibleCount = KANBAN_COLUMN_INITIAL_VISIBLE_LIMIT,
   revealIncrement = KANBAN_COLUMN_REVEAL_INCREMENT,
+  showOverflowFades = false,
   onUpdateIssue,
 }: KanbanBoardProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -407,13 +434,14 @@ export function KanbanBoard({
   );
 
   const columnIssues = useMemo(() => {
-    const grouped: Record<IssueStatus, Issue[]> = {} as Record<IssueStatus, Issue[]>;
+    const grouped: Record<IssueDisplayStatus, Issue[]> = {} as Record<IssueDisplayStatus, Issue[]>;
     for (const status of boardStatuses) {
       grouped[status] = [];
     }
     for (const issue of issues) {
-      if (grouped[issue.status]) {
-        grouped[issue.status].push(issue);
+      const status = issue.displayStatus ?? issue.status;
+      if (grouped[status]) {
+        grouped[status].push(issue);
       }
     }
     return grouped;
@@ -455,6 +483,29 @@ export function KanbanBoard({
     // Could be used for visual feedback; keeping simple for now
   }
 
+  const columns = boardStatuses.map((status) => (
+    <KanbanColumn
+      key={status}
+      status={status}
+      projectById={showProjects ? projectById : undefined}
+      issues={columnIssues[status] ?? []}
+      agents={agents}
+      liveIssueIds={liveIssueIds}
+      subtreeLiveCounts={subtreeLiveCounts}
+      compactCards={compactCards}
+      // Compact mode also collapses empty lanes to labeled rails.
+      collapsed={collapsedStatusSet.has(status) || (collapsedStatusSet.size > 0 && columnIssues[status].length === 0)}
+      visibleCount={visibleCountByStatus[status] ?? initialVisibleCount}
+      revealIncrement={revealIncrement}
+      onShowMore={() => {
+        setVisibleState((current) => {
+          const counts = current.paginationKey === paginationKey ? current.counts : {};
+          return { paginationKey, counts: { ...counts, [status]: (counts[status] ?? initialVisibleCount) + revealIncrement } };
+        });
+      }}
+    />
+  ));
+
   return (
     <DndContext
       sensors={sensors}
@@ -462,40 +513,18 @@ export function KanbanBoard({
       onDragOver={handleDragOver}
       onDragEnd={handleDragEnd}
     >
-      <div className="flex gap-3 overflow-x-auto pb-4 -mx-2 px-2">
-        {boardStatuses.map((status) => (
-          <KanbanColumn
-            key={status}
-            status={status}
-            issues={columnIssues[status] ?? []}
-            agents={agents}
-            liveIssueIds={liveIssueIds}
-            subtreeLiveCounts={subtreeLiveCounts}
-            compactCards={compactCards}
-            // Compact mode (any lane explicitly collapsed) also collapses
-            // empty lanes to the same labeled rail, so an empty In Progress
-            // reads like the other rails instead of a lone expanded column.
-            collapsed={collapsedStatusSet.has(status) || (collapsedStatusSet.size > 0 && columnIssues[status].length === 0)}
-            visibleCount={visibleCountByStatus[status] ?? initialVisibleCount}
-            revealIncrement={revealIncrement}
-            onShowMore={() => {
-              setVisibleState((current) => {
-                const counts = current.paginationKey === paginationKey ? current.counts : {};
-                return {
-                  paginationKey,
-                  counts: {
-                    ...counts,
-                    [status]: (counts[status] ?? initialVisibleCount) + revealIncrement,
-                  },
-                };
-              });
-            }}
-          />
-        ))}
-      </div>
+      {showOverflowFades
+        ? <HorizontalScrollViewport label="Task board columns" contentClassName="flex gap-3 pb-4 px-2">{columns}</HorizontalScrollViewport>
+        : <div className="flex gap-3 overflow-x-auto pb-4 -mx-2 px-2">{columns}</div>}
       <DragOverlay>
         {activeIssue ? (
-          <KanbanCard issue={activeIssue} agents={agents} isOverlay compact={compactCards} />
+          <KanbanCard
+            issue={activeIssue}
+            agents={agents}
+            project={showProjects && activeIssue.projectId ? projectById?.get(activeIssue.projectId) : undefined}
+            isOverlay
+            compact={compactCards}
+          />
         ) : null}
       </DragOverlay>
     </DndContext>

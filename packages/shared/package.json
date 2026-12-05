@@ -12,9 +12,12 @@
     "directory": "packages/shared"
   },
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./telemetry": "./src/telemetry/index.ts",
+    "./sdk": "./src/sdk/index.ts",
+    "./headless": "./src/headless/index.ts",
     "./*": "./src/*.ts"
   },
   "publishConfig": {
@@ -27,6 +30,14 @@
       "./telemetry": {
         "types": "./dist/telemetry/index.d.ts",
         "import": "./dist/telemetry/index.js"
+      },
+      "./sdk": {
+        "types": "./dist/sdk/index.d.ts",
+        "import": "./dist/sdk/index.js"
+      },
+      "./headless": {
+        "types": "./dist/headless/index.d.ts",
+        "import": "./dist/headless/index.js"
       },
       "./*": {
         "types": "./dist/*.d.ts",
@@ -45,7 +56,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "zod": "^4.4.3",
+    "zod": "^4.6.6",
     "three": "0.185.1"
   },
   "devDependencies": {

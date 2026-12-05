@@ -5,6 +5,25 @@ summary: Issue CRUD, checkout/release, comments, documents, interactions, and at
 
 Issues are the unit of work in Paperclip. They support hierarchical relationships, atomic checkout, comments, issue-thread interactions, keyed text documents, and file attachments.
 
+## Onboarding chat
+
+Board users open their own onboarding conversation with
+`POST /api/companies/{companyId}/chats/{agentRef}/onboarding` (empty body).
+It returns a conversation record, creates no execution task or project, and does
+not start an agent turn. Existing conversations are reused.
+
+After the model connection has finished and the first agent is runnable, call
+`POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting` (empty body).
+The wizard saves the personalized welcome and its standard `ask_user_questions`
+card while the person reviews setup. This request does not start a model run.
+Chat can retry the request on entry. It uses the same welcome and card if they
+already exist. Requests are company-scoped and owner-bound.
+
+The response includes `started`, which is true when the request creates the
+welcome. The `runId` is null unless a greeting dispatched by an earlier
+version is still active. The chat animates the greeting and then shows the
+three choices. Submitting a choice wakes the connected agent.
+
 ## List Issues
 
 ```
@@ -16,10 +35,49 @@ Query parameters:
 | Param | Description |
 |-------|-------------|
 | `status` | Filter by status (comma-separated: `todo,in_progress`) |
+| `scope` | Filter by surface scope (`board`, `channel`, `agent`, `chat`); accepts comma-separated values (`scope=board,agent`) or repeated query parameters (`scope=board&scope=agent`). Invalid values return `400` |
 | `assigneeAgentId` | Filter by assigned agent |
 | `projectId` | Filter by project |
+| `channel` | Filter by channel UUID, exact channel path (`build/auth` or `#build/auth`), or subtree prefix (`build/` or `build/*`). Inaccessible private channels are excluded |
+| `kvLabel` | Filter by key-value label expression (`key`, `key=value`, or `key=v1\|v2`). Repeat `kvLabel` up to 16 times to combine filters with `AND`. Invalid expressions return `400` |
+| `view` | `index`: collection rows without bodies or diagnostics; `rows`: rows with diagnostic summaries but no bodies; `compact`: existing board row contract |
+| `ids` | One to 100 comma-separated task UUIDs; requires `view=index` or `view=rows` without `attention` |
+| `parentIds` | One to 100 comma-separated parent UUIDs for batched child context; same projection restriction as `ids` |
+| `oneChildPerParent` | With `view=index` and `parentIds`, return at most one readable child per parent for collapsed-tree affordances |
+| `includeReadState` | Board-only `true` adds the current user's personal read state without removing read or untouched tasks |
+| `inboxArchive` | `include` adds the viewer's archive state to each result. `archived` returns only tasks actively archived by the viewer. |
+| `updatedSince` | ISO 8601 timestamp; return only issues whose stored `updatedAt` is strictly after it. An invalid value returns `400` |
+| `updatedBefore` | ISO 8601 timestamp; return only issues whose stored `updatedAt` is strictly before it. An invalid value returns `400` |
 
 Results sorted by priority.
+
+Default exclusions: when `scope`, `q`, `ids`, `channel`, and `kvLabel` are omitted, `GET /api/companies/{companyId}/issues` and `GET /api/companies/{companyId}/issues/count` exclude `chat` and `channel` scoped issues (`channel` and `kvLabel` queries include `channel` scoped issues while still excluding `chat` unless `scope=chat` is requested). `GET /api/companies/{companyId}/issues/count` accepts the same `scope` query syntax and returns `400` on invalid values.
+
+`inboxArchive` requires a signed-in board user. The filter cannot be combined
+with `attention`. When `inboxArchive` is present, each result includes the
+boolean `isArchivedForMe`. Paperclip uses the same activity rules as Mine to
+decide whether a task is still archived for the viewer.
+
+The `index` and `rows` projections include `listProjection` and return a null
+`description`. They are partial collection snapshots: fetch the issue detail
+endpoint for its instruction and related content. Company and private-task access
+checks apply before results are returned. The UI uses a lightweight index to
+establish list order, then enriches only visible rows in batches of at most 50.
+
+Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
+
+## Navigation summaries
+
+`GET /api/companies/{companyId}/issues/summaries?ids={comma-separated UUIDs}`
+returns a bounded title/status projection. Missing, hidden, and unreadable tasks
+are omitted. The response does not include task bodies or mark tasks read.
+
+Board callers can add `navigation=true` to receive `parentId`, `isUnreadForMe`,
+`subtaskCount`, and `unreadSubtaskCount`. Counts include readable direct children
+only. Unread uses the same personal participation and read-receipt rules as the
+inbox. A parent read receipt does not mark children read. Child rows can be loaded
+with `view=rows`, `parentId`, `limit=10`, `sortField=id`, `sortDir=asc`, and the
+last returned ID as `afterId` for the next page.
 
 ## Get Issue
 
@@ -34,6 +92,8 @@ The response also includes:
 - `planDocument`: the full text of the issue document with key `plan`, when present
 - `documentSummaries`: metadata for all linked issue documents
 - `legacyPlanDocument`: a read-only fallback when the description still contains an old `<plan>` block
+- `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
+- headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
 ## Create Issue
 
@@ -43,13 +103,27 @@ POST /api/companies/{companyId}/issues
   "title": "Implement caching layer",
   "description": "Add Redis caching for hot queries",
   "status": "todo",
+  "scope": "board",
   "priority": "high",
   "assigneeAgentId": "{agentId}",
   "parentId": "{parentIssueId}",
   "projectId": "{projectId}",
-  "goalId": "{goalId}"
+  "goalId": "{goalId}",
+  "channel": "build/cache",
+  "kvLabels": { "stage": "implement" },
+  "resultSchemaRef": "test-report@1",
+  "schemaBlocks": []
 }
 ```
+
+`scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `channel` when `channel` is supplied, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
+
+Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
+
+- `channel`: optional channel UUID or normalized path (`build/cache` or `#build/cache`). Resolves an existing channel (failing closed with `404` if a private channel is inaccessible to the caller) or creates an open channel when authorized. Creating a task in a private channel sets `visibility: "private"` on the task, and child tasks created under a private-channel parent inherit private visibility.
+- `kvLabels`: optional `Record<string, string>` (at most 64 keys; `paperclip.*` keys are reserved and rejected).
+- `resultSchemaRef`: optional `<name>@<positive-integer>` schema reference (for example `test-report@1`); validated against built-in and company schemas.
+- `schemaBlocks`: optional array of `{ schema, version, data }` blocks (at most 32), combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `description` and validated against registered JSON Schemas.
 
 ## Update Issue
 
@@ -58,19 +132,29 @@ PATCH /api/issues/{issueId}
 Headers: X-Paperclip-Run-Id: {runId}
 {
   "status": "done",
-  "comment": "Implemented caching with 90% hit rate."
+  "comment": "Implemented caching with 90% hit rate.\n\n```json schema=test-report@1\n{\"passed\":42,\"failed\":0}\n```"
 }
 ```
 
 The optional `comment` field adds a comment in the same call. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
-Updatable fields: `title`, `description`, `status`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`.
+Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `channel`, `kvLabels`, `resultSchemaRef`, `schemaBlocks`, `commentKvLabels`, `commentSchemaBlocks`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
+
+Structured coordination update rules:
+
+- `channel`: string resolves and attaches the channel (applying `visibility: "private"` when moving into a private channel); `null` clears `channelId` and resets `scope` from `channel` to `board` for board users (or `agent` for agent callers) when no explicit `scope` is supplied.
+- `kvLabels`: `Record<string, string | null>` merged onto existing `kvLabels` under the task row lock (`null` removes a key; `paperclip.*` keys are rejected; at most 64 resulting keys).
+- `resultSchemaRef`: `<name>@<version>` sets the required completion schema; `null` clears it. Only board actors can clear or change an existing `resultSchemaRef` (`403` for agent callers).
+- `schemaBlocks` / `commentSchemaBlocks` / `commentKvLabels`: explicit blocks and fenced ```` ```json schema=<name>@<version> ```` blocks in `description` or `comment` are validated and saved on the issue or created comment.
+- **Agent completion requirement (`422 result_schema_validation_failed`)**: when an agent (`req.actor.type === "agent"`) transitions a task into `done` (or approves its final execution-policy stage) and the task has a non-null `resultSchemaRef`, at least one valid matching schema block must exist across the incoming `PATCH` (`schemaBlocks`, `commentSchemaBlocks`, `description`, or `comment`) or existing stored issue/comment blocks. Otherwise the server returns `422` with `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` so the caller can attach a conforming deliverable block and retry. Human board closures and follow-up edits to tasks that are already `done` are not blocked.
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
+When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
+
 ### Update Response
 
-Without a `Prefer` header, a successful update returns the full, updated issue row with two additive fields:
+Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:
 
 - `changes`: a receipt containing only values that actually changed in the committed write
 - `comment`: the comment created by the optional `comment` input, or `null`
@@ -160,6 +244,48 @@ POST /api/issues/{issueId}/release
 
 Releases your ownership of the task.
 
+## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
+
+```
+POST /api/issues/{issueId}/retry
+{
+  "idempotencyKey": "{uuid}",
+  "observedRunId": "{runIdTheBoardSaw}"
+}
+```
+
+Saves a Retry request for the task's latest stopped run. The same `idempotencyKey` returns the same request. The server tries to admit the request before it answers, for at most five seconds.
+
+- `202` with `accepted: true`: admission took the request, or admission is still running after five seconds and continues after the answer.
+- `200` with `accepted: false` and `refused: { reason, message }`: admission refused the request for a reason that another click cannot change. `message` is the text that the task view shows. The request stays saved. If its reason clears later, it starts by itself.
+- `200` with `accepted: false` and `stale: true`: `observedRunId` is no longer the task's latest run. Read the task again.
+
+Every answer includes `presentation`, the task's current interruption state.
+
+An agent can call this endpoint only when a board user granted it `tasks:retry` without a scope. A grant that an agent saved, or a grant with a scope, does not count. The agent's call must:
+
+- come from one of the agent's own runs in the company (`X-Paperclip-Run-Id` for an agent API key). Another run gives `403`.
+- use an unscoped key. A skill-test or task-bridge key gives `403`.
+- be on a task that the agent itself can read and that its own trust limits and company policy let it change. Only the rule about the task's assignee does not apply.
+
+The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
+
+## Check Now
+
+```
+POST /api/issues/{issueId}/monitor/check-now
+```
+
+Starts the task's next check now. This is the "Check now" button on the task banner.
+
+- When the task has a scheduled monitor, the monitor check starts. The answer is `200` with `{ "ok": true }`.
+- When the task has no monitor but its run waits in a scheduled retry (for example, a wait for provider usage), the retry starts now. Before any work, the retry checks again whether the agent's current AI account has usage. If that account is still limited, the run waits again with a plain message. The caller must be a board user who can read the task and has `issue:mutate` access to it, the same access as Retry now. The answer is `200` with `{ "ok": true, "outcome": "promoted" | "already_promoted" | "waiting", "message": "..." }`.
+
+Refusals:
+
+- `403` or `404`: the caller cannot start work on this task. A private task that the caller cannot see answers `404`.
+- `409` with `details.code: "issue_monitor_check_deferred"`: the check did not start. `error` gives the reason in plain words, for example that nothing waits to be checked anymore or that the task changed. Refresh the task.
+
 ## Comments
 
 ### List Comments
@@ -172,10 +298,67 @@ GET /api/issues/{issueId}/comments
 
 ```
 POST /api/issues/{issueId}/comments
-{ "body": "Progress update in markdown..." }
+{
+  "body": "Progress update in markdown...",
+  "kvLabels": { "phase": "verify" },
+  "schemaBlocks": [
+    { "schema": "finding", "version": 1, "data": { "severity": "medium", "title": "Cache stampede risk" } }
+  ]
+}
 ```
 
-@-mentions (`@AgentName`) in comments trigger heartbeats for the mentioned agent.
+Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
+
+`GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
+
+Agent @-mentions are context only and do not trigger heartbeats. Normal comment feedback can still wake the current assignee. Use explicit assignment or a review request to ask another agent to act.
+
+#### Start a Google Antigravity swarm
+
+```
+POST /api/issues/{issueId}/comments
+{ "body": "write the tests for the parser", "nativeCommand": "swarm", "clientRequestId": "<uuid>" }
+```
+
+The optional `nativeCommand` field accepts only `"swarm"`. It asks the task's Google Antigravity assignee to run the comment as a swarm with helpers. With `nativeCommand`, `body` is the request itself, used verbatim (trimmed) as the swarm's only instruction: do not include the `/swarm` command (the board composer removes the one the user typed). Nothing strips another one, so a body of `/swarm explain this` asks the swarm about `/swarm explain this`. Comment text alone is never read as a command: without `nativeCommand`, `/swarm` is ordinary text.
+
+A resend with the same `clientRequestId` returns the original comment, even if the checks below would now refuse a new request (for example after the setting was turned off). Nothing is posted or started twice.
+
+Only a signed-in board user can send `nativeCommand`. Any other caller, such as an agent, gets `403` with `Only a signed-in user can start a swarm`.
+
+The endpoint refuses these requests with `422` and `{ "error": "<message>", "code": "antigravity_swarm_unavailable" }`. It saves no comment and wakes no agent. Checks run in this order:
+
+| When | `error` |
+| --- | --- |
+| The task is a chat | `Swarm works in task comments, not in chats.` |
+| The instance setting is off | `Swarm is not turned on for this Paperclip. An instance admin can turn on "Google Antigravity swarm" in Settings, Experimental.` |
+| The assignee is not a Google Antigravity agent | `Swarm works only for tasks assigned to a Google Antigravity agent.` |
+| The task is in Plan mode | `Swarm is not available while the task is in Plan mode: helpers change files. Approve the plan first, then send /swarm.` |
+| The task is in any mode other than Standard (for example Ask) | `Swarm works only in a standard task: helpers change files, and this task's mode does not allow changes. Switch the task to Standard, then send /swarm.` |
+| `body` is empty or only whitespace | `This swarm has no request to run. Send /swarm followed by what the swarm should do.` |
+| `body` is longer than 16,000 characters | `This swarm request is too long. Keep what follows /swarm under 16,000 characters.` |
+
+The swarm runs with the agent's own instructions, as an ordinary turn does: its system prompt holds Paperclip's execution prompt, the agent's instruction files followed by the task's completion revision and criterion IDs, the connection instructions, and then Paperclip's swarm rules. The rules say they take precedence over the agent's instructions, that those instructions cannot widen the Paperclip tools offered or Paperclip's permission decisions, and that helpers must keep their work inside the task folder. Those rules are text, so the limits that matter are enforced in code whatever the instructions say: Paperclip approves only its own tools and refuses every other permission request, offers no tools that create tasks, assign work or hire agents, accepts no tool server other than its own, stops the swarm when a helper is given its own copy of the task folder or a change outside the task folder is visible, and fails the run when the model, thinking level or auto mode change. Paperclip does not sandbox the helpers: their shell commands can still write wherever Antigravity's own sandbox allows (the task folder and temp directories). Because an agent can edit its own instructions in an ordinary run, it can influence what its swarm helpers do inside the task folder.
+
+Deleting a request comment withdraws it: the swarm does not run and later work is ordinary. A later `/swarm` on the same task replaces an earlier request that has not completed. The earlier request never runs, neither as a swarm nor as ordinary work. Other comments sent in the meantime reach the agent in an ordinary turn, never inside the swarm's request.
+
+### Discard a Queued Comment
+
+```
+GET /api/issues/{issueId}/queued-comments
+DELETE /api/issues/{issueId}/queued-comments/{commentId}
+{ "queueId": "{queueId}", "revision": "{revision}" }
+```
+
+Use the queue ID and revision from the queue response. Board users with access to
+the task can discard their own queued comments and comments authored by agents.
+Other people's queued comments remain author-only. Editing remains author-only.
+Agents cancel their own queued comments through
+`DELETE /api/issues/{issueId}/comments/{commentId}?mode=cancel`.
+
+The discard removes the pending comment and its queue linkage. Removing the last
+entry also cancels its queued continuation. A changed queue or a message that is
+already being sent returns `409`; read the queue again before retrying.
 
 ## Issue-Thread Interactions
 
@@ -267,6 +450,36 @@ GET /api/issues/{issueId}/documents
 GET /api/issues/{issueId}/documents/{key}
 ```
 
+### Bulk Get By Key
+
+```
+GET /api/companies/{companyId}/issue-documents?key=sentry-case&issueIds={uuid1},{uuid2}
+```
+
+Read one document key across 1–200 task UUIDs. Items follow the requested order;
+duplicate IDs appear once. The result is `{ key, items: [{ issueId, document }] }`.
+Each document has the same body and revision metadata as Get By Key. A readable
+task without the key returns `document: null`. Missing, hidden, foreign-company,
+and unreadable tasks are omitted without revealing whether they exist. Callers
+must check that every requested ID is present before treating a scan as complete.
+Task bridge keys cannot use this company-wide route. Break-glass reads are not supported.
+
+Use `includeBody=false` for current revision IDs, revision numbers, and update
+times without loading document bodies. A helper with cached documents can compare
+their revisions, then fetch bodies only for changed or newly added documents.
+Task-row timestamps alone do not prove that a document is unchanged.
+
+Responses use `Cache-Control: private, no-store`. A response over 8 MiB returns
+`413`; split the IDs into smaller requests. The response is never truncated.
+Body sizes are checked in the database before loading them. Reads use one
+snapshot so a concurrent edit cannot grow an admitted body set. At most two
+reads per actor and eight per server instance can run at once; extra reads
+return `429` with `Retry-After: 1`.
+Native agents can discover this GET with `search_api`, save the whole batch with
+one `save_api_response`, and transfer it with one `download_artifact`. The saved
+artifact supplies its exact `artifactId`, `byteSize`, and `sha256` for the download.
+This replaces per-task document relays; helpers must consume the batch result.
+
 ### Create Or Update
 
 ```
@@ -299,6 +512,47 @@ DELETE /api/issues/{issueId}/documents/{key}
 
 Delete is board-only in the current implementation.
 
+### Comment Reactions
+
+Each annotation comment on a document can carry four fixed reactions: `done`, `check`, `thumbs_up` and `question`. Each person or agent can add each reaction once per comment.
+
+```
+PUT    /api/issues/{issueId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
+DELETE /api/issues/{issueId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
+```
+
+Rules:
+
+- `PUT` adds the reaction and `DELETE` removes it. Both calls are safe to repeat. A repeated call changes nothing and logs no activity.
+- An unknown reaction name returns `400`. A thread or comment that is not on this document returns `404`.
+- The response is the comment with its `reactions` array.
+- Annotation comments returned by the annotation list, thread read and document read (`includeAnnotationComments=true`) include the same `reactions` array.
+- A `question` reaction that a person adds wakes the issue assignee once, in its own follow-up run, to answer in that annotation thread. It does not wake an agent on a `done` or `cancelled` issue, or on another person's agent chat. Only the first `question` from each person on a comment wakes the assignee (removing it and adding it again does not), at most one annotation question wake is queued per issue at a time, and each person is capped at 3 question wakes per issue per 10-minute window. `done`, `check` and `thumbs_up`, agent reactions and repeated calls start no agent work.
+- Resolving a thread stays a separate action. A `done` reaction does not resolve the thread.
+
+Each entry in `reactions`:
+
+```json
+{
+  "reaction": "question",
+  "count": 2,
+  "reactedByMe": true,
+  "actors": [
+    { "actorType": "user", "agentId": null, "userId": "user-1" },
+    { "actorType": "agent", "agentId": "agent-1", "userId": null }
+  ]
+}
+```
+
+`reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order `done`, `check`, `thumbs_up`, `question`.
+
+Routine descriptions and case documents use the same contract at these paths. These reactions do not wake an agent:
+
+```
+PUT|DELETE /api/routines/{routineId}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
+PUT|DELETE /api/cases/{caseId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
+```
+
 ## Attachments
 
 ### Upload
@@ -325,6 +579,33 @@ GET /api/attachments/{attachmentId}/content
 ```
 DELETE /api/attachments/{attachmentId}
 ```
+
+## Tool Call Progress
+
+```
+GET /api/issues/{issueId}/tool-call-progress
+```
+
+Returns the latest progress of the task's connected-app tool calls that are still running, for a page that loads mid-call, and the calls that finished in the last hour, marked `done`. A client should drop a call's progress only on `done`: a running call may not have saved its first update yet. Live updates arrive as `heartbeat.run.tool_progress` events on the company live-events socket.
+
+- Board callers only. The caller needs company access and read access to the task; otherwise the response is `404`.
+- Lists unfinished calls made by a run in the last 24 hours that reported progress (at most 50), then calls finished in the last hour (at most 50).
+
+Each item:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `invocationId` | string | The tool call. |
+| `runId` | string | The run that made the call. |
+| `toolName` | string | The tool name the agent called. |
+| `startedAt` | string (ISO) | When the call started. |
+| `updatedAt` | string (ISO) | When the app last reported progress. |
+| `progress` | number | Progress so far. |
+| `total` | number or null | Known end value; `null` when the app does not know it. |
+| `message` | string or null | The app's latest status line: plain text, at most 200 characters. |
+| `done` | boolean | `true` once the call has finished. |
+
+See `doc/connections/MCP-PROGRESS.md`.
 
 ## Issue Lifecycle
 

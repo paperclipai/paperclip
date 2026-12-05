@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { dashboardService, getUtcMonthStart } from "../services/dashboard.ts";
+import { selectDashboardRunIds } from "../services/dashboard-run-selection.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -48,12 +49,139 @@ describeEmbeddedPostgres("dashboard service", () => {
 
   afterEach(async () => {
     await db.delete(heartbeatRuns);
+    await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
   });
 
   afterAll(async () => {
     await tempDb?.cleanup();
+  });
+
+  it("selects distinct task cards before limiting and keeps taskless runs separate", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    const repeatedIssueId = randomUUID();
+    const otherIssueId = randomUUID();
+    const activeRunId = randomUUID();
+    const otherTaskRunId = randomUUID();
+    const tasklessRunId = randomUUID();
+
+    await db.insert(companies).values([
+      { id: companyId, name: "Dashboard cards", issuePrefix: "CARDS" },
+      { id: otherCompanyId, name: "Other company", issuePrefix: "OTHER" },
+    ]);
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Builder", role: "engineer", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
+      { id: otherAgentId, companyId: otherCompanyId, name: "Other", role: "engineer", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      ...Array.from({ length: 6 }, (_, index) => ({
+        id: randomUUID(), companyId, agentId, status: "succeeded",
+        contextSnapshot: { issueId: repeatedIssueId },
+        createdAt: new Date(`2026-04-10T10:0${index}:00.000Z`),
+      })),
+      { id: activeRunId, companyId, agentId, status: "running", contextSnapshot: { issueId: repeatedIssueId }, createdAt: new Date("2026-04-10T08:00:00.000Z") },
+      { id: otherTaskRunId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId: otherIssueId }, createdAt: new Date("2026-04-10T09:04:00.000Z") },
+      { id: tasklessRunId, companyId, agentId, status: "succeeded", createdAt: new Date("2026-04-10T09:03:00.000Z") },
+      { id: randomUUID(), companyId: otherCompanyId, agentId: otherAgentId, status: "running", contextSnapshot: { issueId: otherIssueId }, createdAt: new Date("2026-04-10T11:00:00.000Z") },
+    ]);
+
+    expect(await selectDashboardRunIds(db, companyId, 3)).toEqual([
+      activeRunId, otherTaskRunId, tasklessRunId,
+    ]);
+  });
+
+  it("collapses task cards on native issue id before context issue or task id", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const nativeIssueId = randomUUID();
+    const staleContextIssueId = randomUUID();
+    const taskId = randomUUID();
+    const otherIssueId = randomUUID();
+    const activeNativeRunId = randomUUID();
+    const newerNativeRunId = randomUUID();
+    const newerTaskRunId = randomUUID();
+    const olderTaskRunId = randomUUID();
+    const otherIssueRunId = randomUUID();
+
+    await db.insert(companies).values({ id: companyId, name: "Native cards", issuePrefix: "NAT" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Builder", role: "engineer", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: activeNativeRunId, companyId, agentId, status: "running", nativeIssueId,
+        contextSnapshot: { taskId: randomUUID() },
+        createdAt: new Date("2026-04-10T08:00:00.000Z"),
+      },
+      {
+        // Sorts ahead of the distinct issue. Without nativeIssueId this occupies a slot.
+        id: newerNativeRunId, companyId, agentId, status: "succeeded", nativeIssueId,
+        contextSnapshot: { issueId: staleContextIssueId },
+        createdAt: new Date("2026-04-10T09:40:00.000Z"),
+      },
+      {
+        // Sorts ahead of the older run for the same task. Without taskId both are kept.
+        id: newerTaskRunId, companyId, agentId, status: "succeeded",
+        contextSnapshot: { taskId },
+        createdAt: new Date("2026-04-10T09:35:00.000Z"),
+      },
+      {
+        id: olderTaskRunId, companyId, agentId, status: "succeeded",
+        contextSnapshot: { taskId },
+        createdAt: new Date("2026-04-10T09:20:00.000Z"),
+      },
+      {
+        id: otherIssueRunId, companyId, agentId, status: "succeeded",
+        contextSnapshot: { issueId: otherIssueId },
+        createdAt: new Date("2026-04-10T09:10:00.000Z"),
+      },
+    ]);
+
+    expect(await selectDashboardRunIds(db, companyId, 3)).toEqual([
+      activeNativeRunId, newerTaskRunId, otherIssueRunId,
+    ]);
+  });
+
+  it("collapses task cards on the bound issue id before context ids", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const boundIssueId = randomUUID();
+    const otherIssueId = randomUUID();
+    const boundRunId = randomUUID();
+    const contextRunId = randomUUID();
+    const otherIssueRunId = randomUUID();
+
+    await db.insert(companies).values({ id: companyId, name: "Bound cards", issuePrefix: "BND" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Builder", role: "engineer", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(issues).values({ id: boundIssueId, companyId, title: "Bound task" });
+    await db.insert(heartbeatRuns).values([
+      {
+        // Bound to the issue, with a stale context id. Without issueId this occupies two slots.
+        id: boundRunId, companyId, agentId, status: "succeeded", scopeKind: "issue", issueId: boundIssueId,
+        contextSnapshot: { issueId: randomUUID() },
+        createdAt: new Date("2026-04-10T09:40:00.000Z"),
+      },
+      {
+        id: contextRunId, companyId, agentId, status: "succeeded",
+        contextSnapshot: { issueId: boundIssueId },
+        createdAt: new Date("2026-04-10T09:30:00.000Z"),
+      },
+      {
+        id: otherIssueRunId, companyId, agentId, status: "succeeded",
+        contextSnapshot: { issueId: otherIssueId },
+        createdAt: new Date("2026-04-10T09:10:00.000Z"),
+      },
+    ]);
+
+    expect(await selectDashboardRunIds(db, companyId, 2)).toEqual([boundRunId, otherIssueRunId]);
   });
 
   it("aggregates the full 14-day run activity window without recent-run truncation", async () => {
@@ -236,5 +364,55 @@ describeEmbeddedPostgres("dashboard service", () => {
     });
     // process_lost kills that recovered must not leak into the failed breakdown.
     expect(bucket?.failedByErrorCode.process_lost).toBeUndefined();
+  });
+
+  it("counts a recovered shutdown interrupt toward recovered, not other", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const day = utcDay(-1);
+    const shutdown = randomUUID();
+    const shutdownRetry = randomUUID();
+    const stranded = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "running",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const base = {
+      companyId,
+      agentId,
+      invocationSource: "assignment" as const,
+      createdAt: day,
+    };
+    await db.insert(heartbeatRuns).values([
+      { ...base, id: shutdown, status: "interrupted", errorCode: "server_shutdown_interrupted" },
+      { ...base, id: shutdownRetry, status: "succeeded", retryOfRunId: shutdown },
+      { ...base, id: stranded, status: "interrupted", errorCode: "server_shutdown_interrupted" },
+    ]);
+
+    const summary = await dashboardService(db).summary(companyId);
+    const bucket = summary.runActivity.find((entry) => entry.date === utcDateKey(day));
+    expect(bucket).toMatchObject({
+      succeeded: 1,
+      recovered: 1,
+      failed: 0,
+      other: 1,
+      total: 3,
+      failedByErrorCode: {},
+    });
   });
 });
