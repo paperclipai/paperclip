@@ -52,6 +52,15 @@ const SENSITIVE_KEYS = new Set<string>([
   "secret",
   "client_secret",
   "clientsecret",
+  // api_key connectors whose provider issues an OAuth client (Tailscale and
+  // similar) name the vaulted secret field `oauthClientSecret`. The client id
+  // identifies the OAuth app and stays legible so a failed setup is debuggable.
+  "oauthclientsecret",
+  "oauth_client_secret",
+  // Credential header names as they appear in flattened `headers.<name>` paths.
+  "x-api-key",
+  "x-auth-token",
+  "x-access-token",
   "access_token",
   "accesstoken",
   "refresh_token",
@@ -132,8 +141,23 @@ const URLISH_KEYS = new Set<string>([
   "login_url",
 ]);
 
+// Connector setup bodies flatten provider config paths into single keys
+// (`credentials.oauthClientSecret`, `headers.X-Api-Key`). Such a key never
+// equals a name in SENSITIVE_KEYS, so the envelope that carries it
+// (`credentialValues`) is redacted by name above. That leaves the same keys
+// exposed wherever they travel without that envelope: a legacy or malformed
+// body, a different container name, or a future flow that spreads them at the
+// top level. A flattened path keeps its sensitive segment, so treat the path
+// as sensitive when any segment is, and treat every `headers.<name>` path as a
+// credential header because the only flows that flatten headers this way are
+// the ones projecting secrets into outbound requests.
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase());
+  const lowered = key.toLowerCase();
+  if (SENSITIVE_KEYS.has(lowered)) return true;
+  if (!lowered.includes(".")) return false;
+  const segments = lowered.split(".");
+  if (segments[0] === "headers" && segments.length > 1) return true;
+  return segments.some((segment) => SENSITIVE_KEYS.has(segment));
 }
 
 function isUrlishKey(key: string): boolean {
