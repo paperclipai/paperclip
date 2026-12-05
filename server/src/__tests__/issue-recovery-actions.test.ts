@@ -2060,6 +2060,52 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     ]);
   });
 
+  it("finds source runs recorded only as evidence.latestRunId in the run-specific read", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const latestRunId = randomUUID();
+    const runId = randomUUID();
+    const otherRunId = randomUUID();
+    const base = {
+      companyId,
+      sourceIssueId,
+      kind: "active_run_watchdog" as const,
+      status: "resolved" as const,
+      outcome: "blocked" as const,
+      ownerType: "board" as const,
+      returnOwnerAgentId: coderId,
+      cause: "legacy_execution_requires_reconciliation" as const,
+      nextAction: "Preserve recorded work without replay.",
+    };
+    const [latestOnly] = await db.insert(issueRecoveryActions).values({
+      ...base,
+      fingerprint: `latest-run:${latestRunId}`,
+      evidence: { sourceIssueId, latestRunId, latestRunStatus: "failed" },
+    }).returning();
+    const [classic] = await db.insert(issueRecoveryActions).values({
+      ...base,
+      fingerprint: `run:${runId}`,
+      evidence: { runId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+
+    const byLatest = await request(createApp())
+      .get(`/api/issues/${sourceIssueId}/recovery-actions`)
+      .query({ inspectSourceRunId: latestRunId })
+      .expect(200);
+    expect(byLatest.body.actions).toEqual([expect.objectContaining({ id: latestOnly!.id })]);
+
+    const byRunId = await request(createApp())
+      .get(`/api/issues/${sourceIssueId}/recovery-actions`)
+      .query({ inspectSourceRunId: runId })
+      .expect(200);
+    expect(byRunId.body.actions).toEqual([expect.objectContaining({ id: classic!.id })]);
+
+    const unmatched = await request(createApp())
+      .get(`/api/issues/${sourceIssueId}/recovery-actions`)
+      .query({ inspectSourceRunId: otherRunId })
+      .expect(200);
+    expect(unmatched.body.actions).toHaveLength(0);
+  });
+
   it("projects recovery action metadata into the structured wake payload", async () => {
     const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
     const action = await issueRecoveryActionService(db).upsertSourceScoped({
