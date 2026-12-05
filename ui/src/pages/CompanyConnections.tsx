@@ -1,7 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link2 } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { fastResponsesApi } from "../api/fast-responses";
 import { DecisionModelSettingsSection } from "../components/decision-models/DecisionModelSettings";
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
 import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
@@ -11,6 +13,21 @@ export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { enabled } = useFastResponsesEnabled();
+  const [trialFastResponseCompanyId, setTrialFastResponseCompanyId] = useState<string | null>(null);
+  const fastResponseQuery = useQuery({
+    queryKey: ["fast-response", selectedCompanyId],
+    queryFn: () => fastResponsesApi.settings(selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId) && !enabled,
+  });
+  useEffect(() => {
+    if (selectedCompanyId && fastResponseQuery.data?.settings?.usingCloudTrialDefault === true) {
+      setTrialFastResponseCompanyId(selectedCompanyId);
+    }
+  }, [selectedCompanyId, fastResponseQuery.data?.settings?.usingCloudTrialDefault]);
+  const showFastResponseSettings =
+    enabled ||
+    fastResponseQuery.data?.settings?.usingCloudTrialDefault === true ||
+    (Boolean(selectedCompanyId) && trialFastResponseCompanyId === selectedCompanyId);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -38,7 +55,7 @@ export function CompanyConnections() {
       <div className="max-w-2xl border-t border-border pt-8">
         <PromptInjectionPreventionSettingsSection key={`injection-${selectedCompanyId}`} companyId={selectedCompanyId} />
       </div>
-      {enabled && <div className="max-w-2xl border-t border-border pt-8">
+      {showFastResponseSettings && <div className="max-w-2xl border-t border-border pt-8">
         <FastResponseSettingsSection key={`fast-${selectedCompanyId}`} companyId={selectedCompanyId} />
       </div>}
     </div>
