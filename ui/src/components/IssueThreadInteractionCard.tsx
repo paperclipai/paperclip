@@ -1488,8 +1488,8 @@ function AskUserQuestionsCard({
               key={question.id}
               className="rounded-2xl border border-border/70 bg-background/82 p-4 shadow-(--shadow-extract-9)"
             >
-              <div className="flex items-start justify-between gap-3">
-                <div>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 basis-40">
                   <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
                     Question {index + 1}
                   </div>
@@ -1514,7 +1514,7 @@ function AskUserQuestionsCard({
 
               <div className="mt-3 space-y-3">
                 <div
-                  className="grid gap-3"
+                  className="grid grid-cols-1 gap-3"
                   role={question.selectionMode === "single" ? "radiogroup" : "group"}
                   aria-labelledby={`${interaction.id}-${question.id}-prompt`}
                   aria-required={question.selectionMode === "single" && question.required ? true : undefined}
@@ -1614,6 +1614,7 @@ function AskUserQuestionsCard({
                   ) : null}
                 <Button
                   size="sm"
+                  data-wrap-label
                   disabled={!onSubmitInteractionAnswers || !canSubmit || working || cancelling}
                   onClick={() => void handleSubmit()}
                 >
@@ -4563,7 +4564,7 @@ export function IssueThreadInteractionCard({
     // denial with the same audience the header states (PAP-17287).
     <InteractionAudienceContext.Provider value={audience}>
       <CompactArtifactRowContext.Provider value={compactDecision ? artifactRow : null}>
-      <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content space-y-4", ANALYTICS_MASK_CLASS) : cn("rounded-lg border p-5 shadow-none", styles.shell, ANALYTICS_MASK_CLASS)}>
+      <div data-presentation={presentationVariant} className={compactDecision ? cn("coordinator-decision-content min-w-0 space-y-4 wrap-anywhere", ANALYTICS_MASK_CLASS) : cn("min-w-0 rounded-lg border p-5 shadow-none wrap-anywhere", styles.shell, ANALYTICS_MASK_CLASS)}>
         {compactDecision ? <>
           {!bodyNamesDecision ? <CompactDecisionAsk><PromptText>{compactTitle}</PromptText></CompactDecisionAsk> : null}
           {/* Questions and confirmations put the note under their ask (UI1). */}
