@@ -27,4 +27,12 @@ export interface AdapterRegistryEntry {
    * secrets here.
    */
   defaultEnv?: Record<string, string>;
+  /**
+   * Declares that runs of this adapter own a sessioned local child process:
+   * the controller liveness-checks the recorded PID/process group during
+   * recovery and cleans the child up on settlement. Built-in local adapters
+   * are always tracked; external adapters opt in here instead of needing a
+   * server-side allowlist entry.
+   */
+  tracksLocalChildProcess?: boolean;
 }
