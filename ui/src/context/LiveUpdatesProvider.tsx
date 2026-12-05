@@ -2,6 +2,7 @@ import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
+import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
@@ -1722,9 +1723,13 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
-    queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
-    queryClient.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] });
-    queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
+    const chatTaskPanelsUnchanged = payload.chatTaskPanelsUnchanged === true && entityType === "issue" &&
+      (action === "issue.updated" || action === "issue.status_decision_recorded");
+    if (!chatTaskPanelsUnchanged) {
+      queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
+      queryClient.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] });
+      queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
+    }
   }
   const ownActorActivity =
     (actorType === "user" &&
@@ -1871,6 +1876,11 @@ function invalidateActivityQueries(
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        if (action === "issue.comment_added" || action === "issue.queued_comment_steered") {
+          const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
+            ?? readString(readRecord(payload.notificationDetails)?.commentId);
+          void invalidateCommentInputFacts(queryClient, ref, commentId);
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
