@@ -8,7 +8,7 @@ import { createAntigravitySignInRemoval } from "../../antigravity-access-removal
 import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
-import { abandonedInvocationSql } from "./content-deletion.js";
+import { abandonedInvocationSql } from "./tool-invocation-liveness.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { actorBinding, connectionActorUserId } from "../actor.js";
 import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";

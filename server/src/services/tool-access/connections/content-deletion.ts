@@ -26,6 +26,7 @@ import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
 import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
+import { listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
 import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import {
@@ -40,6 +41,8 @@ import {
   type RunInProgress,
 } from "./content-deletion-request.js";
 
+export { settledRunSql } from "./tool-invocation-liveness.js";
+
 export {
   emptyContentDeletionCounts,
   initialContentDeletionProgress,
@@ -51,9 +54,6 @@ const BATCH_SIZE = 200;
 const EVENT_BATCH_SIZE = 1000;
 const STEP_BUDGET_MS = 10_000;
 
-const SETTLED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
-const UNSETTLED_INVOCATION_STATUSES = ["pending", "authorized", "awaiting_approval", "executing"];
-const UNSETTLED_ACTION_REQUEST_STATUSES = ["pending", "approved", "executing"];
 const UNSETTLED_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
 const STRUCTURAL_EVENT_TYPES = [
   "lifecycle",
@@ -148,38 +148,6 @@ function savedResultSql(runId: SQL): SQL {
 
 class ProgressConflict extends Error {}
 
-
-function listSql(values: string[]): SQL {
-  return sql.join(values.map((value) => sql`${value}`), sql`, `);
-}
-
-export function settledRunSql(runId: SQL | typeof toolInvocations.runId): SQL {
-  return sql`exists (select 1 from ${heartbeatRuns} r where r.id = ${runId}
-    and r.status in (${listSql(SETTLED_RUN_STATUSES)})
-    and r.finished_at is not null
-    and r.cost_accounting_pending = false
-    and not exists (select 1 from native_run_finalizations f where f.run_id = r.id
-      and f.phase not in ('committed', 'terminal_failure', 'applied')))`;
-}
-
-function invocationWorkLiveSql(companyId: string): SQL {
-  return sql`((${toolInvocations.runId} is not null and not ${settledRunSql(sql`${toolInvocations.runId}`)})
-    or (${toolInvocations.runId} is null and ${toolInvocations.executionRunId} is null and ${toolInvocations.updatedAt} > now() - interval '10 minutes')
-    or (${toolInvocations.executionRunId} is not null
-      and exists (select 1 from ${heartbeatRuns} retry where retry.id = ${toolInvocations.executionRunId} and retry.company_id = ${companyId})
-      and not ${settledRunSql(sql`${toolInvocations.executionRunId}`)})
-    or exists (select 1 from ${toolActionRequests} request where request.company_id = ${companyId}
-      and request.invocation_id = ${toolInvocations.id}
-      and request.status in (${listSql(UNSETTLED_ACTION_REQUEST_STATUSES)})))`;
-}
-
-export function openInvocationSql(companyId: string): SQL {
-  return sql`(${toolInvocations.status} in (${listSql(UNSETTLED_INVOCATION_STATUSES)}) and ${invocationWorkLiveSql(companyId)})`;
-}
-
-export function abandonedInvocationSql(companyId: string): SQL {
-  return sql`(${toolInvocations.status} in (${listSql(UNSETTLED_INVOCATION_STATUSES)}) and not ${invocationWorkLiveSql(companyId)})`;
-}
 
 function runsCallingConnectionSql(scope: Scope & { connectionId: string; cutoff: Date }): SQL {
   const calls = sql`${toolInvocations.companyId} = ${scope.companyId} and ${toolInvocations.connectionId} = ${scope.connectionId}
