@@ -26,7 +26,7 @@ import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
 import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
-import { listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
+import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
 import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import {
@@ -365,6 +365,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         .where(and(
           eq(toolInvocations.companyId, scope.companyId),
           inArray(toolInvocations.id, ids),
+          sql`not ${openInvocationSql(scope.companyId)}`,
           sql`coalesce(${toolInvocations.resultSummary}->>'contentDeletedAt', ${toolInvocations.argumentsSummary}->>'contentDeletedAt') is null`,
           sql`(${toolInvocations.resultSummary} is not null or ${toolInvocations.argumentsSummary} is not null or ${toolInvocations.progress} is not null)`,
         ))
@@ -372,8 +373,13 @@ export function createConnectionContentDeletion(db: Db, deps: {
       progress.counts.toolCalls += cleared.length;
       await tx
         .update(toolInvocations)
+        .set({ status: "cancelled", errorCode: "content_deleted", completedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(toolInvocations.companyId, scope.companyId), inArray(toolInvocations.id, ids), abandonedInvocationSql(scope.companyId)));
+      await tx
+        .update(toolInvocations)
         .set({ errorMessage: null })
-        .where(and(eq(toolInvocations.companyId, scope.companyId), inArray(toolInvocations.id, ids), isNotNull(toolInvocations.errorMessage)));
+        .where(and(eq(toolInvocations.companyId, scope.companyId), inArray(toolInvocations.id, ids), isNotNull(toolInvocations.errorMessage),
+          sql`not ${openInvocationSql(scope.companyId)}`));
       const requests = await tx
         .select({ id: toolActionRequests.id, interactionId: toolActionRequests.interactionId, issueId: toolActionRequests.issueId, status: toolActionRequests.status })
         .from(toolActionRequests)
