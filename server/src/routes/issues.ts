@@ -8802,10 +8802,10 @@ export function issueRoutes(
     companyId: string,
     listFilters: IssueFilters,
     view: string | undefined,
-    options: { reportPagination?: boolean; listOptions?: IssueListOptions } = {},
+    options: { reportPagination?: boolean; listOptions?: IssueListOptions; canReadCompanyScope?: boolean } = {},
   ): Promise<IssueListPreparedResponse> {
     const compactView = view === "compact" || view === "index" || view === "rows";
-    const canReadCompanyScope = await actorCanReadCompanyScope(req, companyId);
+    const canReadCompanyScope = options.canReadCompanyScope ?? await actorCanReadCompanyScope(req, companyId);
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
     // raw page's cursor and has-more state would reveal tasks it cannot read.
@@ -8813,10 +8813,15 @@ export function issueRoutes(
       ? listFilters.limit
       : null;
     // Probe one row past the page so a capped response can say more exist.
+    // Compact projections (`toCompactIssue`) never include `displayStatus`, so skip
+    // its correlated subqueries when rendering compact/index/rows views.
+    const listOptions: IssueListOptions | undefined = compactView
+      ? { ...options.listOptions, omitDisplayStatus: true }
+      : options.listOptions;
     const probedResult = await svc.list(
       companyId,
       pageLimit === null ? listFilters : { ...listFilters, limit: pageLimit + 1 },
-      options.listOptions,
+      listOptions,
     );
     const hasMore = pageLimit !== null && probedResult.length > pageLimit;
     const rawResult = hasMore ? probedResult.slice(0, pageLimit!) : probedResult;
@@ -8841,9 +8846,9 @@ export function issueRoutes(
       return { kind: "compact", body, etag: compactIssueListEtag(body), cacheControl: "private, must-revalidate", pagination };
     }
     const issueIds = result.map((issue) => issue.id);
-    const interruptions = await taskInterruptionPresentations(db, companyId, result);
     if (compactView) {
-      const [handoffStates, recoveryActionByIssue] = await Promise.all([
+      const [interruptions, handoffStates, recoveryActionByIssue] = await Promise.all([
+        taskInterruptionPresentations(db, companyId, result),
         listSuccessfulRunHandoffStates(db, companyId, issueIds),
         recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
       ]);
@@ -8879,7 +8884,8 @@ export function issueRoutes(
         pagination,
       };
     }
-    const [handoffStates, recoveryActionByIssue, channelPaths] = await Promise.all([
+    const [interruptions, handoffStates, recoveryActionByIssue, channelPaths] = await Promise.all([
+      taskInterruptionPresentations(db, companyId, result),
       listSuccessfulRunHandoffStates(db, companyId, issueIds),
       recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
       resolveVisibleChannelPathsForIssues(req, companyId, result),
@@ -8925,7 +8931,10 @@ export function issueRoutes(
     }
     const userId = req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in board user is required");
-    const readCondition = await timing.time("access", () => issueReadSqlCondition(db, req.actor));
+    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      actorCanReadCompanyScope(req, companyId),
+    ]));
     const listFilters: IssueFilters = {
       readCondition, touchedByUserId: userId, touchedCandidates: "participation", inboxArchivedByUserId: userId,
       status: INBOX_MINE_ISSUE_STATUS_FILTER, listProjection: "index",
@@ -8933,7 +8942,7 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions });
+      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions, canReadCompanyScope });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
@@ -8944,14 +8953,17 @@ export function issueRoutes(
         const body = { userId, ...await readInboxMine({
           loadIssues: () => timing.time("issues", () => readCompact(listFilters, "index", { timePhase: timing.listPhases })),
           loadFailures: () => timing.time("failures", async () => {
-            const permission = await access.decide({ actor: req.actor, action: "company_scope:read", resource: { type: "company", companyId } });
-            if (!permission.allowed) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
-            const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true }));
-            const decisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
-            return runRedactions.redactForRuns(companyId, runs.map((run, index) => decisions[index] ? run : redactHeartbeatRunListRow(run)), getActorInfo(req).actorId);
+            if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
+            const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
+            if (runs.length === 0) return [];
+            const [decisions, redact] = await Promise.all([
+              getHeartbeatRunReadDecisions(db, access, req.actor, runs),
+              runRedactions.prepareRedactorForRuns(companyId, runs.map((run) => run.id), getActorInfo(req).actorId),
+            ]);
+            return redact(runs.map((run, index) => decisions[index] ? run : redactHeartbeatRunListRow(run)));
           }),
           loadContext: (ids, projection) => timing.time(projection === "index" ? "parents" : "failure_context", () => readCompact({
-            readCondition, issueIds: ids, listProjection: projection, limit: 100, includeRoutineExecutions: true,
+            readCondition, issueIds: ids, listProjection: projection, sortField: "id", sortDir: "asc", limit: 100, includeRoutineExecutions: true,
           }, projection)),
           sourceError: (error, source) => {
             logger.warn({ err: error, companyId, source }, "inbox source read failed");
