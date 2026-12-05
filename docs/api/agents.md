@@ -233,6 +233,9 @@ Returns selectable models for an adapter type.
 - For `codex_local`, models are merged with OpenAI discovery when available.
 - For `opencode_local`, models are discovered from `opencode models` and returned in `provider/model` format.
 - `opencode_local` does not return static fallback models; if discovery is unavailable, this list can be empty.
+- For `claude_local`, the optional `agentId` query parameter makes discovery use that agent's own provider environment instead of the server's environment. The server reads only the provider endpoint and credential keys from the agent's `adapterConfig.env` and resolves their secret references. The caller must be allowed to update the agent's configuration. If the caller is not allowed, or the agent has no provider keys, the server uses its own environment.
+- An agent-configured endpoint is reached through the remote-HTTP guard. A private endpoint must be listed in `PAPERCLIP_MODEL_DISCOVERY_PRIVATE_ENDPOINT_ALLOWLIST`. See [Instance configuration switches](../../doc/instance-configuration.md#model-discovery-private-endpoints).
+- A custom gateway is asked for its OpenAI-style catalog first and its Anthropic-style catalog second. The gateway catalog is returned without Anthropic's own model IDs.
 
 ## Config Revisions
 

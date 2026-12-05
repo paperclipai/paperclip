@@ -516,7 +516,7 @@ describe("AgentConfigForm session replay masking", () => {
       expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("company-1",
         routed ? "opencode_local" : accountBound ? "paperclip_runner" : "claude_local",
         expect.objectContaining(routed ? { provider: "openrouter" } : accountBound
-          ? { refresh: true, aiConnection: binding, agentId: agent.id } : { refresh: true }));
+          ? { refresh: true, aiConnection: binding, agentId: agent.id } : { refresh: true, agentId: agent.id }));
     }
   });
 

@@ -4486,6 +4486,13 @@ registry.registerPath({
         .optional(),
       environmentId: z.string().optional(),
       refresh: z.string().optional(),
+      agentId: z
+        .string()
+        .optional()
+        .describe(
+          "Discover against this agent's configured provider endpoint instead of the server's own environment. "
+            + "The caller must be allowed to update the agent's configuration. Otherwise the server environment is used.",
+        ),
     }),
   },
   responses: { 200: r.ok(), 401: r.unauthorized },
