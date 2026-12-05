@@ -1,3 +1,4 @@
+import { projectInheritedExecutionEnv } from "./inherited-env.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
@@ -925,7 +926,7 @@ async function persistDurableSeedArchive(input: {
 async function execTar(args: string[]): Promise<void> {
   await execFile("tar", args, {
     env: {
-      ...process.env,
+      ...projectInheritedExecutionEnv(),
       COPYFILE_DISABLE: "1",
     },
     maxBuffer: 32 * 1024 * 1024,
