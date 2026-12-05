@@ -8,6 +8,7 @@ import { createAntigravitySignInRemoval } from "../../antigravity-access-removal
 import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
+import { abandonedInvocationSql } from "./tool-invocation-liveness.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { actorBinding, connectionActorUserId } from "../actor.js";
 import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";
@@ -22,7 +23,7 @@ import { browserUseService } from "../../browser-use.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
+import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolInvocations, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
 import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary } from "@paperclipai/shared";
 import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
@@ -593,6 +594,21 @@ async function removeConnection(
         .where(eq(toolConnections.id, connection.id))
         .returning();
       if (!updatedConnection) throw notFound("Tool connection not found");
+      const closedToolCalls = await tx
+        .update(toolInvocations)
+        .set({
+          status: "cancelled",
+          errorCode: "connection_removed",
+          errorMessage: "The connection was removed before this tool call finished.",
+          completedAt: now,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(toolInvocations.companyId, connection.companyId),
+          eq(toolInvocations.connectionId, connection.id),
+          abandonedInvocationSql(connection.companyId),
+        ))
+        .returning({ id: toolInvocations.id });
       await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, updatedConnection, "connection_removed", contentDeletionActor(actor));
 
       const remainingConnections = await tx
@@ -621,7 +637,7 @@ async function removeConnection(
         applicationArchived = Boolean(application);
       }
 
-      return { connection: updatedConnection, applicationArchived };
+      return { connection: updatedConnection, applicationArchived, openToolCallsClosed: closedToolCalls.length };
     });
     emitConnectionUpdated(archived.connection, connection, "archive");
 
@@ -704,6 +720,7 @@ async function removeConnection(
         gatewayTokensRevoked,
         gatewaySessionsRevoked,
         applicationArchived: archived.applicationArchived,
+        openToolCallsClosed: archived.openToolCallsClosed,
         externalCredentialCleanup,
         ...(providerAccess ? { providerAccess } : {}),
         ...(signIn ? { signInRemoval: signIn } : {}),

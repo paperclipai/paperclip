@@ -14244,15 +14244,30 @@ export function createToolGatewayService(
             },
           );
         }
-        await db
+        const [started] = await db
           .update(toolInvocations)
           .set({
             status: "executing",
             ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
+            executionRunId: session.runId ?? null,
             startedAt: new Date(),
             updatedAt: new Date(),
           })
-          .where(eq(toolInvocations.id, invocationId));
+          .where(and(
+            eq(toolInvocations.id, invocationId),
+            recorded.replayed
+              ? sql`coalesce(${toolInvocations.resultSummary}->>'contentDeletedAt', ${toolInvocations.argumentsSummary}->>'contentDeletedAt') is null`
+              : undefined,
+          ))
+          .returning({ id: toolInvocations.id });
+        if (!started) {
+          throw new ToolGatewayHttpError(
+            409,
+            "The saved data of this call was deleted, so it cannot continue. Call the tool again with a new idempotency key to start over.",
+            "tool_call_content_deleted",
+            { invocationId, tool: tool.name },
+          );
+        }
       }
 
       await writeAudit({
