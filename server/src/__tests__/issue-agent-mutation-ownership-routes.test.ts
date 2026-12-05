@@ -35,6 +35,7 @@ const mockIssueService = vi.hoisted(() => ({
   listComments: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
   remove: vi.fn(),
+  removeComment: vi.fn(),
   removeAttachment: vi.fn(),
   update: vi.fn(),
   findMentionedAgents: vi.fn(),
@@ -686,6 +687,7 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueThreadInteractionService.listForIssue.mockReset();
     mockIssueThreadInteractionService.listForIssue.mockResolvedValue([]);
     mockIssueService.remove.mockReset();
+    mockIssueService.removeComment.mockReset();
     mockIssueService.removeAttachment.mockReset();
     mockIssueService.update.mockReset();
     mockIssueService.findMentionedAgents.mockReset();
@@ -3224,6 +3226,38 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status).toBe(400);
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("passes structured handoff fields to the early comment write", async () => {
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send({ ...handoffPayload, commentKvLabels: { handoff: "true" } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.addComment).toHaveBeenCalledWith(
+        issueId,
+        diagnosis,
+        expect.any(Object),
+        expect.objectContaining({ kvLabels: { handoff: "true" } }),
+      );
+    });
+
+    it("rolls back the handoff comment when the outgoing run stop is unconfirmed", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
   });

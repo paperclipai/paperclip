@@ -15689,6 +15689,19 @@ export function issueRoutes(
       }
       let interruptedRunId: string | null = null;
       let reassignmentHandoffComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
+      const discardReassignmentHandoffComment = async () => {
+        if (!reassignmentHandoffComment) return;
+        const commentId = reassignmentHandoffComment.id;
+        reassignmentHandoffComment = null;
+        try {
+          await svc.removeComment(commentId, actor.agentId ?? undefined);
+        } catch (error) {
+          logger.warn(
+            { err: error, commentId, issueId: id },
+            "could not roll back reassignment handoff comment",
+          );
+        }
+      };
       const closedExecutionWorkspace =
         await getClosedIssueExecutionWorkspace(existing);
       const isAgentWorkUpdate =
@@ -16214,6 +16227,11 @@ export function issueRoutes(
             const agentHandoffComment = actor.actorType === "agent";
             const handoffCommentWithAdapterOverrides =
               updateFields.assigneeAdapterOverrides !== undefined;
+            const handoffCommentWithStructuredPayload = Boolean(
+              validatedPatchCommentSchemaBlocks.length > 0 ||
+                rawCommentSchemaBlocks !== undefined ||
+                validatedPatchCommentKvLabels !== undefined,
+            );
             if (agentHandoffComment) {
               await assertAgentInteraction(db, {
                 companyId: existing.companyId,
@@ -16224,6 +16242,10 @@ export function issueRoutes(
                 lock: true,
               });
             }
+            res.once("finish", () => {
+              if (res.statusCode < 400) return;
+              void discardReassignmentHandoffComment();
+            });
             reassignmentHandoffComment = await svc.addComment(
               id,
               commentBody,
@@ -16235,12 +16257,20 @@ export function issueRoutes(
               },
               {
                 attachmentIds: commentAttachmentIds,
+                ...(validatedPatchCommentKvLabels !== undefined
+                  ? { kvLabels: validatedPatchCommentKvLabels }
+                  : {}),
+                ...(validatedPatchCommentSchemaBlocks.length > 0 ||
+                rawCommentSchemaBlocks !== undefined
+                  ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
+                  : {}),
                 clientRequestId:
                   actor.actorType === "user" ? commentClientRequestId : undefined,
                 mirrorToSlack: actor.actorType === "user",
                 authorizationReason: issueMutationAuthorizationReason,
                 sourceTrust: commentAttachmentIds?.length ||
                   handoffCommentWithAdapterOverrides ||
+                  handoffCommentWithStructuredPayload ||
                   agentHandoffComment
                   ? await sourceTrustForActorWrite(existing, actor)
                   : undefined,
