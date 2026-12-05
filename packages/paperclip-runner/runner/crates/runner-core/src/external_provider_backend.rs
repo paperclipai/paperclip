@@ -54,7 +54,10 @@ impl ExternalProviderCodec {
             }
             Self::Muse => "Muse ran out of execution time on this task.".to_owned(),
             Self::Dot | Self::Grok => {
-                format!("{} assignment acceptance or execution authority expired.", self.label())
+                format!(
+                    "{} assignment acceptance or execution authority expired.",
+                    self.label()
+                )
             }
         }
     }
@@ -994,12 +997,14 @@ impl CommandExecutor for ExternalCommandExecutor {
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         self.restore()?;
         let now = crate::durable::current_unix_ms()?;
-        let offer_expired = self.state.as_ref().is_some_and(|s| {
-            s.lifecycle == "offered" && now >= s.descriptor.accept_by_unix_ms
-        });
-        let expired = offer_expired || self.state.as_ref().is_some_and(|s| {
-            s.lifecycle == "running" && now >= s.descriptor.expires_at_unix_ms
-        });
+        let offer_expired = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.lifecycle == "offered" && now >= s.descriptor.accept_by_unix_ms);
+        let expired = offer_expired
+            || self.state.as_ref().is_some_and(|s| {
+                s.lifecycle == "running" && now >= s.descriptor.expires_at_unix_ms
+            });
         if expired {
             let prior = self.state.clone();
             let s = self.state.as_mut().unwrap();
