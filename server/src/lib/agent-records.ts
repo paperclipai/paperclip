@@ -76,6 +76,7 @@ export interface ClaudeLoginContext {
 }
 
 export interface UpdateAgentOptions {
+  responsibleUserId?: string | null;
   expectedConfigurationRevision?: string;
   expectedConfiguration?: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
   recordRevision?: RevisionMetadata;
