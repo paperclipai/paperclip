@@ -128,6 +128,7 @@ type PrepareChatRetry = NonNullable<Parameters<typeof requestTaskRetry>[0]["prep
 let interruptedTurnChatRetry: PrepareChatRetry | undefined;
 export function registerInterruptedTurnChatRetry(prepare: PrepareChatRetry | undefined) {
   interruptedTurnChatRetry = prepare;
+  return () => { if (interruptedTurnChatRetry === prepare) interruptedTurnChatRetry = undefined; };
 }
 
 /** The chat or comment message that woke the run is still on the task and was
