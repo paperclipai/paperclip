@@ -416,6 +416,7 @@ export interface PaperclipPluginManifestV1 {
       agentEnvironmentDriver?: string;
       taskSidePanel?: {
         availabilityPath: string;
+        closePath?: string;
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };
       };
@@ -433,6 +434,13 @@ An agent with no explicit environment inherits the instance default. Missing or
 unavailable configuration hides the restricted view. A transient connection
 failure preserves the last known configuration. Eligibility does not depend
 on runtime readiness, agent lifecycle state, or automatic panel activation.
+
+A task side panel can declare an optional `closePath` with the same path rules as
+`availabilityPath`. The host sends a POST to it when the person closes the panel
+tab, also when the tab is in the background. The host does not send it on a tab
+switch, when the person leaves the task, or when the host removes a panel that is
+no longer available. The manifest must declare the path as a board POST route
+scoped to agent `:entityId`.
 
 Rules:
 

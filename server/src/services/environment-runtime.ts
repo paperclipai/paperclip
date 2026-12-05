@@ -44,6 +44,7 @@ import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
+import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
@@ -4455,6 +4456,91 @@ export function environmentRuntimeService(
         );
       }
       return await driver.retryPendingSandboxTeardown(input);
+    },
+
+    async settleRunPendingCleanup(input: {
+      companyId: string;
+      heartbeatRunId: string;
+      environment: Environment;
+      leaseIds: readonly string[];
+      onLeaseReleaseError?: (leaseId: string, error: unknown) => void;
+    }): Promise<void> {
+      if (input.leaseIds.length === 0) return;
+      for (const leaseId of input.leaseIds) {
+        const [pending] = await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.id, leaseId),
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          eq(environmentLeases.status, "pending_cleanup"),
+        ));
+        if (!pending) continue;
+        const snapshot = toEnvironmentLeaseSnapshot(pending);
+        const driver = getDriver(getLeaseDriverKey(snapshot, input.environment));
+        if (driver?.isPendingCleanupWorkerReady && !await driver.isPendingCleanupWorkerReady({
+          environment: input.environment,
+          lease: snapshot,
+        })) {
+          input.onLeaseReleaseError?.(leaseId, new Error("Pending cleanup plugin worker is unavailable."));
+          continue;
+        }
+        const attemptId = randomUUID();
+        const nowMs = Date.now();
+        const controller = { ...await currentControllerProcess(), attemptId };
+        const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+          metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+            pendingCleanupAttemptId: attemptId,
+            pendingCleanupInFlight: true,
+            pendingCleanupLeaseExpiresAtMs: nowMs + 15 * 60_000,
+            pendingCleanupController: controller,
+          })}::jsonb`,
+          updatedAt: new Date(nowMs),
+        }).where(and(
+          eq(environmentLeases.id, leaseId),
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          eq(environmentLeases.status, "pending_cleanup"),
+          or(
+            sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+            sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+              then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= ${nowMs}
+              else true end`,
+          ),
+        )).returning(), { companyId: input.companyId, runId: input.heartbeatRunId });
+        if (!claimed) continue;
+        const renewal = renewCleanupClaim(claimed.id, attemptId, "same-run pending cleanup ownership renewal failed");
+        try {
+          const claimedLease = toEnvironmentLeaseSnapshot(claimed);
+          const receipt = await this.retryPendingSandboxTeardown({
+            environment: input.environment,
+            lease: claimedLease,
+          });
+          const termination = remoteTerminationReceipt(claimedLease, receipt);
+          if (!termination) {
+            throw new Error("Pending cleanup teardown did not return a bound termination receipt.");
+          }
+          const settled = await environmentsSvc.releaseLease(claimed.id, "released", {
+            expectedPendingCleanupAttemptId: attemptId,
+            cleanupStatus: "success",
+            remoteExecutionTermination: termination,
+          });
+          if (!settled) {
+            throw new Error("Pending cleanup settlement ownership changed.");
+          }
+        } catch (error) {
+          input.onLeaseReleaseError?.(leaseId, error);
+          await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+            cleanupStatus: "failed",
+            metadata: sql`${pendingCleanupMetadataObjectSql()} || '{"pendingCleanupInFlight":false,"pendingCleanupLeaseExpiresAtMs":0}'::jsonb`,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(environmentLeases.id, claimed.id),
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`,
+          )), { companyId: input.companyId, runId: input.heartbeatRunId });
+        } finally {
+          clearInterval(renewal);
+        }
+      }
     },
 
     // Report whether the provider worker can run an orphan teardown now. The

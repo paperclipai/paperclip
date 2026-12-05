@@ -3,6 +3,47 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "linkedin",
+      "method": "managed",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "w_member_social"
+      ],
+      "capability": "write",
+      "supportedActions": "Verify connected member identity (linkedin_get_profile) and publish or delete personal LinkedIn posts (linkedin_create_post, linkedin_delete_post) via the reviewed REST adapter. Company Page management, post reading (r_member_social), analytics, and DMs are excluded in v1.",
+      "evidence": [
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2",
+        "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api"
+      ],
+      "reviewedAt": "2026-12-01",
+      "liveProof": "not-run"
+    },
+    {
+      "app": "linkedin",
+      "method": "oauth-own-app",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "w_member_social"
+      ],
+      "capability": "write",
+      "supportedActions": "Verify connected member identity (linkedin_get_profile) and publish or delete personal LinkedIn posts (linkedin_create_post, linkedin_delete_post) using a customer-owned LinkedIn Developer App with OIDC Sign In and Share on LinkedIn enabled.",
+      "evidence": [
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+        "https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow"
+      ],
+      "reviewedAt": "2026-12-01",
+      "liveProof": "not-run"
+    },
+    {
       "app": "google-workspace",
       "method": "paperclip-workspace",
       "auth": "oauth",

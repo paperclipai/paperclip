@@ -330,7 +330,8 @@ describe("native final-response feedback", () => {
     // Neither a similar description nor another run's card is identity proof.
     await expect(nativeCompletionFeedback(db, value.runId, { ...report, blocker: undefined, summary: "Wait for a separate approval" })).resolves.toContain("report accepted");
     await db.update(issueThreadInteractions).set({ sourceRunId: null }).where(eq(issueThreadInteractions.id, interactionId));
-    await expect(nativeCompletionFeedback(db, value.runId, report)).resolves.toContain("report accepted");
+    if (disposition === "blocked") await expect(nativeCompletionFeedback(db, value.runId, report)).rejects.toThrow("request_human_input");
+    else await expect(nativeCompletionFeedback(db, value.runId, report)).resolves.toContain("report accepted");
   });
   it.each(["accepted", "rejected"] as const)("allows a new question after a %s tool approval cited as completed evidence", async (status) => {
     const value = await fixture(), interactionId = randomUUID(), questionId = randomUUID();
@@ -580,7 +581,7 @@ describe("native final-response feedback", () => {
     await expect(nativeCompletionFeedback(db, value.runId, { ...report, blocker: { ...report.blocker!, reasonCode: "missing_access" } }))
       .resolves.toContain("Blocker report accepted");
     await expect(nativeCompletionFeedback(db, value.runId, { ...report, blocker: { ...report.blocker!, owner: { kind: "user", name: "Owner" } } }))
-      .resolves.toContain("Blocker report accepted");
+      .rejects.toThrow("request_human_input");
     const [hold] = await db.insert(issueTreeHolds).values({ companyId: value.companyId, rootIssueId: value.issueId, mode: "pause" }).returning();
     await expect(nativeCompletionFeedback(db, value.runId, report)).resolves.toContain("Blocker report accepted");
     await db.update(issueTreeHolds).set({ status: "released" }).where(eq(issueTreeHolds.id, hold.id));
@@ -628,20 +629,24 @@ describe("native final-response feedback", () => {
     await expect(nativeCompletionFeedback(db, other.runId, { ...report, blocker: { ...report.blocker!, owner: { kind: "system", name: "GitHub API" } } }))
       .resolves.toContain("Blocker report accepted");
     await expect(nativeCompletionFeedback(db, other.runId, { ...report, blocker: { ...report.blocker!, owner: { kind: "user", name: "Paperclip admin" } } }))
-      .resolves.toContain("Blocker report accepted");
+      .rejects.toThrow("request_human_input");
     await expect(nativeCompletionFeedback(db, other.runId, { ...report, blocker: { ...report.blocker!, reasonCode: "missing_access" } }))
       .resolves.toContain("Blocker report accepted");
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, other.runId));
     await expect(nativeCompletionFeedback(db, other.runId, report)).resolves.toContain("Blocker report accepted");
   });
-  it("asks a blocked provider to explain the cause and action instead of describing completed work", async () => {
+  it("rejects a human decision blocker without a saved answerable request", async () => {
     const value = await fixture();
-    const feedback = await nativeCompletionFeedback(db, value.runId, { ...done, reportedWorkDisposition: "blocked",
+    const report: PrpStructuredRunResult = { ...done, reportedWorkDisposition: "blocked",
       completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
-      blocker: { reasonCode: "missing_access", reason: "Missing release access", owner: { name: "Release Owner", kind: "user" }, unblockAction: "Grant deployment access", scope: "task_wide" },
-    });
-    expect(feedback).toBe("Blocker report accepted. Explain why work cannot continue, name the blocker owner and give the unblock action in your final response; do not describe the task as completed.");
-    expect(feedback).not.toContain("Describe the completed work");
+      blocker: { reasonCode: "product_decision_required", owner: { name: "Release Owner", kind: "user" },
+        unblockAction: "Choose A: upgrade the deployment, or B: keep the current version", scope: "task_wide" },
+    };
+    await expect(nativeCompletionFeedback(db, value.runId, report)).rejects.toThrow("request_human_input");
+    await expect(nativeCompletionFeedback(db, value.runId, { ...report,
+      attentionRequests: [{ kind: "human_input", ownerClass: "human", summary: report.blocker!.unblockAction }],
+    })).rejects.toThrow("request_human_input");
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, value.issueId)))).toHaveLength(0);
   });
 
   it("gates completion on resultSchemaRef across summary, report_progress, description, agentMessage, and persisted final comments", async () => {

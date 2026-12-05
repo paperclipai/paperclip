@@ -25,6 +25,7 @@ import {
   type ToolConnection,
   type ToolConnectionCreateCapabilities,
   connectToolAppSchema,
+  probeGenericMcpSchema,
   createMachineSignInSchema,
   testMachineSignInSchema,
   rotateMachineSignInSchema,
@@ -1135,6 +1136,28 @@ function connectorEnrollmentPrincipal(req: Request): string {
       svc.ensureNoDuplicateNameError(error);
     }
   });
+
+  router.post(
+    "/companies/:companyId/tools/apps/probe-mcp",
+    managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/probe-mcp"),
+    validate(probeGenericMcpSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertToolAppMutationAccess(req, companyId);
+      assertNotThisPaperclip(req, req.body.link);
+      let redirectUri: string | null = null;
+      try {
+        redirectUri = oauthRedirectUri(req, true);
+      } catch {
+        redirectUri = null;
+      }
+      const result = await svc.probeGenericMcpEndpoint(companyId, {
+        link: req.body.link,
+        redirectUri,
+      });
+      res.json(result);
+    },
+  );
 
   // Machine sign-in (MCP OAuth client credentials): organization connections
   // that authenticate as a registered client, with no person signing in.
