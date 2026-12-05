@@ -80,7 +80,7 @@ export function executionRecoverySettlementNote(input: {
     : "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.";
 }
 
-type ExecutionReconciliationInput = {
+type ExecutionReconciliationBaseInput = {
   db: Db;
   companyId: string;
   issueId: string;
@@ -89,19 +89,39 @@ type ExecutionReconciliationInput = {
   decision: ExecutionReconciliation | undefined;
   /** Board-only source repair: never authorize a continuation of this run. */
   workspaceRepairOnly?: boolean;
-  controllerContainment?: { actionId: string; actorId: string };
 };
+
+type ExecutionReconciliationInput =
+  | (ExecutionReconciliationBaseInput & {
+      controllerContainment: { actionId: string; actorId: string };
+      /** Root database handle for post-commit telemetry (required so containment never queries a finished outer transaction). */
+      telemetryDb: Db;
+    })
+  | (ExecutionReconciliationBaseInput & {
+      controllerContainment?: undefined;
+      /** Optional root database handle for post-commit telemetry when `db` is an outer transaction. */
+      telemetryDb?: Db;
+    });
 
 export async function validateExecutionReconciliation(input: ExecutionReconciliationInput) {
   if (input.controllerContainment) {
+    if (!input.telemetryDb) {
+      throw new Error("controller_containment_requires_root_telemetry_db");
+    }
+    const { telemetryDb } = input;
     // Validation and contained-owner settlement must roll back together even
     // when a caller is not already inside the board route's transaction.
-    return input.db.transaction(tx => validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }));
+    return input.db.transaction(tx =>
+      validateExecutionReconciliationInScope({ ...input, db: tx as unknown as Db }, telemetryDb),
+    );
   }
-  return validateExecutionReconciliationInScope(input);
+  return validateExecutionReconciliationInScope(input, input.telemetryDb);
 }
 
-async function validateExecutionReconciliationInScope(input: ExecutionReconciliationInput) {
+async function validateExecutionReconciliationInScope(
+  input: ExecutionReconciliationInput,
+  telemetryDb: Db | undefined,
+) {
   const { db, companyId, issueId, agentId, decision } = input;
   if (!decision || decision.runId !== input.sourceRunId || (!agentId && !input.workspaceRepairOnly)) {
     throw conflict(
@@ -112,10 +132,14 @@ async function validateExecutionReconciliationInScope(input: ExecutionReconcilia
   if (decision.controllerStopped !== undefined || decision.controllerAuthorityDigest !== undefined) {
     if (!decision.controllerStopped || !decision.controllerAuthorityDigest || !input.controllerContainment
       || input.workspaceRepairOnly) throw conflict("Original-host controller containment requires its exact board recovery action.");
+    if (!telemetryDb) {
+      throw new Error("controller_containment_requires_root_telemetry_db");
+    }
     operatorContained = await settleOperatorContainedNativeOwner(db, {
       companyId, issueId, runId: decision.runId, actionId: input.controllerContainment.actionId,
       actorId: input.controllerContainment.actorId, authorityDigest: decision.controllerAuthorityDigest,
       actionOutcome: decision.actionOutcome, outcomeEvidence: decision.outcomeEvidence,
+      telemetryDb,
     });
     if (!operatorContained) throw conflict("The recorded controller authority changed, is still leased, or its cleanup is unsettled. Refresh before recording containment.",
       { code: "native_controller_containment_stale" });
