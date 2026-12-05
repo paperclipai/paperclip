@@ -736,7 +736,7 @@ function QuestionFormForRequest({
           <Button
             type="button"
             size="sm"
-            className="h-auto min-h-9 max-w-full py-1 whitespace-normal"
+            data-wrap-label
             disabled={busy}
             onClick={progressOrSubmit}
           >

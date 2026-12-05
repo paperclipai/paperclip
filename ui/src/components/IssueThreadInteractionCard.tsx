@@ -1614,7 +1614,7 @@ function AskUserQuestionsCard({
                   ) : null}
                 <Button
                   size="sm"
-                  className="h-auto min-h-9 max-w-full py-1 whitespace-normal"
+                  data-wrap-label
                   disabled={!onSubmitInteractionAnswers || !canSubmit || working || cancelling}
                   onClick={() => void handleSubmit()}
                 >
