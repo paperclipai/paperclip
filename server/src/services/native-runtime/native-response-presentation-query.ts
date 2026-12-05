@@ -1,4 +1,4 @@
-import { alias } from "drizzle-orm/pg-core";
+import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
@@ -47,7 +47,8 @@ function sourceScope(scope?: NativeResponsePresentationScope) {
     scope.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined);
 }
 
-export function nativeResponsePresentationCandidates(db: Pick<Db, "select">, scope?: NativeResponsePresentationScope, after?: string) {
+function candidateQuery(scope?: NativeResponsePresentationScope, after?: string) {
+  const db = new QueryBuilder();
   // Each coordinator selects one result. Keep the lookup bound to that primary key
   // so PostgreSQL can plan the other joins without enumerating independent result sources.
   const result = db.select({
@@ -63,7 +64,7 @@ export function nativeResponsePresentationCandidates(db: Pick<Db, "select">, sco
     nativeSuccessfulTerminalCondition(nativeRunResults.resultJson),
     sql`${nativeRunResults.resultJson} #>> '{result,schema}' = 'paperclip.run_result.v1'`,
     sql`${nativeRunResults.resultJson} #>> '{result,reportedWorkDisposition}' = ${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}'`,
-  )).limit(1).as("accepted_result");
+  )).limit(1).as("result");
   const task = sql`(${issues.conversationAgentId} is null or nullif(${issues.conversationUserId}, '') is null)`;
   const blockedTask = and(sql`${issues.status} = 'blocked'`, notExists(db.select({ id: laterDecisions.id }).from(laterDecisions).where(and(
     eq(laterDecisions.companyId, decision.companyId), eq(laterDecisions.issueId, decision.issueId),
@@ -141,6 +142,12 @@ export function nativeResponsePresentationCandidates(db: Pick<Db, "select">, sco
     )).orderBy(asc(heartbeatRuns.id)).limit(100);
 }
 
+export function nativeResponsePresentationCandidates(db: Pick<Db, "select">, scope?: NativeResponsePresentationScope, after?: string) {
+  const candidates = candidateQuery(scope, after).as("candidate");
+  const rows = db.select().from(candidates);
+  return scope?.runId ? rows : rows.orderBy(asc(candidates.id));
+}
+
 export async function readNativeResponsePresentationCandidates(db: Pick<Db, "select">, scope?: NativeResponsePresentationScope, after?: string) {
   if (scope?.runId) {
     const [source] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
@@ -148,4 +155,8 @@ export async function readNativeResponsePresentationCandidates(db: Pick<Db, "sel
     if (!source) return [];
   }
   return nativeResponsePresentationCandidates(db, scope, after);
+}
+
+export function nativeResponsePresentationPendingQuery() {
+  return candidateQuery();
 }

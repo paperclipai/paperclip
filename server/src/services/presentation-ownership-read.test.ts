@@ -176,6 +176,32 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
     return { ...f, before, reply };
   }
 
+  it("uses a complete accepted outcome for the terminal pair and requires agreement on disposition", async () => {
+    const f = await unpublishedAcceptedReply();
+    const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.run.id };
+    const work = nativeResponsePresentationWork(db);
+    const [saved] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.run.id));
+    const terminal = { ...saved.resultJson.terminal as object, runTerminalState: "failed", turnTerminalState: "failed" };
+    const outcome = { schema: "paperclip.native-accepted-outcome.v1", cause: "transient_provider_refusal_after_finish",
+      runTerminalState: "succeeded", turnTerminalState: "completed" };
+    const update = (acceptedOutcome: unknown, disposition: string) => db.update(nativeRunResults)
+      .set({ resultJson: { ...saved.resultJson, terminal: { ...terminal, reportedWorkDisposition: disposition }, acceptedOutcome } })
+      .where(eq(nativeRunResults.id, saved.id));
+    try {
+      for (const invalid of [null, { ...outcome, cause: "other" }, { ...outcome, turnTerminalState: "failed" }]) {
+        await update(invalid, "done");
+        expect(await work.load(scope)).toEqual([]);
+      }
+      await update(outcome, "yielded");
+      expect(await work.load(scope)).toEqual([]);
+      await update(outcome, "done");
+      expect(await work.load(scope)).toMatchObject([{ id: f.run.id }]);
+    } finally {
+      await db.update(nativeRunResults).set({ resultJson: saved.resultJson }).where(eq(nativeRunResults.id, saved.id));
+      await recoverCommittedNativeChatResponse(db, scope);
+    }
+  });
+
   it("saves an independent task reply while an earlier task waits for its database lock", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
     const first = await unpublishedAcceptedReply(`00000000-0000-4000-8000-${suffix}`);

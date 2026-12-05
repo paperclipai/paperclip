@@ -69,31 +69,6 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     }
   });
 
-  it("uses a complete accepted outcome for the terminal pair and requires agreement on disposition", async () => {
-    const f = await fixture();
-    const work = nativeResponsePresentationWork(db);
-    const [saved] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.runId));
-    const terminal = { ...saved.resultJson.terminal as object, runTerminalState: "failed", turnTerminalState: "failed" };
-    const outcome = { schema: "paperclip.native-accepted-outcome.v1", cause: "transient_provider_refusal_after_finish",
-      runTerminalState: "succeeded", turnTerminalState: "completed" };
-    const update = (acceptedOutcome: unknown, disposition: string) => db.update(nativeRunResults)
-      .set({ resultJson: { ...saved.resultJson, terminal: { ...terminal, reportedWorkDisposition: disposition }, acceptedOutcome } })
-      .where(eq(nativeRunResults.id, saved.id));
-    try {
-      for (const invalid of [null, { ...outcome, cause: "other" }, { ...outcome, turnTerminalState: "failed" }]) {
-        await update(invalid, "done");
-        expect(await work.load(f.input)).toEqual([]);
-      }
-      await update(outcome, "yielded");
-      expect(await work.load(f.input)).toEqual([]);
-      await update(outcome, "done");
-      expect(await work.load(f.input)).toMatchObject([{ id: f.runId }]);
-    } finally {
-      await db.update(nativeRunResults).set({ resultJson: saved.resultJson }).where(eq(nativeRunResults.id, saved.id));
-      await recoverCommittedNativeChatResponse(db, f.input);
-    }
-  });
-
   async function fixture(conversation = true, options: { succeed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
     reply?: string; logRef?: string } = {}) {
