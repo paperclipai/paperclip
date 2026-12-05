@@ -14023,7 +14023,6 @@ export function issueService(db: Db) {
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
-        /** Called when this call inserted the comment instead of returning an existing one. */
         onInsert?: () => void;
       },
       dbOrTx: any = db,
