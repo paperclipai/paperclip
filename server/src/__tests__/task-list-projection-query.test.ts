@@ -13,21 +13,68 @@ describe("main task-list canonical activity index", () => {
 
   it("stops each latest-activity probe for full and index projections at one qualifying row", async () => {
     const f = await seedTaskListProjectionFixture(db, { count: 1200, chatCount: 6, history: 0, payloadBytes: 3072, descriptionBytes: 4096, activityPerIssue: 8, activityDecoys: 1000 });
-    const cases: ListFilters[] = [{ limit: 100, sortField: "updated", sortDir: "desc" }, { limit: 100, listProjection: "index" }];
-    for (const filters of cases) {
+    const collectActivityLogScans = (plan: Record<string, unknown>) => {
+      const inspected: { rows: number; loops: number; parent: string | null }[] = [];
+      const visit = (node: Record<string, unknown>, parent: string | null) => {
+        if (node["Relation Name"] === "activity_log") {
+          inspected.push({ rows: Number(node["Actual Rows"]), loops: Number(node["Actual Loops"]), parent });
+        }
+        const nextParent = typeof node["Subplan Name"] === "string" ? node["Subplan Name"] : parent;
+        for (const child of node.Plans as Record<string, unknown>[] ?? []) visit(child, nextParent);
+      };
+      visit(plan, null);
+      return inspected;
+    };
+
+    // Single-phase projections (updated-asc and priority-sorted index) still run
+    // per-issue correlated probes and stop each probe at <= 1 qualifying row.
+    const singlePhaseCases: ListFilters[] = [
+      { limit: 100, sortField: "updated", sortDir: "asc" },
+      { limit: 100, listProjection: "index" },
+    ];
+    for (const filters of singlePhaseCases) {
       const query = await captureTaskListQuery(db, issueService, f.companyId, filters);
       const [explain] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${query.sql}`, query.params as never[]);
-      const inspected: { rows: number; loops: number }[] = [];
-      const visit = (node: Record<string, unknown>) => {
-        if (node["Relation Name"] === "activity_log") inspected.push({ rows: Number(node["Actual Rows"]), loops: Number(node["Actual Loops"]) });
-        for (const child of node.Plans as Record<string, unknown>[] ?? []) visit(child);
-      };
-      visit(explain["QUERY PLAN"][0].Plan);
+      const inspected = collectActivityLogScans(explain["QUERY PLAN"][0].Plan);
       expect(inspected.length).toBeGreaterThan(0);
       expect(Math.max(...inspected.map(row => row.rows))).toBeLessThanOrEqual(1);
       expect(Math.max(...inspected.map(row => row.loops))).toBeGreaterThanOrEqual(1000);
       expect(await issueService(db).list(f.companyId, filters)).toHaveLength(100);
     }
+
+    // Two-phase descending updated lists bound activity_log lateral probes to the
+    // page window (100 seed rows, <= 1 row per probe) and skip activity_log in phase 2.
+    const descFilters: ListFilters = { limit: 100, sortField: "updated", sortDir: "desc" };
+    const capturedExecutes: Array<{ sql: string; params: unknown[] }> = [];
+    const client = db.$client as unknown as { unsafe: (q: string, p?: unknown[]) => unknown };
+    const origUnsafe = client.unsafe.bind(client);
+    client.unsafe = (q: string, p?: unknown[]) => {
+      if (q.includes("WITH") && q.includes("seed_raw")) capturedExecutes.push({ sql: q, params: Array.isArray(p) ? p : [] });
+      return origUnsafe(q, p);
+    };
+    let pageQuery: Awaited<ReturnType<typeof captureTaskListQuery>>;
+    try {
+      pageQuery = await captureTaskListQuery(db, issueService, f.companyId, descFilters);
+    } finally {
+      client.unsafe = origUnsafe;
+    }
+    expect(capturedExecutes).toHaveLength(1);
+    const [candExplain] = await db.$client.unsafe(
+      `explain (analyze, buffers, format json) ${capturedExecutes[0]!.sql}`,
+      capturedExecutes[0]!.params as never[],
+    );
+    const seedLogProbes = collectActivityLogScans(candExplain["QUERY PLAN"][0].Plan)
+      .filter((scan) => scan.parent === "CTE seed_top");
+    expect(seedLogProbes.length).toBeGreaterThan(0);
+    expect(Math.max(...seedLogProbes.map(row => row.rows))).toBeLessThanOrEqual(1);
+    expect(Math.max(...seedLogProbes.map(row => row.loops))).toBe(100);
+
+    const [pageExplain] = await db.$client.unsafe(
+      `explain (analyze, buffers, format json) ${pageQuery.sql}`,
+      pageQuery.params as never[],
+    );
+    expect(collectActivityLogScans(pageExplain["QUERY PLAN"][0].Plan)).toHaveLength(0);
+    expect(await issueService(db).list(f.companyId, descFilters)).toHaveLength(100);
   });
 
   it("rejects incomplete hosted conversation controls before writing fixture rows", async () => {

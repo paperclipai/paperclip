@@ -109,7 +109,7 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
-import { controlTokenStart, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
+import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
   releaseMaterializedNativeRuntimeSkills,
@@ -915,6 +915,23 @@ class OpenCodeHarnessSession implements HarnessSession {
     return false;
   }
 
+  /**
+   * The answer from a text-first correction reply whose only tool-call markup
+   * is the completion call written as text, or "". Any other textual call,
+   * or one whose name cannot be read, keeps the whole reply discarded: prose
+   * beside it may describe work that never ran. The answer ends at the first
+   * model control token or markup, whichever comes first.
+   */
+  #textFirstAnswerBeforeTextualCompletion(turnId: string, content: string, markupStart: number, controlStart: number): string {
+    const recovery = this.#emptyResponseRecovery;
+    if (recovery?.turnId !== turnId || recovery.attempt !== 2) return "";
+    const answer = content.slice(0, controlStart >= 0 ? Math.min(controlStart, markupStart) : markupStart).trim();
+    if (!answer) return "";
+    const names = toolCallMarkupNames(content.slice(markupStart));
+    const terminal = (name: string) => [PRP_COMPLETION_TOOL_NAME, PRP_BLOCK_TOOL_NAME].includes(canonicalOpenCodeMcpToolName(name) as typeof PRP_COMPLETION_TOOL_NAME);
+    return names !== null && names.length > 0 && names.every(terminal) ? answer : "";
+  }
+
   #recoverEmptyResponse(turnId: string): boolean {
     if (this.#result !== null || this.#pendingRuntimeRequests.size > 0) return false;
     if (this.#pendingToolCalls > 0 || this.#runningNativeToolParts.size > 0) return true;
@@ -1179,6 +1196,31 @@ class OpenCodeHarnessSession implements HarnessSession {
       `/session/${encodeURIComponent(this.#providerSessionId)}/message`,
     );
     return { sessionId: this.#providerSessionId, messages };
+  }
+
+  /**
+   * The newest stored message of this OpenCode session, as one page of turn
+   * history for runnerd's ambiguous turn-start proof. OpenCode stores the
+   * user message of a prompt before it runs the prompt. A session with no
+   * stored message therefore never received a prompt: the page is empty and
+   * the next prompt is the session's first, so it carries the full task
+   * context again. Any stored message is reported under its OpenCode id,
+   * which never equals a settled Paperclip turn id, so runnerd keeps that
+   * start ambiguous.
+   */
+  async newestTurnPage(): Promise<{ data: Array<{ id: string; status: string }>; nextCursor: null }> {
+    const messages = await api(
+      this.#fetch,
+      this.#runtime,
+      `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=1`,
+    );
+    if (!Array.isArray(messages)) throw new Error("OpenCode message history is malformed");
+    if (messages.length === 0) {
+      this.#sendFullContext = this.#conversationMode !== "prepared";
+      return { data: [], nextCursor: null };
+    }
+    const newest = record(record(messages.at(-1)).info);
+    return { data: [{ id: text(newest.id, "opencode-stored-message"), status: "unsettled" }], nextCursor: null };
   }
 
   async reconcile(): Promise<Record<string, unknown>> {
@@ -2379,6 +2421,26 @@ class OpenCodeHarnessSession implements HarnessSession {
         );
         return;
       }
+      const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
+      if (textFirstAnswer) {
+        // The text-first correction asked for exactly this shape: an answer,
+        // then the completion call. Only the completion call was written as
+        // text, and it runs no work, so the answer cannot describe an action
+        // that never ran. Keep it as the reply; the call itself stays unused.
+        this.#emit(
+          "harness.diagnostic",
+          { code: "opencode_textual_completion_call_discarded", message: "OpenCode wrote its completion call as text after the requested answer; the answer was kept and the call was not used." },
+          { turnId },
+        );
+        this.#completedTextParts.push({
+          partId,
+          messageId,
+          text: textFirstAnswer,
+          item: bounded({ ...part, type: "agentMessage", phase: "final_answer", text: textFirstAnswer }),
+          observedSourceSeq: this.#sourceSequence,
+        });
+        return;
+      }
       if (markupStart >= 0) {
         this.#lastToolCallMarkupSourceSeq = this.#sourceSequence;
         this.#emit(
@@ -3367,6 +3429,12 @@ function sanitizedEnvironmentKeys(): string[] {
 }
 
 export const OPENCODE_ISOLATED_HOMES_DIRECTORY = "homes";
+
+/** The newest-turn history page runnerd reads to settle an ambiguous turn start. */
+export function openCodeSessionNewestTurnPage(session: HarnessSession) {
+  if (!(session instanceof OpenCodeHarnessSession)) throw new Error("OpenCode turn history is unavailable");
+  return session.newestTurnPage();
+}
 
 export function opencodeRuntimeSessionDirectoryName(
   normalizedSessionId: string,

@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { isSelectionInsideList } from "@/lib/list-editing";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
   DRAFT_DEBOUNCE_MS,
@@ -1404,9 +1405,12 @@ export function TaskChatComposer({
         // `code` for Cmd+Period.
         if (disabled || queuedEdit) return;
         const isPeriod = e.key === "." || e.code === "Period";
+        const isShiftTab = e.key === "Tab" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+        // Let Shift+Tab dedent list items when the caret is inside a list;
+        // outside lists it continues to cycle the pending work mode.
         const isModeShortcut =
           (isPeriod && (e.metaKey || e.ctrlKey)) ||
-          (e.key === "Tab" && e.shiftKey);
+          (isShiftTab && !isSelectionInsideList(e.target));
         if (isModeShortcut) {
           e.preventDefault();
           e.stopPropagation();
@@ -1637,6 +1641,7 @@ export function TaskChatComposer({
                 agents={modelAgents}
                 overrides={assigneeAdapterOverrides}
                 settings={runSettings}
+                rememberTaskSettings={Boolean(creation)}
                 onSettingsChange={setRunSettings}
                 onAssigneeChange={updatePendingAssignee}
                 allowAssigneeChange={showAssignee && !conversationMode}

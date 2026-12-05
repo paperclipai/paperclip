@@ -181,6 +181,7 @@ const IMPLEMENTED_OPERATIONS = new Set([
 /** Closed first-party native Muse profile. No connector, generic API, credential or workspace grants. */
 export const MUSE_NATIVE_OPERATIONS = new Set([
   "get_identity", "list_people",
+  "request_human_input",
   "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
   "create_task", "handoff_case", ...NATIVE_CASE_OPERATIONS, "reassign_task", "set_dependencies", "create_project", "list_projects", "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",

@@ -233,18 +233,30 @@ export async function agentQueueLinesForRuns(
   companyId: string,
   queuedRuns: Array<{ id: string; agentId: string }>,
   now = new Date(),
+  preloaded?: {
+    agentRows?: Agent[];
+    runningByAgent?: ReadonlyMap<string, number>;
+  },
 ): Promise<Map<string, ExecutionAgentQueue>> {
   const result = new Map<string, ExecutionAgentQueue>();
   const agentIds = [...new Set(queuedRuns.map(run => run.agentId))];
   if (!agentIds.length) return result;
-  const [agentRows, runningRows] = await Promise.all([
-    db.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))),
-    db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
-      .from(heartbeatRuns)
-      .where(and(inArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
-      .groupBy(heartbeatRuns.agentId),
+  const agentIdSet = new Set(agentIds);
+  const preloadedAgentRows = preloaded?.agentRows
+    ? preloaded.agentRows.filter((agent) => agent.companyId === companyId && agentIdSet.has(agent.id))
+    : undefined;
+  const [agentRows, runningByAgent] = await Promise.all([
+    preloadedAgentRows
+      ? Promise.resolve(preloadedAgentRows)
+      : db.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))),
+    preloaded?.runningByAgent
+      ? Promise.resolve(preloaded.runningByAgent)
+      : db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
+        .groupBy(heartbeatRuns.agentId)
+        .then((rows) => new Map(rows.map((row) => [row.agentId, Number(row.count)]))),
   ]);
-  const runningByAgent = new Map(runningRows.map(row => [row.agentId, Number(row.count)]));
   const fullAgents = agentRows.flatMap(agent => {
     const maxConcurrentRuns = parseHeartbeatPolicy(agent).maxConcurrentRuns;
     const runningCount = runningByAgent.get(agent.id) ?? 0;

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { QueryClient, QueryObserver, type InvalidateQueryFilters } from "@tanstack/react-query";
 import {
+  AMBIENT_INVALIDATION_SPACING_MS,
+  OFF_SURFACE_ATTENTION_SPACING_MS,
   createCoalescingQueryClient,
   createInvalidationBatcher,
-  createLaneRoutingBatcher,
+  createMultiLaneBatcher,
   excludingQueryKeys,
 } from "./query-invalidation-batcher";
 
@@ -101,14 +103,39 @@ describe("createInvalidationBatcher", () => {
     expect(client.invalidateQueries).toHaveBeenCalledTimes(2);
   });
 
-  it("dispose cancels a pending flush", () => {
-    const { client } = fakeClient();
-    const batcher = createInvalidationBatcher(client, 300);
+  it("dispose cancels a pending flush and keeps the batcher reusable after tab return", async () => {
+    let resolveSlow!: () => void;
+    const invalidateQueries = vi.fn(() => {
+      if (invalidateQueries.mock.calls.length === 1) {
+        return new Promise<void>((resolve) => { resolveSlow = resolve; });
+      }
+      return Promise.resolve();
+    });
+    const batcher = createInvalidationBatcher({ invalidateQueries }, 300, { minSpacingMs: 5_000 });
 
-    batcher.schedule({ queryKey: ["a"] });
+    // Cancel before flush fires.
+    batcher.schedule({ queryKey: ["dropped"] });
     batcher.dispose();
-    vi.advanceTimersByTime(1000);
-    expect(client.invalidateQueries).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(invalidateQueries).not.toHaveBeenCalled();
+
+    // Start a slow flush, hide the tab mid-flush (dispose), then return and schedule again.
+    void batcher.schedule({ queryKey: ["in-flight"] });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+    batcher.dispose();
+    // Old slow flush settles after dispose; must not corrupt inFlightFlushes or arm stale timers.
+    resolveSlow();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+
+    // Subsequent live events on the resumed tab flush normally.
+    const resumed = batcher.schedule({ queryKey: ["resumed"] });
+    await vi.advanceTimersByTimeAsync(300);
+    await resumed;
+    expect(invalidateQueries).toHaveBeenCalledTimes(2);
+    expect(invalidateQueries).toHaveBeenLastCalledWith({ queryKey: ["resumed"] });
   });
 
   it("flush() invalidates immediately", () => {
@@ -125,30 +152,30 @@ describe("createInvalidationBatcher with minimum spacing", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it("flushes a quiet lane after the batch interval and spaces a busy lane", () => {
+  it("flushes a quiet lane after the batch interval and spaces a busy lane", async () => {
     const { client } = fakeClient();
     const batcher = createInvalidationBatcher(client, 300, { minSpacingMs: 5000 });
     batcher.schedule({ queryKey: ["issues", "c1"] });
-    vi.advanceTimersByTime(300);
+    await vi.advanceTimersByTimeAsync(300);
     expect(client.invalidateQueries).toHaveBeenCalledTimes(1);
     // A continuous stream after that flush waits for the spacing window.
     for (let elapsed = 0; elapsed < 4500; elapsed += 500) {
       batcher.schedule({ queryKey: ["issues", "c1"] });
-      vi.advanceTimersByTime(500);
+      await vi.advanceTimersByTimeAsync(500);
     }
     expect(client.invalidateQueries).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(500);
+    await vi.advanceTimersByTimeAsync(500);
     expect(client.invalidateQueries).toHaveBeenCalledTimes(2);
   });
 
-  it("returns to the batch interval once the spacing window has passed", () => {
+  it("returns to the batch interval once the spacing window has passed", async () => {
     const { client } = fakeClient();
     const batcher = createInvalidationBatcher(client, 300, { minSpacingMs: 5000 });
     batcher.schedule({ queryKey: ["a"] });
-    vi.advanceTimersByTime(300);
-    vi.advanceTimersByTime(10_000);
+    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(10_000);
     batcher.schedule({ queryKey: ["a"] });
-    vi.advanceTimersByTime(300);
+    await vi.advanceTimersByTimeAsync(300);
     expect(client.invalidateQueries).toHaveBeenCalledTimes(2);
   });
 
@@ -162,33 +189,134 @@ describe("createInvalidationBatcher with minimum spacing", () => {
     await pending;
     expect(calls).toEqual([{ queryKey: ["a"] }, { queryKey: ["b"] }]);
   });
+
+  it("holds subsequent flushes until a full spacing window after a slow in-flight flush completes", async () => {
+    let resolveFirst!: () => void;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const invalidateQueries = vi.fn(() => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (invalidateQueries.mock.calls.length === 1) {
+        return new Promise<void>((resolve) => {
+          resolveFirst = () => {
+            inFlight -= 1;
+            resolve();
+          };
+        });
+      }
+      inFlight -= 1;
+      return Promise.resolve();
+    });
+    const batcher = createInvalidationBatcher({ invalidateQueries }, 300, { minSpacingMs: 10_000 });
+
+    // First flush starts at t=300ms and runs for 12s (longer than minSpacingMs=10s).
+    const first = batcher.schedule({ queryKey: ["issues", "c1"] });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+
+    // Events arrive at t=1.3s and t=11.3s while the first flush is still in flight.
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = batcher.schedule({ queryKey: ["issues", "c1"] });
+    await vi.advanceTimersByTimeAsync(10_000);
+    // Must not overlap or cancel the still-running flush even past 10s from start.
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+    expect(maxInFlight).toBe(1);
+
+    // First flush finishes at t=12.3s; second flush waits a full 10s after completion.
+    await vi.advanceTimersByTimeAsync(1_000);
+    resolveFirst();
+    await first;
+    await vi.advanceTimersByTimeAsync(9_900);
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(100);
+    await second;
+    expect(invalidateQueries).toHaveBeenCalledTimes(2);
+    expect(maxInFlight).toBe(1);
+    batcher.dispose();
+  });
 });
 
-describe("createLaneRoutingBatcher", () => {
+describe("createMultiLaneBatcher", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it("routes ambient keys to the spaced lane and every other filter to the fast lane", () => {
+  it("routes ambient keys to the spaced lane and every other filter to the fast lane", async () => {
     const { client, calls } = fakeClient();
-    const batcher = createLaneRoutingBatcher(
-      createInvalidationBatcher(client, 300),
-      createInvalidationBatcher(client, 300, { minSpacingMs: 5000 }),
-      (queryKey) => queryKey[0] === "issues" && queryKey[1] === "c1",
+    const batcher = createMultiLaneBatcher(
+      {
+        fast: createInvalidationBatcher(client, 300),
+        ambient: createInvalidationBatcher(client, 300, { minSpacingMs: 5000 }),
+      },
+      (filters) => (filters.queryKey?.[0] === "issues" && filters.queryKey?.[1] === "c1" ? "ambient" : "fast"),
     );
     batcher.schedule({ queryKey: ["issues", "c1"] });
-    vi.advanceTimersByTime(300);
+    await vi.advanceTimersByTimeAsync(300);
     batcher.schedule({ queryKey: ["issues", "c1", "summaries"] });
     batcher.schedule({ queryKey: ["issues", "detail", "t1"] });
     batcher.schedule({});
-    vi.advanceTimersByTime(300);
+    await vi.advanceTimersByTimeAsync(300);
     // The detail and key-less filters do not wait behind the ambient spacing.
     expect(calls).toEqual([{ queryKey: ["issues", "c1"] }, { queryKey: ["issues", "detail", "t1"] }, {}]);
-    vi.advanceTimersByTime(5000);
+    await vi.advanceTimersByTimeAsync(5000);
     expect(calls.at(-1)).toEqual({ queryKey: ["issues", "c1", "summaries"] });
     batcher.schedule({ queryKey: ["issues", "c1"] });
     batcher.dispose();
-    vi.advanceTimersByTime(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(calls).toHaveLength(4);
+  });
+
+  it("defers the first spaced-lane flush after markBaseline while keeping the fast lane responsive", async () => {
+    const calls: InvalidateQueryFilters[] = [];
+    const invalidateQueries = vi.fn((filters: InvalidateQueryFilters) => {
+      calls.push(filters);
+      return Promise.resolve();
+    });
+    const client = { invalidateQueries } as unknown as QueryClient;
+    const fast = createInvalidationBatcher(client, 300);
+    const ambient = createInvalidationBatcher(client, 300, { minSpacingMs: 10_000 });
+    const calmAttention = createInvalidationBatcher(client, 300, { minSpacingMs: OFF_SURFACE_ATTENTION_SPACING_MS });
+    const batcher = createMultiLaneBatcher(
+      { fast, ambient, calmAttention },
+      (filters) => {
+        const root = filters.queryKey?.[0];
+        if (root === "attention") return "calmAttention";
+        if (root === "issues") return "ambient";
+        return "fast";
+      },
+    );
+
+    // Seed baseline at boot / initial healthy socket open.
+    batcher.markBaseline(Date.now());
+    void batcher.schedule({ queryKey: ["issues", "c1"] });
+    void batcher.schedule({ queryKey: ["attention", "c1"] });
+    void batcher.schedule({ queryKey: ["issue", "t-1"] });
+
+    // 1 second later: only the fast lane flushed; ambient & calmAttention wait for their spacing.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toEqual([{ queryKey: ["issue", "t-1"] }]);
+
+    // At 10s: ambient flushes, calmAttention still waits for 45s.
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(calls).toEqual([{ queryKey: ["issue", "t-1"] }, { queryKey: ["issues", "c1"] }]);
+
+    // Navigating onto /decisions flushes the calmAttention lane immediately.
+    await batcher.flushLane("calmAttention");
+    expect(calls).toEqual([
+      { queryKey: ["issue", "t-1"] },
+      { queryKey: ["issues", "c1"] },
+      { queryKey: ["attention", "c1"] },
+    ]);
+
+    // clearPending cancels queued entries and resolves awaiters cleanly.
+    const pendingPromise = calmAttention.schedule({ queryKey: ["attention", "c1"] });
+    calmAttention.clearPending?.();
+    await pendingPromise;
+    await vi.advanceTimersByTimeAsync(OFF_SURFACE_ATTENTION_SPACING_MS);
+    expect(calls).toHaveLength(3);
+    expect(OFF_SURFACE_ATTENTION_SPACING_MS).toBe(45_000);
+    batcher.dispose();
   });
 });
 
@@ -220,6 +348,35 @@ describe("createCoalescingQueryClient", () => {
 
     vi.advanceTimersByTime(300);
     expect(realInvalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards cancelRefetch: false through coalescing and multi-lane batchers without aborting in-flight reads", () => {
+    const realInvalidate = vi.fn(() => Promise.resolve());
+    const real = { invalidateQueries: realInvalidate } as unknown as QueryClient;
+    const batcher = createMultiLaneBatcher(
+      {
+        fast: createInvalidationBatcher(real, 300),
+        ambient: createInvalidationBatcher(real, 300, { minSpacingMs: AMBIENT_INVALIDATION_SPACING_MS }),
+      },
+      (filters) => (filters.queryKey?.[0] === "issues" ? "ambient" : "fast"),
+    );
+    const proxied = createCoalescingQueryClient(real, batcher);
+
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+    vi.advanceTimersByTime(300);
+    expect(realInvalidate).toHaveBeenCalledTimes(1);
+    expect(realInvalidate).toHaveBeenCalledWith({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+
+    // If a stricter (default cancelRefetch: true) caller joins the same batch, cancellation is preserved.
+    realInvalidate.mockClear();
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] });
+    vi.advanceTimersByTime(300);
+    expect(realInvalidate).toHaveBeenCalledTimes(1);
+    expect(realInvalidate).toHaveBeenCalledWith({ queryKey: ["attention", "c1"] });
+    expect(AMBIENT_INVALIDATION_SPACING_MS).toBe(10_000);
+    batcher.dispose();
   });
 });
 
