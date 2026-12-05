@@ -2,8 +2,10 @@ import { and, eq, gte, inArray, isNotNull, or, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionSourceKind } from "@paperclipai/shared";
-import { parseIssueExecutionState } from "./issue-execution-policy.js";
-import { hasScheduledIssueMonitorPath } from "./recovery/issue-graph-liveness.js";
+import {
+  createIssueReviewPathClassifier,
+  type IssueLivenessAgentInput,
+} from "./recovery/issue-graph-liveness.js";
 
 const DAY_MS = 86_400_000;
 const SOURCE_PREDICATE_CHUNK_SIZE = 1_000;
@@ -17,9 +19,15 @@ const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const REVIEW_MONITOR_PREFILTER_MARGIN_MS = 60_000;
 
 /**
+ * Maximum concurrent database statements issued by a single attention read
+ * across all overlapping lanes (including nested `listReviewAttention` and
+ * `listBlockerAttention` fanouts).
+ */
+export const ATTENTION_READ_CONCURRENCY = 4;
+
+/**
  * Create a lightweight FIFO concurrency limiter so independent read lanes can
  * overlap without exceeding a bounded number of concurrent DB connections.
- * Callers must not invoke the returned limiter recursively from inside a task.
  */
 export function createConcurrencyLimiter(concurrency: number) {
   const limit = Math.max(1, concurrency);
@@ -45,6 +53,90 @@ export function createConcurrencyLimiter(concurrency: number) {
       release();
     }
   };
+}
+
+type DrizzlePreparedQueryLike = {
+  execute?: (...args: unknown[]) => Promise<unknown>;
+  all?: (...args: unknown[]) => Promise<unknown>;
+};
+
+type DrizzleSessionLike = {
+  prepareQuery: (...args: unknown[]) => DrizzlePreparedQueryLike;
+  query?: (...args: unknown[]) => Promise<unknown>;
+  queryObjects?: (...args: unknown[]) => Promise<unknown>;
+  transaction?: (...args: unknown[]) => Promise<unknown>;
+};
+
+type DrizzleDbLike = Db & {
+  session?: DrizzleSessionLike;
+  _?: { session?: DrizzleSessionLike } & Record<string, unknown>;
+};
+
+/**
+ * Wrap a Drizzle `Db` handle in a request-scoped read delegate whose individual
+ * SQL statement executions (`prepareQuery().execute()`, `all()`, `query()`,
+ * `queryObjects()`) share one concurrency cap.
+ *
+ * Passing this handle to both attention queries and nested read helpers
+ * (`issueService(readDb).listReviewAttention`, `listBlockerAttention`, etc.)
+ * enforces a true per-statement connection ceiling across every overlapping
+ * lane without mutating the shared database handle. Transactions open on the
+ * underlying `db` while occupying one limiter slot for their reserved
+ * connection so nested child-session queries cannot deadlock.
+ */
+export function createStatementLimitedDb(db: Db, concurrency: number): Db {
+  const drizzleDb = db as DrizzleDbLike;
+  const baseSession = drizzleDb.session ?? drizzleDb._?.session;
+  if (!baseSession || typeof baseSession.prepareQuery !== "function") {
+    return db;
+  }
+
+  const limit = createConcurrencyLimiter(concurrency);
+  const limitedSession: DrizzleSessionLike = Object.create(baseSession);
+
+  limitedSession.prepareQuery = function prepareLimitedQuery(...args: unknown[]) {
+    const prepared = baseSession.prepareQuery.apply(baseSession, args);
+    if (typeof prepared.execute === "function") {
+      const originalExecute = prepared.execute;
+      prepared.execute = function executeLimited(...execArgs: unknown[]) {
+        return limit(() => originalExecute.apply(this, execArgs));
+      };
+    }
+    if (typeof prepared.all === "function") {
+      const originalAll = prepared.all;
+      prepared.all = function allLimited(...allArgs: unknown[]) {
+        return limit(() => originalAll.apply(this, allArgs));
+      };
+    }
+    return prepared;
+  };
+
+  if (typeof baseSession.query === "function") {
+    const originalQuery = baseSession.query;
+    limitedSession.query = (...args: unknown[]) => limit(() => originalQuery.apply(baseSession, args));
+  }
+  if (typeof baseSession.queryObjects === "function") {
+    const originalQueryObjects = baseSession.queryObjects;
+    limitedSession.queryObjects = (...args: unknown[]) => limit(() => originalQueryObjects.apply(baseSession, args));
+  }
+  if (typeof baseSession.transaction === "function") {
+    const originalTransaction = baseSession.transaction;
+    limitedSession.transaction = (...args: unknown[]) => limit(() => originalTransaction.apply(baseSession, args));
+  }
+
+  const limitedDb = Object.create(drizzleDb) as DrizzleDbLike;
+  limitedDb.session = limitedSession;
+  if (drizzleDb._) {
+    Object.defineProperty(limitedDb, "_", {
+      value: { ...drizzleDb._, session: limitedSession },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  limitedDb.transaction = ((callback, config) =>
+    limit(() => db.transaction(callback, config))) as Db["transaction"];
+  return limitedDb;
 }
 
 /**
@@ -204,66 +296,50 @@ export type ReviewCoverageCandidate = {
 };
 
 export type ReviewCoveragePrefilterContext = {
-  pendingApprovalIssueIds: { has(id: string): boolean };
-  pendingInteractionIssueIds: { has(id: string): boolean };
-  activeRecoveryIssueIds: { has(id: string): boolean };
-  isAgentInvokable: (agentId: string) => boolean;
+  agents: readonly IssueLivenessAgentInput[];
+  pendingApprovalIssueIds: Iterable<string>;
+  pendingInteractionIssueIds: Iterable<string>;
+  activeRecoveryIssueIds: Iterable<string>;
   monitorSafetyNowMs: number;
 };
 
 /**
- * Sound subset check matching `reviewPaths` in `issue-graph-liveness.ts`:
- * returns `true` only when `issueService.listReviewAttention` is mathematically
- * guaranteed to classify the review as `state: "covered"` (`stalled === false`),
- * letting attention reads avoid passing already-covered reviews through the
- * full 20-query liveness + external-wait fanout.
+ * Filter `in_review` rows down to those not already covered by facts loaded in
+ * this attention read, delegating directly to the shared
+ * {@link createIssueReviewPathClassifier} so coverage rules stay in one place
+ * with `issueService.listReviewAttention`.
+ *
+ * Because `reviewPaths` is monotonic in waiting/execution paths and evaluated
+ * here at `monitorSafetyNowMs` (`Date.now() + REVIEW_MONITOR_PREFILTER_MARGIN_MS`),
+ * any review with at least one path here is guaranteed to classify as
+ * `state: "covered"` (`stalled === false`) in `listReviewAttention`.
  */
-export function isReviewGuaranteedCovered(
-  review: ReviewCoverageCandidate,
+export function filterSuspectReviews<T extends ReviewCoverageCandidate>(
+  companyId: string,
+  reviews: readonly T[],
   context: ReviewCoveragePrefilterContext,
-): boolean {
-  if (review.assigneeUserId) return true;
-  if (context.pendingApprovalIssueIds.has(review.id)) return true;
-  if (context.pendingInteractionIssueIds.has(review.id)) return true;
-  if (context.activeRecoveryIssueIds.has(review.id)) return true;
-
-  const state = parseIssueExecutionState(review.executionState);
-  const participant = state?.status === "pending" ? state.currentParticipant : null;
-  if (participant?.type === "user" && typeof participant.userId === "string" && participant.userId.length > 0) {
-    return true;
-  }
-  if (
-    participant?.type === "agent"
-    && typeof participant.agentId === "string"
-    && participant.agentId.length > 0
-    && context.isAgentInvokable(participant.agentId)
-  ) {
-    return true;
-  }
-
-  if (
-    review.monitorNextCheckAt
-    && hasScheduledIssueMonitorPath(
-      {
-        id: review.id,
-        companyId: review.companyId,
-        identifier: review.identifier,
-        title: review.title,
-        status: review.status,
-        assigneeAgentId: review.assigneeAgentId,
-        assigneeUserId: review.assigneeUserId,
-        executionPolicy: review.executionPolicy,
-        executionState: review.executionState,
-        monitorNextCheckAt: review.monitorNextCheckAt,
-        monitorAttemptCount: review.monitorAttemptCount,
-      },
-      context.monitorSafetyNowMs,
-    )
-  ) {
-    return true;
-  }
-
-  return false;
+): T[] {
+  if (reviews.length === 0) return [];
+  const reviewIdSet = new Set(reviews.map((review) => review.id));
+  const toWaitingPaths = (issueIds: Iterable<string>, status: string) => {
+    const paths: Array<{ companyId: string; issueId: string; status: string }> = [];
+    for (const issueId of issueIds) {
+      if (reviewIdSet.has(issueId)) {
+        paths.push({ companyId, issueId, status });
+      }
+    }
+    return paths;
+  };
+  const classifyReviewPaths = createIssueReviewPathClassifier({
+    issues: [...reviews],
+    relations: [],
+    agents: [...context.agents],
+    pendingInteractions: toWaitingPaths(context.pendingInteractionIssueIds, "pending"),
+    pendingApprovals: toWaitingPaths(context.pendingApprovalIssueIds, "pending"),
+    openRecoveryIssues: toWaitingPaths(context.activeRecoveryIssueIds, "active"),
+    now: new Date(context.monitorSafetyNowMs),
+  });
+  return reviews.filter((review) => classifyReviewPaths(review).length === 0);
 }
 
 /**

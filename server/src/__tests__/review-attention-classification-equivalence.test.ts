@@ -75,6 +75,7 @@ const { errorHandler } = await import("../middleware/index.js");
 const { attentionRoutes } = await import("../routes/attention.js");
 const { issueRoutes } = await import("../routes/issues.js");
 const { listAttentionExhaustedRuns } = await import("../services/attention-exhausted-runs.js");
+const { ATTENTION_READ_CONCURRENCY } = await import("../services/attention-summary-enrichment.js");
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -563,14 +564,34 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
     // Measure cold /attention/summary and /attention/tasks through a freshly metered client.
     const meteredDb = createDb(tempDb!.connectionString);
     const meter = meterDatabaseStatements(meteredDb, tempDb!.connectionString);
+    let activeStatements = 0;
+    let peakStatements = 0;
+    const rawClient = meteredDb.$client as unknown as {
+      unsafe: (...args: unknown[]) => PromiseLike<unknown>;
+    };
+    const meteredUnsafe = rawClient.unsafe;
+    rawClient.unsafe = function trackConcurrency(this: unknown, ...args: unknown[]) {
+      activeStatements += 1;
+      peakStatements = Math.max(peakStatements, activeStatements);
+      const pending = Reflect.apply(meteredUnsafe, this, args) as PromiseLike<unknown>;
+      pending.then(
+        () => { activeStatements -= 1; },
+        () => { activeStatements -= 1; },
+      );
+      return pending;
+    };
+    const resetPeak = () => {
+      peakStatements = 0;
+    };
     try {
       const meteredApp = express();
       meteredApp.use((req, _res, next) => {
+        const isFixtureCompany = req.path.includes(fixture.companyId);
         (req as unknown as { actor: unknown }).actor = {
           type: "board",
           source: "session",
-          userId: viewerId,
-          companyIds: [companyId],
+          userId: isFixtureCompany ? fixture.userId : viewerId,
+          companyIds: [companyId, fixture.companyId],
           isInstanceAdmin: false,
         };
         next();
@@ -578,17 +599,35 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       meteredApp.use("/api", attentionRoutes(meteredDb));
       meteredApp.use(errorHandler);
 
+      // First verify true per-statement DB concurrency ceiling on the 640-task
+      // fixture company, whose suspect reviews (8-select listReviewAttention
+      // fanout) and blocked graphs (listBlockerAttention) overlap concurrently.
+      resetPeak();
+      const beforeFixtureSummary = meter.read();
+      await request(meteredApp).get(`/api/companies/${fixture.companyId}/attention/summary`).expect(200);
+      const afterFixtureSummary = meter.read();
+      expect(afterFixtureSummary.transactions - beforeFixtureSummary.transactions).toBe(0);
+      expect(peakStatements, "fixture summary peak concurrent DB statements").toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
+      expect(peakStatements, "fixture summary exercises concurrent read lanes").toBeGreaterThanOrEqual(2);
+      expect(activeStatements).toBe(0);
+
+      resetPeak();
       meter.startLog();
       const beforeSummary = meter.read();
       const summaryRes = await request(meteredApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
       const afterSummary = meter.read();
       const summaryLog = meter.stopLog();
+      expect(peakStatements, "summary peak concurrent DB statements").toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
+      expect(activeStatements).toBe(0);
 
+      resetPeak();
       meter.startLog();
       const beforeTasks = meter.read();
       const tasksRes = await request(meteredApp).get(`/api/companies/${companyId}/attention/tasks`).expect(200);
       const afterTasks = meter.read();
       const tasksLog = meter.stopLog();
+      expect(peakStatements, "taskIndex peak concurrent DB statements").toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
+      expect(activeStatements).toBe(0);
 
       const assertReadOnly = (label: string, deltaTx: number, deltaWaits: number, log: typeof summaryLog) => {
         expect(deltaTx, `${label} transactions`).toBe(0);
