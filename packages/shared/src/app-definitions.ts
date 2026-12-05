@@ -34,6 +34,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "shopify",
   "composio",
   "gmail",
+  "greentick",
   "google-drive",
   "google-docs",
   "google-slides",
@@ -308,6 +309,15 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // GreenTick customer-messaging and deletion tools are classified destructive.
+  // Ask first so a new connection does not send, schedule, enroll, publish, or
+  // delete as Allowed.
+  if (app.slug === "greentick") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["destructive"],
     };
   }
   // SpreadJam OAuth and workspace API keys inherit the signed-in user's full

@@ -851,6 +851,13 @@ describe("AppDefinition catalog", () => {
           });
           continue;
         }
+        if (app.slug === "greentick") {
+          expect(recommendedDefaultsForApp(app, method.key)).toEqual({
+            access: "all_agents",
+            askFirstRiskLevels: ["destructive"],
+          });
+          continue;
+        }
         expect(recommendedDefaultsForApp(app, method.key)).toEqual({
           access: "all_agents",
           askFirstRiskLevels: [],
@@ -953,7 +960,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1387,6 +1394,46 @@ describe("AppDefinition catalog", () => {
       expect.objectContaining({ key: "metro", type: "select", advanced: true, defaultValue: "fra" }),
     ]);
     expect(method!.tenantFields?.[0]?.options?.map((option) => option.value)).toEqual(["dal", "fra", "sfo", "sin", "was"]);
+  });
+  it("connects GreenTick's hosted server with browser sign-in for the signed-in owner", () => {
+    const greentick = APP_DEFINITIONS.find((app) => app.slug === "greentick")!;
+    expect(greentick).toMatchObject({
+      name: "GreenTick",
+      categories: ["communication"],
+      urlPatterns: [
+        "https://api.greentick.ai/*",
+        "https://dashboard.greentick.ai/*",
+        "https://greentick.ai/*",
+      ],
+      docsUrl: "https://docs.greentick.ai/mcp-server",
+      branding: { logoUrl: "/brands/apps/greentick.svg" },
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "greentick")).toBe(true);
+    expect(CONNECTABLE_APP_DEFINITIONS.some((app) => app.slug === "greentick")).toBe(true);
+    expect(greentick.methods).toHaveLength(1);
+    expect(greentick.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with GreenTick",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      grantKinds: ["user"],
+      riskTier: "S4",
+      defaults: {
+        serverUrl: "https://api.greentick.ai/mcp",
+        scopesHint: ["mcp", "offline_access"],
+      },
+    });
+    expect(greentick.redirectConstraints).toBeUndefined();
+    expect(greentick.reviewedTools).toMatchObject({
+      unlisted: "write",
+      destructive: expect.arrayContaining(["send_message", "schedule_broadcast", "enroll_automation"]),
+      write: expect.arrayContaining(["cancel_scheduled_message", "create_template", "create_contacts"]),
+    });
+    expect(recommendedDefaultsForApp(greentick, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["destructive"],
+    });
   });
   it("connects Circleback's hosted server with browser sign-in and its documented read/write scopes", () => {
     const circleback = APP_DEFINITIONS.find((app) => app.slug === "circleback")!;

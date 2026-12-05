@@ -676,6 +676,26 @@
       "evidenceLimit": "Public metadata and the provider's tool reference only. Circleback documents scope=user user:write as its default grant and scope=user as read-only; write tools then fail and ask the user to reconnect. The unauthenticated 401 challenge also names scope=\"user user:write\". No Paperclip account connection, discovery, governed write or revocation was run."
     },
     {
+      "app": "greentick",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "List WhatsApp Business accounts, templates, chats, contacts, labels, broadcasts, and plan usage. Draft replies. Send messages and approved templates, schedule or cancel broadcasts, file templates, import contacts, and publish automations. A send, schedule, enroll, or publish messages a WhatsApp customer. The connector does not change the plan and does not take payment.",
+      "evidence": [
+        "https://docs.greentick.ai/mcp-server",
+        "https://api.greentick.ai/.well-known/oauth-protected-resource",
+        "https://api.greentick.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public protected-resource and authorization-server metadata plus the documented tool catalog. The authorization server advertises scopes mcp and offline_access, PKCE S256, and Client ID Metadata Documents. The reviewed tool list classifies customer-messaging tools as destructive, other documented mutations as writes, and any unlisted name as a write. No Paperclip account connection, tool discovery, governed read, write, refresh, or revocation was run."
+    },
+    {
       "app": "gauge",
       "method": "mcp-oauth",
       "auth": "oauth",
