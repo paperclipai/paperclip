@@ -1,5 +1,4 @@
 import { notifyChatCompanyAuthorityChange } from "../../chat-run-milestone-notifications.js";
-import { lockCompanyAgentsForConnectorMutation } from "../connector-runtime-locks.js";
 import { chatIdentityLinks, chatExternalPrincipals, companyMemberships, toolConnections, type Db } from "@paperclipai/db";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { conflict, forbidden, notFound } from "../../../errors.js";
@@ -42,7 +41,6 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
     });
     await db.transaction(async tx => {
       await lease.assertOwned(tx);
-      await lockCompanyAgentsForConnectorMutation(tx, record.endpoint.companyId);
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${record.endpoint.companyId}:${principal.id}`}, 0))`);
       const links = await tx.select().from(chatIdentityLinks).where(and(eq(chatIdentityLinks.companyId, record.endpoint.companyId), eq(chatIdentityLinks.principalId, principal.id))).for("update");
       const membership = (await tx.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, record.endpoint.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, actor.userId))).for("share"))[0];

@@ -7,7 +7,6 @@ import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-n
 import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notifications.js";
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
-import { lockCompaniesAgentsForConnectorMutation, lockCompanyAgentsForConnectorMutation } from "./chat-channels/connector-runtime-locks.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -551,7 +550,6 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
   ) {
     return memberAccessTransaction(async (tx) => {
-      await lockCompanyAgentsForConnectorMutation(tx, companyId);
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -714,7 +712,6 @@ export function accessService(db: Db) {
 
   async function archiveMember(companyId: string, memberId: string, input: MemberArchiveInput = {}) {
     return memberAccessTransaction(async (tx) => {
-      await lockCompanyAgentsForConnectorMutation(tx, companyId);
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -855,12 +852,6 @@ export function accessService(db: Db) {
     const target = new Set(companyIds);
 
     await memberAccessTransaction(async (tx) => {
-      const currentCompanyIds = await tx
-        .select({ companyId: companyMemberships.companyId })
-        .from(companyMemberships)
-        .where(and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId)))
-        .then((rows) => rows.map((row) => row.companyId));
-      await lockCompaniesAgentsForConnectorMutation(tx, [...currentCompanyIds, ...target]);
       // Serialize every company-access removal/reactivation with personal OAuth
       // completion, which locks the same membership row before writing secrets.
       const existing = await tx
@@ -966,7 +957,6 @@ export function accessService(db: Db) {
     status: "pending" | "active" | "suspended" = "active",
   ) {
     return db.transaction(async tx => {
-      await lockCompanyAgentsForConnectorMutation(tx, companyId);
       const existing = await tx.select().from(companyMemberships).where(and(
         eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, principalType),
         eq(companyMemberships.principalId, principalId),
@@ -1165,7 +1155,6 @@ export function accessService(db: Db) {
     },
   ) {
     return memberAccessTransaction(async (tx) => {
-      await lockCompanyAgentsForConnectorMutation(tx, companyId);
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}

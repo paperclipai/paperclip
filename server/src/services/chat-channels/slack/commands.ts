@@ -1,5 +1,4 @@
 import { createProviderEffects, type ProviderEffectTarget } from "../provider-effects.js";
-import { lockCompanyAgentsForConnectorMutation } from "../connector-runtime-locks.js";
 
 import { createSlackTaskStart } from "./task-start.js";
 
@@ -141,7 +140,6 @@ export function createSlackCommands(db: Db, options: SlackCommandsOptions) {
       // explicit confirmation by a company member in the board.
       if (principal.principal.kind !== "user" || principal.principal.isBot) return;
       const effect = await db.transaction(async (tx) => {
-        await lockCompanyAgentsForConnectorMutation(tx, record.endpoint.companyId);
         if (!(await runtimeCallbackEndpoint(tx, event.endpointId, runtimeContext, ["verifying", "active"]))) {
           throw conflict("This Slack connection changed; send the connect command again");
         }

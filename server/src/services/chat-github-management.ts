@@ -28,7 +28,6 @@ import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } f
 import { toolAccessService } from "./tool-access.js";
 import { logActivity } from "./activity-log.js";
 import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notifications.js";
-import { lockCompanyAgentsForConnectorMutation } from "./chat-channels/connector-runtime-locks.js";
 import { githubBotRequest } from "./chat-github-client.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -289,7 +288,6 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
     await member(bot.companyId, userId);
     if (!bot.providerAccountId) throw conflict("Verify the App installation first");
     await db.transaction(async (tx) => {
-      await lockCompanyAgentsForConnectorMutation(tx, bot.companyId);
       const [principal] = await tx
         .insert(chatExternalPrincipals)
         .values({

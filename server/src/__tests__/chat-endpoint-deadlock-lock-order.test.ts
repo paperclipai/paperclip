@@ -482,14 +482,12 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
       releaseAgentHold = resolve;
     });
 
-    // Hold the company agent lock briefly so both createLinkIntent and
+    // Hold the identity advisory lock briefly so both createLinkIntent and
     // revokeLink queue on the exact same first lock before entering.
     const holderTx = db.transaction(async (tx) => {
-      await tx
-        .select({ id: agents.id })
-        .from(agents)
-        .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)))
-        .for("no key update");
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${f.companyId}:${f.principalId}`}, 0))`,
+      );
       agentLocked();
       await agentHold;
     });
