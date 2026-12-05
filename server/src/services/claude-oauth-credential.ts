@@ -14,12 +14,14 @@ export interface StoredClaudeOauth {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
+  refreshTokenExpiresAt?: number;
   scopes?: string[];
   subscriptionType?: string;
   rateLimitTier?: string;
 }
 
 const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const representableTime = (time: number) => time > 0 && time <= 8.64e15;
 
 function pickStored(source: unknown): StoredClaudeOauth | null {
   if (!source || typeof source !== "object") return null;
@@ -30,6 +32,7 @@ function pickStored(source: unknown): StoredClaudeOauth | null {
     accessToken: oauth.accessToken,
     refreshToken: oauth.refreshToken,
     expiresAt: oauth.expiresAt,
+    ...(typeof oauth.refreshTokenExpiresAt === "number" && representableTime(oauth.refreshTokenExpiresAt) ? { refreshTokenExpiresAt: oauth.refreshTokenExpiresAt } : {}),
     ...(Array.isArray(oauth.scopes) ? { scopes: oauth.scopes.filter((scope): scope is string => typeof scope === "string") } : {}),
     ...(nonEmpty(oauth.subscriptionType) ? { subscriptionType: oauth.subscriptionType } : {}),
     ...(nonEmpty(oauth.rateLimitTier) ? { rateLimitTier: oauth.rateLimitTier } : {}),
@@ -65,6 +68,10 @@ export function claudeScopesAllowRun(stored: StoredClaudeOauth): boolean {
 /** Renew on use, before expiry or delivery of a broad login token. */
 export function claudeRefreshDue(stored: StoredClaudeOauth, now = Date.now(), marginMs = CLAUDE_REFRESH_MARGIN_MS): boolean {
   return stored.expiresAt - marginMs <= now || !claudeScopesAllowRun(stored);
+}
+
+export function claudeSignInEndsAt(raw: string): number | null {
+  return parseStoredClaudeOauth(raw)?.refreshTokenExpiresAt ?? null;
 }
 
 export class ClaudeOauthRefreshError extends Error {
@@ -124,11 +131,17 @@ export async function refreshClaudeOauth(
     throw new ClaudeOauthRefreshError("Claude token refresh returned an unexpected response", false);
   }
   const granted = nonEmpty(payload.scope) ? payload.scope.split(/\s+/).filter(Boolean) : ["user:inference"];
+  const restated = typeof payload.refresh_token_expires_in === "number" && Number.isFinite(payload.refresh_token_expires_in) && payload.refresh_token_expires_in > 0
+    && representableTime(now() + payload.refresh_token_expires_in * 1000)
+    ? now() + payload.refresh_token_expires_in * 1000 : undefined;
+  const saved = stored.refreshTokenExpiresAt !== undefined && representableTime(stored.refreshTokenExpiresAt) ? stored.refreshTokenExpiresAt : undefined;
+  const signInEndsAt = saved !== undefined && restated !== undefined ? Math.min(saved, restated) : saved ?? restated;
   const next: StoredClaudeOauth = {
     ...stored,
     accessToken: payload.access_token,
     refreshToken: nonEmpty(payload.refresh_token) ? payload.refresh_token : stored.refreshToken,
     expiresAt: now() + payload.expires_in * 1000,
+    ...(signInEndsAt !== undefined ? { refreshTokenExpiresAt: signInEndsAt } : {}),
     ...(granted ? { scopes: granted } : {}),
   };
   return JSON.stringify({ claudeAiOauth: next });

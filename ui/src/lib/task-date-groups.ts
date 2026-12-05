@@ -6,7 +6,7 @@ export const taskDateGroupLabels: Record<TaskDateGroup, string> = {
   earlier: "Earlier",
 };
 
-function localCalendarOrdinal(date: Date): number {
+export function localCalendarOrdinal(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 }
 

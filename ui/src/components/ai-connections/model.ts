@@ -1,5 +1,6 @@
 /** Redacted presentation contracts shared with the production API. */
 import { isAiConnectionCompatible, type AiConnectionMetadata, type AiProvider, type AiAuthMethod, type AiManagedConnectionSummary, type AiConnectionBinding } from "@paperclipai/shared";
+import { localCalendarOrdinal } from "@/lib/task-date-groups";
 export type { AiProvider, AiAuthMethod, AiConnectionBinding } from "@paperclipai/shared";
 export type AiConnectionStatus = AiManagedConnectionSummary["status"];
 
@@ -100,6 +101,22 @@ export function personalAiDefault(
       connection.ownerUserId === userId &&
       connection.isDefault,
   );
+}
+
+const SIGN_IN_NOTICE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function aiSignInNotice(connection: Pick<AiConnectionSummary, "signInEndsAt">, now = Date.now(), canReconnect = true): { text: string | null; changesAt: number | null } {
+  const endsAt = connection.signInEndsAt ? Date.parse(connection.signInEndsAt) : NaN;
+  if (!Number.isFinite(endsAt)) return { text: null, changesAt: null };
+  const action = canReconnect ? "Reconnect" : "Its owner must reconnect";
+  if (endsAt <= now) return { text: `This sign-in has ended. ${action} to restore runs.`, changesAt: null };
+  if (endsAt - now > SIGN_IN_NOTICE_MS) return { text: null, changesAt: endsAt - SIGN_IN_NOTICE_MS };
+  const today = new Date(now);
+  const days = (localCalendarOrdinal(new Date(endsAt)) - localCalendarOrdinal(today)) / 86_400_000;
+  return {
+    text: `This sign-in ends ${days < 1 ? "today" : `${days === 1 ? "tomorrow" : `in ${days} days`} or sooner`}. ${action} to keep runs working.`,
+    changesAt: Math.min(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime(), endsAt),
+  };
 }
 
 export function aiConnectionProblem(connection?: AiConnectionSummary) {
