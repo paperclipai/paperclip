@@ -394,8 +394,16 @@ async function resolveAuthorizedGitHubPat(
         ),
       ),
     );
+  const perAgentConnectionIds = new Set(
+    eligibleConnections
+      .filter((connection) => connection.credentialPolicy === "per_agent")
+      .map((connection) => connection.id),
+  );
   const ownDedicated = grants.filter(
-    (grant) => grant.kind === "agent" && grant.subjectAgentId === run.agentId,
+    (grant) =>
+      grant.kind === "agent" &&
+      grant.subjectAgentId === run.agentId &&
+      (grant.status === "active" || perAgentConnectionIds.has(grant.connectionId)),
   );
   const sharedDedicated =
     ownDedicated.length > 0
