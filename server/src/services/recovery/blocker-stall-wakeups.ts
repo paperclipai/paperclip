@@ -56,6 +56,40 @@ const DELIVERING_RUN_STATUSES = ["queued", "scheduled_retry", "running", "succee
 const REFUSED_WAKE_RETRY_MS = 10 * 60_000;
 /** Failed runs of one stall's wake before it is no longer retried; each retry waits twice as long. */
 const MAX_FAILED_STALL_DELIVERIES = 3;
+/**
+ * Bounds a stall whose wake the queue keeps refusing to deliver.
+ *
+ * A skipped wake is not a delivery, so it never ends the stall. When it did not
+ * count against anything either, the stall was re-dispatched at the flat
+ * refused-wake interval forever: one stall collected 76 skipped wakes.
+ *
+ * Only a skip that cannot clear on its own counts. A wake refused because the
+ * agent is paused or the budget is blocked is retried once that gate lifts, so
+ * charging it here would silence the stall permanently after a temporary pause.
+ */
+const MAX_SKIPPED_STALL_DELIVERIES = 3;
+/**
+ * The refusals that lift on their own, and so must not spend the skip budget.
+ *
+ * Every other refusal is a setting or a workspace state that the sweep cannot
+ * change: the next wake meets it again and, for some, posts another comment on
+ * the issue. Those are bounded. A pause, a budget block, or a disabled heartbeat
+ * clears without the stall changing, so counting them would silence a stall that
+ * is still real once the gate lifts.
+ */
+const TEMPORARY_SKIP_REASONS = [
+  "agent.not_invokable",
+  "budget.blocked",
+  "heartbeat.disabled",
+  "heartbeat.wakeOnDemand.disabled",
+  "company.inactive",
+] as const;
+/**
+ * A run that timed out made no progress, exactly like a failed one. Counting
+ * only `failed` left a stall whose runs always time out with a budget it could
+ * never spend, and it was re-woken every ten minutes indefinitely.
+ */
+const STALL_RUN_ERROR_STATUSES = ["failed", "timed_out"] as const;
 /** Re-check for a waiter whose workspace hold refuses a run; settling the hold is what lets it run. */
 const HELD_WORKSPACE_RECHECK_MS = 60 * 60_000;
 const NON_INVOKABLE_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
@@ -329,22 +363,30 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // (company_id, payload->>'issueId') is indexed; the key narrows to this stall.
         // A delivered or pending wake ends it. A refused one (wake-on-demand off,
         // agent paused) is retried once the refusal is old, so re-enabling wakes
-        // still delivers the stall. Failed runs carrying this stall (the keyed
-        // wake's run, or a resource-wait retry that keeps its context) are
-        // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
+        // still delivers the stall. Failed or timed-out runs carrying this stall
+        // (the keyed wake's run, or a resource-wait retry that keeps its context)
+        // are retried after a doubling wait, and not after
+        // MAX_FAILED_STALL_DELIVERIES. A wake the queue skipped spends
+        // MAX_SKIPPED_STALL_DELIVERIES, because a skip ends nothing. A refusal
+        // that lifts on its own does not count; every other refusal repeats, so
+        // re-dispatching it only spends attempts.
         const [prior] = await db.select({
           delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
+          skipped: sql<number>`count(*) filter (where ${agentWakeupRequests.status} = 'skipped' and (${agentWakeupRequests.reason} is null or ${agentWakeupRequests.reason} not in ${TEMPORARY_SKIP_REASONS}))::int`,
           lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
             eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+        const skippedWakes = Number(prior?.skipped ?? 0);
+        if (skippedWakes >= MAX_SKIPPED_STALL_DELIVERIES) { result.alreadyWoken += 1; continue; }
         const [failed] = await db.select({
           runs: sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
         }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.status, "failed"),
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
+            inArray(heartbeatRuns.status, STALL_RUN_ERROR_STATUSES),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`));
