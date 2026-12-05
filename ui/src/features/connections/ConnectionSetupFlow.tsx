@@ -2289,14 +2289,25 @@ function StandardConnectionSetupFlow({
       const selection: AppAccessSelection = installChoice === "all" && effectiveGrantKind !== "agent"
         ? "all_agents"
         : { agentIds: Array.from(installAgentIds) };
+      const preservingSavedAccess = Boolean(
+        connected.connection.config?.mcpPreserveAccess === true
+        || (
+          editAuthRequested
+          && reconnectConnection
+          && reconnectConnection.status !== "archived"
+          && reconnectConnection.firstSignInPending !== true
+        ),
+      );
       const finished = await toolsApi.finishApp(selectedCompanyId!, connected.connectionId, {
         enabledCatalogEntryIds: enabledIds,
         askFirstCatalogEntryIds: askFirstIds,
         ...(instructionValue ? { agentInstructions: instructionValue } : {}),
         access: selection,
-        ...(requestedAgentId ? { preserveExistingAccess: true } : {}),
+        ...(requestedAgentId || preservingSavedAccess ? { preserveExistingAccess: true } : {}),
       });
-      await applyAccessInstalls(connected.connectionId);
+      if (!preservingSavedAccess) {
+        await applyAccessInstalls(connected.connectionId);
+      }
       return finished;
     },
     onSuccess: async (_finished, input) => {
@@ -3236,7 +3247,16 @@ function StandardConnectionSetupFlow({
           matchedEntry={linkMatchedEntry}
           onUseMatchedEntry={linkMatchedEntry ? () => useMatchedGalleryEntry(linkMatchedEntry) : undefined}
           submitting={connectMutation.isPending || genericOAuthPending}
-          defaults={connectionDefaults}
+          defaults={
+            editAuthRequested
+            && reconnectConnection
+            && reconnectConnection.status !== "archived"
+            && reconnectConnection.firstSignInPending !== true
+              ? <p className="text-sm text-muted-foreground">
+                  Your existing agent access and action permissions will stay unchanged.
+                </p>
+              : connectionDefaults
+          }
           onBack={backToGallery}
           onConnect={() => {
             setLinkGuidance(null);

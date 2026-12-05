@@ -3943,5 +3943,128 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         .expect(200);
       expect(bidi.body.suggestedName).toBe("SafeName");
     });
+
+    it("negotiates modern stateless MCP (2026-07-28) via server/discover before probing tools/list", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      const seenRequests: Array<{ method: string; version: string | null; hasMeta: boolean }> = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: string;
+          method?: string;
+          params?: { _meta?: Record<string, unknown> };
+        };
+        const version = headers.get("mcp-protocol-version");
+        seenRequests.push({
+          method: body.method ?? "",
+          version,
+          hasMeta: Boolean(body.params?._meta?.["io.modelcontextprotocol/protocolVersion"]),
+        });
+        if (body.method === "server/discover" && version === "2026-07-28") {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { supportedVersions: ["2026-07-28"], capabilities: {} },
+          });
+        }
+        if (body.method === "tools/list") {
+          if (version !== "2026-07-28" || !body.params?._meta?.["io.modelcontextprotocol/protocolVersion"]) {
+            return jsonResponse({
+              jsonrpc: "2.0",
+              id: body.id,
+              error: { code: -32022, message: "Unsupported protocol version" },
+            }, 400);
+          }
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tools: FIXTURE_TOOLS },
+          });
+        }
+        return jsonResponse({ error: "method_not_allowed" }, 405);
+      });
+      const app = createRouteApp(db);
+
+      const response = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/probe-mcp`)
+        .send({ link: MCP_URL })
+        .expect(200);
+
+      expect(response.body).toMatchObject({
+        endpointUrl: MCP_URL,
+        detectedAuth: "none",
+        toolCount: FIXTURE_TOOLS.length,
+      });
+      expect(seenRequests).toEqual([
+        { method: "server/discover", version: "2026-07-28", hasMeta: true },
+        { method: "tools/list", version: "2026-07-28", hasMeta: true },
+      ]);
+    });
+
+    it("preserves saved agent bindings and Ask-first policies when switching an active custom MCP connection's sign-in method", async () => {
+      const company = await createCompany(db);
+      const [agent] = await db
+        .insert(agents)
+        .values({
+          companyId: company.id,
+          name: "Scoped Agent",
+          role: "engineer",
+          status: "idle",
+          adapterType: "process",
+          adapterConfig: {},
+          runtimeConfig: {},
+        })
+        .returning();
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { id?: string; method?: string };
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "initialize") {
+          return jsonResponse({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } });
+        }
+        if (body.method === "tools/list") {
+          return jsonResponse({ jsonrpc: "2.0", id: body.id, result: { tools: FIXTURE_TOOLS } });
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+      const svc = toolAccessService(db);
+      const connected = await svc.connectGalleryApp(company.id, {
+        link: MCP_URL,
+        name: "Scoped MCP",
+        authMode: "none",
+      });
+      const entryIds = [
+        ...connected.actions.readOnly.map((a) => a.catalogEntryId),
+        ...connected.actions.canMakeChanges.map((a) => a.catalogEntryId),
+      ];
+      const askFirstId = connected.actions.canMakeChanges[0]?.catalogEntryId ?? entryIds[0]!;
+      await svc.finishGalleryAppConnection(company.id, connected.connectionId, {
+        enabledCatalogEntryIds: entryIds,
+        askFirstCatalogEntryIds: [askFirstId],
+        access: { agentIds: [agent!.id] },
+      });
+
+      // Switch sign-in method from none -> bearer on the active connection.
+      const switched = await svc.connectGalleryApp(company.id, {
+        link: MCP_URL,
+        name: "Scoped MCP",
+        authMode: "bearer",
+        reconnectConnectionId: connected.connectionId,
+        credentialValues: { "credentials.authorization": "new-api-key" },
+      });
+      expect(switched.connection.config?.mcpPreserveAccess).toBe(true);
+
+      // Even if a client calls finishGalleryAppConnection with default all_agents / empty askFirst,
+      // the server must preserve the existing agent bindings and Ask-first policies.
+      const finished = await svc.finishGalleryAppConnection(company.id, switched.connectionId, {
+        enabledCatalogEntryIds: entryIds,
+        askFirstCatalogEntryIds: [],
+        access: "all_agents",
+      });
+      expect(finished.profileBindings).toEqual([
+        expect.objectContaining({ targetType: "agent", targetId: agent!.id }),
+      ]);
+      expect(finished.policies.length).toBeGreaterThanOrEqual(1);
+    });
   });
 });

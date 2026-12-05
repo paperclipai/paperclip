@@ -13,7 +13,7 @@ import { createConnectionCredentialValidation } from "./tool-access/connections/
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
-import { createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
+import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
 import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
@@ -2353,6 +2353,15 @@ export function toolAccessService(
           ...preservedAccessMarkers,
           quarantineNewEntries: false,
           unverifiedServer: true,
+          ...(retainedConnection
+            && retainedConnection.status !== "archived"
+            && (
+              retainedConnection.status === "active"
+              || asRecord(retainedConnection.config).mcpPreserveAccess === true
+              || (retainedConnection.status === "draft" && connectionHasOAuthCredential(retainedConnection, []))
+            )
+            ? { mcpPreserveAccess: true }
+            : {}),
           // Peer tool prefix, fixed when the identity is created. A retained
           // identity keeps whatever it had, so tool names that saved rules and
           // approvals refer to never change on reconnect or rename.
@@ -3433,27 +3442,39 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
-    if (connection.config.mcpPreserveAccess === true && isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)) {
+    const preservesCustomMcpAccess =
+      connection.config.mcpPreserveAccess === true
+      && connection.transport === "mcp_remote"
+      && !connection.config.sourceTemplateKey;
+    if (
+      connection.config.mcpPreserveAccess === true
+      && (
+        isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
+        || preservesCustomMcpAccess
+      )
+    ) {
       const [profile] = await db.select().from(toolProfiles).where(and(
         eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
       )).limit(1);
-      if (!profile) throw conflict("The saved connection permissions could not be found");
-      const config = { ...connection.config };
-      delete config.mcpPreserveAccess;
-      const updated = await db.transaction(async (tx) => {
-        await tx.select({ id: toolApplications.id }).from(toolApplications)
-          .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
-          .for("update");
-        await notifyGitHubCredentialChange(tx, connection);
-        await notifyToolConnectionHealth(tx, connection);
-        const [row] = await tx.update(toolConnections).set({ config, transportConfig: config, status: "active", enabled: true, ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}), updatedAt: new Date() })
-          .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId))).returning();
-        await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
-        return row;
-      });
-      const details = await profileDetails(profile.id, companyId);
-      const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
-      return { connection: toConnection(updated), profile: toProfile(profile), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+      if (profile || !preservesCustomMcpAccess) {
+        if (!profile) throw conflict("The saved connection permissions could not be found");
+        const config = { ...connection.config };
+        delete config.mcpPreserveAccess;
+        const updated = await db.transaction(async (tx) => {
+          await tx.select({ id: toolApplications.id }).from(toolApplications)
+            .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
+            .for("update");
+          await notifyGitHubCredentialChange(tx, connection);
+          await notifyToolConnectionHealth(tx, connection);
+          const [row] = await tx.update(toolConnections).set({ config, transportConfig: config, status: "active", enabled: true, ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}), updatedAt: new Date() })
+            .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId))).returning();
+          await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
+          return row;
+        });
+        const details = await profileDetails(profile.id, companyId);
+        const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
+        return { connection: toConnection(updated), profile: toProfile(profile), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+      }
     }
     const enabledIds = [
       ...new Set([

@@ -1,8 +1,11 @@
 import type { GenericMcpProbeResult } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
 import {
+  McpHttpInitializationError,
   MCP_PROTOCOL_VERSION,
+  isModernMcpProtocolVersion,
   mcpHttpRequestInit,
+  negotiateMcpProtocolVersion,
   readMcpHttpResponse,
 } from "../../mcp-http.js";
 import {
@@ -77,12 +80,13 @@ export function createGenericMcpProbe({
       method: string,
       params: Record<string, unknown>,
       extraHeaders: Record<string, string> = {},
+      protocolVersion: string = MCP_PROTOCOL_VERSION,
     ) =>
       withMcpConnectionFailure(() =>
         requestRemoteHttpEndpoint(
           parsedEndpoint,
           mcpHttpRequestInit(
-            { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, ...extraHeaders },
+            { "MCP-Protocol-Version": protocolVersion, ...extraHeaders },
             { id, method, params },
           ),
         ),
@@ -185,12 +189,74 @@ export function createGenericMcpProbe({
         { code: "mcp_endpoint_invalid" },
       );
 
+    let negotiatedVersion: string = MCP_PROTOCOL_VERSION;
+    try {
+      negotiatedVersion = await negotiateMcpProtocolVersion({
+        requestId: "paperclip-mcp-probe",
+        headers: {},
+        send: (init) =>
+          withMcpConnectionFailure(() =>
+            requestRemoteHttpEndpoint(parsedEndpoint, init),
+          ),
+      });
+    } catch (error) {
+      if (
+        error instanceof McpHttpInitializationError
+        && (error.status === 401 || error.status === 403)
+        && error.response
+      ) {
+        return classifyAuthChallenge(error.response);
+      }
+      throw error;
+    }
+
+    if (isModernMcpProtocolVersion(negotiatedVersion)) {
+      const listId = "paperclip-catalog-refresh";
+      const listResponse = await sendProbe(
+        listId,
+        "tools/list",
+        {},
+        {},
+        negotiatedVersion,
+      );
+      if (listResponse.status === 401 || listResponse.status === 403) {
+        return classifyAuthChallenge(listResponse);
+      }
+      if (listResponse.ok) {
+        const listParsed = await parseMcpJsonRpcResult(listResponse, listId);
+        if (!listParsed.ok || !Array.isArray(listParsed.result.tools)) {
+          throw invalidMcpEndpointError(listParsed.ok ? null : listParsed.errorMessage);
+        }
+        return {
+          endpointUrl,
+          detectedAuth: "none",
+          registrationMethod: null,
+          authorizationHost: null,
+          issuer: null,
+          suggestedName: null,
+          toolCount: listParsed.result.tools.length,
+          oauthCallbackUrl,
+        };
+      }
+      await listResponse.body?.cancel().catch(() => undefined);
+      throw mcpDiscoveryHttpFailure(
+        listResponse,
+        `Remote app returned HTTP ${listResponse.status}`,
+      );
+    }
+
     const initId = "paperclip-mcp-probe-init";
-    const initResponse = await sendProbe(initId, "initialize", {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: "Paperclip", version: "1.0.0" },
-    });
+    const initResponse = await sendProbe(
+      initId,
+      "initialize",
+      {
+        protocolVersion: negotiatedVersion,
+        capabilities: {},
+        clientInfo: { name: "Paperclip", version: "1.0.0" },
+      },
+      {},
+      negotiatedVersion,
+    );
 
     if (initResponse.status === 401 || initResponse.status === 403) {
       return classifyAuthChallenge(initResponse);
@@ -224,9 +290,13 @@ export function createGenericMcpProbe({
         const sessionHeaders: Record<string, string> = sessionId
           ? { "Mcp-Session-Id": sessionId }
           : {};
-        const listResponse = await sendProbe(listId, "tools/list", {}, sessionHeaders).catch(
-          () => null,
-        );
+        const listResponse = await sendProbe(
+          listId,
+          "tools/list",
+          {},
+          sessionHeaders,
+          negotiatedVersion,
+        ).catch(() => null);
         if (listResponse) {
           if (listResponse.status === 401 || listResponse.status === 403) {
             return classifyAuthChallenge(listResponse);
@@ -268,12 +338,18 @@ export function createGenericMcpProbe({
       };
     }
 
-    // Some stateless or modern MCP endpoints reject `initialize` with 400/405.
-    // Probe `tools/list` (and `server/discover` on 400) before failing.
+    // Some stateless legacy MCP endpoints reject `initialize` with 400/405.
+    // Probe `tools/list` directly before failing.
     if (initResponse.status === 400 || initResponse.status === 405) {
       await initResponse.body?.cancel().catch(() => undefined);
       const listId = "paperclip-catalog-refresh";
-      const listResponse = await sendProbe(listId, "tools/list", {});
+      const listResponse = await sendProbe(
+        listId,
+        "tools/list",
+        {},
+        {},
+        negotiatedVersion,
+      );
       if (listResponse.status === 401 || listResponse.status === 403) {
         return classifyAuthChallenge(listResponse);
       }
@@ -292,35 +368,6 @@ export function createGenericMcpProbe({
           toolCount: listParsed.result.tools.length,
           oauthCallbackUrl,
         };
-      }
-      if (listResponse.status === 400) {
-        await listResponse.body?.cancel().catch(() => undefined);
-        const discoverId = "paperclip-mcp-probe-discover";
-        const discoverResponse = await sendProbe(discoverId, "server/discover", {});
-        if (discoverResponse.status === 401 || discoverResponse.status === 403) {
-          return classifyAuthChallenge(discoverResponse);
-        }
-        if (discoverResponse.ok) {
-          const discoverParsed = await parseMcpJsonRpcResult(discoverResponse, discoverId);
-          if (!discoverParsed.ok) {
-            throw invalidMcpEndpointError(discoverParsed.errorMessage);
-          }
-          return {
-            endpointUrl,
-            detectedAuth: "none",
-            registrationMethod: null,
-            authorizationHost: null,
-            issuer: null,
-            suggestedName: null,
-            toolCount: null,
-            oauthCallbackUrl,
-          };
-        }
-        await discoverResponse.body?.cancel().catch(() => undefined);
-        throw mcpDiscoveryHttpFailure(
-          discoverResponse,
-          `Remote app returned HTTP ${discoverResponse.status}`,
-        );
       }
       await listResponse.body?.cancel().catch(() => undefined);
       throw mcpDiscoveryHttpFailure(

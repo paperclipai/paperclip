@@ -135,6 +135,11 @@ function toTimestampString(value: Date | string | null | undefined): string | nu
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+function isFirstSignInDraft(connection: ToolConnection): boolean {
+  return connection.status === "draft"
+    && (connection.firstSignInPending === true || connection.authKind !== "oauth");
+}
+
 export { connectionAddress, connectionTransportLabel };
 
 export function AppDetail(props: { renderActions?: (connection: ToolConnection) => ReactNode; renderAgentSettings?: (connection: ToolConnection) => ReactNode; renderConnectionSettings?: (connection: ToolConnection) => ReactNode; onReconnect?: (connection: ToolConnection) => void } = {}) {
@@ -466,7 +471,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
 
   const buildOAuthAttempt = useCallback((options?: { asAgentId?: string; asPersonalUserId?: string }): PendingOAuthAttempt => {
     const startedAt = Date.now();
-    if (connection?.status === "draft") {
+    if (connection && isFirstSignInDraft(connection)) {
       return { kind: "activate_connection", startedAt };
     }
     if (options?.asPersonalUserId) {
@@ -878,7 +883,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
 
   const aiGrantRevoked = connection.connectionPurpose === "ai"
     && grantRows.length > 0 && grantRows.every((grant) => grant.status === "revoked");
-  const isDraft = connection.status === "draft";
+  const isSetupIncomplete = isFirstSignInDraft(connection);
   const isCustomRemoteMcp =
     connection.transport === "mcp_remote"
     && !logoEntry
@@ -886,7 +891,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     && !connection.config?.sourceTemplateKey
     && !connection.transportConfig?.sourceTemplateKey;
   const customMcpChangeAuthHref = isCustomRemoteMcp
-    ? customMcpSetupHref(connection, isDraft ? "resume" : "reconnect", true)
+    ? customMcpSetupHref(connection, isSetupIncomplete ? "resume" : "reconnect", true)
     : null;
   const customMcpContinueHref = isCustomRemoteMcp
     ? customMcpSetupHref(connection, "resume", false)
@@ -931,7 +936,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   };
   const status: StatusInfo = aiGrantRevoked ? { label: "Revoked", tone: "attention" } : statusFor(connection);
   const catalogAuthFailure = catalogView.kind === "error" && isCatalogAuthError(catalogView.error);
-  const needsReconnect = !isDraft && (
+  const needsReconnect = !isSetupIncomplete && (
     connection.requiresReauthorization
     ?? (
       (status.tone === "attention" && connection.healthStatus !== "unknown")
@@ -957,12 +962,12 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
             }}
           />
         : undefined);
-  const actionCount = isDraft || actionsContent !== undefined ? null : catalogQuery.data ? active.length : null;
+  const actionCount = isSetupIncomplete || actionsContent !== undefined ? null : catalogQuery.data ? active.length : null;
   const reviewViews = [catalogView, profilesView, policiesView];
   const permissionsCoreViews = [profilesView, policiesView, installsView, agentsView];
   const reviewLoading = catalogQuery.isLoading || profilesQuery.isLoading || policiesQuery.isLoading
     || reviewViews.some((view) => view.kind === "reconnecting");
-  const permissionsLoading = (!isDraft && catalogQuery.isLoading)
+  const permissionsLoading = (!isSetupIncomplete && catalogQuery.isLoading)
     || profilesQuery.isLoading || policiesQuery.isLoading || installsQuery.isLoading || agentsQuery.isLoading
     || permissionsCoreViews.some((view) => view.kind === "reconnecting");
   // Only a real failure in core permissions data replaces the panel; catalog errors stay scoped to Actions.
@@ -1000,7 +1005,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       </div>
       <div className={cn("flex flex-col gap-8", ANALYTICS_MASK_CLASS)}>
 
-      {!isDraft && status.tone === "attention" && connection.requiresReauthorization === false && (
+      {!isSetupIncomplete && status.tone === "attention" && connection.requiresReauthorization === false && (
         <AccessRetryBanner
           message={connection.healthMessage}
           error={refreshGitHubAccess.error}
@@ -1008,7 +1013,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
           onRetry={() => refreshGitHubAccess.mutate()}
         />
       )}
-      {!isDraft && (signInError ?? oauthReturnMessage) && (
+      {!isSetupIncomplete && (signInError ?? oauthReturnMessage) && (
         <section
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 px-4 py-3 text-sm"
@@ -1029,7 +1034,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
           </div>
         </section>
       )}
-      {!isDraft && (pendingOAuthAttempt || authorization.fallbackUrl) && (
+      {!isSetupIncomplete && (pendingOAuthAttempt || authorization.fallbackUrl) && (
         <section
           role="status"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/50 px-4 py-3 text-sm"
@@ -1071,7 +1076,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       )}
 
       {activeTab === "review" && (
-        isDraft
+        isSetupIncomplete
           ? <section className="rounded-lg border border-border bg-muted/40 px-4 py-4 text-sm text-muted-foreground">
               Finish connecting {baseAppName} on the Permissions tab before reviewing its actions.
             </section>
@@ -1091,7 +1096,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
             />
       )}
       {activeTab === "permissions" && (
-        isDraft
+        isSetupIncomplete
           ? <div className="flex flex-col gap-6">
               <FinishSetupCard
                 appName={baseAppName}
@@ -1503,8 +1508,11 @@ function isCatalogAuthError(error: unknown): boolean {
 type StatusInfo = { label: string; tone: "connected" | "attention" | "paused" };
 
 function statusFor(connection: ToolConnection): StatusInfo {
-  if (connection.status === "draft") {
+  if (isFirstSignInDraft(connection)) {
     return { label: "Setup incomplete", tone: "attention" };
+  }
+  if (connection.status === "draft") {
+    return { label: "Needs attention", tone: "attention" };
   }
   if (connection.enabled === false || connection.status === "disabled") {
     return { label: "Paused", tone: "paused" };

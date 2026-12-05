@@ -18,6 +18,7 @@ const fixture = vi.hoisted(() => ({
   listApplications: vi.fn(),
   listConnections: vi.fn(),
   connectApp: vi.fn(),
+  finishApp: vi.fn(),
   probeGenericMcp: vi.fn(),
   startOAuth: vi.fn(),
   getConnection: vi.fn(),
@@ -64,6 +65,7 @@ vi.mock("@/api/tools", () => ({
     listApplications: (...args: unknown[]) => fixture.listApplications(...args),
     listConnections: (...args: unknown[]) => fixture.listConnections(...args),
     connectApp: (...args: unknown[]) => fixture.connectApp(...args),
+    finishApp: (...args: unknown[]) => fixture.finishApp(...args),
     probeGenericMcp: (...args: unknown[]) => fixture.probeGenericMcp(...args),
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
@@ -575,5 +577,74 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
 
     const checkButton = findButton("Check link") as HTMLButtonElement;
     expect(checkButton.disabled).toBe(false);
+  });
+
+  it("preserves existing agent installs and passes preserveExistingAccess when changing sign-in method on an active custom MCP connection", async () => {
+    fixture.search = "byo=1&reconnect=conn-active-1&editAuth=1";
+    const activeConnection = {
+      ...draftConnection("conn-active-1", "shared"),
+      applicationId: "app-active-1",
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      authKind: "oauth",
+      name: "SpreadJam",
+      config: { url: "https://api.spreadjam.com/mcp", unverifiedServer: true },
+      transportConfig: { url: "https://api.spreadjam.com/mcp", unverifiedServer: true },
+    };
+    fixture.listApplications.mockResolvedValue({
+      applications: [{ id: "app-active-1", applicationKey: "app-gallery:link:app-active-1", name: "SpreadJam" }],
+    });
+    fixture.listConnections.mockResolvedValue({ connections: [activeConnection] });
+    fixture.getConnection.mockResolvedValue(activeConnection);
+    fixture.connectApp.mockResolvedValue({
+      connectionId: "conn-active-1",
+      connection: {
+        ...activeConnection,
+        authKind: "api_key",
+        config: { ...activeConnection.config, mcpPreserveAccess: true },
+      },
+      application: { id: "app-active-1", name: "SpreadJam" },
+      auth: { kind: "api_key", startUrl: null, manualClientRequired: false },
+      actions: { readOnly: [{ catalogEntryId: "entry-1", name: "get_me" }], canMakeChanges: [] },
+      catalog: [{ id: "entry-1", name: "get_me", status: "active" }],
+    });
+    fixture.finishApp.mockResolvedValue({ connection: activeConnection });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectionSetupFlow host="page" byoOnly />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    expect(container.textContent).toContain("Your existing agent access and action permissions will stay unchanged.");
+
+    const bearerRadio = [...container.querySelectorAll('[role="radio"]')].find((el) =>
+      el.textContent?.includes("Key or token"),
+    ) as HTMLElement | undefined;
+    expect(bearerRadio).toBeDefined();
+    await act(async () => {
+      bearerRadio!.click();
+    });
+    await settle();
+
+    const keyInput = container.querySelector<HTMLInputElement>("#generic-mcp-key");
+    expect(keyInput).not.toBeNull();
+    await setInputValue(keyInput!, "sk_live_replacement");
+
+    await act(async () => {
+      findButton("Check link").click();
+    });
+    await settle();
+
+    expect(fixture.finishApp).toHaveBeenCalledWith(
+      "company-1",
+      "conn-active-1",
+      expect.objectContaining({ preserveExistingAccess: true }),
+    );
+    expect(fixture.putConnectionInstalls).not.toHaveBeenCalled();
   });
 });

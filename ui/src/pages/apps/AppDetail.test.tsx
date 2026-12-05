@@ -550,4 +550,22 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("keeps Identities, Permissions, and Danger zone accessible when a previously authorized connection returns to draft for reauthorization", async () => {
+    const connection = makeCustomMcpConnection({
+      status: "draft",
+      enabled: false,
+      firstSignInPending: false,
+      healthStatus: "error",
+      healthMessage: "Access to this app ended. Reconnect to continue.",
+    });
+    setupDefaultMocks(connection);
+
+    const el = await renderAppDetail(`/apps/${connection.id}/permissions`);
+
+    expect(el.textContent).toContain("Needs attention");
+    expect(el.textContent).toContain("Reconnect required");
+    expect(el.textContent).not.toContain("Finish connecting SpreadJam");
+    expect(el.textContent).toContain("Danger zone");
+  });
 });

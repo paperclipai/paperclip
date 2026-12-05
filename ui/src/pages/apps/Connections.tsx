@@ -90,8 +90,11 @@ function statusFor(application: ToolApplication, connections: ToolConnection[]):
   if (connections.length === 0) {
     return { label: "Not connected", tone: "not_connected" };
   }
-  if (connections.every((connection) => connection.status === "draft")) {
+  if (connections.every((connection) => connection.status === "draft" && (connection.firstSignInPending === true || connection.authKind !== "oauth"))) {
     return { label: "Setup incomplete", tone: "attention" };
+  }
+  if (connections.every((connection) => connection.status === "draft")) {
+    return { label: "Needs attention", tone: "attention" };
   }
   if (
     application.status === "disabled" ||
