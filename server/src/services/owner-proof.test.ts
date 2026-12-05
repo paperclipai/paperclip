@@ -102,6 +102,35 @@ describe("proveOwnerGone: local owners", () => {
       .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
   });
 
+  it("folds a legacy unknown-space stamp when its controller boot is expired and its PID is dead", async () => {
+    const controllerInstance = vi.fn(async () => "expired");
+    expect(await proveOwnerGone(stamp({ processSpace: "unknown", pid: 30952 }),
+      probe({ controllerInstance }))).toEqual({ verdict: "gone", reason: "controller_lease_expired" });
+    expect(controllerInstance).toHaveBeenCalledWith("previous-boot", null);
+  });
+
+  it.each(["expired", "fenced", "stopped"] as const)("accepts %s controller-instance evidence for a legacy stamp", async state => {
+    expect(await proveOwnerGone(stamp({ processSpace: "unknown" }),
+      probe({ controllerInstance: async () => state }))).toEqual({ verdict: "gone", reason: "controller_lease_expired" });
+  });
+
+  it("never folds a legacy unknown-space stamp on lease expiry alone while the PID lives", async () => {
+    expect(await proveOwnerGone(stamp({ processSpace: "unknown" }),
+      probe({ alive: [4242], controllerInstance: async () => "expired" })))
+      .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
+  });
+
+  it("never folds a legacy unknown-space stamp with a dead PID while the controller lease is live", async () => {
+    expect(await proveOwnerGone(stamp({ processSpace: "unknown" }),
+      probe({ controllerInstance: async () => "live" })))
+      .toEqual({ verdict: "alive", reason: "controller_lease_held" });
+  });
+
+  it("still fails closed for a legacy unknown-space stamp without a controller-instance prover", async () => {
+    expect(await proveOwnerGone(stamp({ processSpace: "unknown" }), probe()))
+      .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
+  });
+
   it("treats a stamp without a PID or process space as unprovable", async () => {
     expect(await proveOwnerGone(stamp({ pid: null }), probe())).toEqual({ verdict: "unprovable", reason: "missing_identity" });
     expect(await proveOwnerGone(stamp({ processSpace: null }), probe())).toEqual({ verdict: "unprovable", reason: "missing_identity" });
@@ -133,7 +162,7 @@ describe("proveOwnerGone: local owners", () => {
       .toEqual({ verdict: "unprovable", reason: "pid_start_unreadable" });
   });
 
-  it("treats EPERM from signal 0 as a live process", async () => {
+  it.skipIf(process.platform === "win32")("treats EPERM from signal 0 as a live process (POSIX process groups; Windows has no kill(-pgid,0) EPERM path)", async () => {
     vi.spyOn(process, "kill").mockImplementation(() => {
       throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
     });
@@ -144,6 +173,23 @@ describe("proveOwnerGone: local owners", () => {
       { ...real, readStartedAt: async () => at(0) },
     );
     expect(result).toEqual({ verdict: "alive", reason: "pid_alive" });
+  });
+
+  it("treats a mocked EPERM permission denial as a live process on any platform", async () => {
+    // Windows cannot reach the kill(-pgid, 0) EPERM path natively, so fake the
+    // platform to keep the permission-denial branch covered everywhere.
+    const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    });
+    try {
+      expect(processExists(4242)).toBe(true);
+      expect(currentProcessProbe().processGroupExists(4242)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+    }
   });
 
   it("treats ESRCH from signal 0 as a dead process", async () => {
@@ -310,3 +356,4 @@ describe("proveOwnerGone: remote owners (fenced handoff)", () => {
       .toEqual({ verdict: "unprovable", reason: "missing_identity" });
   });
 });
+

@@ -1224,7 +1224,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         adapterExecutionTargetSessionMatches(runtimeRemoteExecution, runtimeExecutionTarget);
       const codexTransientFallbackMode = readCodexTransientFallbackMode(context);
       const forceSaferInvocation = fallbackModeUsesSaferInvocation(codexTransientFallbackMode);
-      const forceFreshSession = fallbackModeUsesFreshSession(codexTransientFallbackMode);
+      const forceFreshSession = fallbackModeUsesFreshSession(codexTransientFallbackMode)
+        // Token-efficiency (XBO-625 Phase 3): automation wakes on a resumed
+        // mega-session can replay tens of millions of cached tokens for zero
+        // productive work. When the operator enables freshSessionOnAutomation,
+        // automation-sourced wakes always start a fresh lightweight session.
+        // Complex implementation runs (assignment/on_demand) keep continuity.
+        || (context.forceFreshSession === true) || (config.freshSessionOnAutomation === true
+            && asString(context.wakeSource, "") === "automation");
       const sessionId = canResumeSession && !forceFreshSession ? runtimeSessionId : null;
       if (executionTargetIsRemote && runtimeSessionId && !canResumeSession) {
         await onLog(
@@ -1822,3 +1829,5 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     await preparedRuntimeConfig.cleanup();
   }
 }
+
+
