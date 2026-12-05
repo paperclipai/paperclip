@@ -16,10 +16,12 @@ const READINESS_PRECONDITIONS: Record<string, string> = {
   execution_policy: "a bad forced execution policy must fail startup, before any run starts",
   managed_environments: "declared environments must exist before queued runs resume (fails closed)",
   worktree_run_execution: "one settings read that decides whether run execution is armed",
-  scheduling_suppression: "one read that decides whether this runtime schedules heartbeats at all",
+  scheduling_suppression: "one read that decides whether this runtime may schedule or recover heartbeat runs",
   native_recovery: "adoption of old runs and the gates that can refuse a start finish before taking over",
   external_adapters: "adapter type validation rejects valid external adapters until they are loaded",
   cloud_configuration: "an image whose saved configuration is not eligible must not take over",
+  plugin_workers: "bundled plugin startup must settle before scheduler-disabled orphan recovery can safely take over",
+  orphan_reaping: "one bounded startup pass must release runs orphaned by the previous process before serving work",
 };
 
 type Node = { type: string; start: number; end: number; [key: string]: unknown };
