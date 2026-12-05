@@ -21,7 +21,7 @@ import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
-import { listIssueNavigationState, listIssueSummaries } from "../services/issue-summaries.js";
+import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
@@ -46,6 +46,7 @@ import {
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
+import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
@@ -618,6 +619,7 @@ function noopTaskWatchdogService(): TaskWatchdogService {
     disableForIssue: async () => null,
     reconcileTaskWatchdogs: async () => ({
       checked: 0,
+      failed: 0,
       triggered: 0,
       live: 0,
       pendingFirstRun: 0,
@@ -629,6 +631,7 @@ function noopTaskWatchdogService(): TaskWatchdogService {
     }),
     reconcileForIssueAndAncestors: async () => ({
       checked: 0,
+      failed: 0,
       triggered: 0,
       pendingFirstRun: 0,
       incomplete: 0,
@@ -3253,16 +3256,19 @@ type IssueListDiagnostics = {
 };
 
 type IssueListCacheEntry = {
+  companyId: string;
   response: IssueListPreparedResponse;
   expiresAt: number;
   staleUntil: number;
 };
 
 type IssueListInflightEntry = {
+  companyId: string;
   promise: Promise<IssueListPreparedResponse>;
   startedAt: number;
   waiterCount: number;
   stormLogged: boolean;
+  invalidated: boolean;
 };
 
 const issueListResponseCache = new Map<string, IssueListCacheEntry>();
@@ -3275,6 +3281,29 @@ export function __getIssueListResponseCacheSizeForTests() {
 
 export function __clearIssueListResponseCacheForTests() {
   issueListResponseCache.clear();
+}
+
+function invalidateCompanyIssueListResponses(companyId: string) {
+  for (const [key, entry] of issueListResponseCache) {
+    if (entry.companyId === companyId) issueListResponseCache.delete(key);
+  }
+  for (const [key, entry] of issueListInflight) {
+    if (entry.companyId !== companyId) continue;
+    entry.invalidated = true;
+    issueListInflight.delete(key);
+  }
+}
+
+let issueListInvalidationSubscribed = false;
+
+function subscribeIssueListInvalidation() {
+  if (issueListInvalidationSubscribed) return;
+  issueListInvalidationSubscribed = true;
+  subscribeAllCompanyLiveEvents((event) => {
+    if (event.type === "activity.logged" && event.payload.entityType === "issue") {
+      invalidateCompanyIssueListResponses(event.companyId);
+    }
+  });
 }
 
 function shortHash(value: string): string {
@@ -3602,10 +3631,12 @@ async function coordinateIssueListGet(input: {
     return input.compute();
   })();
   const inflightEntry: IssueListInflightEntry = {
+    companyId: input.companyId,
     promise,
     startedAt: now,
     waiterCount: 0,
     stormLogged: false,
+    invalidated: false,
   };
   issueListInflight.set(input.requestKey.key, inflightEntry);
   // Mine reads its primary rows before its optional context has necessarily
@@ -3622,8 +3653,9 @@ async function coordinateIssueListGet(input: {
 
   try {
     const response = await promise;
-    if (input.allowTtlCache) {
+    if (input.allowTtlCache && !inflightEntry.invalidated) {
       setIssueListResponseCacheEntry(input.requestKey.key, {
+        companyId: input.companyId,
         response,
         expiresAt: Date.now() + ISSUE_LIST_SERVER_CACHE_TTL_MS,
         staleUntil: Date.now() + ISSUE_LIST_SERVER_CACHE_STALE_MS,
@@ -3756,6 +3788,7 @@ export function issueRoutes(
     }) => Promise<unknown>;
   } = {},
 ) {
+  subscribeIssueListInvalidation();
   const router = Router();
   const svc = issueService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
@@ -4576,9 +4609,16 @@ export function issueRoutes(
     if (!scheduledRetryRunId) return null;
 
     try {
-      const cancelled = await heartbeat.cancelRun(scheduledRetryRunId, undefined, {
-        expectedStatus: "scheduled_retry",
-      });
+      const cancelled = await heartbeat.cancelRun(
+        scheduledRetryRunId,
+        "Cancelled because a comment superseded the scheduled retry",
+        {
+          expectedStatus: "scheduled_retry",
+          errorCode: "scheduled_retry_superseded",
+          eventMessage: "run cancelled because a comment superseded the scheduled retry",
+          eventPayload: { issueId: input.issue.id },
+        },
+      );
       if (cancelled?.status !== "cancelled") return null;
       const cancelledRunId = cancelled.id;
       await logActivity(db, {
@@ -8517,16 +8557,35 @@ export function issueRoutes(
     const readCondition = await issueReadSqlCondition(db, req.actor);
     const rows = await listIssueSummaries(db, companyId, parsed.data.ids, readCondition);
     const visible = await filterIssuesForActor(req, rows);
-    const navigation = parsed.data.navigation ? await listIssueNavigationState(
-      db, companyId, visible.map(row => row.id), readCondition,
-      getActorInfo(req).actorId,
-    ) : null;
+    const visibleIds = new Set(visible.map((row) => row.id));
     // Blocked rows carry glyph-only blocker state so every task view resolves
     // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
-    const blockerAttention = await listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => new Set(
-      (await filterIssuesForActor(req, await listIssueSummaries(db, companyId, ids, await issueReadSqlCondition(db, req.actor))))
-        .map((row) => row.id),
-    ));
+    const [navigation, blockerAttention] = await Promise.all([
+      parsed.data.navigation
+        ? listIssueNavigationState(
+            db,
+            companyId,
+            visible.map((row) => row.id),
+            readCondition,
+            getActorInfo(req).actorId,
+          )
+        : Promise.resolve(null),
+      listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
+        const readable = new Set<string>();
+        const remaining: string[] = [];
+        for (const id of ids) {
+          if (visibleIds.has(id)) readable.add(id);
+          else remaining.push(id);
+        }
+        if (remaining.length > 0) {
+          const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+          for (const row of await filterIssuesForActor(req, authzRows)) {
+            readable.add(row.id);
+          }
+        }
+        return readable;
+      }),
+    ]);
     const summaries: IssueSummary[] = visible.map((row) => {
       const attention = blockerAttention.get(row.id);
       return {
@@ -8743,10 +8802,10 @@ export function issueRoutes(
     companyId: string,
     listFilters: IssueFilters,
     view: string | undefined,
-    options: { reportPagination?: boolean; listOptions?: IssueListOptions } = {},
+    options: { reportPagination?: boolean; listOptions?: IssueListOptions; canReadCompanyScope?: boolean } = {},
   ): Promise<IssueListPreparedResponse> {
     const compactView = view === "compact" || view === "index" || view === "rows";
-    const canReadCompanyScope = await actorCanReadCompanyScope(req, companyId);
+    const canReadCompanyScope = options.canReadCompanyScope ?? await actorCanReadCompanyScope(req, companyId);
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
     // raw page's cursor and has-more state would reveal tasks it cannot read.
@@ -8754,10 +8813,15 @@ export function issueRoutes(
       ? listFilters.limit
       : null;
     // Probe one row past the page so a capped response can say more exist.
+    // Compact projections (`toCompactIssue`) never include `displayStatus`, so skip
+    // its correlated subqueries when rendering compact/index/rows views.
+    const listOptions: IssueListOptions | undefined = compactView
+      ? { ...options.listOptions, omitDisplayStatus: true }
+      : options.listOptions;
     const probedResult = await svc.list(
       companyId,
       pageLimit === null ? listFilters : { ...listFilters, limit: pageLimit + 1 },
-      options.listOptions,
+      listOptions,
     );
     const hasMore = pageLimit !== null && probedResult.length > pageLimit;
     const rawResult = hasMore ? probedResult.slice(0, pageLimit!) : probedResult;
@@ -8782,9 +8846,9 @@ export function issueRoutes(
       return { kind: "compact", body, etag: compactIssueListEtag(body), cacheControl: "private, must-revalidate", pagination };
     }
     const issueIds = result.map((issue) => issue.id);
-    const interruptions = await taskInterruptionPresentations(db, companyId, result);
     if (compactView) {
-      const [handoffStates, recoveryActionByIssue] = await Promise.all([
+      const [interruptions, handoffStates, recoveryActionByIssue] = await Promise.all([
+        taskInterruptionPresentations(db, companyId, result),
         listSuccessfulRunHandoffStates(db, companyId, issueIds),
         recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
       ]);
@@ -8820,7 +8884,8 @@ export function issueRoutes(
         pagination,
       };
     }
-    const [handoffStates, recoveryActionByIssue, channelPaths] = await Promise.all([
+    const [interruptions, handoffStates, recoveryActionByIssue, channelPaths] = await Promise.all([
+      taskInterruptionPresentations(db, companyId, result),
       listSuccessfulRunHandoffStates(db, companyId, issueIds),
       recoveryActionsSvc.listActiveForIssues(companyId, issueIds),
       resolveVisibleChannelPathsForIssues(req, companyId, result),
@@ -8866,7 +8931,10 @@ export function issueRoutes(
     }
     const userId = req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in board user is required");
-    const readCondition = await timing.time("access", () => issueReadSqlCondition(db, req.actor));
+    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      actorCanReadCompanyScope(req, companyId),
+    ]));
     const listFilters: IssueFilters = {
       readCondition, touchedByUserId: userId, touchedCandidates: "participation", inboxArchivedByUserId: userId,
       status: INBOX_MINE_ISSUE_STATUS_FILTER, listProjection: "index",
@@ -8874,7 +8942,7 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions });
+      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions, canReadCompanyScope });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
@@ -8885,14 +8953,17 @@ export function issueRoutes(
         const body = { userId, ...await readInboxMine({
           loadIssues: () => timing.time("issues", () => readCompact(listFilters, "index", { timePhase: timing.listPhases })),
           loadFailures: () => timing.time("failures", async () => {
-            const permission = await access.decide({ actor: req.actor, action: "company_scope:read", resource: { type: "company", companyId } });
-            if (!permission.allowed) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
-            const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true }));
-            const decisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs);
-            return runRedactions.redactForRuns(companyId, runs.map((run, index) => decisions[index] ? run : redactHeartbeatRunListRow(run)), getActorInfo(req).actorId);
+            if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
+            const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
+            if (runs.length === 0) return [];
+            const [decisions, redact] = await Promise.all([
+              getHeartbeatRunReadDecisions(db, access, req.actor, runs),
+              runRedactions.prepareRedactorForRuns(companyId, runs.map((run) => run.id), getActorInfo(req).actorId),
+            ]);
+            return redact(runs.map((run, index) => decisions[index] ? run : redactHeartbeatRunListRow(run)));
           }),
           loadContext: (ids, projection) => timing.time(projection === "index" ? "parents" : "failure_context", () => readCompact({
-            readCondition, issueIds: ids, listProjection: projection, limit: 100, includeRoutineExecutions: true,
+            readCondition, issueIds: ids, listProjection: projection, sortField: "id", sortDir: "asc", limit: 100, includeRoutineExecutions: true,
           }, projection)),
           sourceError: (error, source) => {
             logger.warn({ err: error, companyId, source }, "inbox source read failed");
@@ -10624,7 +10695,7 @@ export function issueRoutes(
           if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status) {
             throw conflict("Record workspace repair without changing the current task status or requesting a retry.");
           }
-          await validateExecutionReconciliation({ db: tx as unknown as Db,
+          await validateExecutionReconciliation({ db: tx as unknown as Db, telemetryDb: db,
             companyId: lockedIssue.companyId, issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
             sourceRunId: workspaceRepairAction.evidence.runId, decision: executionReconciliation,
             workspaceRepairOnly: true,
@@ -10860,7 +10931,7 @@ export function issueRoutes(
           if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status || !actionId
             || activeRecoveryAction.id !== actionId || workspaceBaseRef || workspaceRetry)
             throw conflict("Containment only records the original execution. Keep the task unchanged, then use Retry separately.");
-          await validateExecutionReconciliation({ db: tx as unknown as Db, companyId: lockedIssue.companyId,
+          await validateExecutionReconciliation({ db: tx as unknown as Db, telemetryDb: db, companyId: lockedIssue.companyId,
             issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
             sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
             controllerContainment: { actionId, actorId: actor.actorId } });
@@ -10871,6 +10942,7 @@ export function issueRoutes(
           assertBoard(req);
           await validateExecutionReconciliation({
             db: tx as unknown as Db,
+            telemetryDb: db,
             companyId: lockedIssue.companyId,
             issueId: lockedIssue.id,
             agentId: lockedIssue.assigneeAgentId,
@@ -15719,12 +15791,28 @@ export function issueRoutes(
         updateFields.executionPolicy !== undefined
           ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
           : previousExecutionPolicy;
+      if (
+        req.body.executionPolicy !== undefined &&
+        req.actor.type !== "board" &&
+        previousExecutionPolicy?.stages.some(
+          (stage) => !nextExecutionPolicy?.stages.some((nextStage) => nextStage.id === stage.id),
+        )
+      ) {
+        res.status(403).json({
+          error: "Only the board can remove execution policy stages. To change the monitor, send every current stage with its id.",
+          code: "execution_stage_removal_locked",
+        });
+        return;
+      }
       if (normalizedAssigneeAgentId !== undefined) {
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
       }
       const monitorChanged =
         monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) ===
         false;
+      const monitorPresentInBody =
+        req.body.executionPolicy !== undefined &&
+        normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null;
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -15757,8 +15845,7 @@ export function issueRoutes(
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
-        monitorExplicitlyUpdated:
-          req.body.executionPolicy !== undefined && monitorChanged,
+        monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
@@ -16023,9 +16110,12 @@ export function issueRoutes(
       if (assigneeWillChange && actor.actorType === "agent" &&
           existing.assigneeAgentId === actor.agentId && updateFields.status === "in_review" &&
           await hasQueuedInteractionResponse(db, existing.companyId, existing.id, existing.assigneeAgentId)) {
-        throw conflict("The user already responded. Keep the current assignee so the queued response can continue after this run.", {
-          code: "interaction_response_queued",
-        });
+        throw conflict(
+          transition.decision
+            ? "The user already responded to you. This stage decision was not saved. Read the queued response in your next run on this issue, then submit the decision again."
+            : "The user already responded. Keep the current assignee so the queued response can continue after this run.",
+          { code: "interaction_response_queued" },
+        );
       }
       if (assigneeWillChange && !transition.workflowControlledAssignment) {
         if (!isAgentReturningIssueToCreator) {
@@ -16296,7 +16386,10 @@ export function issueRoutes(
         ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
         ...(expectedParentId !== undefined ? { expectedParentId } : {}),
         workspaceSelectionActor: req.actor,
-        expectedExecutionPolicy,
+        expectedExecutionPolicy:
+          expectedExecutionPolicy === undefined && req.body.executionPolicy !== undefined && req.actor.type !== "board"
+            ? existing.executionPolicy ?? null
+            : expectedExecutionPolicy,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
@@ -16596,19 +16689,29 @@ export function issueRoutes(
           issue: blockedIssue,
           wakeup: heartbeat.wakeup,
           markNotified: async (blockedOwnerNotifiedAt) => {
+            await db
+              .update(issueRows)
+              .set({ blockedOwnerNotifiedAt })
+              .where(
+                and(
+                  eq(issueRows.id, blockedIssue.id),
+                  eq(issueRows.companyId, blockedIssue.companyId),
+                ),
+              );
             ownerNotifiedAt = blockedOwnerNotifiedAt;
+          },
+          onError: async (err) => {
+            logger.warn(
+              {
+                err,
+                issueId: blockedIssue.id,
+                unblockOwner: blockedIssue.unblockDescriptor?.owner ?? null,
+              },
+              "failed to deliver agent unblock notification after issue update",
+            );
           },
         });
         if (ownerNotifiedAt) {
-          await db
-            .update(issueRows)
-            .set({ blockedOwnerNotifiedAt: ownerNotifiedAt })
-            .where(
-              and(
-                eq(issueRows.id, blockedIssue.id),
-                eq(issueRows.companyId, blockedIssue.companyId),
-              ),
-            );
           issue = { ...blockedIssue, blockedOwnerNotifiedAt: ownerNotifiedAt };
         }
       }
@@ -16621,6 +16724,12 @@ export function issueRoutes(
         try {
           const cancelled = await heartbeat.cancelRun(
             runToCancelForCancelledStatus.id,
+            "Cancelled because the issue was set to cancelled",
+            {
+              errorCode: "issue_cancelled",
+              eventMessage: "run cancelled because the issue was set to cancelled",
+              eventPayload: { issueId: existing.id },
+            },
           );
           if (cancelled) {
             cancelledStatusRunId = cancelled.id;

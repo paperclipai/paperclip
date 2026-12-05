@@ -3033,6 +3033,33 @@ describe("TaskChatThread runtime transcript selection", () => {
   );
 
   it.each(["legacy", "native"] as const)(
+    "hides a superseded chat completion turn (%s)",
+    (runtimeMode) => {
+      renderThread({
+        comments: [],
+        onAdd: async () => {},
+        linkedRuns: [
+          {
+            runId: "superseded-completion-turn",
+            runtimeMode,
+            status: "cancelled",
+            errorCode: "chat_completion_superseded",
+            startedAt: "2026-09-07T18:00:00.500Z",
+            agentId: "agent-1",
+            agentName: "Runner",
+            adapterType: "paperclip_runner",
+            createdAt: "2026-09-07T18:00:00.000Z",
+            finishedAt: "2026-09-07T18:00:01.000Z",
+          },
+        ],
+      });
+      expect(container.textContent).not.toContain("retry this message");
+      expect(container.textContent).not.toContain("Run cancelled");
+      expect(container.textContent).not.toContain("Stopped");
+    },
+  );
+
+  it.each(["legacy", "native"] as const)(
     "keeps a cancellation visible when the %s run had already started",
     (runtimeMode) => {
       renderThread({
@@ -4897,6 +4924,180 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
   });
 });
 
+describe("TaskChatThread pending card takeover state", () => {
+  function pendingInteraction(
+    id: string,
+    kind: "request_checkbox_confirmation" | "suggest_tasks",
+    createdAt: string,
+    payload: Record<string, unknown>,
+  ): IssueThreadInteraction {
+    return {
+      ...questionInteraction(id, id, createdAt),
+      kind,
+      payload: { version: 1, ...payload },
+    } as IssueThreadInteraction;
+  }
+
+  function takeover() {
+    const element = container.querySelector(
+      '[data-testid="task-chat-composer-takeover"]',
+    );
+    expect(element).not.toBeNull();
+    return element!;
+  }
+
+  function tickedLabels() {
+    return Array.from(
+      takeover().querySelectorAll('[role="checkbox"][aria-checked="true"]'),
+    ).map((checkbox) => checkbox.closest("label")?.textContent);
+  }
+
+  async function click(element: Element | null | undefined) {
+    expect(element).toBeTruthy();
+    await act(async () => {
+      (element as HTMLElement).click();
+    });
+  }
+
+  function button(label: string) {
+    return Array.from(takeover().querySelectorAll("button")).find(
+      (candidate) => candidate.textContent === label,
+    );
+  }
+
+  function checkbox(label: string) {
+    return Array.from(takeover().querySelectorAll("label"))
+      .find((candidate) => candidate.textContent === label)
+      ?.querySelector('[role="checkbox"]');
+  }
+
+  it("gives the next pending checkbox card its own ticks, submission and draft", async () => {
+    const first = pendingInteraction(
+      "checkbox-first",
+      "request_checkbox_confirmation",
+      "2026-08-25T18:00:02.000Z",
+      {
+        prompt: "First card",
+        options: [
+          { id: "first-a", label: "First A" },
+          { id: "first-b", label: "First B" },
+        ],
+        defaultSelectedOptionIds: ["first-a"],
+      },
+    );
+    const second = pendingInteraction(
+      "checkbox-second",
+      "request_checkbox_confirmation",
+      "2026-08-25T18:00:01.000Z",
+      {
+        prompt: "Second card",
+        options: [
+          { id: "second-a", label: "Second A" },
+          { id: "second-b", label: "Second B" },
+        ],
+        defaultSelectedOptionIds: ["second-b"],
+      },
+    );
+    const onAcceptInteraction = vi.fn(async () => {});
+    const props = {
+      issueId: "issue-1",
+      comments: [],
+      onAdd: async () => {},
+      onAcceptInteraction,
+      onRejectInteraction: async () => {},
+    };
+
+    render(<TaskChatThread {...props} interactions={[first, second]} />);
+    expect(takeover().textContent).toContain("First card");
+    await click(checkbox("First B"));
+    expect(tickedLabels()).toEqual(["First A", "First B"]);
+    await click(button("Confirm selection"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(first, undefined, [
+      "first-a",
+      "first-b",
+    ]);
+
+    render(
+      <TaskChatThread
+        {...props}
+        interactions={[{ ...first, status: "accepted" }, second]}
+      />,
+    );
+    expect(takeover().textContent).toContain("Second card");
+    expect(tickedLabels()).toEqual(["Second B"]);
+    expect(
+      JSON.parse(
+        localStorage.getItem(
+          "paperclip:task-input:issue-1:interaction:checkbox-second",
+        ) ?? "null",
+      ),
+    ).toEqual({ selected: ["second-b"], reason: "" });
+    await click(button("Confirm selection"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(second, undefined, [
+      "second-b",
+    ]);
+  });
+
+  it("gives the next pending suggested-tasks card its own selection", async () => {
+    const first = pendingInteraction(
+      "tasks-first",
+      "suggest_tasks",
+      "2026-08-25T18:00:02.000Z",
+      {
+        tasks: [
+          { clientKey: "first-a", title: "First A" },
+          { clientKey: "first-b", title: "First B" },
+        ],
+      },
+    );
+    const second = pendingInteraction(
+      "tasks-second",
+      "suggest_tasks",
+      "2026-08-25T18:00:01.000Z",
+      {
+        tasks: [
+          { clientKey: "second-a", title: "Second A" },
+          { clientKey: "second-b", title: "Second B" },
+        ],
+      },
+    );
+    const onAcceptInteraction = vi.fn(async () => {});
+    const props = {
+      issueId: "issue-1",
+      comments: [],
+      onAdd: async () => {},
+      onAcceptInteraction,
+      onRejectInteraction: async () => {},
+    };
+
+    render(<TaskChatThread {...props} interactions={[first, second]} />);
+    await click(checkbox("First B"));
+    expect(tickedLabels()).toEqual(["First A"]);
+    await click(button("Create selected"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(first, ["first-a"]);
+
+    render(
+      <TaskChatThread
+        {...props}
+        interactions={[{ ...first, status: "accepted" }, second]}
+      />,
+    );
+    expect(tickedLabels()).toEqual(["Second A", "Second B"]);
+    expect(
+      JSON.parse(
+        localStorage.getItem(
+          "paperclip:task-input:issue-1:interaction:tasks-second",
+        ) ?? "null",
+      ),
+    ).toEqual({ selected: ["second-a", "second-b"], reason: "" });
+    await click(button("Create selected"));
+    expect(onAcceptInteraction).toHaveBeenLastCalledWith(second, [
+      "second-a",
+      "second-b",
+    ]);
+  });
+});
+
 describe("TaskChatThread composer alignment", () => {
   it("matches the thread width at every breakpoint", () => {
     render(<TaskChatThread comments={[]} onAdd={async () => {}} />);
@@ -6417,4 +6618,112 @@ it("explains a missing provider runtime with an installation repair", () => {
   flushSync(() => toggle.click());
   expect(container.textContent).toContain("Reinstall or rebuild Paperclip");
   expect(container.textContent).toContain("test the agent's runtime");
+});
+
+it("keeps each consecutive native runner turn's progress commentary on its own reply instead of stacking onto the latest message", () => {
+  nativeTranscriptState.transcriptByRun.set("codie-run-1", [
+    assistantEntry("2026-12-04T17:18:17.000Z", "I'll check the setup task's final notes.", "progress"),
+    assistantEntry("2026-12-04T17:18:39.000Z", "PAP-7268 is complete (first update).", "final"),
+  ]);
+  nativeTranscriptState.transcriptByRun.set("codie-run-2", [
+    assistantEntry("2026-12-04T17:52:43.000Z", "I'll check the latest saved result for PAP-7268.", "progress"),
+    assistantEntry("2026-12-04T17:53:12.000Z", "PAP-7268 is Done (second update).", "final"),
+  ]);
+
+  const codie = { id: "agent-codie", name: "Codie", urlKey: "codie", icon: null } as unknown as Agent;
+  renderThread({
+    issueId: "chat-codie",
+    conversationMode: true,
+    agentMap: new Map([[codie.id, codie]]),
+    comments: [
+      {
+        id: "reply-1",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "PAP-7268 is complete (first update).",
+        presentation: null,
+        metadata: null,
+        runId: "codie-run-1",
+        createdByRunId: "codie-run-1",
+        createdAt: new Date("2026-12-04T17:18:41.000Z"),
+        updatedAt: new Date("2026-12-04T17:18:41.000Z"),
+      },
+      {
+        id: "cross-task-msg",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "- Native recovery PR #23696 merged.",
+        presentation: null,
+        metadata: {
+          version: 1,
+          sections: [],
+          chatMessage: {
+            sourceTaskId: "task-7354",
+            sourceTaskIdentifier: "PAP-7354",
+            sourceRunId: "other-task-run",
+            contentHash: "hash-1",
+          },
+        },
+        runId: "other-task-run",
+        createdByRunId: "other-task-run",
+        createdAt: new Date("2026-12-04T17:35:00.000Z"),
+        updatedAt: new Date("2026-12-04T17:35:00.000Z"),
+      },
+      {
+        id: "reply-2",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "PAP-7268 is Done (second update).",
+        presentation: null,
+        metadata: null,
+        runId: "codie-run-2",
+        createdByRunId: "codie-run-2",
+        createdAt: new Date("2026-12-04T17:53:15.000Z"),
+        updatedAt: new Date("2026-12-04T17:53:15.000Z"),
+      },
+    ],
+    onAdd: async () => {},
+    linkedRuns: [
+      {
+        runId: "codie-run-1",
+        runtimeMode: "native",
+        status: "succeeded",
+        agentId: codie.id,
+        agentName: "Codie",
+        adapterType: "paperclip_runner",
+        createdAt: "2026-12-04T17:17:24.000Z",
+        startedAt: "2026-12-04T17:17:24.000Z",
+        finishedAt: "2026-12-04T17:18:39.000Z",
+        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+      },
+      {
+        runId: "codie-run-2",
+        runtimeMode: "native",
+        status: "succeeded",
+        agentId: codie.id,
+        agentName: "Codie",
+        adapterType: "paperclip_runner",
+        createdAt: "2026-12-04T17:52:00.000Z",
+        startedAt: "2026-12-04T17:52:00.000Z",
+        finishedAt: "2026-12-04T17:53:12.000Z",
+        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+      },
+    ],
+  });
+
+  const firstCommentEl = container.querySelector("#comment-reply-1");
+  const secondCommentEl = container.querySelector("#comment-reply-2");
+  expect(firstCommentEl?.textContent).toContain("I'll check the setup task's final notes.");
+  expect(firstCommentEl?.textContent).not.toContain("I'll check the latest saved result for PAP-7268.");
+  expect(secondCommentEl?.textContent).toContain("I'll check the latest saved result for PAP-7268.");
+  expect(secondCommentEl?.textContent).not.toContain("I'll check the setup task's final notes.");
 });

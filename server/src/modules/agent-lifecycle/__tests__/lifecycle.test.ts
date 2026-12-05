@@ -542,6 +542,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(agent.id)).lifecycleState).toBe("terminated");
   });
 
+  it("stops waiting on a conversation turn cancelled before dispatch", async () => {
+    const agent = await hire();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "cancelled", errorCode: "cancelled", invocationSource: "on_demand",
+      runtimeMode: "legacy", runtimeModeResolvedAt: new Date(), executionStage: "preparing",
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(0),
+      startedAt: new Date(), finishedAt: new Date() }).returning();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+    await db.update(heartbeatRuns).set({ executionStage: "dispatching" }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
   it("does not cancel a reporting agent when its manager pauses", async () => {
     const parent = await hire();
     const [child] = await db.insert(agents).values({ companyId, name: "Report", reportsTo: parent.id,
@@ -594,6 +607,51 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("requires a transaction for the company deletion integration", async () => {
     await expect(agentLifecycleCompanyDeletion.deleteCompanyData(db as never, companyId))
       .rejects.toThrow("Company deletion requires a database transaction");
+  });
+
+  it("deletes an agent that still owns an open conversation", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, agent.id));
+    const [conversation, task] = await db.insert(issues).values([
+      {
+        companyId,
+        title: "Open conversation",
+        status: "in_progress",
+        assigneeAgentId: agent.id,
+        createdByAgentId: agent.id,
+        conversationAgentId: agent.id,
+        conversationUserId: "board-user",
+        conversationState: "active",
+      },
+      {
+        companyId,
+        title: "Assigned task",
+        assigneeAgentId: agent.id,
+        createdByAgentId: agent.id,
+      },
+    ]).returning();
+
+    await createAgentLifecycle(db).purgeAgent(agent.id);
+
+    expect(await db.select().from(agents).where(eq(agents.id, agent.id))).toHaveLength(0);
+    const rows = await db.select().from(issues).where(eq(issues.companyId, companyId));
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: conversation.id,
+        status: "in_progress",
+        assigneeAgentId: null,
+        createdByAgentId: null,
+        conversationAgentId: null,
+        conversationUserId: null,
+        conversationState: null,
+      }),
+      expect.objectContaining({
+        id: task.id,
+        assigneeAgentId: null,
+        createdByAgentId: null,
+        conversationAgentId: null,
+      }),
+    ]));
   });
 
   it("rejects individual deletion before cleanup and rolls back failed cleanup", async () => {
@@ -1246,10 +1304,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "admin" });
     await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey => ({ companyId, principalType: "user", principalId: "board", permissionKey })));
     const url = `/api/agents/${agent.id}/lifecycle/retry`;
-    const response = await request(app(board)).post(url).send({});
+    const response = await request(app(board)).post(url).send({ responsibleUserId: "untrusted-user" });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.lifecycleState).toBe("preparing");
     expect(response.body).not.toHaveProperty("lifecycleOperation");
+    expect((await current(agent.id)).lifecycleOperation?.responsibleUserId).toBe("board");
     expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.lifecycle_retried"))))
       .toEqual([expect.objectContaining({ actorType: "user", actorId: "board" })]);
     await request(app({ type: "agent", source: "agent_key", companyId, agentId: agent.id })).post(url).send({}).expect(403);

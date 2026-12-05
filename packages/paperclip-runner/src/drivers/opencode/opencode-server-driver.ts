@@ -109,7 +109,7 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
-import { controlTokenStart, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
+import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
   releaseMaterializedNativeRuntimeSkills,
@@ -913,6 +913,23 @@ class OpenCodeHarnessSession implements HarnessSession {
     for (const messageId of this.#outputLimitedMessageIds)
       if (this.#messageTurnIds.get(messageId) === turnId) return true;
     return false;
+  }
+
+  /**
+   * The answer from a text-first correction reply whose only tool-call markup
+   * is the completion call written as text, or "". Any other textual call,
+   * or one whose name cannot be read, keeps the whole reply discarded: prose
+   * beside it may describe work that never ran. The answer ends at the first
+   * model control token or markup, whichever comes first.
+   */
+  #textFirstAnswerBeforeTextualCompletion(turnId: string, content: string, markupStart: number, controlStart: number): string {
+    const recovery = this.#emptyResponseRecovery;
+    if (recovery?.turnId !== turnId || recovery.attempt !== 2) return "";
+    const answer = content.slice(0, controlStart >= 0 ? Math.min(controlStart, markupStart) : markupStart).trim();
+    if (!answer) return "";
+    const names = toolCallMarkupNames(content.slice(markupStart));
+    const terminal = (name: string) => [PRP_COMPLETION_TOOL_NAME, PRP_BLOCK_TOOL_NAME].includes(canonicalOpenCodeMcpToolName(name) as typeof PRP_COMPLETION_TOOL_NAME);
+    return names !== null && names.length > 0 && names.every(terminal) ? answer : "";
   }
 
   #recoverEmptyResponse(turnId: string): boolean {
@@ -2377,6 +2394,26 @@ class OpenCodeHarnessSession implements HarnessSession {
           { code: "opencode_reasoning_echo_discarded", message: "OpenCode repeated a reasoning part as assistant text; the copy was not used as a response." },
           { turnId },
         );
+        return;
+      }
+      const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
+      if (textFirstAnswer) {
+        // The text-first correction asked for exactly this shape: an answer,
+        // then the completion call. Only the completion call was written as
+        // text, and it runs no work, so the answer cannot describe an action
+        // that never ran. Keep it as the reply; the call itself stays unused.
+        this.#emit(
+          "harness.diagnostic",
+          { code: "opencode_textual_completion_call_discarded", message: "OpenCode wrote its completion call as text after the requested answer; the answer was kept and the call was not used." },
+          { turnId },
+        );
+        this.#completedTextParts.push({
+          partId,
+          messageId,
+          text: textFirstAnswer,
+          item: bounded({ ...part, type: "agentMessage", phase: "final_answer", text: textFirstAnswer }),
+          observedSourceSeq: this.#sourceSequence,
+        });
         return;
       }
       if (markupStart >= 0) {

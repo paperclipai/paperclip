@@ -53,8 +53,8 @@ export interface RunFailureReportOptions {
   sandboxResumeRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
    * The bounded retry decision for a retryable pre-dispatch workspace storage
-   * failure (`workspace_storage_pending` or `workspace_storage_incomplete`),
-   * with the same `pending` handshake.
+   * failure (`workspace_storage_pending`, `workspace_storage_incomplete` or
+   * `workspace_runtime_updating`), with the same `pending` handshake.
    */
   workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
 }

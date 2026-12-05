@@ -687,6 +687,11 @@ export const queryKeys = {
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
   },
+  recentTasks: {
+    all: (companyId: string) => ["recent-tasks", companyId] as const,
+    list: (companyId: string, userId: string | null | undefined) =>
+      ["recent-tasks", companyId, userId ?? "__local_board__"] as const,
+  },
   primaryAgent: {
     mine: (companyId: string, userId: string) => ["primary-agent", companyId, userId] as const,
   },
