@@ -192,9 +192,9 @@ function indexIntentProfile(profile: ToolProfileConfiguration, connectionId: str
 function indexedIntentProfileMayPermit(
   indexed: IndexedIntentProfile,
   catalogEntry: CatalogEntryLike,
-  fallbackApplicationId: string | null | undefined,
+  connectionApplicationId: string | null | undefined,
 ): boolean {
-  const applicationId = catalogEntry.applicationId ?? fallbackApplicationId ?? null;
+  const applicationId = connectionApplicationId ?? catalogEntry.applicationId ?? null;
   if (
     indexed.excludeConnection
     || (applicationId !== null && indexed.excludeAppIds.has(applicationId))
@@ -215,7 +215,7 @@ function indexedIntentProfileMayPermit(
 function matchPolicyCatalogEntries(
   policy: ToolPolicy,
   connectionId: string,
-  fallbackApplicationId: string | null | undefined,
+  connectionApplicationId: string | null | undefined,
   catalog: readonly CatalogEntryLike[],
   catalogById: ReadonlyMap<string, CatalogEntryLike>,
   catalogByToolName: ReadonlyMap<string, readonly CatalogEntryLike[]>,
@@ -254,7 +254,7 @@ function matchPolicyCatalogEntries(
   }
 
   return candidates.filter((entry) => {
-    const applicationId = entry.applicationId ?? fallbackApplicationId ?? null;
+    const applicationId = connectionApplicationId ?? entry.applicationId ?? null;
     if (!matchesScalarConstraint(selectors, "applicationId", "applicationIds", applicationId)) return false;
     if (!matchesScalarConstraint(selectors, "catalogEntryId", "catalogEntryIds", entry.id)) return false;
     if (!matchesScalarConstraint(selectors, "toolName", "toolNames", entry.toolName)) return false;

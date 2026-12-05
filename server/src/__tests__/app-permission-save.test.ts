@@ -249,4 +249,125 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(afterBroadEdit.map(row => row.id).sort()).toEqual([activePolicy!.id, operatorPolicy!.id].sort());
   });
 
+  it("uses tool_connections.application_id during connection_intent cleanup so application-scoped grants match runtime", async () => {
+    const f = await fixture(3);
+    const [, nullAppTool, staleAppTool] = f.catalog;
+    const agent = f.roster[0]!;
+
+    const [staleApplication] = await db.insert(toolApplications).values({
+      companyId: f.company.id,
+      name: "Stale app",
+      type: "mcp_http",
+    }).returning();
+
+    await db.update(toolCatalogEntries)
+      .set({ applicationId: null })
+      .where(eq(toolCatalogEntries.id, nullAppTool!.id));
+    await db.update(toolCatalogEntries)
+      .set({ applicationId: staleApplication!.id })
+      .where(eq(toolCatalogEntries.id, staleAppTool!.id));
+
+    const profileKey = `connection-intent:${f.connection.id}:${agent.id}`;
+    const [intentProfile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey,
+      name: profileKey,
+      status: "active",
+      defaultAction: "deny",
+      metadata: { source: "connection_intent", connectionId: f.connection.id, agentId: agent.id },
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: intentProfile!.id,
+      selectorType: "application",
+      effect: "include",
+      applicationId: f.connection.applicationId,
+    });
+    await db.insert(toolProfileBindings).values({
+      companyId: f.company.id,
+      profileId: intentProfile!.id,
+      targetType: "agent",
+      targetId: agent.id,
+      priority: 100,
+      metadata: { source: "connection_intent", connectionId: f.connection.id },
+    });
+
+    const [nullAppPolicy, staleAppPolicy] = await db.insert(toolPolicies).values([
+      {
+        companyId: f.company.id,
+        name: `connection-intent:${agent.id}:${nullAppTool!.id}`,
+        policyType: "require_approval",
+        priority: 0,
+        enabled: true,
+        selectors: { connectionId: f.connection.id, catalogEntryId: nullAppTool!.id },
+        conditions: { actor: { agentId: agent.id } },
+        config: { source: "connection_intent", connectionId: f.connection.id, agentId: agent.id },
+      },
+      {
+        companyId: f.company.id,
+        name: `connection-intent:${agent.id}:${staleAppTool!.id}`,
+        policyType: "require_approval",
+        priority: 0,
+        enabled: true,
+        selectors: { connectionId: f.connection.id, catalogEntryId: staleAppTool!.id },
+        conditions: { actor: { agentId: agent.id } },
+        config: { source: "connection_intent", connectionId: f.connection.id, agentId: agent.id },
+      },
+    ]).returning();
+
+    const policyService = toolAccessPolicyService(db);
+    const decideFor = (catalogEntry: NonNullable<typeof nullAppTool>) => policyService.decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: agent.id, agentId: agent.id },
+      request: {
+        connectionId: f.connection.id,
+        catalogEntryId: catalogEntry.id,
+        toolName: catalogEntry.toolName,
+        arguments: {},
+      },
+    });
+
+    // Runtime resolves applicationId from tool_connections.application_id, so both tools require approval.
+    expect(await decideFor(nullAppTool!)).toMatchObject({
+      decision: "require_approval",
+      matchedPolicyIds: [nullAppPolicy!.id],
+    });
+    expect(await decideFor(staleAppTool!)).toMatchObject({
+      decision: "require_approval",
+      matchedPolicyIds: [staleAppPolicy!.id],
+    });
+
+    // Both profile sync and permission-save cleanup must keep both active approval rules.
+    await f.service.updateProfile(intentProfile!.id, {
+      entries: [{ selectorType: "application", effect: "include", applicationId: f.connection.applicationId }],
+    });
+    await f.save([agent.id], f.catalog.map((entry) => entry.id), []);
+
+    const retainedPolicies = await db.select().from(toolPolicies).where(and(
+      eq(toolPolicies.companyId, f.company.id),
+      eq(toolPolicies.enabled, true),
+    ));
+    expect(retainedPolicies.map((row) => row.id).sort()).toEqual([nullAppPolicy!.id, staleAppPolicy!.id].sort());
+    expect(await decideFor(nullAppTool!)).toMatchObject({
+      decision: "require_approval",
+      matchedPolicyIds: [nullAppPolicy!.id],
+    });
+    expect(await decideFor(staleAppTool!)).toMatchObject({
+      decision: "require_approval",
+      matchedPolicyIds: [staleAppPolicy!.id],
+    });
+
+    // Conversely, if the intent profile only includes the stale applicationId (which runtime does not match),
+    // cleanup removes the now-inactive approval rules so cleanup and runtime still agree.
+    await f.service.updateProfile(intentProfile!.id, {
+      entries: [{ selectorType: "application", effect: "include", applicationId: staleApplication!.id }],
+    });
+    const afterStaleOnly = await db.select().from(toolPolicies).where(and(
+      eq(toolPolicies.companyId, f.company.id),
+      eq(toolPolicies.enabled, true),
+    ));
+    expect(afterStaleOnly).toEqual([]);
+    expect(await decideFor(staleAppTool!)).toMatchObject({ allowed: true });
+  });
+
 });

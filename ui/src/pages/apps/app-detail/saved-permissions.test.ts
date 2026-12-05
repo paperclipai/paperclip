@@ -292,6 +292,59 @@ describe("extraApprovalRulesByCatalogId", () => {
       allConditional: false,
     });
   });
+
+  it("prefers connection applicationId over null or stale catalog entry applicationId to match runtime", () => {
+    const staleCatalog = [
+      makeCatalogEntry({ id: "tool-null-app", toolName: "notebook_create", applicationId: null }),
+      makeCatalogEntry({ id: "tool-stale-app", toolName: "notebook_publish", applicationId: "app-stale" }),
+    ];
+    const appScopedProfile = makeIntentProfile("conn-1", "storie", [], {
+      entries: [
+        {
+          id: "entry-app-include",
+          companyId: "company-1",
+          profileId: "profile-storie",
+          selectorType: "application",
+          effect: "include",
+          applicationId: "app-conn",
+          connectionId: null,
+          catalogEntryId: null,
+          toolName: null,
+          riskLevel: null,
+          conditions: null,
+          createdAt: new Date("2026-12-01T00:00:00Z"),
+          updatedAt: new Date("2026-12-01T00:00:00Z"),
+        },
+      ],
+    });
+    const policies = [
+      makePolicy({
+        id: "p-null-app",
+        name: "connection-intent:storie:tool-null-app",
+        selectors: { connectionId: "conn-1", catalogEntryId: "tool-null-app" },
+        conditions: { actor: { agentId: "storie" } },
+        config: { source: "connection_intent", connectionId: "conn-1", agentId: "storie" },
+      }),
+      makePolicy({
+        id: "p-stale-app",
+        name: "connection-intent:storie:tool-stale-app",
+        selectors: { connectionId: "conn-1", catalogEntryId: "tool-stale-app" },
+        conditions: { actor: { agentId: "storie" } },
+        config: { source: "connection_intent", connectionId: "conn-1", agentId: "storie" },
+      }),
+    ];
+
+    const extra = extraApprovalRulesByCatalogId({
+      connectionId: "conn-1",
+      applicationId: "app-conn",
+      catalog: staleCatalog,
+      profiles: [appScopedProfile],
+      policies,
+    });
+
+    expect(extra.get("tool-null-app")?.grantAgentIds).toEqual(["storie"]);
+    expect(extra.get("tool-stale-app")?.grantAgentIds).toEqual(["storie"]);
+  });
 });
 
 describe("formatActionExtraApproval", () => {

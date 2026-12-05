@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   toolCatalogEntries,
+  toolConnections,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
@@ -37,11 +38,17 @@ function profileEntryMatchesCatalog(
   entry: ProfileEntryLike,
   catalogEntry: CatalogEntryLike,
 ): boolean {
-  if (entry.selectorType === "application") return entry.applicationId === catalogEntry.applicationId;
-  if (entry.selectorType === "connection") return entry.connectionId === catalogEntry.connectionId;
+  if (entry.selectorType === "application") {
+    return catalogEntry.applicationId !== null && entry.applicationId === catalogEntry.applicationId;
+  }
+  if (entry.selectorType === "connection") {
+    return catalogEntry.connectionId !== null && entry.connectionId === catalogEntry.connectionId;
+  }
   if (entry.selectorType === "catalog_entry") return entry.catalogEntryId === catalogEntry.id;
   if (entry.selectorType === "tool_name") return entry.toolName === catalogEntry.toolName;
-  if (entry.selectorType === "risk_level") return entry.riskLevel === catalogEntry.riskLevel;
+  if (entry.selectorType === "risk_level") {
+    return catalogEntry.riskLevel !== null && entry.riskLevel === catalogEntry.riskLevel;
+  }
   return false;
 }
 
@@ -143,12 +150,22 @@ async function loadCatalogEntriesById(
   const rows = await client
     .select({
       id: toolCatalogEntries.id,
-      applicationId: toolCatalogEntries.applicationId,
+      // Runtime `loadContext` resolves `ctx.applicationId` from `tool_connections.application_id`
+      // whenever a connection is present, overriding `tool_catalog_entries.application_id`.
+      // Join `tool_connections` so cleanup evaluates application-scoped entries identically to runtime.
+      applicationId: toolConnections.applicationId,
       connectionId: toolCatalogEntries.connectionId,
       toolName: toolCatalogEntries.toolName,
       riskLevel: toolCatalogEntries.riskLevel,
     })
     .from(toolCatalogEntries)
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, toolCatalogEntries.connectionId),
+        eq(toolConnections.companyId, toolCatalogEntries.companyId),
+      ),
+    )
     .where(and(
       eq(toolCatalogEntries.companyId, companyId),
       inArray(toolCatalogEntries.id, uniqueIds),
