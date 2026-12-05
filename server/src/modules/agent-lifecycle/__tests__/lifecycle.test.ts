@@ -1246,10 +1246,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "admin" });
     await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey => ({ companyId, principalType: "user", principalId: "board", permissionKey })));
     const url = `/api/agents/${agent.id}/lifecycle/retry`;
-    const response = await request(app(board)).post(url).send({});
+    const response = await request(app(board)).post(url).send({ responsibleUserId: "untrusted-user" });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.lifecycleState).toBe("preparing");
     expect(response.body).not.toHaveProperty("lifecycleOperation");
+    expect((await current(agent.id)).lifecycleOperation?.responsibleUserId).toBe("board");
     expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.lifecycle_retried"))))
       .toEqual([expect.objectContaining({ actorType: "user", actorId: "board" })]);
     await request(app({ type: "agent", source: "agent_key", companyId, agentId: agent.id })).post(url).send({}).expect(403);

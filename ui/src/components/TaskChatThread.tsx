@@ -2038,6 +2038,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnMergeMetaById.set(turnId, {
             agentKey: meta?.agentId ?? "",
             agentName: meta?.agentName,
+            anchorCommentId: null,
             parts: [{ entries, durationMs, failed }],
           });
           settledTurns.push({
@@ -2251,9 +2252,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           Number.isFinite(segment.startMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - segment.startMs)
             : durationMs;
+        const anchorCommentId = segmented
+          ? null
+          : sourceIsPaperclipRunner
+            ? sourceHasPresentationComment
+              ? sourcePresentationCommentId
+              : null
+            : (lastCommentIdByRun.get(source.id) ?? null);
         turnMergeMetaById.set(turnId, {
           agentKey: meta?.agentId ?? "",
           agentName: meta?.agentName,
+          anchorCommentId,
           parts: [
             { entries: segment.entries, durationMs: segmentDurationMs, failed },
           ],
@@ -2283,13 +2292,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               failed,
             }),
           },
-          anchorCommentId: segmented
-            ? null
-            : sourceIsPaperclipRunner
-              ? sourceHasPresentationComment
-                ? sourcePresentationCommentId
-                : null
-              : (lastCommentIdByRun.get(source.id) ?? null),
+          anchorCommentId,
           // A post-steering segment ties the acknowledgement-backed human
           // bubble and is therefore inserted immediately after it. The first
           // segment retains the normal run-start slot.
@@ -2346,6 +2349,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnMergeMetaById.set(turnId, {
             agentKey: liveRun.agentId ?? "",
             agentName: liveRun.agentName,
+            anchorCommentId: null,
             parts: [
               {
                 entries: segment.entries,
