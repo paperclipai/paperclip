@@ -110,6 +110,15 @@ or open decision. Muse's first-party task catalog also supports these durable
 human-input requests. Answered, dismissed, expired, and unrelated requests do
 not justify another wait.
 
+Mixed task views show approvals that still need a decision. Resolved approvals
+are available through **Approval status → Resolved (history)** in Everything.
+Working views honor dismissed approvals and join requests until their source
+changes. History retains dismissed decisions. The Updated filter applies to
+every dated row. Task-specific filters, such as status, assignee, project, and
+labels, exclude approval, failed-run, and join-request rows because those records
+do not have the task fields. Company alerts are hidden while task or date filters
+are active. Old unanswered decisions remain visible without a date filter.
+
 Task lists load additional pages as you scroll, with a **Load more tasks** button
 available as well. This applies to personal views, including Mine, Recent, Unread,
 Everything, and Blocked, and to organization views and their board layouts.
