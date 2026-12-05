@@ -310,12 +310,6 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
           const publications: ActivityPublication[] = [];
           await db.transaction(async (tx) => {
             await credentialLease.assertOwned(tx);
-            if (optionalSlackTest && endpoint.provider !== "speko") {
-              const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
-                eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
-              )).limit(1).then((rows) => rows[0]);
-              if (!linked || !(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) throw forbidden("Your connected account is no longer authorized");
-            }
             await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
             const [activated] = await tx
               .update(chatEndpoints)
@@ -359,6 +353,16 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
                 updatedAt: new Date(),
               })
               .where(eq(toolConnections.id, endpoint.connectionId));
+            // Lock principal/membership authorization AFTER updating chat_endpoints
+            // (whose AFTER UPDATE trigger locks active company agents FOR NO KEY UPDATE)
+            // and tool_connections, matching the agent/endpoint -> membership lock order
+            // used by all other chat authorization paths. Throwing rolls back the updates.
+            if (optionalSlackTest && endpoint.provider !== "speko") {
+              const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
+                eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
+              )).limit(1).then((rows) => rows[0]);
+              if (!linked || !(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) throw forbidden("Your connected account is no longer authorized");
+            }
             if (optionalSlackTest) await logActivity(tx as unknown as Db, {
               companyId: endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: finishOptions!.optionalSlackTestForUser }),
               action: "chat.setup_completed", entityType: "chat_endpoint", entityId: endpointId,
