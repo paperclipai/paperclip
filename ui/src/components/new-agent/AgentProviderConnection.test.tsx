@@ -118,7 +118,8 @@ describe("Connect account dialog", () => {
       flushSync(() => button("Sign in")!.click());
       expect(open).toHaveBeenCalledOnce();
       expect(button(waiting)?.disabled).toBe(true);
-      expect(button("Next")?.disabled).toBe(true);
+      expect(button("Next")).toBeUndefined();
+      expect(button("Back")).toBeUndefined();
       expect(host.querySelector("a")).toBeNull();
     } finally {
       open.mockRestore();
@@ -201,7 +202,7 @@ describe("AgentProviderConnection hosted Google sign-in gating", () => {
     expect(startSignInCta!.disabled).toBe(false);
     // Redundant inline retry link is hidden when the footer owns Start sign in.
     expect(Array.from(host.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Start sign-in again",
+      (button) => button.textContent?.trim() === "Restart sign-in",
     )).toBeUndefined();
 
     flushSync(() => startSignInCta!.click());

@@ -42,6 +42,7 @@ export interface BudgetPolicySummary {
   observedAmountExact?: string;
   unpricedEventCount: number;
   pendingRunCount: number;
+  unpricedUsageBlocked?: boolean;
   remainingAmount: number;
   utilizationPercent: number;
   warnPercent: number;

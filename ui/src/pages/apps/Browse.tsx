@@ -51,7 +51,7 @@ import {
   normalizeConnectionQuery,
   nativeConnectorRequiresCustomerOAuthApp,
 } from "@paperclipai/shared";
-import { useNavigate, useParams } from "@/lib/router";
+import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { PLUGIN_CATEGORIES, PLUGIN_CATEGORY_ORDER, PLUGIN_GRID, PluginCategories, PluginShelf, PluginTile, isPluginCategoryId, pluginCategoryId, pluginCategorySectionId, type PluginCategoryId, type PluginTileState } from "./PluginMarketplace";
 import { aggregatorPluginCategory, groupPluginsByCategory } from "./plugin-categories";
 import { PluginSkills } from "./PluginSkills";
@@ -64,6 +64,7 @@ import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { appCopyFor } from "@/lib/app-gallery-copy";
+import { RequestPluginDialog } from "./RequestPluginDialog";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
@@ -452,6 +453,7 @@ function accountActionHref(
  * account; unconnected providers retain the same catalog setup flows.
  */
 export function Browse({ renderAccountDetails = (connection) => connection.connectionPurpose === "ai" && !aiConnectionRouterPluginKey(connection) ? <ManagedAiConnectionRow connection={connection} /> : null }: { renderAccountDetails?: (connection: ToolConnection) => ReactNode } = {}) {
+  const location = useLocation();
   const navigate = useNavigate();
   const { pluginKey, categoryId: categoryParam } = useParams<{ pluginKey?: string; categoryId?: string }>();
   const categoryId = isPluginCategoryId(categoryParam) ? categoryParam : null;
@@ -488,13 +490,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
 
   useEffect(() => { setQuery(""); setPage(1); setSource("all"); setArcadeToConfigure(null); setAggregatorToConnect(null); setAggregatorToManage(null); setInitialAggregatorProvider(undefined); setConnectionToRemove(null); }, [selectedCompanyId]);
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(location.search);
     if (params.get("source") === "installed") setSource("installed");
     if (params.get("source") === "composio") {
       setAggregatorToConnect((params.get("targetToolkit") ? findComposioCatalogApp(params.get("targetToolkit")!) : null) ?? null);
       setInitialAggregatorProvider("composio");
     }
-  }, [selectedCompanyId]);
+  }, [selectedCompanyId, location.search]);
 
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),
@@ -1050,7 +1052,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   function closeAggregatorSetup() {
     setAggregatorToConnect(null);
     void queryClient.invalidateQueries({ queryKey: ["tools", "aggregator-apps"] });
-    if (new URLSearchParams(window.location.search).get("source") === "composio") navigate("/apps", { replace: true });
+    if (new URLSearchParams(location.search).get("source") === "composio") navigate("/apps", { replace: true });
+  }
+  function navigateFromAggregatorSetup(href: string) {
+    setAggregatorToConnect(null);
+    navigate(href);
   }
   function connectAggregator(app: AggregatorAppCatalogEntry) {
     setInitialAggregatorProvider(undefined);
@@ -1209,7 +1215,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       ) : nothingMatches && !pluginKey ? (
         <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-6 text-sm text-muted-foreground">
           <p className="flex items-center gap-2"><Link2 className="h-4 w-4" />No connectors match “{query.trim()}”.</p>
-          <Button variant="outline" size="sm" onClick={() => changeQuery("")}>Clear search</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => changeQuery("")}>Clear search</Button>
+            <RequestPluginDialog searchedName={query} />
+          </div>
         </div>
       ) : (
         openRow ? (
@@ -1292,7 +1301,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         </div>
       </nav> : null}
 
-      {aggregatorToConnect && !loading && !loadFailed ? <AggregatorConnectDialog key={aggregatorToConnect.slug} app={aggregatorToConnect} initialProvider={initialAggregatorProvider} connections={aggregatorConnections} onClose={closeAggregatorSetup} onNavigate={navigate} /> : null}
+      {aggregatorToConnect && !loading && !loadFailed ? <AggregatorConnectDialog key={aggregatorToConnect.slug} app={aggregatorToConnect} initialProvider={initialAggregatorProvider} connections={aggregatorConnections} onClose={closeAggregatorSetup} onNavigate={navigateFromAggregatorSetup} /> : null}
       {aggregatorToManage ? <AggregatorAppManager key={aggregatorToManage.app.slug} {...aggregatorToManage} initialConnectionId={aggregatorToManage.connectionId} connections={aggregatorGateways.filter(connection => aggregatorToManage.app.routes.some(route => route.provider === appConnectionSourceSlug(connection)))} onClose={() => setAggregatorToManage(null)} /> : null}
 
       {executorToConfigure ? <ExecutorManagementSetup connection={executorToConfigure} onClose={() => setExecutorToConfigure(null)} /> : null}

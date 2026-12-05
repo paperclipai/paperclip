@@ -268,6 +268,8 @@ export const onboardingTelemetryEventSchema = z.discriminatedUnion("event", [
       event: z.literal(ONBOARDING_TELEMETRY_EVENTS.chatMessageSent),
       companyId: optionalCompanyIdSchema,
       surface: z.enum(AGENT_CHAT_SURFACES),
+      chatId: z.string().uuid().optional(),
+      messageId: z.string().uuid().optional(),
     })
     .strict(),
 ]);
@@ -377,6 +379,8 @@ export function onboardingTelemetryEventToPostHogProperties(
       break;
     case ONBOARDING_TELEMETRY_EVENTS.chatMessageSent:
       set("surface", input.surface);
+      set("chat_id", input.chatId);
+      set("message_id", input.messageId);
       break;
   }
 

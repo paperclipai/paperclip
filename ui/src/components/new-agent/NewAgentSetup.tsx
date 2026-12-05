@@ -57,8 +57,11 @@ import { environmentDisplayLabel } from "@/lib/managed-sandbox-environment";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
 import {
   PROVIDER_ENV_KEYS,
+  applySetupCredentialConfig,
+  resolveSetupCredentialBinding,
   storeProviderApiKey,
   storeOrganizationApiKey,
+  type SetupCredentialBinding,
 } from "@/lib/provider-credential";
 import { defaultCreateValues } from "../agent-config-defaults";
 import { ModelDropdown } from "../AgentConfigForm";
@@ -397,23 +400,19 @@ function Setup({
   const savedOrganizationKey = companySecrets.data?.find(
     (entry) => entry.key === envKey && entry.status === "active",
   );
-  const selectedBinding =
-    adapterType === "cursor_cloud"
-      ? nativeCursorCloud ? providerBinding : null
-      : (providerBinding ??
-        (savedOrganizationKey
-          ? {
-              type: "secret_ref" as const,
-              secretId: savedOrganizationKey.id,
-              version: "latest" as const,
-            }
-          : savedKey
-            ? {
-                type: "user_secret_ref" as const,
-                key: envKey,
-                version: "latest" as const,
-              }
-            : null));
+  const selectedBinding = resolveSetupCredentialBinding({
+    adapterType,
+    nativeCursorCloud,
+    apiKey,
+    providerBinding:
+      providerBinding && typeof providerBinding === "object" && "type" in providerBinding
+        && (providerBinding.type === "secret_ref" || providerBinding.type === "user_secret_ref")
+        ? (providerBinding as SetupCredentialBinding)
+        : null,
+    savedOrganizationSecretId: savedOrganizationKey?.id ?? null,
+    hasSavedUserKey: Boolean(savedKey),
+    envKey,
+  });
   const usingKimiApi =
     adapterType === "kimi_local" && Boolean(apiKey.trim() || selectedBinding);
   const cloud = Boolean(useCloudInstance());
@@ -530,10 +529,20 @@ function Setup({
       config.model = model;
       config.env = { ...((saved.env as object) ?? {}), ...((config.env as object) ?? {}) };
     }
-    if (!aiBinding && !nextConnection?.aiConnection && hasCredentialField && binding) {
-      if (adapterType === "hermes_gateway") config.apiKey = binding;
-      else
-        config.env = { ...((config.env as object) ?? {}), [envKey]: binding };
+    if (!aiBinding && !nextConnection?.aiConnection && hasCredentialField) {
+      applySetupCredentialConfig(config, {
+        adapterType,
+        envKey,
+        apiKey,
+        binding:
+          binding && typeof binding === "object" && "type" in binding
+            && (binding.type === "secret_ref" || binding.type === "user_secret_ref")
+            ? (binding as SetupCredentialBinding)
+            : null,
+        multiProvider,
+        isSetupDraft: created?.pauseReason === "setup",
+        providerEnvKeys: providerKeys,
+      });
     }
     if (adapterType === "cursor_cloud")
       Object.assign(config, {

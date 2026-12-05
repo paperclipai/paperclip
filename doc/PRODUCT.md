@@ -102,6 +102,21 @@ Tasks have parentage. Every task exists in service of a parent task, all the way
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
 
+A native agent that stops for a human decision must save an answerable request
+and cite its receipt in the blocker report. A comment that says “decision needed”
+does not create a question. The request must require a human response and resume
+the work after the answer. Agents can reuse a current request, linked approval,
+or open decision. Muse's first-party task catalog also supports these durable
+human-input requests. Answered, dismissed, expired, and unrelated requests do
+not justify another wait.
+
+Task lists load additional pages as you scroll, with a **Load more tasks** button
+available as well. This applies to personal views, including Mine, Recent, Unread,
+Everything, and Blocked, and to organization views and their board layouts.
+Recent has no fixed 100-task cutoff. Needs attention loads task details in pages
+from its attention index. With search or task filters active, use the button to
+include older tasks. A failed page keeps loaded tasks visible and offers a retry.
+
 Canceling a task with active subtasks opens a modal headed “Cancel N active subtasks?”
 The modal lists each readable active descendant's status icon and title, without task IDs or links.
 Done and canceled tasks are excluded. The person can cancel only the parent,
@@ -113,12 +128,22 @@ The Tasks tab keeps the full relationship list and shows each task once. Project
 groups omit tasks already shown in the other sections and disappear when empty.
 
 Sidebar Recents and Classic Recent Tasks show tasks from the viewer’s own
-recent activity as a flat list. A subtask has its own row and its own unread
-marker. Tasks archived from the viewer’s inbox leave Recents. Canceled and
-completed tasks remain eligible. Opening a recent task moves its row to the top
-of Recents.
+recent activity as a flat list ordered by most recent activity. A subtask has
+its own row and its own unread marker. Tasks archived from the viewer’s inbox
+leave Recents. Canceled and completed tasks remain eligible. Clicking or opening
+an existing item in Recents does not move it to the top; items re-sort only
+when new activity occurs. Any task a person opens is eligible for their Recents,
+including routine, channel, and agent-created tasks. When a person runs a
+routine manually, the task that run creates goes to the top of their Recents at
+once, before they open it. Neither of these adds the task to Mine. The server
+keeps each person’s recent tasks per company (the newest 200), so every browser
+and device shows the same list in the same order, and a change on one client
+reaches the others through live updates. The first visit after this change
+imports the list that the browser kept locally.
 
 Standard Recents also shows recent chats and projects.
+The Coordinator sidebar pins **Plugins** above **More** by default. Users can
+unpin it there and pin it again from **More**. The browser remembers their choice.
 Coordinator Recents lets you pin tasks, agent chats, and projects above More.
 The pin button appears on the current row or when a row is hovered or focused
 with the keyboard. Shortcuts share the saved order with pinned pages and stay
@@ -140,6 +165,9 @@ Tasks waiting between automatic checks show **Monitoring** with a blue clock.
 Task lists, board columns, filters, search, recent navigation and task properties
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
+While a task-linked run is queued or running, hide its monitor banner and
+composer notice. Restore them after the run ends if a monitor is still scheduled.
+The saved schedule remains in place while work runs.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.
@@ -179,6 +207,10 @@ When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
 the latest other commenter, or leaves the recipient empty. A manual recipient
 choice stays selected while task data refreshes.
+
+The composer assignee picker shows up to five recent choices for the company,
+most recent first. Remaining agents appear before the remaining people. Use
+**No assignee** at the end of the list or find it with search.
 
 Task reply and new-task composers submit with Enter by default; Shift+Enter
 adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
@@ -586,9 +618,12 @@ order per person and company. Old `/inbox/*` links redirect to their Tasks view.
 
 Archive is personal. Use it from Mine, Unread, or a task-table row to
 remove a task from your Mine and Unread views. All tasks and its status views
-still include archived tasks. Use Undo after archiving, or open **Archived**
-from the Views menu and restore a task. New replies from other people, mentions,
-and other inbox activity such as a new decision request can bring a task back.
+still include archived tasks. If you archive a task directly from Mine or
+Unread, press **U** there to undo the most recent archive. To restore a task
+archived from any view, open **Archived** from the Views menu and select
+**Restore**.
+New replies from other people, mentions, and other inbox activity such as a new
+decision request can bring a task back.
 
 ### Combined Inbox + Task List
 

@@ -35,6 +35,8 @@ const REASONS: Record<PluginWorkspaceOperationFailureReason, { message: string; 
     message: "Project storage is still being prepared; retry the same workspace shortly" },
   runtime_unavailable: { retryable: true,
     message: "The selected runtime is not ready; retry the same workspace once it is ready" },
+  runtime_updating: { retryable: true,
+    message: "The selected runtime is updating; retry the same workspace after the update" },
   runtime_connection_invalid: { retryable: false,
     message: "The selected runtime's saved connection is invalid; reprovision the runtime before retrying" },
   remote_incomplete: { retryable: true, message: INCOMPLETE },
@@ -114,10 +116,48 @@ export function findWorkspaceProviderFailure(error: unknown): WorkspaceProviderF
  */
 export const WORKSPACE_STORAGE_PENDING_CODE = "workspace_storage_pending";
 
-/** Find a provider's pending-storage answer through setup's error wrappers. */
-export function findWorkspaceStoragePendingFailure(error: unknown): WorkspaceProviderFailureError | null {
+/**
+ * Setup failure code for a workspace provider that reported an incomplete
+ * remote storage or runtime call before any provider work started. Preparation
+ * calls carry a deterministic `operationId` and `remote_incomplete` is marked
+ * retryable for the same workspace, so setup retries within the bounded
+ * bootstrap budget instead of blocking the task on the first transient blip.
+ */
+export const WORKSPACE_STORAGE_INCOMPLETE_CODE = "workspace_storage_incomplete";
+
+/**
+ * Setup failure code for a workspace provider whose selected runtime refused
+ * new workspaces while it applies an update. The runtime finishes its running
+ * work first, so the wait can outlast the bootstrap budget: setup retries the
+ * same workspace in its own uncharged wait lane instead.
+ */
+export const WORKSPACE_RUNTIME_UPDATING_CODE = "workspace_runtime_updating";
+
+/** Same literal as run dispatch's preparation-wait reason (`modules/run-dispatch`). */
+export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
+
+/** Up to an hour of waits, long enough for a runtime to finish its running work and update. */
+export const WORKSPACE_RUNTIME_UPDATING_RETRY = {
+  retryReason: RUNTIME_UPDATE_WAIT_RETRY_REASON, wakeReason: "runtime_update_retry", maxAttempts: 30, delayMs: 2 * 60_000,
+} as const;
+
+export const WORKSPACE_STORAGE_RETRY_CODES = new Set<string>([
+  WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+]);
+
+const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOperationFailureReason, string>> = {
+  storage_pending: WORKSPACE_STORAGE_PENDING_CODE,
+  remote_incomplete: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  runtime_updating: WORKSPACE_RUNTIME_UPDATING_CODE,
+};
+
+/** Classify a retryable pre-dispatch workspace provider reason to its transient setup code. */
+export function findRetryableWorkspaceStorageSetupCode(error: unknown): string | null {
   const failure = findWorkspaceProviderFailure(error);
-  return failure?.kind === "provider" && failure.reason === "storage_pending" ? failure : null;
+  if (failure?.kind !== "provider" || !failure.reason) return null;
+  return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? null;
 }
 
 export type WorkspaceProviderFailureSummary = {

@@ -913,6 +913,27 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     }
   });
 
+  it("refreshes server-side Recents only on the owner's clients", () => {
+    const client = new QueryClient();
+    const recentsKey = queryKeys.recentTasks.list("company-1", "user-1");
+    const badgesKey = queryKeys.sidebarBadges("company-1");
+    client.setQueryData(recentsKey, { entries: [] });
+    client.setQueryData(badgesKey, {});
+    const event = (userId: string) => ({
+      entityType: "company", entityId: "company-1", action: "recent_tasks.recorded",
+      actorType: "user", actorId: userId, details: { userId, issueId: "issue-1" },
+    });
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", event("user-2"), { userId: "user-1", agentId: null });
+    expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(false);
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", event("user-1"), { userId: "user-1", agentId: null });
+    expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(true);
+    // Personal navigation receipts do not refresh shared company views.
+    expect(client.getQueryState(badgesKey)?.isInvalidated).toBe(false);
+    client.clear();
+  });
+
   it.each(["issue.comment_added", "issue.read_marked"])("does not refresh case work for %s", (action) => {
     const client = new QueryClient();
     const detailKey = queryKeys.cases.detail("case-1");
@@ -2474,6 +2495,13 @@ describe("activity toast attribution", () => {
     for (const details of [undefined, {}, { executionRunId: "run" }, { source: "comment", status: "done" }]) {
       expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: details }, viewer)).toBeNull();
     }
+  });
+  it("does not announce title changes", () => {
+    for (const details of [{ titleChanged: true }, { title: "Renamed task" }]) {
+      expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: details }, viewer)).toBeNull();
+    }
+    const toast = build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: { titleChanged: true, priority: "high" } }, viewer);
+    expect(toast?.body).toBe("Alex Example set priority to high");
   });
   it("does not fall back to raw details when the server projected an empty update", () => {
     expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: {}, details: { status: "done" } }, viewer)).toBeNull();

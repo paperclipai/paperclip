@@ -30,6 +30,7 @@ export type CloudInstanceHealthStatus = {
 
 export type HealthStatus = {
   status: "ok" | "starting";
+  onboardingModels?: Record<string, string[]>;
   version?: string;
   /** Commit of the running server; null when build metadata is unavailable. */
   commit?: string | null;

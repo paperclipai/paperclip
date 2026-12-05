@@ -156,7 +156,8 @@ import {
   publishCommittedBoardEvent,
 } from "./headless-common.js";
 import type { BoardEventView } from "@paperclipai/shared";
-import { emitPlanApprovedAfterCommit } from "./product-telemetry.js";
+import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
+import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
@@ -765,6 +766,25 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
     }),
   ]).nullable().optional(),
 });
+
+function hydrateInteractionForIssue(
+  row: IssueThreadInteractionRow,
+  issue?: { status: string },
+): IssueThreadInteraction {
+  return hydrateInteraction(
+    issue &&
+      isTerminalIssueStatus(issue.status) &&
+      row.status === "pending" &&
+      !staysOpenOnTerminalIssue(row, issue.status)
+      ? {
+          ...row,
+          status: "expired",
+          result: buildAdministrativeOutcomeResult(row, "issue_closed"),
+          resolvedAt: row.updatedAt,
+        }
+      : row,
+  );
+}
 
 function hydrateInteraction(
   row: IssueThreadInteractionRow,
@@ -2887,6 +2907,7 @@ export function issueThreadInteractionService(
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
     const postCommitBoardEvents: BoardEventView[] = [];
+    let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
     const result = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -3086,6 +3107,16 @@ export function issueThreadInteractionService(
             assigneeUserId: completedIssue.assigneeUserId ?? null,
             status: completedIssue.status,
           };
+          if (issueContext.status !== "done" && completedIssue.status === "done" && args.actor.agentId) {
+            completedTask = {
+              companyId: args.issue.companyId,
+              agentId: args.actor.agentId,
+              issueId: args.issue.id,
+              taskCreatedByUserId: completedIssue.createdByUserId,
+              taskAssignedByUserId: completedIssue.responsibleUserId,
+              runOwnerUserId: null,
+            };
+          }
         }
       } else if (
         shouldReturnAcceptedConfirmationToCreatorAgent({
@@ -3202,6 +3233,7 @@ export function issueThreadInteractionService(
       for (const publication of postCommitActivityPublications) publishActivity(publication);
       for (const event of postCommitBoardEvents) publishCommittedBoardEvent(event);
       await emitInteractionResolvedTelemetry(committedDb, result.interaction);
+      if (completedTask) void emitAgentTaskCompleted(committedDb, completedTask);
     };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);
@@ -4827,21 +4859,9 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
-      const interactions = rows.filter((row) => !isHeldRoutineSuggestion(row, issue?.status)).map((row) =>
-        hydrateInteraction(
-          issue &&
-            isTerminalIssueStatus(issue.status) &&
-            row.status === "pending" &&
-            !staysOpenOnTerminalIssue(row, issue.status)
-            ? {
-                ...row,
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedAt: row.updatedAt,
-              }
-            : row,
-        ),
-      );
+      const interactions = rows
+        .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
+        .map((row) => hydrateInteractionForIssue(row, issue));
       return withAcceptanceReadiness(interactions, issue);
     },
 
@@ -4853,6 +4873,51 @@ export function issueThreadInteractionService(
         .then((rows) => rows[0] ?? null);
 
       return row ? (await withAcceptanceReadiness([hydrateInteraction(row)]))[0] : null;
+    },
+
+    listByIds: async (companyId: string, interactionIds: readonly string[]) => {
+      const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
+      if (uniqueIds.length === 0) return new Map<string, IssueThreadInteraction>();
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.id, uniqueIds),
+        ));
+      if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
+      const issueIds = [...new Set(rows.map((row) => row.issueId))];
+      const issueRows = await db
+        .select({
+          id: issues.id,
+          status: issues.status,
+          companyId: issues.companyId,
+          executionWorkspaceId: issues.executionWorkspaceId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+      const issueById = new Map(issueRows.map((row) => [row.id, row]));
+      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        try {
+          const item = hydrateInteractionForIssue(row, issue);
+          const group = hydratedByIssue.get(row.issueId);
+          if (group) group.push(item);
+          else hydratedByIssue.set(row.issueId, [item]);
+        } catch (error) {
+          if (!(error instanceof z.ZodError)) throw error;
+          // Skip unparseable legacy rows rather than failing the whole batch;
+          // callers fall back to per-issue reads when an inline interaction is absent.
+        }
+      }
+      const readyGroups = await Promise.all(
+        [...hydratedByIssue.entries()].map(([issueId, group]) =>
+          withAcceptanceReadiness(group, issueById.get(issueId)),
+        ),
+      );
+      return new Map(readyGroups.flat().map((item) => [item.id, item]));
     },
 
     recordSecretProposalExecutionResult: async (
@@ -7118,6 +7183,7 @@ export function issueThreadInteractionService(
           .returning();
 
         if (!row) throw interactionAlreadyResolvedError();
+        await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, { issueId: issue.id, actor, interactionId: row.id });
         const answered = hydrateInteraction(row) as AskUserQuestionsInteraction;
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.

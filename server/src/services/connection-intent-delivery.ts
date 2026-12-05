@@ -4,7 +4,8 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { connectionIntentService } from "./connection-intents.js";
 import { connectionContinuationPendingResponse, findSatisfiedToolConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
 import { isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
-import { and, eq, isNull, lte, asc, inArray, notInArray, desc, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, asc, inArray, notInArray, desc, or, sql } from "drizzle-orm";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
 import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, chatConversations, chatEndpoints, type Db } from "@paperclipai/db";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
@@ -235,7 +236,8 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
     const durableWake = () => db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, claimed.companyId),
       eq(agentWakeupRequests.idempotencyKey, `connection-intent:${interactionId}:${interaction.status}`),
-      notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+      or(notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+        and(eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, QUEUED_MESSAGE_DISCARD_REASON))),
     )).limit(1);
     // Check before dispatch: the previous worker may have crashed after enqueueing.
     if (!(await durableWake()).length) {

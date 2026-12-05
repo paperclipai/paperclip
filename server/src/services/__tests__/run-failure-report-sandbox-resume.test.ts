@@ -15,7 +15,7 @@ vi.mock("../../sentry.js", () => ({
 import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { reportRunFailure } from "../run-failure-report.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
-import { WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const embeddedPostgresSupport = testDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -158,11 +158,11 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
   it("keeps pending project storage local until its retry decision, and after a scheduled retry", async () => {
     const run = storagePendingRun();
     const error = storagePending();
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "pending" });
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "scheduled" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "scheduled" });
     // The setup path reports once more with its decision, so a pending write stays local in every mode.
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
-    await reportRunFailure(db, run, { phase: "setup", error, workspaceStoragePendingRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
     expect(mockCaptureRunFailure).not.toHaveBeenCalled();
   });
 
@@ -171,13 +171,78 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     ["the decision is unknown", {}, undefined, "unexpected"],
     ["every run failure is reported", {}, "scheduled", "all"],
     ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
-  ] as const)("reports pending project storage when %s", async (_label, overrides, workspaceStoragePendingRetry, mode) => {
+  ] as const)("reports pending project storage when %s", async (_label, overrides, workspaceStorageRetry, mode) => {
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
     const run = storagePendingRun(overrides);
     await reportRunFailure(db, run, { phase: "setup", error: storagePending(),
-      ...(workspaceStoragePendingRetry ? { workspaceStoragePendingRetry } : {}) });
+      ...(workspaceStorageRetry ? { workspaceStorageRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+    expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
+  });
+
+  const storageIncomplete = () => workspaceProviderCallFailure(new JsonRpcCallError({
+    code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+    message: "private provider text",
+    data: workspaceOperationErrorData(new PluginWorkspaceOperationError("remote_incomplete")),
+  }));
+
+  function storageIncompleteRun(overrides: Partial<typeof heartbeatRuns.$inferSelect> = {}): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: "Workspace storage operation is incomplete; retry the same workspace",
+      errorCode: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true } },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it("keeps incomplete workspace storage local until its retry decision, and after a scheduled retry", async () => {
+    const run = storageIncompleteRun();
+    const error = storageIncomplete();
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "scheduled" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports incomplete workspace storage when %s", async (_label, overrides, workspaceStorageRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = storageIncompleteRun(overrides);
+    await reportRunFailure(db, run, { phase: "setup", error: storageIncomplete(),
+      ...(workspaceStorageRetry ? { workspaceStorageRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+    expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
+  });
+
+  it("keeps an updating runtime local while its wait is scheduled and reports it once the wait ends", async () => {
+    const error = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "private provider text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError("runtime_updating")) }));
+    const run = storageIncompleteRun({ errorCode: WORKSPACE_RUNTIME_UPDATING_CODE,
+      error: "The selected runtime is updating; retry the same workspace after the update",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "runtime_updating", retryable: true } } });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "scheduled" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+    await reportRunFailure(db, run, { phase: "setup", error, workspaceStorageRetry: "not_scheduled" });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: WORKSPACE_RUNTIME_UPDATING_CODE, runStatus: "failed" });
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
   });
 });

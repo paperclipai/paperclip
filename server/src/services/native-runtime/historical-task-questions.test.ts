@@ -69,14 +69,12 @@ describe("historical task questions", () => {
     expect(feedback).not.toContain("waiting for a response");
     expect(feedback).not.toContain("Tell the user");
     expect(feedback).not.toContain(f.question.id);
-    const blockedFeedback = await nativeCompletionFeedback(db, f.runId, {
+    await expect(nativeCompletionFeedback(db, f.runId, {
       ...done, reportedWorkDisposition: "blocked",
       completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
       blocker: { reasonCode: "missing_access", reason: "Missing test environment access",
         owner: { name: "Environment owner", kind: "user" }, unblockAction: "Grant test access", scope: "task_wide" },
-    });
-    expect(blockedFeedback).toContain("Explain why work cannot continue");
-    expect(blockedFeedback).not.toContain(f.question.id);
+    })).rejects.toThrow("request_human_input");
     const authority = new PaperclipRunnerToolAuthority(db, f);
     expect(await authority.execute({ tool: "get_task_context", callId: "context", arguments: {} }))
       .toMatchObject({ taskQuestionContext: { questions: [{ id: f.question.id, historical: true }], truncated: false } });
