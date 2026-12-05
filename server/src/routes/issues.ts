@@ -16439,7 +16439,10 @@ export function issueRoutes(
           } catch (error) {
             // The durable Stop intent is committed; only its remote owner's
             // acknowledgement is outstanding. Settle below like any pending Stop.
-            if (!(error instanceof HttpError && parseObject(error.details).code === "native_stop_pending")) throw error;
+            if (!(error instanceof HttpError && parseObject(error.details).code === "native_stop_pending")) {
+              await discardReassignmentHandoffComment();
+              throw error;
+            }
           }
           if (!cancelled || cancelled.status !== "cancelled") {
             // A native Stop can outlast this request. Once its durable fence is

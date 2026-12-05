@@ -3270,6 +3270,25 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    it("rolls back the handoff comment when stopping the outgoing run throws", async () => {
+      mockHeartbeatService.cancelRun.mockRejectedValue(
+        new Error("Execution is still stopping; termination has not been verified."),
+      );
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
     it("does not roll back a pre-existing handoff comment returned by addComment", async () => {
       mockHeartbeatService.getRun.mockResolvedValue(runningRun);
       mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
