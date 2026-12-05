@@ -203,7 +203,7 @@ export function QuestionResponseSummary({
   response: PaperclipQuestionResponse;
 }) {
   return (
-    <dl className="grid gap-2 text-sm">
+    <dl className="grid grid-cols-1 gap-2 text-sm wrap-anywhere">
       {questionSet.questions.map((question) => {
         const answer = response.answers[question.id];
         const selectedLabels = (answer?.selectedOptionIds ?? []).map(
@@ -597,7 +597,7 @@ function QuestionFormForRequest({
         </div>
       ) : (
         <div
-          className={cn("grid gap-1.5", !decision && "mt-3")}
+          className={cn("grid grid-cols-1 gap-1.5", !decision && "mt-3")}
           role={multiple ? "group" : "radiogroup"}
           aria-labelledby={`${id}-${question.id}-prompt`}
         >
@@ -678,7 +678,7 @@ function QuestionFormForRequest({
   return (
     <div
       key={question.id}
-      className="tc-question-page"
+      className="tc-question-page min-w-0 wrap-anywhere"
       onKeyDown={(event) => {
         if (
           disabled ||
@@ -737,6 +737,7 @@ function QuestionFormForRequest({
           <Button
             type="button"
             size="sm"
+            data-wrap-label
             disabled={busy}
             onClick={progressOrSubmit}
           >

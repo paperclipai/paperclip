@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { admitToolInputSchema, canonicalToolInputSchema, TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
-import { deduplicateToolDescriptors, ToolGatewayHttpError, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 type ToolDefinition = Record<string, unknown>;
 
 const SEARCH_TOOL = "paperclip_search_assigned_tools";
+export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
 const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
@@ -85,6 +86,32 @@ export function assignedToolName(name: string): string {
   return `app_${readable}_${digest}`;
 }
 
+function editDistance(left: string, right: string): number {
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
+    const current = [leftIndex];
+    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
+      const substitutionCost = left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1;
+      current[rightIndex] = Math.min(current[rightIndex - 1]! + 1, previous[rightIndex]! + 1, previous[rightIndex - 1]! + substitutionCost);
+    }
+    previous = current;
+  }
+  return previous[right.length]!;
+}
+
+function closestNames(reference: string, names: string[]): string {
+  const target = reference.trim().toLowerCase();
+  const closest = names
+    .map(name => ({ name, limit: Math.floor(Math.max(target.length, name.length) / 3) }))
+    .filter(({ name, limit }) => Math.abs(target.length - name.length) <= limit)
+    .map(({ name, limit }) => ({ name, limit, distance: editDistance(target, name.toLowerCase()) }))
+    .filter(({ distance, limit }) => distance <= limit)
+    .sort((a, b) => a.distance - b.distance || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .slice(0, 3)
+    .map(({ name }) => name);
+  return closest.length > 0 ? ` Closest assigned names: ${closest.join(", ")}.` : "";
+}
+
 export const ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES = 768 * 1024;
 export const ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES = 1024;
 
@@ -127,13 +154,22 @@ type AssignedCatalog = Readonly<{
 }>;
 type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
 type SharedCatalogEntry = { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
+type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
 
 export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
+export const ASSIGNED_CATALOG_RETAIN_ENTRIES = 64;
+export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
+export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 60_000;
+export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
+export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
 
 const sharedCatalogs = new Map<string, SharedCatalogEntry>();
+const retainedCatalogs = new Map<string, RetainedCatalogEntry>();
 const pendingCatalogs = new Map<string, Promise<AssignedCatalog>>();
+const loggedCatalogWarnings = new Map<string, number>();
 let sharedCatalogBytes = 0;
+let retainedCatalogBytes = 0;
 const collectedSessions = new FinalizationRegistry<() => void>(release => release());
 const collectedCatalogs = new FinalizationRegistry<{ key: string; catalog: WeakRef<AssignedCatalog> }>(({ key, catalog }) => {
   if (sharedCatalogs.get(key)?.catalog === catalog) forgetSharedCatalog(key);
@@ -144,10 +180,72 @@ function forgetSharedCatalog(key: string): void {
   if (!entry) return;
   sharedCatalogs.delete(key);
   sharedCatalogBytes -= entry.bytes;
+  const catalog = entry.catalog.deref();
+  if (catalog) collectedCatalogs.unregister(catalog);
+}
+
+function forgetRetainedCatalog(key: string): void {
+  const entry = retainedCatalogs.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  retainedCatalogs.delete(key);
+  retainedCatalogBytes -= entry.bytes;
+}
+
+function pruneRetainedCatalogs(now = Date.now()): void {
+  for (const [key, entry] of retainedCatalogs) {
+    if (entry.expiresAt <= now) forgetRetainedCatalog(key);
+  }
+}
+
+function takeRetainedCatalog(key: string, identity: string): AssignedCatalog | undefined {
+  pruneRetainedCatalogs(Date.now());
+  const entry = retainedCatalogs.get(key);
+  if (!entry || entry.catalog.identity !== identity) return undefined;
+  forgetRetainedCatalog(key);
+  return entry.catalog;
+}
+
+function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+  if (catalog.bytes > ASSIGNED_CATALOG_RETAIN_BYTES) return;
+  const now = Date.now();
+  pruneRetainedCatalogs(now);
+  forgetRetainedCatalog(key);
+  const timer = setTimeout(() => {
+    if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
+  }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
+  timer.unref?.();
+  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer });
+  retainedCatalogBytes += catalog.bytes;
+  for (const oldest of retainedCatalogs.keys()) {
+    if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
+    forgetRetainedCatalog(oldest);
+  }
+}
+
+function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string): boolean {
+  const now = Date.now();
+  const warningKey = JSON.stringify([gatewayPublicId, catalogKey]);
+  const previous = loggedCatalogWarnings.get(warningKey);
+  if (previous !== undefined && now >= previous && now - previous < ASSIGNED_CATALOG_WARNING_DEDUP_MS) {
+    loggedCatalogWarnings.delete(warningKey);
+    loggedCatalogWarnings.set(warningKey, previous);
+    return false;
+  }
+  loggedCatalogWarnings.delete(warningKey);
+  loggedCatalogWarnings.set(warningKey, now);
+  while (loggedCatalogWarnings.size > ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES) {
+    loggedCatalogWarnings.delete(loggedCatalogWarnings.keys().next().value!);
+  }
+  return true;
 }
 
 export function assignedCatalogCacheStats(): { entries: number; bytes: number } {
   return { entries: sharedCatalogs.size, bytes: sharedCatalogBytes };
+}
+
+export function assignedRetainedCatalogCacheStats(): { entries: number; bytes: number } {
+  return { entries: retainedCatalogs.size, bytes: retainedCatalogBytes };
 }
 
 function deepFreeze<T>(value: T): T {
@@ -160,6 +258,19 @@ function deepFreeze<T>(value: T): T {
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function runnerToolCode(code: string | undefined): string {
+  if (!code) return "assigned_tool_error";
+  return /[_.-]/.test(code) ? code : `tool_${code}`;
+}
+
+export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
+
+export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
+  const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
+  return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
+    "tool_error", details.retryable ? { retryable: true } : undefined);
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {
@@ -209,24 +320,61 @@ function sharedAssignedCatalog(key: string, identity: string): AssignedCatalog |
 }
 
 function shareAssignedCatalog(key: string, catalog: AssignedCatalog): void {
+  if (retainedCatalogs.has(key)) forgetRetainedCatalog(key);
   if (catalog.bytes > ASSIGNED_CATALOG_CACHE_BYTES) return;
   forgetSharedCatalog(key);
   const reference = new WeakRef(catalog);
   sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0 });
   sharedCatalogBytes += catalog.bytes;
-  collectedCatalogs.register(catalog, { key, catalog: reference });
+  collectedCatalogs.unregister(catalog);
+  collectedCatalogs.register(catalog, { key, catalog: reference }, catalog);
   for (const oldest of sharedCatalogs.keys()) {
     if (sharedCatalogs.size <= ASSIGNED_CATALOG_CACHE_ENTRIES && sharedCatalogBytes <= ASSIGNED_CATALOG_CACHE_BYTES) break;
     forgetSharedCatalog(oldest);
   }
 }
 
+function createSessionRelease(key: string, holder: SharedCatalogEntry) {
+  let released = false;
+  return {
+    release: (retain: AssignedCatalog) => {
+      if (released) return;
+      released = true;
+      holder.holders -= 1;
+      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) {
+        forgetSharedCatalog(key);
+        retainAssignedCatalog(key, retain);
+      }
+    },
+    drop: () => {
+      if (released) return;
+      released = true;
+      holder.holders -= 1;
+      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
+    },
+  };
+}
+
 async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
   const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
     [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
-  if (!companyId) return { catalog: await buildAssignedCatalog(identity, listing), release: () => {} };
+  if (!companyId) {
+    return {
+      catalog: await buildAssignedCatalog(identity, listing),
+      key: undefined as string | undefined,
+      release: (_retain: AssignedCatalog) => {},
+      drop: () => {},
+    };
+  }
   const key = sha256(identity);
   let catalog = sharedAssignedCatalog(key, identity);
+  if (!catalog) {
+    const retained = takeRetainedCatalog(key, identity);
+    if (retained) {
+      catalog = retained;
+      shareAssignedCatalog(key, catalog);
+    }
+  }
   const pending = catalog ? undefined : pendingCatalogs.get(key);
   if (pending) {
     const joined = await pending;
@@ -240,21 +388,14 @@ async function resolveAssignedCatalog(companyId: string | undefined, listing: re
     } finally {
       if (pendingCatalogs.get(key) === building) pendingCatalogs.delete(key);
     }
-    if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
   }
+  if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
   const holder = sharedCatalogs.get(key);
-  if (!holder || holder.catalog.deref() !== catalog) return { catalog, release: () => {} };
+  if (!holder || holder.catalog.deref() !== catalog) {
+    return { catalog, key, release: (_retain: AssignedCatalog) => {}, drop: () => {} };
+  }
   holder.holders += 1;
-  let released = false;
-  return {
-    catalog,
-    release: () => {
-      if (released) return;
-      released = true;
-      holder.holders -= 1;
-      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
-    },
-  };
+  return { catalog, key, ...createSessionRelease(key, holder) };
 }
 
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
@@ -289,22 +430,54 @@ export async function createAssignedMcpTools(input: {
       tool: Object.freeze({ name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk }),
     });
   }
-  const { catalog, release } = await resolveAssignedCatalog(input.companyId, listing);
+  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
   const { tools, unavailable, unchecked } = catalog;
-  if (unavailable.length > 0) {
-    logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
-      "assigned MCP tools whose input schema the Runner cannot validate are not offered");
-  }
-  if (unchecked.length > 0) {
-    logger.warn({ gatewayPublicId: input.gatewayPublicId, unchecked },
-      "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
+  if ((unavailable.length > 0 || unchecked.length > 0) && shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity))) {
+    if (unavailable.length > 0) {
+      logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
+        "assigned MCP tools whose input schema the Runner cannot validate are not offered");
+    }
+    if (unchecked.length > 0) {
+      logger.warn({ gatewayPublicId: input.gatewayPublicId, unchecked },
+        "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
+    }
   }
   const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
+  const overlong = [...tools.values()]
+    .filter(entry => permits(entry.tool) && Buffer.byteLength(String(entry.definition.description ?? ""), "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES)
+    .map(entry => entry.tool.name);
+  if (overlong.length > 0) {
+    logger.warn({ gatewayPublicId: input.gatewayPublicId, overlong },
+      "assigned MCP tools whose description is over the Runner limit are offered only through assigned-tool search");
+  }
   // OpenCode's HTTP bridge returns at most 64K JSON characters. Leave room
   // for the envelope and for JSON escaping when returning a schema chunk.
   // Other harnesses retain the larger PRP page and chunk budgets.
   const searchPageBytes = input.delivery === "on_demand" ? 32 * 1024 : SEARCH_PAGE_BYTES;
   const schemaChunkCharacters = input.delivery === "on_demand" ? 16 * 1024 : SCHEMA_CHUNK_CHARACTERS;
+
+  function resolveAssignedName(reference: string, argument: "name" | "schemaTool"): string | undefined {
+    const trimmed = reference.trim();
+    if (tools.has(trimmed)) return trimmed;
+    const matches = [...tools].filter(([, { tool }]) => tool.name === trimmed || tool.displayName === trimmed);
+    if (matches.length > 1) {
+      throw new Error(`assigned_mcp_tool_unknown: ${argument} matches more than one assigned tool. Use the exact ${argument === "name" ? "name" : "inputSchemaRef"} returned by paperclip_search_assigned_tools.`);
+    }
+    return matches[0]?.[0];
+  }
+
+  // Intersect fresh grants with this session's pinned catalog. Revocations
+  // take effect immediately; newly assigned tools require a new session.
+  async function authorizedTools(currentWorkMode?: WorkMode) {
+    const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
+      gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken,
+    })).map(tool => [tool.name, tool]));
+    return [...tools].filter(([, { tool }]) => {
+      const fresh = current.get(tool.name);
+      return fresh && permits(tool) && permits(tool, currentWorkMode) &&
+        permits(fresh) && permits(fresh, currentWorkMode);
+    });
+  }
 
   async function search(argumentsValue: unknown, currentWorkMode?: WorkMode) {
     const args = object(argumentsValue);
@@ -322,20 +495,14 @@ export async function createAssignedMcpTools(input: {
     if (schemaOffset > 0 && !hasSchemaTool) {
       throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
     }
-    // Intersect fresh grants with this session's pinned catalog. Revocations
-    // take effect immediately; newly assigned tools require a new session.
-    const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
-      gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken,
-    })).map(tool => [tool.name, tool]));
     const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    const authorized = [...tools].filter(([, { tool }]) => {
-      const fresh = current.get(tool.name);
-      return fresh && permits(tool) && permits(tool, currentWorkMode) &&
-        permits(fresh) && permits(fresh, currentWorkMode);
-    });
+    const authorized = await authorizedTools(currentWorkMode);
     if (hasSchemaTool) {
-      const selected = authorized.find(([name]) => name === args.schemaTool);
-      if (!selected) throw new Error("assigned_mcp_tool_unknown: schemaTool must match an authorized inputSchemaRef. Omit schemaTool to search assigned tools, then use an exact inputSchemaRef from the results.");
+      const reference = resolveAssignedName(args.schemaTool as string, "schemaTool");
+      const selected = authorized.find(([name]) => name === reference);
+      if (!selected) {
+        throw new Error(`assigned_mcp_tool_unknown: schemaTool must match an authorized inputSchemaRef.${closestNames(args.schemaTool as string, authorized.map(([name]) => name))} Omit schemaTool to search assigned tools, then use an exact inputSchemaRef from the results.`);
+      }
       const schema = JSON.stringify(selected[1].schema);
       const end = schemaOffset + schemaChunkCharacters;
       return {
@@ -376,7 +543,7 @@ export async function createAssignedMcpTools(input: {
   const assigned = {
     definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
       const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && (!fits || fits(direct))) return direct;
+      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
       const compact = structuredClone(ON_DEMAND_TOOLS);
       if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
       return compact;
@@ -391,35 +558,52 @@ export async function createAssignedMcpTools(input: {
       if (name === CALL_TOOL) {
         const args = object(parameters);
         if (typeof args.name !== "string") throw new Error("assigned_mcp_tool_invalid_arguments");
-        name = args.name;
         parameters = object(args.arguments);
+        const resolved = resolveAssignedName(args.name, "name");
+        if (!resolved) {
+          const authorized = await authorizedTools(currentWorkMode).then(entries => entries.map(([candidate]) => candidate), () => []);
+          throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
+        }
+        name = resolved;
       }
       const descriptor = tools.get(name)?.tool;
       if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
       if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
       // Reauthorize through the existing gateway on every call. Discovery is
       // not a grant: revocation, policy, approval, and audit remain server-owned.
-      const result = await input.gateway.executeTool({
-        gatewayPublicId: input.gatewayPublicId,
-        sessionToken: input.bearerToken,
-        tool: descriptor.name,
-        parameters,
-      });
+      let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
+      try {
+        result = await input.gateway.executeTool({
+          gatewayPublicId: input.gatewayPublicId,
+          sessionToken: input.bearerToken,
+          tool: descriptor.name,
+          parameters,
+        });
+      } catch (error) {
+        if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+          throw toolReportedError({
+            toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
+            retryable: error.details.retryable === true,
+            paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+          });
+        }
+        throw error;
+      }
       if (result.status !== "completed" && result.status !== "replayed") {
         throw new Error("assigned_mcp_tool_execution_incomplete");
       }
       // The gateway normally throws provider errors. Keep a malformed or older
       // provider response from being reported as successful through PRP.
       if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-        throw new ToolGatewayHttpError(502, "The assigned tool returned an error.", "tool_error");
+        throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
       }
       return result.result;
     },
     close(): void {
       collectedSessions.unregister(assigned);
-      release();
+      release(catalog);
     },
   };
-  collectedSessions.register(assigned, release, assigned);
+  collectedSessions.register(assigned, drop, assigned);
   return assigned;
 }

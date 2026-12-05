@@ -16,6 +16,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./telemetry": "./src/telemetry/index.ts",
+    "./sdk": "./src/sdk/index.ts",
+    "./headless": "./src/headless/index.ts",
     "./*": "./src/*.ts"
   },
   "publishConfig": {
@@ -28,6 +30,14 @@
       "./telemetry": {
         "types": "./dist/telemetry/index.d.ts",
         "import": "./dist/telemetry/index.js"
+      },
+      "./sdk": {
+        "types": "./dist/sdk/index.d.ts",
+        "import": "./dist/sdk/index.js"
+      },
+      "./headless": {
+        "types": "./dist/headless/index.d.ts",
+        "import": "./dist/headless/index.js"
       },
       "./*": {
         "types": "./dist/*.d.ts",
