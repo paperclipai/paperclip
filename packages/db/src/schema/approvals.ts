@@ -26,5 +26,9 @@ export const approvals = pgTable(
       table.status,
       table.type,
     ),
+    companyHistoryResolvedIdx: index("approvals_company_history_resolved_idx")
+      .on(table.companyId, sql`coalesce(${table.decidedAt}, ${table.updatedAt}) desc`)
+      .where(sql`${table.status} <> 'pending'`)
+      .concurrently(),
   }),
 );
