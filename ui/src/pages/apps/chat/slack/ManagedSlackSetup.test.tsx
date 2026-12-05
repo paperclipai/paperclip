@@ -80,7 +80,7 @@ afterEach(() => {
   container.remove();
 });
 
-async function renderSetup(endpoint: ChatEndpoint) {
+async function renderSetup(endpoint: ChatEndpoint, props: { autoStart?: boolean } = {}) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(
@@ -89,6 +89,7 @@ async function renderSetup(endpoint: ChatEndpoint) {
           endpoint={endpoint}
           stage="credentials"
           disabled={false}
+          autoStart={props.autoStart}
           saveDetails={vi.fn(async () => {})}
           onSaved={vi.fn()}
           onBusy={vi.fn()}
@@ -143,5 +144,26 @@ describe("ManagedSlackSetup popup handling", () => {
 
     expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
     expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not auto-provision when one Slack workspace is already connected so the user can choose or connect another", async () => {
+    await renderSetup(makeEndpoint(), { autoStart: true });
+
+    expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
+    expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Add Codie to Dotta.");
+    expect(container.textContent).toContain("Connect another Slack workspace");
+  });
+
+  it("still auto-starts Slack workspace authorization when no workspace is connected yet", async () => {
+    apiMock.slackSetupOptions.mockResolvedValue({
+      defaultMethod: "managed",
+      managedAvailable: true,
+      workspaces: [],
+    });
+    await renderSetup(makeEndpoint(), { autoStart: true });
+
+    expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+    expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
   });
 });
