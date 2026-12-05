@@ -120,6 +120,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
     const tokenHash = createHash("sha256").update(token).digest("hex");
     const expiresAt = new Date(Date.now() + expiresInSeconds * 1000);
     await db.transaction(async (tx) => {
+      await lockCompanyAgentsForConnectorMutation(tx, record.endpoint.companyId);
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${record.endpoint.companyId}:${principalId}`}, 0))`,
       );

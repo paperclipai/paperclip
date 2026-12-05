@@ -63,6 +63,7 @@ vi.mock("../services/chat-work-notifications.js", async (importOriginal) => {
 });
 
 const { chatChannelService } = await import("../services/chat-channels.js");
+const { accessService } = await import("../services/access.js");
 const { createChatInboundAuthority } = await import(
   "../services/chat-channels/inbound/authorization.js"
 );
@@ -373,6 +374,158 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
       releaseEndpointWork();
       await Promise.allSettled(
         revokePromise ? [finishPromise, revokePromise] : [finishPromise],
+      );
+    }
+  }, 30_000);
+
+  it("finishSlackSetup and concurrent membership update share one lock order and do not deadlock", async () => {
+    const f = await seedSlackEndpoint();
+    const svc = chatChannelService(db, { heartbeat: {} as never });
+    const access = accessService(db);
+
+    const [membership] = await db
+      .select({ id: companyMemberships.id })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, f.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, f.userId),
+        ),
+      );
+
+    let releaseEndpointWork = () => {};
+    const reachedEndpointWork = new Promise<void>((resolve) => {
+      endpointWorkGate.reached = resolve;
+    });
+    endpointWorkGate.release = new Promise<void>((resolve) => {
+      releaseEndpointWork = resolve;
+    });
+    endpointWorkGate.calls = 0;
+    endpointWorkGate.armed = true;
+
+    const finishPromise = svc.finishSlackSetup(f.endpointId, f.userId);
+    void finishPromise.catch(() => undefined);
+    let updateMemberPromise: Promise<unknown> | null = null;
+
+    try {
+      await Promise.race([
+        reachedEndpointWork,
+        finishPromise.then(() => {
+          throw new Error(
+            "finishSlackSetup completed before reaching notifyChatEndpointWork",
+          );
+        }),
+      ]);
+
+      // finishSlackSetup holds the ordered company-agent locks and will read
+      // company_memberships FOR SHARE. access.updateMember must wait on the
+      // company-agent locks first rather than taking company_memberships FOR
+      // UPDATE and then deadlocking in its connector-runtime trigger.
+      updateMemberPromise = access.updateMember(f.companyId, membership!.id, {
+        status: "suspended",
+      });
+      void updateMemberPromise.catch(() => undefined);
+
+      await vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThan(0), {
+        timeout: 5_000,
+        interval: 20,
+      });
+
+      releaseEndpointWork();
+
+      const [finishResult, updateResult] = await Promise.allSettled([
+        finishPromise,
+        updateMemberPromise,
+      ]);
+
+      expect(finishResult).toMatchObject({ status: "fulfilled" });
+      expect(updateResult).toMatchObject({ status: "fulfilled" });
+      expect(endpointWorkGate.calls).toBe(1);
+
+      const [memberRow] = await db
+        .select({ status: companyMemberships.status })
+        .from(companyMemberships)
+        .where(eq(companyMemberships.id, membership!.id));
+      expect(memberRow?.status).toBe("suspended");
+    } finally {
+      endpointWorkGate.armed = false;
+      releaseEndpointWork();
+      await Promise.allSettled(
+        updateMemberPromise ? [finishPromise, updateMemberPromise] : [finishPromise],
+      );
+    }
+  }, 30_000);
+
+  it("createLinkIntent and concurrent revokeLink share one lock order and do not deadlock", async () => {
+    const f = await seedSlackEndpoint();
+    const svc = chatChannelService(db, { heartbeat: {} as never });
+
+    // Start from a revoked link so createLinkIntent writes chat_identity_links
+    // (which fires paperclip_connector_runtime_update -> company agent locks).
+    await db
+      .update(chatIdentityLinks)
+      .set({ status: "revoked", paperclipUserId: null, revokedAt: new Date() })
+      .where(
+        and(
+          eq(chatIdentityLinks.endpointId, f.endpointId),
+          eq(chatIdentityLinks.principalId, f.principalId),
+        ),
+      );
+
+    let releaseAgentHold = () => {};
+    let agentLocked!: () => void;
+    const isAgentLocked = new Promise<void>((resolve) => {
+      agentLocked = resolve;
+    });
+    const agentHold = new Promise<void>((resolve) => {
+      releaseAgentHold = resolve;
+    });
+
+    // Hold the company agent lock briefly so both createLinkIntent and
+    // revokeLink queue on the exact same first lock before entering.
+    const holderTx = db.transaction(async (tx) => {
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)))
+        .for("no key update");
+      agentLocked();
+      await agentHold;
+    });
+    void holderTx.catch(() => undefined);
+
+    let intentPromise: Promise<unknown> | null = null;
+    let revokePromise: Promise<unknown> | null = null;
+    try {
+      await isAgentLocked;
+
+      intentPromise = svc.createLinkIntent(f.endpointId, f.principalId, 900);
+      revokePromise = svc.revokeLink(f.endpointId, f.principalId);
+      void intentPromise.catch(() => undefined);
+      void revokePromise.catch(() => undefined);
+
+      // Both writers must queue on the company agent lock (neither may take
+      // the identity advisory lock ahead of the agent lock).
+      await vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThanOrEqual(2), {
+        timeout: 5_000,
+        interval: 20,
+      });
+
+      releaseAgentHold();
+
+      const [holderResult, intentResult, revokeResult] =
+        await Promise.allSettled([holderTx, intentPromise, revokePromise]);
+
+      expect(holderResult).toMatchObject({ status: "fulfilled" });
+      expect(intentResult).toMatchObject({ status: "fulfilled" });
+      expect(revokeResult).toMatchObject({ status: "fulfilled" });
+    } finally {
+      releaseAgentHold();
+      await Promise.allSettled(
+        [holderTx, intentPromise, revokePromise].filter(
+          (p): p is Promise<unknown> => p !== null,
+        ),
       );
     }
   }, 30_000);
