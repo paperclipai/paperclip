@@ -8754,6 +8754,8 @@ export function issueRoutes(
       ? listFilters.limit
       : null;
     // Probe one row past the page so a capped response can say more exist.
+    // Compact projections (`toCompactIssue`) never include `displayStatus`, so skip
+    // its correlated subqueries when rendering compact/index/rows views.
     const listOptions: IssueListOptions | undefined = compactView
       ? { ...options.listOptions, omitDisplayStatus: true }
       : options.listOptions;

@@ -1846,8 +1846,9 @@ export function createHeartbeatRunState(db: Db) {
             };
       const rows = await retryIdempotentDatabaseOperation(async () => {
         if (latestFailuresOnly) {
-          // Window the latest `boundedLimit` runs using only narrow scalar columns
-          // so TOASTed JSONB blobs are detoasted only for the winning failed runs.
+          // Window the latest `boundedLimit` runs using a deterministic total order
+          // (`created_at DESC, id DESC`) over narrow scalar columns so TOASTed JSONB
+          // blobs are detoasted only for the winning failed/timed-out runs.
           const bounded = db
             .select({
               id: heartbeatRuns.id,
@@ -1857,34 +1858,21 @@ export function createHeartbeatRunState(db: Db) {
             })
             .from(heartbeatRuns)
             .where(scopeWhere)
-            .orderBy(desc(heartbeatRuns.createdAt))
+            .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
             .limit(boundedLimit)
             .as("bounded_runs");
-          const recentRuns = db.$with("recent_runs").as(
-            db
-              .select({
-                id: bounded.id,
-                agentId: bounded.agentId,
-                status: bounded.status,
-                createdAt: bounded.createdAt,
-                observedOrder: sql<number>`row_number() over ()`.as("observed_order"),
-              })
-              .from(bounded),
-          );
           const rankedRuns = db
             .select({
-              id: recentRuns.id,
-              status: recentRuns.status,
-              observedOrder: recentRuns.observedOrder,
-              agentRank: sql<number>`row_number() over (partition by ${recentRuns.agentId} order by ${recentRuns.createdAt} desc, ${recentRuns.observedOrder} asc)`.as("agent_rank"),
+              id: bounded.id,
+              status: bounded.status,
+              agentRank: sql<number>`row_number() over (partition by ${bounded.agentId} order by ${bounded.createdAt} desc, ${bounded.id} desc)`.as("agent_rank"),
             })
-            .from(recentRuns)
+            .from(bounded)
             .as("ranked_runs");
           const latestFailures = db.$with("latest_failures").as(
             db
               .select({
                 id: rankedRuns.id,
-                observedOrder: rankedRuns.observedOrder,
               })
               .from(rankedRuns)
               .where(
@@ -1895,7 +1883,7 @@ export function createHeartbeatRunState(db: Db) {
               ),
           );
           return await db
-            .with(recentRuns, latestFailures)
+            .with(latestFailures)
             .select(selectColumns)
             .from(latestFailures)
             .innerJoin(
@@ -1908,7 +1896,7 @@ export function createHeartbeatRunState(db: Db) {
             .leftJoin(heartbeatRunListContextRecord, sql`true`)
             .leftJoin(heartbeatRunListUsageRecord, sql`true`)
             .leftJoin(heartbeatRunListCostRecord, sql`true`)
-            .orderBy(asc(latestFailures.observedOrder));
+            .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         }
 
         const query = db
@@ -1918,7 +1906,7 @@ export function createHeartbeatRunState(db: Db) {
           .leftJoin(heartbeatRunListUsageRecord, sql`true`)
           .leftJoin(heartbeatRunListCostRecord, sql`true`)
           .where(scopeWhere)
-          .orderBy(desc(heartbeatRuns.createdAt));
+          .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
 
         return await query.limit(boundedLimit);
       });

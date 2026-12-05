@@ -559,16 +559,22 @@ describePostgres("heartbeat run state database wiring", () => {
 
   it("matches latestFailedRunsByAgent within the bounded window with single-pass JSONB extraction", async () => {
     const { companyId, agent: failedAgent, issue, state } = await fixture();
-    const [timedOutAgent, supersededAgent, windowCutoffAgent, tiedAgent] = await db.insert(agents).values([
+    const [timedOutAgent, supersededAgent, windowCutoffAgent, tiedAgent, tieSucceededWinsAgent, tieFailedWinsAgent] = await db.insert(agents).values([
       { companyId, name: "Timed out agent", adapterType: "process" },
       { companyId, name: "Superseded agent", adapterType: "process" },
       { companyId, name: "Outside window agent", adapterType: "process" },
       { companyId, name: "Tied timestamp agent", adapterType: "process" },
+      { companyId, name: "Same-agent tie succeeded wins", adapterType: "process" },
+      { companyId, name: "Same-agent tie failed wins", adapterType: "process" },
     ]).returning();
     const largeBlob = randomBytes(96 * 1024).toString("hex");
     const tiedAt = new Date("2026-06-01T00:00:05Z");
+    const tieSucceededLowId = randomUUID().replace(/^.{8}/, "00000001");
+    const tieSucceededHighId = randomUUID().replace(/^.{8}/, "fffffffe");
+    const tieFailedLowId = randomUUID().replace(/^.{8}/, "00000002");
+    const tieFailedHighId = randomUUID().replace(/^.{8}/, "ffffffff");
     await db.insert(heartbeatRuns).values([
-      // Outside the 6-run window: should be excluded by both SQL and JS filtering.
+      // Outside the 10-run window: should be excluded by both SQL and JS filtering.
       {
         companyId, agentId: windowCutoffAgent!.id, status: "failed", createdAt: new Date("2026-06-01T00:00:01Z"),
         resultJson: { costUsd: 9.99 },
@@ -602,6 +608,20 @@ describePostgres("heartbeat run state database wiring", () => {
         companyId, agentId: tiedAgent!.id, status: "failed", createdAt: tiedAt,
         resultJson: { total_cost_usd: "0.75" },
       },
+      // Same-agent timestamp tie: higher UUID succeeded hides lower UUID failed deterministically.
+      {
+        id: tieSucceededLowId, companyId, agentId: tieSucceededWinsAgent!.id, status: "failed", createdAt: tiedAt,
+      },
+      {
+        id: tieSucceededHighId, companyId, agentId: tieSucceededWinsAgent!.id, status: "succeeded", createdAt: tiedAt,
+      },
+      // Same-agent timestamp tie: higher UUID failed wins over lower UUID succeeded deterministically.
+      {
+        id: tieFailedLowId, companyId, agentId: tieFailedWinsAgent!.id, status: "succeeded", createdAt: tiedAt,
+      },
+      {
+        id: tieFailedHighId, companyId, agentId: tieFailedWinsAgent!.id, status: "failed", createdAt: tiedAt,
+      },
       // Newer succeeded run on a different agent inside the window.
       {
         companyId, agentId: supersededAgent!.id, status: "succeeded", createdAt: new Date("2026-06-01T00:00:06Z"),
@@ -609,12 +629,14 @@ describePostgres("heartbeat run state database wiring", () => {
     ]);
 
     for (const summary of [true, false]) {
-      const fullWindow = await state.listRuns(companyId, undefined, 6, { summary });
+      const fullWindow = await state.listRuns(companyId, undefined, 10, { summary });
       const expected = latestFailedRunsByAgent(fullWindow);
-      const actual = await state.listRuns(companyId, undefined, 6, { summary, latestFailuresOnly: true });
+      const actual = await state.listRuns(companyId, undefined, 10, { summary, latestFailuresOnly: true });
       expect(actual).toEqual(expected);
       expect(actual.map((row) => row.agentId)).not.toContain(supersededAgent!.id);
       expect(actual.map((row) => row.agentId)).not.toContain(windowCutoffAgent!.id);
+      expect(actual.map((row) => row.agentId)).not.toContain(tieSucceededWinsAgent!.id);
+      expect(actual.find((row) => row.agentId === tieFailedWinsAgent!.id)?.id).toBe(tieFailedHighId);
       const failedRow = actual.find((row) => row.agentId === failedAgent.id)!;
       expect(Number(failedRow.costUsd)).toBeCloseTo(0.42);
       expect(Number(failedRow.inputTokens)).toBe(250);
@@ -625,9 +647,9 @@ describePostgres("heartbeat run state database wiring", () => {
       const tiedRow = actual.find((row) => row.agentId === tiedAgent!.id)!;
       expect(Number(tiedRow.costUsd)).toBeCloseTo(0.75);
       // Agent-scoped latestFailuresOnly returns empty when the agent's latest run succeeded.
-      expect(await state.listRuns(companyId, supersededAgent!.id, 6, { summary, latestFailuresOnly: true })).toEqual([]);
-      expect(await state.listRuns(companyId, failedAgent.id, 6, { summary, latestFailuresOnly: true }))
-        .toEqual(latestFailedRunsByAgent(await state.listRuns(companyId, failedAgent.id, 6, { summary })));
+      expect(await state.listRuns(companyId, supersededAgent!.id, 10, { summary, latestFailuresOnly: true })).toEqual([]);
+      expect(await state.listRuns(companyId, failedAgent.id, 10, { summary, latestFailuresOnly: true }))
+        .toEqual(latestFailedRunsByAgent(await state.listRuns(companyId, failedAgent.id, 10, { summary })));
     }
   });
 });
