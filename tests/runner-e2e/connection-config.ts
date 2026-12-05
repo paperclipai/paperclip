@@ -70,6 +70,11 @@ export class ConnectionFailure extends Error {
   }>) { super(message); }
 }
 
+/** Providers may load their own copy of this class. */
+export function isConnectionFailure(error: unknown): error is Error {
+  return error instanceof ConnectionFailure || error instanceof Error && error.constructor?.name === "ConnectionFailure";
+}
+
 /** A dropped connection or a gateway, throttling or timeout status. A read that
  * failed this way is safe to repeat; nothing else is. */
 export function isTransientConnectionFailure(error: unknown): error is ConnectionFailure {

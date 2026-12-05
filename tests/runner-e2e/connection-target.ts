@@ -7,12 +7,14 @@ import type { APIRequestContext } from "@playwright/test";
 import { reserveRunnerE2EServerPort } from "./ports.js";
 import { resolvePaperclipRunnerBinaryForHarness } from "./harness-env.js";
 import { runnerE2ETypeScriptProcessArgs } from "./web-server-command.js";
-import { ConnectionBlock, ConnectionFailure, isTransientConnectionFailure, targetOrigin, type ConnectionConfig } from "./connection-config.js";
+import { ConnectionBlock, ConnectionFailure, isConnectionFailure, isTransientConnectionFailure, targetOrigin, type ConnectionConfig } from "./connection-config.js";
 import type { MatrixExecution } from "./types.js";
 
 export const connectionDelay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const maxRetryAfterMs = 5_000;
+const diagnosticMethods = new Set(["GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "unknown"]);
+const diagnosticCauses = new Set(["timeout", "connection_reset", "connection_refused", "dns", "unknown"]);
 // Keep route templates explicit so dynamic path segments cannot enter evidence.
 const diagnosticOperations = new Set([
   "/api/agents/:id", "/api/agents/:id/permissions", "/api/companies/:id",
@@ -21,6 +23,18 @@ const diagnosticOperations = new Set([
   "/api/heartbeat-runs/:id", "/api/instance/settings/experimental", "/api/issues/:id",
   "/api/issues/:id/comments", "/api/issues/:id/runs", "/api/projects/:id", "/api/tool-connections/:id/installs",
 ]);
+
+export function connectionRequestDiagnostic(error: unknown) {
+  if (!isConnectionFailure(error) || error.message !== "api_request_failed" || !("requestDiagnostic" in error)) return;
+  const diagnostic = error.requestDiagnostic;
+  if (!diagnostic || typeof diagnostic !== "object") return;
+  const { method, operation, cause, attempt } = diagnostic as Record<string, unknown>;
+  if (typeof method !== "string" || !diagnosticMethods.has(method)
+    || typeof operation !== "string" || (operation !== "unknown" && !diagnosticOperations.has(operation))
+    || typeof cause !== "string" || !diagnosticCauses.has(cause)
+    || (attempt !== 1 && attempt !== 2 && attempt !== 3)) return;
+  return { method, operation, cause, attempt };
+}
 
 function requestFailureCause(error: unknown) {
   // Playwright wraps Node transport failures. Its first line can identify the
@@ -64,7 +78,7 @@ export class ConnectionApi {
       } catch (error) {
         const operation = target.pathname.replace(/(?<=\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\/|$)/gi, ":id");
         failure = new ConnectionFailure("api_request_failed", {
-          method: /^(GET|POST|PATCH|PUT|DELETE|HEAD)$/.test(method) ? method : "unknown",
+          method: diagnosticMethods.has(method) ? method : "unknown",
           operation: diagnosticOperations.has(operation) ? operation : "unknown",
           cause: requestFailureCause(error),
           attempt,
