@@ -193,11 +193,34 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
             connectionActorUserId(input.actor),
         });
       }
+      const [currentConnection] = await tx
+        .select({
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.id, activating.id),
+            eq(toolConnections.companyId, activating.companyId),
+          ),
+        )
+        .limit(1);
       const connectedAt = now();
+      const currentConfig = currentConnection?.config ?? activating.config;
+      const currentTransportConfig =
+        currentConnection?.transportConfig ?? activating.transportConfig;
       const nextConfig = {
-        ...activating.config,
+        ...currentConfig,
         oauth: {
-          ...oauthConfig(activating),
+          ...oauthConfig({ config: currentConfig }),
+          connectedAt: connectedAt.toISOString(),
+        },
+      };
+      const nextTransportConfig = {
+        ...currentTransportConfig,
+        oauth: {
+          ...oauthConfig({ config: currentTransportConfig }),
           connectedAt: connectedAt.toISOString(),
         },
       };
@@ -207,7 +230,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
           status: "active",
           enabled: true,
           config: nextConfig,
-          transportConfig: nextConfig,
+          transportConfig: nextTransportConfig,
           credentialRefs: [],
           credentialSecretRefs: [],
           updatedAt: connectedAt,
