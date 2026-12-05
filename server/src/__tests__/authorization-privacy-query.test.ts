@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agents, companies, companyMemberships, createDb, issueAccessGrants, issues, projectAccessMembers, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, approvals, companies, companyMemberships, createDb, issueAccessGrants, issueApprovals, issues, projectAccessMembers, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
+import { canActorReadApproval, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { recursiveIssueWork, seedPrivacyFixture } from "./helpers/privacy-query-fixture.js";
@@ -27,6 +27,22 @@ describe("privacy ancestry query work", () => {
     expect(work.inspectedRows).toBe(0);
     expect(work.inspectedRows).toBeLessThanOrEqual(f.ids.length * 3);
     expect(work.projectProbes).toBeLessThanOrEqual(f.ids.length * 3);
+
+    // Open tasks in an open project also bypass the recursive privacy walk,
+    // while open tasks in a private project stay hidden from non-members.
+    const [openProject, privateProject] = await db.insert(projects).values([
+      { companyId: f.companyId, name: "Open project", visibility: "open" },
+      { companyId: f.companyId, name: "Private project", visibility: "private" },
+    ]).returning();
+    const openIds = f.ids.slice(0, f.ids.length - 1);
+    const privateTaskId = f.ids[f.ids.length - 1]!;
+    await db.update(issues).set({ projectId: openProject!.id, createdByUserId: "someone-else" }).where(inArray(issues.id, openIds));
+    await db.update(issues).set({ projectId: privateProject!.id, createdByUserId: "someone-else" }).where(eq(issues.id, privateTaskId));
+    expect((await query).map(row => row.id)).toEqual([...openIds].sort());
+    const [projExplain] = await db.$client.unsafe(`explain (analyze,buffers,format json) ${statement.sql}`, statement.params as never[]);
+    const projWork = recursiveIssueWork(projExplain["QUERY PLAN"][0].Plan);
+    // Only the single private-project task should invoke the recursive check.
+    expect(projWork.inspectedRows).toBeLessThanOrEqual(3);
   });
   it("retains grant direction, private-only traversal, cycles and tenant boundaries", async () => {
     const companyId = randomUUID(), otherCompany = randomUUID(), userId = randomUUID();
@@ -126,6 +142,68 @@ describe("privacy ancestry query work", () => {
     await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant!.id));
     expect(await read()).toEqual([]);
     expect(await canActorReadIssuePrivacy(db, actor, child!)).toBe(false);
+  });
+
+  it("evaluates strictly false when negated for null-owner private tasks and keeps implicit owner access", async () => {
+    const companyId = randomUUID(), ownerId = randomUUID(), outsiderId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Null owner privacy", issuePrefix: `N${companyId.slice(0, 7)}` });
+    await db.insert(companyMemberships).values([ownerId, outsiderId].map((principalId) => ({
+      companyId,
+      principalType: "user",
+      principalId,
+      status: "active",
+      membershipRole: "operator",
+    })));
+    const [privateProject] = await db.insert(projects).values({
+      companyId,
+      name: "Private project",
+      visibility: "private",
+    }).returning();
+    const [nullOwnerPrivate] = await db.insert(issues).values({
+      companyId,
+      title: "Private task with null owners",
+      visibility: "private",
+      createdByUserId: null,
+      assigneeUserId: null,
+      responsibleUserId: null,
+    }).returning();
+    const [ownedInPrivateProject] = await db.insert(issues).values({
+      companyId,
+      title: "Implicitly owned private-project task",
+      visibility: "open",
+      projectId: privateProject!.id,
+      createdByUserId: ownerId,
+    }).returning();
+    const [approval] = await db.insert(approvals).values({
+      companyId,
+      type: "approve_ceo_strategy",
+      status: "pending",
+      payload: {},
+    }).returning();
+    await db.insert(issueApprovals).values({
+      companyId,
+      issueId: nullOwnerPrivate!.id,
+      approvalId: approval!.id,
+    });
+
+    const outsider: AuthorizationActor = { type: "board", userId: outsiderId, authorizingUserId: outsiderId };
+    const owner: AuthorizationActor = { type: "board", userId: ownerId, authorizingUserId: ownerId };
+    const outsiderCondition = await issueReadSqlCondition(db, outsider);
+    const ownerCondition = await issueReadSqlCondition(db, owner);
+
+    // Negation must match the unreadable row (two-valued FALSE, never NULL).
+    const deniedIds = (await db.select({ id: issues.id }).from(issues).where(
+      and(eq(issues.companyId, companyId), sql`not (${outsiderCondition})`),
+    )).map((row) => row.id).sort();
+    expect(deniedIds).toEqual([nullOwnerPrivate!.id, ownedInPrivateProject!.id].sort());
+    expect(await canActorReadApproval(db, outsider, approval!.id)).toBe(false);
+
+    // Implicit owner reads their own task even inside a private project they are not a member of.
+    expect(await canActorReadIssuePrivacy(db, owner, ownedInPrivateProject!)).toBe(true);
+    expect(await canActorReadIssuePrivacy(db, outsider, ownedInPrivateProject!)).toBe(false);
+    expect((await db.select({ id: issues.id }).from(issues).where(
+      and(eq(issues.companyId, companyId), ownerCondition),
+    )).map((row) => row.id)).toEqual([ownedInPrivateProject!.id]);
   });
 
 });

@@ -19,8 +19,10 @@ import {
 } from "@paperclipai/db";
 import {
   defaultGitHubReviewPolicy,
+  safeGitHubInstallationManagementUrl,
   updateGitHubChatConfigurationSchema,
   type GitHubChatConfiguration,
+  type GitHubVerificationCheck,
 } from "@paperclipai/shared";
 import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { toolAccessService } from "./tool-access.js";
@@ -32,6 +34,12 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { resolveExecutionWorkspaceEnvironmentId } from "./execution-workspace-policy.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+function isGitHubNotFoundError(error: unknown): boolean {
+  if (!(error instanceof HttpError)) return false;
+  if (!error.details || typeof error.details !== "object") return false;
+  return (error.details as { providerStatus?: unknown }).providerStatus === 404;
+}
 
 export function githubChatManagementService(db: Db, fetchImpl = fetch) {
   async function endpoint(id: string) {
@@ -375,18 +383,18 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
   }
   return {
     linkObservedIdentity,
-    verification: async (endpointId: string) => {
+    verification: async (
+      endpointId: string,
+      options?: { repositorySyncFailed?: boolean },
+    ) => {
+      const repositorySyncFailed = options?.repositorySyncFailed === true;
       const bot = await endpoint(endpointId);
-      const checks: Array<{
-        key: string;
-        label: string;
-        ok: boolean;
-        detail: string;
-      }> = [];
+      const checks: GitHubVerificationCheck[] = [];
       checks.push({
         key: "delivery",
         label: "Signed webhook delivery",
         ok: !!bot.setup.webhookVerifiedAt,
+        ...(bot.setup.webhookVerifiedAt ? {} : { code: "delivery_unverified" as const }),
         detail: bot.setup.webhookVerifiedAt
           ? "GitHub delivered a signed webhook to this instance."
           : "Send or redeliver a ping from your App's webhook settings.",
@@ -401,29 +409,61 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         permissions?: Record<string, string>;
         events?: string[];
       }>(fetchImpl, credentials.appJwt, "/app");
+      const appOk = String(app.id) === bot.botExternalId;
       checks.push({
         key: "app",
         label: "GitHub App identity",
-        ok: String(app.id) === bot.botExternalId,
-        detail:
-          String(app.id) === bot.botExternalId
-            ? "The vaulted credentials identify this bot's App."
-            : "The vaulted credentials identify a different GitHub App.",
+        ok: appOk,
+        ...(appOk ? {} : { code: "app_identity_mismatch" as const }),
+        detail: appOk
+          ? "The vaulted credentials identify this bot's App."
+          : "The vaulted credentials identify a different GitHub App.",
       });
-      const installation = credentials.credentials.installationId
-        ? await githubBotRequest<{
+      const installationId = credentials.credentials.installationId;
+      let installation: {
+        permissions?: Record<string, string>;
+        suspended_at?: string | null;
+        html_url?: string;
+        account?: { login?: string; type?: string };
+      } | null = null;
+      if (installationId) {
+        try {
+          installation = await githubBotRequest<{
             permissions?: Record<string, string>;
             suspended_at?: string | null;
+            html_url?: string;
+            account?: { login?: string; type?: string };
           }>(
             fetchImpl,
             credentials.appJwt,
-            `/app/installations/${credentials.credentials.installationId}`,
-          )
-        : null;
+            `/app/installations/${installationId}`,
+          );
+        } catch (error) {
+          // A saved installation removed on GitHub returns HTTP 404. Map that
+          // missing installation to installation_missing so verification returns
+          // reinstall guidance and managementUrl, while keeping auth/server/
+          // transient failures separate.
+          if (!isGitHubNotFoundError(error)) throw error;
+          installation = null;
+        }
+      }
+      const derivedManagementUrl =
+        installationId && /^[1-9][0-9]*$/.test(installationId)
+          ? installation?.account?.type === "Organization" &&
+            installation.account.login &&
+            /^[A-Za-z0-9-]+$/.test(installation.account.login)
+            ? `https://github.com/organizations/${encodeURIComponent(installation.account.login)}/settings/installations/${installationId}`
+            : `https://github.com/settings/installations/${installationId}`
+          : undefined;
+      const managementUrl =
+        safeGitHubInstallationManagementUrl(installation?.html_url) ??
+        safeGitHubInstallationManagementUrl(bot.setup.github?.managementUrl) ??
+        safeGitHubInstallationManagementUrl(derivedManagementUrl);
       const permissions = installation?.permissions ?? {};
+      const installationSuspended = !!installation?.suspended_at;
       const permissionsOk =
         !!installation &&
-        !installation.suspended_at &&
+        !installationSuspended &&
         permissions.contents === "read" &&
         permissions.pull_requests === "write" &&
         permissions.checks === "write" &&
@@ -432,79 +472,125 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         key: "permissions",
         label: "Review installation permissions",
         ok: permissionsOk,
+        ...(permissionsOk
+          ? {}
+          : {
+              code: !installation
+                ? ("installation_missing" as const)
+                : installationSuspended
+                  ? ("installation_suspended" as const)
+                  : ("permissions_missing" as const),
+            }),
         detail: permissionsOk
           ? "Contents read, Pull requests write, Checks write, and PR events are enabled."
-          : "Set Contents to read-only and Checks to write, subscribe to pull_request, and approve the permission upgrade on GitHub.",
+          : !installation
+            ? "This GitHub App is not installed on an accessible account. Install the App on GitHub, then try again."
+            : installationSuspended
+              ? "This GitHub App installation is suspended on GitHub. Unsuspend it in the App installation settings, then try again."
+              : "Set Contents to read-only and Checks to write, subscribe to pull_request, and approve the permission upgrade on GitHub.",
       });
-      const resources = await db
+      const allResources = await db
         .select()
         .from(chatEndpointResources)
         .where(
           and(
             eq(chatEndpointResources.companyId, bot.companyId),
             eq(chatEndpointResources.endpointId, endpointId),
-            eq(chatEndpointResources.enabled, true),
+            eq(chatEndpointResources.type, "repository"),
           ),
         );
+      const availableResources = allResources.filter(
+        (resource) => resource.availability === "available",
+      );
+      const resources = allResources.filter((resource) => resource.enabled);
       const inaccessible: string[] = [];
-      // Ask GitHub to authorize the selected repository IDs now. A cached
-      // inventory alone cannot prove access after an installation is changed.
-      const verifiable = resources.filter((resource) => {
-        const repositoryId = String(resource.metadata?.providerRepositoryId ?? "");
-        if (
-          !permissionsOk ||
-          resource.availability !== "available" ||
-          !/^[1-9][0-9]*$/.test(repositoryId) ||
-          !Number.isSafeInteger(Number(repositoryId))
-        ) {
-          inaccessible.push(resource.label ?? resource.providerResourceId);
-          return false;
-        }
-        return true;
-      });
-      // GitHub authorizes up to 500 explicit IDs in one scoped token request.
-      // Keep these tokens inside verification; task credentials remain scoped
-      // separately. Never omit repository_ids, which would request all access.
-      for (let offset = 0; offset < verifiable.length; offset += 500) {
-        const batch = verifiable.slice(offset, offset + 500);
-        try {
-          const issued = await githubBotRequest<{ token?: string }>(
-            fetchImpl,
-            credentials.appJwt,
-            `/app/installations/${credentials.credentials.installationId}/access_tokens`,
-            {
-              method: "POST",
-              body: {
-                repository_ids: batch.map((resource) =>
-                  Number(resource.metadata!.providerRepositoryId),
-                ),
-                permissions: {
-                  contents: "read",
-                  metadata: "read",
-                  issues: "write",
-                  pull_requests: "write",
-                  checks: "write",
+      if (permissionsOk && !repositorySyncFailed) {
+        // Ask GitHub to authorize the selected repository IDs now. A cached
+        // inventory alone cannot prove access after an installation is changed.
+        const verifiable = resources.filter((resource) => {
+          const repositoryId = String(resource.metadata?.providerRepositoryId ?? "");
+          if (
+            resource.availability !== "available" ||
+            !/^[1-9][0-9]*$/.test(repositoryId) ||
+            !Number.isSafeInteger(Number(repositoryId))
+          ) {
+            inaccessible.push(resource.label ?? resource.providerResourceId);
+            return false;
+          }
+          return true;
+        });
+        // GitHub authorizes up to 500 explicit IDs in one scoped token request.
+        // Keep these tokens inside verification; task credentials remain scoped
+        // separately. Never omit repository_ids, which would request all access.
+        for (let offset = 0; offset < verifiable.length; offset += 500) {
+          const batch = verifiable.slice(offset, offset + 500);
+          try {
+            const issued = await githubBotRequest<{ token?: string }>(
+              fetchImpl,
+              credentials.appJwt,
+              `/app/installations/${installationId}/access_tokens`,
+              {
+                method: "POST",
+                body: {
+                  repository_ids: batch.map((resource) =>
+                    Number(resource.metadata!.providerRepositoryId),
+                  ),
+                  permissions: {
+                    contents: "read",
+                    metadata: "read",
+                    issues: "write",
+                    pull_requests: "write",
+                    checks: "write",
+                  },
                 },
               },
-            },
-          );
-          if (!issued.token) throw new Error("Missing installation token");
-        } catch {
-          // A rejected batch is unverified; do not activate from cached access.
-          inaccessible.push(
-            ...batch.map((resource) => resource.label ?? resource.providerResourceId),
-          );
+            );
+            if (!issued.token) throw new Error("Missing installation token");
+          } catch {
+            // A rejected batch is unverified; do not activate from cached access.
+            inaccessible.push(
+              ...batch.map((resource) => resource.label ?? resource.providerResourceId),
+            );
+          }
         }
       }
+      const repositoriesOk =
+        permissionsOk &&
+        !repositorySyncFailed &&
+        resources.length > 0 &&
+        inaccessible.length === 0;
+      const repositoriesCode = repositoriesOk
+        ? undefined
+        : !permissionsOk
+          ? ("permissions_required" as const)
+          : repositorySyncFailed
+            ? ("repositories_sync_failed" as const)
+            : resources.length === 0
+              ? availableResources.length > 0
+                ? ("no_enabled_repositories" as const)
+                : ("no_installation_repositories" as const)
+              : ("repositories_inaccessible" as const);
+      const repositoriesDetail = repositoriesOk
+        ? `GitHub confirmed review access to ${resources.length === 1 ? "1 enabled repository" : `all ${resources.length} enabled repositories`}.`
+        : repositoriesCode === "permissions_required"
+          ? !installation
+            ? "Install the GitHub App on GitHub before verifying repository access."
+            : installationSuspended
+              ? "Unsuspend the GitHub App installation before verifying repository access."
+              : "Approve the required GitHub App installation permissions before verifying repository access."
+          : repositoriesCode === "repositories_sync_failed"
+            ? "Could not refresh repositories from GitHub right now. Try again in a moment."
+            : repositoriesCode === "no_enabled_repositories"
+              ? `${availableResources.length} ${availableResources.length === 1 ? "repository is" : "repositories are"} synced from GitHub, but none are enabled in Paperclip. Enable at least one repository in Access settings, then try again.`
+              : repositoriesCode === "no_installation_repositories"
+                ? "No repositories are accessible to this GitHub App installation. Grant access to at least one repository on GitHub, then try again."
+                : `GitHub could not authorize access to: ${inaccessible.join(", ")}. Restore installation access on GitHub, then try again.`;
       checks.push({
         key: "repositories",
         label: "Enabled repositories",
-        ok: resources.length > 0 && inaccessible.length === 0,
-        detail: inaccessible.length
-          ? `Restore installation access and refresh: ${inaccessible.join(", ")}.`
-          : resources.length
-            ? `GitHub confirmed review access to all ${resources.length} enabled repositories.`
-            : "Enable at least one repository from the App installation.",
+        ok: repositoriesOk,
+        ...(repositoriesCode ? { code: repositoriesCode } : {}),
+        detail: repositoriesDetail,
       });
       const [agent] = await db
         .select()
@@ -515,12 +601,14 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
             eq(agents.id, bot.assignedAgentId),
           ),
         );
+      const runtimeOk =
+        !!agent &&
+        ["paperclip_runner", "codex_local"].includes(agent.adapterType);
       checks.push({
         key: "runtime",
         label: "Agent runtime supports bot tools",
-        ok:
-          !!agent &&
-          ["paperclip_runner", "codex_local"].includes(agent.adapterType),
+        ok: runtimeOk,
+        ...(runtimeOk ? {} : { code: "runtime_unsupported" as const }),
         detail:
           "Use Paperclip Runner or Codex with managed MCP tools. Low-trust execution also requires a valid scoped boundary and isolated sandbox; the test task proves runtime execution.",
       });
@@ -563,6 +651,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           key: "isolation",
           label: "Low-trust and guest execution",
           ok: !!sandboxOk,
+          ...(sandboxOk ? {} : { code: "sandbox_required" as const }),
           detail: sandboxOk
             ? "An active sandbox environment is selected. Each task receives its own restricted trust boundary."
             : "Enable isolated workspaces and select an active sandbox environment for this agent before running low-trust or guest tasks.",
@@ -627,13 +716,21 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         key: "tools",
         label: "Assigned agent's effective GitHub tools",
         ok: toolsOk,
+        ...(toolsOk ? {} : { code: "tools_missing" as const }),
         detail: toolsOk
           ? "The bot App's task-scoped tools are assigned. Each run and publication rechecks access."
           : denied.length
             ? `Repair tool policy for: ${denied.join(", ")}.`
             : "Assign the bot's GitHub tools to this agent, then verify again.",
       });
-      return { checks, ready: checks.every((check) => check.ok), connectionReady: checks.filter(check => !["runtime", "isolation"].includes(check.key)).every(check => check.ok) };
+      return {
+        checks,
+        ready: checks.every((check) => check.ok),
+        connectionReady: checks
+          .filter((check) => !["runtime", "isolation"].includes(check.key))
+          .every((check) => check.ok),
+        ...(managementUrl ? { managementUrl } : {}),
+      };
     },
     configuration,
     saveConfiguration,

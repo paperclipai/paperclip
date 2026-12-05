@@ -436,6 +436,7 @@ function EndpointExecutionDefaults({ endpoint }: { endpoint: ChatEndpoint }) {
     key={endpoint.id}
     companyId={endpoint.companyId}
     value={endpoint.executionDefaults}
+    allowWorkspace={endpoint.provider !== "github"}
     onSave={async (executionDefaults) => {
       const next = await chatEndpointsApi.update(endpoint.id, { executionDefaults });
       queryClient.setQueryData(queryKeys.chatEndpoints.detail(endpoint.id), next);

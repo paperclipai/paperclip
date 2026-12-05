@@ -311,7 +311,7 @@ describe("project env routes", () => {
     );
   });
 
-  it.each([false, true].flatMap(deleteFiles => ["retained task workspaces", "linked issues", "cost records", "financial records"].map(dependency => ({ deleteFiles, dependency }))))("rejects $dependency before claiming deletion or stopping activity (cleanup: $deleteFiles)", async ({ deleteFiles, dependency }) => {
+  it.each([false, true].flatMap(deleteFiles => ["retained task workspaces", "linked tasks"].map(dependency => ({ deleteFiles, dependency }))))("rejects $dependency before claiming deletion or stopping activity (cleanup: $deleteFiles)", async ({ deleteFiles, dependency }) => {
     const { conflict } = await import("../errors.js");
     const project = buildProject({ status: deleteFiles ? "backlog" : "deleting" });
     mockProjectService.getById.mockResolvedValue(project);

@@ -2498,6 +2498,12 @@ export interface SettledTurnMergeMeta {
   agentKey: string;
   /** Display name, used to keep another agent's bubble from bridging a merge. */
   agentName?: string;
+  /**
+   * Explicit reply comment id this turn anchored to (`null` = unanchored).
+   * Keeps unanchored or mismatched standaloneHeader turns from attaching above
+   * an earlier agent bubble and inverting chronology.
+   */
+  anchorCommentId: string | null;
   parts: TurnSummaryPart[];
 }
 
@@ -2542,6 +2548,15 @@ export function coalesceSettledTurns(
   let heldIdx = -1; // index in `out` of the last mergeable settled turn
   for (const item of items) {
     if (item.kind === "turn" && item.settled) {
+      // Paperclip Runner turns own an open chronological timeline rendered
+      // above their reply bubble (`beforeTurn`), including progress commentary.
+      // Never coalesce them across runs or replies: doing so steals earlier
+      // runs' timelines and stacks every prior commentary onto the newest reply.
+      if (item.standaloneHeader) {
+        out.push(item);
+        heldIdx = -1;
+        continue;
+      }
       const meta = metaFor(item.id);
       const held = heldIdx >= 0 ? (out[heldIdx] as TaskChatTurnItem) : null;
       const heldMeta = held ? metaFor(held.id) : undefined;
@@ -2572,7 +2587,12 @@ export function coalesceSettledTurns(
       continue;
     }
     out.push(item);
-    if (item.kind === "message" && item.author === "agent") {
+    if (
+      item.kind === "message" &&
+      item.author === "agent" &&
+      item.origin !== "fast_response" &&
+      !item.chatMessage
+    ) {
       // The same agent's reply bubble sits between its runs — keep merging
       // across it. A different agent's bubble ends the run of turns.
       const heldMeta =
@@ -2608,15 +2628,18 @@ export function attachSettledTurns(
     if (
       item.kind === "turn" &&
       item.settled &&
+      !item.finalResponse &&
       prev?.kind === "message" &&
       prev.author === "agent" &&
       prev.origin !== "fast_response" &&
+      !prev.chatMessage &&
       !prev.interstitial &&
       !prev.streaming &&
       prev.attachedTurn == null
     ) {
       const meta = metaById.get(item.id);
-      if (meta != null && sameTurnAgent(meta, prev)) {
+      const standaloneOwnershipMatches = !item.standaloneHeader || meta?.anchorCommentId === prev.id;
+      if (meta != null && sameTurnAgent(meta, prev) && standaloneOwnershipMatches) {
         out[out.length - 1] = { ...prev, attachedTurn: item };
         continue;
       }

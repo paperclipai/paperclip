@@ -12,7 +12,7 @@ Related: [production checklist](../plans/2026-11-17-google-workspace-production-
 [code-fix plan](../plans/2026-11-17-google-workspace-code-fixes.md),
 [connector doc](../connections/GOOGLE-WORKSPACE.md).
 
-Last updated: November 24, 2026.
+Last updated: December 5, 2026.
 
 ## Decisions
 
@@ -144,11 +144,33 @@ They apply only while a service is on the REST fallback.
 
 ## Still open
 
-- **Reviewer sign-in with the real review code.** The login is switched on
-  and the review code exists, but the code has not been given to Google's
-  reviewers and nobody has signed in with it yet. Only the owner holds it.
-  This test also decides whether the reviewer's `member` role can add a
-  Google connection or must be raised.
+- **Reviewer journey passed on the staging tester (December 5), with four
+  findings to fix before the link goes to Google.** The owner signed in with
+  the real review code; the coordinator then worked as the reviewer. The
+  `member` role is enough: the reviewer added a Google connection (picker,
+  then Google sign-in with a test account), an agent created, wrote and read
+  back a Google Doc through it, "Delete data" cleared the run's Google
+  results and transcript within a minute, and "Remove connection" archived
+  it without touching the owner's connection. Findings:
+  1. The reviewer sees the owner's Google connection. Remove it from the
+     tester before handing over (needs the owner's OK).
+  2. The first two agent runs failed and the third succeeded. Run 1 lost
+     its session transport twice, and its recovery then failed with
+     `provider_identity_incomplete (identity_binding)`. Run 2 failed with
+     `opencode_server_exited`. The task shows "The
+     OpenCode run failed before it completed." The tester is pinned to
+     `a336e29`; check whether current master fixes this, then move the pin.
+  3. A new connection reused an archived connection's ID, so it is listed
+     under the owner's name ("Dotta B", the old creator) and "Delete data"
+     says "Last deleted 10d ago". The cause: adding a Google connection
+     again reuses a removed connection's ID (first seen in the November 25
+     disconnect tests; not yet tracked elsewhere).
+  4. The Google Sign-in window is a pop-up; a pop-up blocker shows "Paperclip
+     couldn't open the sign-in window", and "Open sign-in in a new tab"
+     recovers. Mention it in the reviewer instructions.
+  Revocation at Google for this removal was not checked on the test
+  account's Google connections page. The test left a Google Doc named
+  "Paperclip QA 1205 reviewer" in the test account.
 - **Live test on Google's MCP servers.** The switch back (Nov 24) is tested
   with fakes only. On the staging tester: mark the client as an agent client,
   enable the six MCP APIs, then run all 36 actions, one Google confirmation
@@ -186,8 +208,8 @@ They apply only while a service is on the REST fallback.
 
 1. Mark the OAuth clients as agent clients in the Google Console and test
    the MCP build live on the staging tester (see "Still open").
-2. Owner signs in as the reviewer on the staging tester; then test connect,
-   an agent task, disconnect and "Delete data" as the reviewer.
+2. Done December 5: the reviewer journey passed on the staging tester.
+   Fix its four findings (see "Still open") before the link goes to Google.
 3. Deploy to production on the owner's go: app first, then broker. The
    production GitHub Environment already has the reviewer login switch set
    to on (November 23), so no action is needed there. Without that switch,
@@ -226,8 +248,8 @@ Staging tester state (November 23):
 - **Reviewer login is switched on, not yet handed over.** The deploy owns
   the switch (`CLOUD_HARNESS_REVIEWER_LOGIN_ENABLED` in the GitHub
   Environment). The reviewer account is a `member` of the workspace. A
-  wrong review code is refused. Sign-in with the real review code is not
-  tested (see "Still open").
+  wrong review code is refused. Sign-in with the real review code works
+  (December 5; see "Still open").
 
 Passed live on the tester, on the REST build against real Google (November 23;
 the MCP build is not tested live yet):

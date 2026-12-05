@@ -13,7 +13,7 @@ import { heldRetryOffersRetry, heldTaskRetryRefusals } from "./task-retry-eligib
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
-import { unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair, recoveredWorkMessage, savedWorkOffersRetry, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
@@ -308,6 +308,26 @@ function ownNativeResumePredicate(runId: string) {
     and ${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'
     and ${issueRecoveryActions.wakePolicy}->>'runId' = ${runId}
     and ${issueRecoveryActions.evidence}->>'runId' = ${runId}), false)`;
+}
+
+const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET: ReadonlySet<string> = new Set(
+  NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES,
+);
+
+/**
+ * Strict superset pre-filter aligned with `restoreHoldPredicate()`.
+ * Kept beside `restoreHoldPredicate()` so adding a restore-hold branch cannot drift.
+ */
+export function isRestoreHoldCandidateRecoveryAction(row: {
+  cause: string;
+  workspaceRestoreFailure: string | null;
+  workspaceRestoreRecoverySchema: string | null;
+}): boolean {
+  return (
+    NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET.has(row.cause) ||
+    row.workspaceRestoreFailure === "restore_unsafe_archive" ||
+    row.workspaceRestoreRecoverySchema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
+  );
 }
 
 export function restoreHoldPredicate() {

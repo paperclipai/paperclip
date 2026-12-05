@@ -6982,6 +6982,10 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(completed.connection).toMatchObject({
       status: "active",
       credentialSource: "vercel_connect",
+      config: expect.objectContaining({
+        sourceTemplateKey: "notion",
+        oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
+      }),
     });
     expect(getToken).toHaveBeenCalledWith(expect.any(Object), {
       forceRefresh: true,
@@ -8129,7 +8133,13 @@ describeEmbeddedPostgres("tool access service", () => {
       const completed = await service.completePaperclipCloudConnectorCallback({
         state: new URL(started.authorizationUrl).searchParams.get("state")!, claimId: `${profile}-claim`, actor,
       });
-      expect(completed.connection).toMatchObject({ status: "active", credentialPolicy: "per_user" });
+      expect(completed.connection).toMatchObject({
+        status: "active",
+        credentialPolicy: "per_user",
+        config: expect.objectContaining({
+          oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
+        }),
+      });
       expect(JSON.stringify(getConnectableAppDefinition(slug))).toBe(definitionBefore);
   });
 
