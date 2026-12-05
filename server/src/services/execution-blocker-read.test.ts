@@ -3,6 +3,7 @@ import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issue
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { taskInterruptionPresentation, taskInterruptionPresentations } from "./task-interruption-presentation.js";
 import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, getExecutionBlocker } from "./execution-blocker.js";
 import { EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 
@@ -68,6 +69,45 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     expect(Buffer.byteLength(JSON.stringify(baseline.reads))).toBeGreaterThan(128 * 1024);
     return result;
   }
+
+  it("preserves the cleanup-specific Retry with its active executor recovery action", async () => {
+    const f = await fixture({ errorCode: "native_session_cleanup_quarantined", runtimeMode: "native" });
+    await db.update(issueRecoveryActions).set({ cause: "native_session_cleanup_quarantined" })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.run.id, canRetry: false });
+    expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: f.run.id, canRetry: true });
+    expect((await taskInterruptionPresentations(db, f.companyId, [issue!])).get(f.issueId))
+      .toMatchObject({ observedRunId: f.run.id, canRetry: true });
+  });
+
+  it.each(["runId", "sourceRunId"])("suppresses contradictory Retry for retained legacy %s holds without systemRecovery", async key => {
+    const f = await fixture({ status: "cancelled", errorCode: "operator_interrupted" });
+    const evidence = { [key]: f.run.id, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } };
+    await db.update(issueRecoveryActions).set({ status: "resolved", evidence })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [before] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.run.id, canRetry: false });
+    expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: f.run.id, canRetry: false });
+    expect((await taskInterruptionPresentations(db, f.companyId, [issue!])).get(f.issueId))
+      .toMatchObject({ observedRunId: f.run.id, canRetry: false });
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))[0]).toEqual(before);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0]).toEqual(f.run);
+    expect((await taskInterruptionPresentations(db, randomUUID(), [issue!])).size).toBe(0);
+    const [newer] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "failed", runtimeMode: "legacy", errorCode: "adapter_failed", createdAt: new Date(),
+      contextSnapshot: { issueId: f.issueId } }).returning();
+    expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: newer!.id, canRetry: true });
+  });
+
+  it("retains the canonical allowed Retry rather than forbidding every replay-blocked row", async () => {
+    const f = await fixture({}, { automaticRecovery: { replay: "blocked" } });
+    await db.update(issueRecoveryActions).set({ status: "resolved" }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.run.id, canRetry: true });
+    expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ observedRunId: f.run.id, canRetry: true });
+  });
 
   it("preserves blocker and retry decisions without returning prompts, profiles, or output", async () => {
     const f = await fixture();
