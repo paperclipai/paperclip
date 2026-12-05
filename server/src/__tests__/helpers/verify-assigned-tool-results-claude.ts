@@ -5,7 +5,6 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, vi } from "vitest";
-import { startRunnerToolBridge } from "../../../../packages/paperclip-runner/src/drivers/runner-tool-bridge.js";
 import { createAssignedMcpTools } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "../../services/native-runtime/paperclip-runner-tool-authority.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, RUNNER_TOOL_RESULT_MAX_BYTES } from "../../services/native-runtime/runner-tool-results.js";
@@ -41,10 +40,20 @@ export async function verifyAssignedToolResultsClaude(server: Awaited<ReturnType
       executeTool,
     } as unknown as ToolGatewayService,
   });
-  const toolName = assignedMcpTools.definitions()[0]!.name;
+  const toolName = assignedMcpTools.definitions()[0]?.name;
+  if (typeof toolName !== "string") throw new Error("The synthetic assigned tool is missing");
   const authority = new PaperclipRunnerToolAuthority(server.db, {
     ...fixture.authority.binding, assignedMcpTools, assignedToolResultPresentation: "claude",
   });
+  // Keep this opt-in source fixture outside the server compiler's source graph.
+  const bridgeSource = new URL("../../../../packages/paperclip-runner/src/drivers/runner-tool-bridge.ts", import.meta.url);
+  const { startRunnerToolBridge } = await import(bridgeSource.href) as {
+    startRunnerToolBridge(options: {
+      tools: readonly Readonly<Record<string, unknown>>[];
+      preserveToolNames: boolean;
+      handler: PaperclipRunnerToolAuthority["execute"];
+    }): Promise<{ url: string; secret: string; close(): Promise<void> }>;
+  };
   const bridge = await startRunnerToolBridge({
     tools: authority.definitions().filter(def => def.name === toolName || def.name === "read_tool_result"),
     preserveToolNames: true,
