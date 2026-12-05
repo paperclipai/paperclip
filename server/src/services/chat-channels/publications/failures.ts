@@ -118,8 +118,14 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
         ? runtimeContext
         : null;
     let invalidateCurrentRuntime = false;
+    let deferredAfterWait = true;
     const finalized = await db.transaction(async (tx) => {
       await credentialLease?.assertOwned(tx);
+      const deferAfterWait =
+        waitingBeforeSend && preparationWait?.stillWaiting
+          ? await preparationWait.stillWaiting(tx)
+          : true;
+      deferredAfterWait = deferAfterWait;
       const state =
         disposition.kind === "retry" && !terminalRetry
           ? "retry"
@@ -136,7 +142,7 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
           state,
           ...(waitingBeforeSend ? { attempts: publication.attempts } : {}),
           nextAttemptAt:
-            disposition.kind === "retry" && !terminalRetry
+            disposition.kind === "retry" && !terminalRetry && deferAfterWait
               ? new Date(Date.now() + disposition.retryAfterMs)
               : null,
           redactedError: failure,
@@ -324,22 +330,37 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
       await invalidateRuntime(publication.endpointId).catch(() => undefined);
     }
     if (finalized) {
-      logger.warn(
-        {
-          endpointId: publication.endpointId,
-          publicationId: publication.id,
-          error: failure,
-          disposition: disposition.kind,
-          ...(providerAccepted
-            ? {
-                cause: redactSensitiveText(
-                  error instanceof Error ? error.message : String(error),
-                ).slice(0, MAX_ERROR_TEXT),
-              }
-            : {}),
-        },
-        "chat publication failed",
-      );
+      if (waitingBeforeSend) {
+        logger.debug(
+          {
+            endpointId: publication.endpointId,
+            publicationId: publication.id,
+            reason: failure,
+            retryAfterMs:
+              deferredAfterWait && disposition.kind === "retry"
+                ? disposition.retryAfterMs
+                : 0,
+          },
+          "chat publication waiting before send",
+        );
+      } else {
+        logger.warn(
+          {
+            endpointId: publication.endpointId,
+            publicationId: publication.id,
+            error: failure,
+            disposition: disposition.kind,
+            ...(providerAccepted
+              ? {
+                  cause: redactSensitiveText(
+                    error instanceof Error ? error.message : String(error),
+                  ).slice(0, MAX_ERROR_TEXT),
+                }
+              : {}),
+          },
+          "chat publication failed",
+        );
+      }
     }
     return finalized;
   }
