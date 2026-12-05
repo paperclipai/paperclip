@@ -9,6 +9,7 @@ import type { Issue } from "@paperclipai/shared";
 import { seedIssueChatBootstrap, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 import { CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS, resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
+import { usePreloadTaskChats } from "./usePreloadTaskChats";
 import { useRecentTaskOpenWarmup, type RecentTaskOpenWarmupTask } from "./useRecentTaskOpenWarmup";
 
 const chatBootstrap = vi.hoisted(() => vi.fn());
@@ -273,5 +274,104 @@ describe("useRecentTaskOpenWarmup", () => {
     await act(async () => { answer({ items: [bootstrapItem(0)] }); });
     expect(queryClient.getQueryData([...queryKeys.issues.detail("PAP-0"), "core"])).toBeUndefined();
     expect(queryClient.getQueryData([...queryKeys.issues.detail("id-0"), "core"])).toBeUndefined();
+  });
+
+  it("coalesces simultaneous page task-list and sidebar Recents warmups into one <=10-task request", async () => {
+    let finishPageRead!: (value: string) => void;
+    void queryClient.fetchQuery({
+      queryKey: ["inbox-mine"],
+      queryFn: () => new Promise<string>((resolve) => { finishPageRead = resolve; }),
+    });
+    const recentTasks = tasks(10); // id-0..id-9
+    const pageTasks = tasks(15).slice(5); // id-5..id-14 (5 overlap with Recents, 5 distinct)
+
+    function DualPage({ pageReady }: { pageReady: boolean }) {
+      useRecentTaskOpenWarmup({ companyId: "company-1", userId: "user-1", tasks: recentTasks, navigationKey: "/issues?view=mine" });
+      usePreloadTaskChats("company-1", pageTasks, pageReady);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DualPage pageReady={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    // The page's primary read finishes; Inbox commits ready=true on the next frame
+    // while Recents is already waiting for the page to settle.
+    await act(async () => { finishPageRead("loaded"); });
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DualPage pageReady={true} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+    const requestedIds = chatBootstrap.mock.calls[0]![1] as string[];
+    expect(requestedIds.length).toBeLessThanOrEqual(10);
+    // Contains top rows from both the visible task list and sidebar Recents, deduplicated.
+    expect(new Set(requestedIds).size).toBe(requestedIds.length);
+    expect(requestedIds).toContain("id-5");
+    expect(requestedIds).toContain("id-0");
+  });
+
+  it("never overlaps a later task-list preload with an in-flight Recents warmup", async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let releaseFirst!: () => void;
+    chatBootstrap
+      .mockImplementationOnce(async (_companyId: string, ids: string[]) => {
+        maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+        concurrent--;
+        return { items: ids.map((id) => bootstrapItem(Number(id.slice(3)))) };
+      })
+      .mockImplementation(async (_companyId: string, ids: string[]) => {
+        maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+        await Promise.resolve();
+        concurrent--;
+        return { items: ids.map((id) => bootstrapItem(Number(id.slice(3)))) };
+      });
+
+    function DualPage({ pageTasks }: { pageTasks: RecentTaskOpenWarmupTask[] }) {
+      useRecentTaskOpenWarmup({ companyId: "company-1", userId: "user-1", tasks: tasks(3) });
+      usePreloadTaskChats("company-1", pageTasks, pageTasks.length > 0);
+      return null;
+    }
+
+    // Recents starts warming [id-0, id-1, id-2] first.
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DualPage pageTasks={[]} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // While Recents' request is still in flight, the task list mounts with overlapping + new rows.
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DualPage pageTasks={[tasks(5)[1]!, tasks(5)[2]!, tasks(5)[3]!, tasks(5)[4]!]} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    await act(async () => { releaseFirst(); });
+    await settle();
+    expect(maxConcurrent).toBe(1);
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-3", "id-4"]);
   });
 });

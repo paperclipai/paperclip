@@ -1,5 +1,5 @@
 import { getPageVisibility } from "./page-visibility";
-import type { InvalidateQueryFilters, QueryClient } from "@tanstack/react-query";
+import type { InvalidateOptions, InvalidateQueryFilters, QueryClient } from "@tanstack/react-query";
 
 /**
  * Coalesces React Query invalidations triggered by the live-events stream.
@@ -19,7 +19,7 @@ import type { InvalidateQueryFilters, QueryClient } from "@tanstack/react-query"
  */
 export interface InvalidationBatcher {
   /** Schedule an invalidation; resolves once the batched flush has run. */
-  schedule: (filters: InvalidateQueryFilters) => Promise<void>;
+  schedule: (filters: InvalidateQueryFilters, options?: InvalidateOptions) => Promise<void>;
   /** Flush any buffered invalidations immediately (e.g. before teardown). */
   flush: () => Promise<void>;
   dispose: () => void;
@@ -37,6 +37,34 @@ function createDeferred(): Deferred {
   return { promise, resolve };
 }
 
+type PendingInvalidation = {
+  filters: InvalidateQueryFilters;
+  options?: InvalidateOptions;
+};
+
+function normalizeInvalidateOptions(options?: InvalidateOptions): InvalidateOptions | undefined {
+  if (!options) return undefined;
+  const normalized: InvalidateOptions = {};
+  if (options.cancelRefetch !== undefined) normalized.cancelRefetch = options.cancelRefetch;
+  if (options.throwOnError !== undefined) normalized.throwOnError = options.throwOnError;
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function mergeInvalidateOptions(
+  previous?: InvalidateOptions,
+  next?: InvalidateOptions,
+): InvalidateOptions | undefined {
+  const prevCancel = previous?.cancelRefetch ?? true;
+  const nextCancel = next?.cancelRefetch ?? true;
+  const throwOnError = Boolean(previous?.throwOnError || next?.throwOnError);
+  const merged: InvalidateOptions = {};
+  // Only preserve cancelRefetch: false if every coalesced schedule opted out
+  // of cancelling in-flight refetches.
+  if (prevCancel === false && nextCancel === false) merged.cancelRefetch = false;
+  if (throwOnError) merged.throwOnError = true;
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 /**
  * Minimum time between two flushes of the ambient lane. Company-wide lists and
  * projections (sidebar task summaries, the agent list, issue lists, badges)
@@ -45,7 +73,7 @@ function createDeferred(): Deferred {
  * batch. An event inside the interval waits until the interval ends, so the
  * lane flushes at most once per interval instead of on every batch.
  */
-export const AMBIENT_INVALIDATION_SPACING_MS = 5_000;
+export const AMBIENT_INVALIDATION_SPACING_MS = 10_000;
 
 export function createInvalidationBatcher(
   queryClient: Pick<QueryClient, "invalidateQueries">,
@@ -53,11 +81,11 @@ export function createInvalidationBatcher(
   options: { minSpacingMs?: number } = {},
 ): InvalidationBatcher {
   const minSpacingMs = options.minSpacingMs ?? 0;
-  // Start of the last flush that sent invalidations; spacing counts from it.
+  // End of the last flush that sent invalidations; spacing counts from it.
   let lastFlushAt = Number.NEGATIVE_INFINITY;
   // Keyed by a stable serialization of the filters so repeated invalidations of
   // the same key (the common case) collapse to one entry.
-  const pending = new Map<string, InvalidateQueryFilters>();
+  const pending = new Map<string, PendingInvalidation>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   // Resolves when the currently-buffered window has been flushed. `schedule`
   // hands this back so callers that await it observe the real invalidation.
@@ -74,20 +102,30 @@ export function createInvalidationBatcher(
       deferred?.resolve();
       return;
     }
-    const filtersList = removeCoveredFilters([...pending.values()]);
+    const entries = removeCoveredFilters([...pending.values()]);
     pending.clear();
     lastFlushAt = Date.now();
     try {
-      await Promise.all(filtersList.map((filters) => queryClient.invalidateQueries(
-        getPageVisibility().visible ? filters : { ...filters, refetchType: "none" },
-      )));
+      await Promise.all(entries.map(({ filters, options: invalidateOptions }) => {
+        const effective = getPageVisibility().visible ? filters : { ...filters, refetchType: "none" as const };
+        return invalidateOptions
+          ? queryClient.invalidateQueries(effective, invalidateOptions)
+          : queryClient.invalidateQueries(effective);
+      }));
     } finally {
+      lastFlushAt = Math.max(lastFlushAt, Date.now());
       deferred?.resolve();
     }
   };
 
-  const schedule = (filters: InvalidateQueryFilters): Promise<void> => {
-    pending.set(serializeFilters(filters), filters);
+  const schedule = (filters: InvalidateQueryFilters, invalidateOptions?: InvalidateOptions): Promise<void> => {
+    const key = serializeFilters(filters);
+    const normalizedOptions = normalizeInvalidateOptions(invalidateOptions);
+    const existing = pending.get(key);
+    pending.set(key, {
+      filters,
+      options: existing ? mergeInvalidateOptions(existing.options, normalizedOptions) : normalizedOptions,
+    });
     if (windowDeferred === null) {
       windowDeferred = createDeferred();
     }
@@ -146,35 +184,36 @@ function readExclusions(filters: InvalidateQueryFilters): readonly QueryKeyPrefi
   return predicate[EXCLUDED_QUERY_KEYS] ?? null;
 }
 
-function filterBehaviorKey(filters: InvalidateQueryFilters): string {
+function filterBehaviorKey(filters: InvalidateQueryFilters, options?: InvalidateOptions): string {
   return JSON.stringify([
     filters.type ?? "all",
     filters.refetchType ?? filters.type ?? "active",
     filters.stale ?? null,
     filters.fetchStatus ?? null,
+    options?.cancelRefetch ?? true,
   ]);
 }
 
 /** A collection prefix already refreshes its children in the same batch. */
-function removeCoveredFilters(filters: InvalidateQueryFilters[]): InvalidateQueryFilters[] {
+function removeCoveredFilters(entries: PendingInvalidation[]): PendingInvalidation[] {
   // Each prefix keeps the exclusions of every filter that names it; a plain
   // prefix has none.
   const prefixesByBehavior = new Map<string, Map<string, Array<readonly QueryKeyPrefix[]>>>();
   const isScalar = (value: unknown) => value === null || typeof value === "string"
     || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value);
-  for (const filter of filters) {
+  for (const { filters: filter, options } of entries) {
     const exclusions = readExclusions(filter);
     if (!exclusions || filter.exact || !filter.queryKey?.every(isScalar)) continue;
-    const behavior = filterBehaviorKey(filter);
+    const behavior = filterBehaviorKey(filter, options);
     const prefixes = prefixesByBehavior.get(behavior) ?? new Map<string, Array<readonly QueryKeyPrefix[]>>();
     const keyJson = JSON.stringify(filter.queryKey);
     prefixes.set(keyJson, [...(prefixes.get(keyJson) ?? []), exclusions]);
     prefixesByBehavior.set(behavior, prefixes);
   }
-  return filters.filter(filter => {
+  return entries.filter(({ filters: filter, options }) => {
     const ownExclusions = readExclusions(filter);
     if (!ownExclusions || !filter.queryKey) return true;
-    const prefixes = prefixesByBehavior.get(filterBehaviorKey(filter));
+    const prefixes = prefixesByBehavior.get(filterBehaviorKey(filter, options));
     if (!prefixes) return true;
     const key = filter.queryKey;
     // An excluded subtree overlapping this filter's subtree is not refreshed by
@@ -187,9 +226,9 @@ function removeCoveredFilters(filters: InvalidateQueryFilters[]): InvalidateQuer
     const last = filter.exact || hasExclusions ? key.length : key.length - 1;
     for (let length = 0; length <= last; length += 1) {
       if (length > 0 && !isScalar(key[length - 1])) break;
-      const entries = prefixes.get(JSON.stringify(key.slice(0, length)));
+      const prefixEntries = prefixes.get(JSON.stringify(key.slice(0, length)));
       const sameKeyNonExact = length === key.length && !filter.exact;
-      if (entries?.some((exclusions) => sameKeyNonExact ? exclusions.length === 0 : coveredBy(exclusions))) return false;
+      if (prefixEntries?.some((exclusions) => sameKeyNonExact ? exclusions.length === 0 : coveredBy(exclusions))) return false;
     }
     return true;
   });
@@ -237,7 +276,8 @@ export function createCoalescingQueryClient(
   return new Proxy(queryClient, {
     get(target, prop) {
       if (prop === "invalidateQueries") {
-        return (filters?: InvalidateQueryFilters) => batcher.schedule(filters ?? {});
+        return (filters?: InvalidateQueryFilters, options?: InvalidateOptions) =>
+          batcher.schedule(filters ?? {}, options);
       }
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
@@ -256,7 +296,8 @@ export function createLaneRoutingBatcher(
   isAmbient: (queryKey: readonly unknown[]) => boolean,
 ): InvalidationBatcher {
   return {
-    schedule: (filters) => (filters.queryKey && isAmbient(filters.queryKey) ? ambient : fast).schedule(filters),
+    schedule: (filters, options) =>
+      (filters.queryKey && isAmbient(filters.queryKey) ? ambient : fast).schedule(filters, options),
     flush: async () => {
       await Promise.all([fast.flush(), ambient.flush()]);
     },

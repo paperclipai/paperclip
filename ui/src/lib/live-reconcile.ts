@@ -19,6 +19,8 @@ export const LIVE_EVENT_FREE_QUERY_KEYS: readonly QueryKey[] = [
   queryKeys.instance.generalSettings,
   queryKeys.instance.experimentalSettings,
   queryKeys.plugins.uiContributions,
+  queryKeys.cloud.stacks,
+  queryKeys.stagingCommit,
   ["workspace-preferences"],
   ["sidebar-preferences"],
   // A setup checklist's prompt token and URLs: created once per setup, never changed by an event

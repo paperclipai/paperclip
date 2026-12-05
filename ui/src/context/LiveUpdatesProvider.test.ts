@@ -12,6 +12,7 @@ vi.mock("../api/issues", () => ({
 
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
 import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
@@ -2563,5 +2564,184 @@ describe("activity toast attribution", () => {
     expect(toast?.title).toBe("Fix task notifications");
     expect(toast?.body).toBe("System changed status to blocked");
     expect(toast?.actor).toBeUndefined();
+  });
+});
+
+describe("task-list fan-out guards in LiveUpdatesProvider", () => {
+  const companyId = "company-1";
+  const actor = { userId: "viewer", agentId: null };
+  const gate = () => ({ cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() });
+
+  it("keeps labels out of issue activity invalidations and refreshes them on label events", () => {
+    const client = new QueryClient();
+    const labelsKey = queryKeys.issues.labels(companyId);
+    const mineKey = queryKeys.issues.listMineByMe(companyId);
+    client.setQueryData(labelsKey, [{ id: "lbl-1", name: "bug" }]);
+    client.setQueryData(mineKey, []);
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "issue-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1" },
+      actor,
+    );
+    expect(client.getQueryState(labelsKey)?.isInvalidated).toBe(false);
+    expect(client.getQueryState(mineKey)?.isInvalidated).toBe(true);
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "label", entityId: "lbl-2", action: "label.created", actorType: "user", actorId: "user-2" },
+      actor,
+    );
+    expect(client.getQueryState(labelsKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("only refreshes onboardingFirstTask when an unfinished onboarding task is cached or a task is created on empty cache", () => {
+    const client = new QueryClient();
+    const key = queryKeys.issues.onboardingFirstTask(companyId);
+
+    // Completed onboarding -> routine issue updates must not refetch it.
+    client.setQueryData(key, [{ id: "t-1", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, status: "done" }]);
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "t-2", action: "issue.updated", actorType: "agent", actorId: "agent-1" },
+      actor,
+    );
+    expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+
+    // Empty cache -> ignores comment/update, refreshes on issue.created.
+    client.setQueryData(key, []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "t-2", action: "issue.comment_added", actorType: "agent", actorId: "agent-1" },
+      actor,
+    );
+    expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "t-3", action: "issue.created", actorType: "user", actorId: "user-1" },
+      actor,
+    );
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+
+    // Active onboarding task -> issue.updated invalidates so AnnouncementWell unlocks without reload.
+    client.setQueryData(key, [{ id: "t-1", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, status: "in_progress" }]);
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "t-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" },
+      actor,
+    );
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("keeps visible-row-details out of routine issue/run ticks and invalidates it for visible terminal runs and diagnostic actions", () => {
+    const client = new QueryClient();
+    const rowDetailsKey = [...queryKeys.issues.list(companyId), "visible-row-details", ["task-1", "task-2"]] as const;
+    client.setQueryData(rowDetailsKey, []);
+
+    // Routine issue comment does not force a full 25-row refetch (delta hydration handles updatedAt bumps).
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "task-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1" },
+      actor,
+    );
+    expect(client.getQueryState(rowDetailsKey)?.isInvalidated).toBe(false);
+
+    // Non-visible task terminal run status does not invalidate the visible rows.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/issues?view=mine",
+      { id: 1, companyId, type: "heartbeat.run.status", createdAt: "2026-11-09T00:00:00.000Z", payload: { runId: "r1", agentId: "a1", issueId: "task-99", status: "failed" } } as never,
+      () => null,
+      gate(),
+      actor,
+    );
+    expect(client.getQueryState(rowDetailsKey)?.isInvalidated).toBe(false);
+
+    // Visible task terminal run status invalidates visible-row-details so interruption/retry badges update.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/issues?view=mine",
+      { id: 2, companyId, type: "heartbeat.run.status", createdAt: "2026-11-09T00:00:00.000Z", payload: { runId: "r2", agentId: "a1", issueId: "task-2", status: "failed" } } as never,
+      () => null,
+      gate(),
+      actor,
+    );
+    expect(client.getQueryState(rowDetailsKey)?.isInvalidated).toBe(true);
+
+    // Reset and verify recovery action on visible task invalidates it too.
+    client.setQueryData(rowDetailsKey, []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "task-1", action: "issue.recovery_action_resolved", actorType: "user", actorId: "viewer" },
+      actor,
+    );
+    expect(client.getQueryState(rowDetailsKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("patches agent.status directly into the cached agents list without refetching it, falling back when unknown", () => {
+    const client = new QueryClient();
+    const listKey = queryKeys.agents.list(companyId);
+    const detailKey = queryKeys.agents.detail("agent-1");
+    const initial = [{ id: "agent-1", name: "Coder", status: "idle" }];
+    client.setQueryData(listKey, initial);
+    client.setQueryData(detailKey, initial[0]);
+
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/issues?view=mine",
+      { id: 10, companyId, type: "agent.status", createdAt: "2026-11-09T00:00:00.000Z", payload: { agentId: "agent-1", status: "running" } } as never,
+      () => null,
+      gate(),
+      actor,
+    );
+    expect(client.getQueryData<Array<{ id: string; status: string }>>(listKey)?.[0]?.status).toBe("running");
+    expect(client.getQueryState(listKey)?.isInvalidated).toBe(false);
+    expect(client.getQueryState(detailKey)?.isInvalidated).toBe(true);
+
+    // Unknown agent falls back to invalidating the list so the roster discovers it.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/issues?view=mine",
+      { id: 11, companyId, type: "agent.status", createdAt: "2026-11-09T00:00:00.000Z", payload: { agentId: "agent-new", status: "running" } } as never,
+      () => null,
+      gate(),
+      actor,
+    );
+    expect(client.getQueryState(listKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("skips static and derived reads on initial healthy socket open while preserving live task reconciliation", () => {
+    const check = __liveUpdatesTestUtils.shouldReconcileOnInitialHealthyOpen;
+    expect(check(companyId, { queryKey: queryKeys.issues.labels(companyId), state: { data: [] } })).toBe(false);
+    expect(check(companyId, { queryKey: [...queryKeys.issues.list(companyId), "visible-row-details", ["t-1"]], state: { data: [] } })).toBe(false);
+    expect(check(companyId, { queryKey: queryKeys.issues.starPromptDone(companyId), state: { data: [] } })).toBe(false);
+    expect(check(companyId, { queryKey: queryKeys.access.companyUserDirectory(companyId), state: { data: { users: [] } } })).toBe(false);
+    expect(check(companyId, { queryKey: queryKeys.cloud.stacks, state: { data: { stacks: [] } } })).toBe(false);
+    expect(check(companyId, { queryKey: queryKeys.issues.onboardingFirstTask(companyId), state: { data: [] } })).toBe(false);
+    expect(check(companyId, {
+      queryKey: queryKeys.issues.onboardingFirstTask(companyId),
+      state: { data: [{ id: "t-1", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, status: "in_progress" }] },
+    })).toBe(true);
+    // Live company queries still reconcile so messages saved during socket setup are never missed.
+    expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: { data: [] } })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.issues.summaries(companyId), state: { data: [] } })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.agents.list(companyId), state: { data: [] } })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.attention(companyId), state: { data: {} } })).toBe(true);
   });
 });

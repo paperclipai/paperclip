@@ -1,8 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
-import { loadIssueChatBootstraps } from "@/lib/issue-chat-bootstrap";
-import { whenPageSettles } from "@/lib/when-page-settles";
+import { scheduleBackgroundIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useWarmTaskDetailCode } from "./useWarmTaskDetailCode";
 
 export type RecentTaskOpenWarmupTask = { id: string; identifier: string | null };
@@ -41,14 +40,10 @@ export function useRecentTaskOpenWarmup({
   latestTasks.current = tasks;
   useEffect(() => {
     if (!companyId || !hasTasks || typeof window.requestAnimationFrame !== "function") return;
-    const controller = new AbortController();
-    const cancel = whenPageSettles(queryClient, () => {
-      const top = latestTasks.current.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
-      void loadIssueChatBootstraps(queryClient, companyId, top, { signal: controller.signal, background: true });
+    return scheduleBackgroundIssueChatBootstrap(queryClient, {
+      companyId,
+      priority: "sidebar",
+      getTargets: () => latestTasks.current.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS),
     });
-    return () => {
-      cancel();
-      controller.abort();
-    };
   }, [companyId, hasTasks, queryClient, userId, topTasksKey, navigationKey]);
 }

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import {
+  AMBIENT_INVALIDATION_SPACING_MS,
   createCoalescingQueryClient,
   createInvalidationBatcher,
   createLaneRoutingBatcher,
@@ -220,6 +221,33 @@ describe("createCoalescingQueryClient", () => {
 
     vi.advanceTimersByTime(300);
     expect(realInvalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards cancelRefetch: false through coalescing and lane-routing batchers without aborting in-flight reads", () => {
+    const realInvalidate = vi.fn(() => Promise.resolve());
+    const real = { invalidateQueries: realInvalidate } as unknown as QueryClient;
+    const batcher = createLaneRoutingBatcher(
+      createInvalidationBatcher(real, 300),
+      createInvalidationBatcher(real, 300, { minSpacingMs: AMBIENT_INVALIDATION_SPACING_MS }),
+      (queryKey) => queryKey[0] === "issues",
+    );
+    const proxied = createCoalescingQueryClient(real, batcher);
+
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+    vi.advanceTimersByTime(300);
+    expect(realInvalidate).toHaveBeenCalledTimes(1);
+    expect(realInvalidate).toHaveBeenCalledWith({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+
+    // If a stricter (default cancelRefetch: true) caller joins the same batch, cancellation is preserved.
+    realInvalidate.mockClear();
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] }, { cancelRefetch: false });
+    void proxied.invalidateQueries({ queryKey: ["attention", "c1"] });
+    vi.advanceTimersByTime(300);
+    expect(realInvalidate).toHaveBeenCalledTimes(1);
+    expect(realInvalidate).toHaveBeenCalledWith({ queryKey: ["attention", "c1"] });
+    expect(AMBIENT_INVALIDATION_SPACING_MS).toBe(10_000);
+    batcher.dispose();
   });
 });
 

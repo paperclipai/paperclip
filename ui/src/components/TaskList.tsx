@@ -19,7 +19,7 @@ import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { useTaskListColumnPreferences } from "../hooks/useTaskListColumnPreferences";
 import { usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
-import { CHAT_BOOTSTRAP_PRELOAD_LIMIT } from "../lib/issue-chat-bootstrap";
+import { CHAT_BOOTSTRAP_PRELOAD_LIMIT, type ChatBootstrapTarget } from "../lib/issue-chat-bootstrap";
 import type { TaskCollectionPreferenceLocation } from "../lib/task-collection-preferences";
 
 export type TaskListItem = {
@@ -48,23 +48,31 @@ export function includeTaskListAncestors(items: readonly TaskListItem[], matches
 }
 
 /**
+ * The id + identifier targets of the first `limit` rendered rows. Rows that
+ * are not rendered are skipped; no row after the last one returned is read.
+ */
+export function topRenderedTaskTargets(rows: Iterable<Pick<Issue, "id" | "identifier">>, rendered: ReadonlySet<string>, limit: number) {
+  const targets: { id: string; identifier: string | null }[] = [];
+  if (limit <= 0) return targets;
+  for (const issue of rows) {
+    if (!rendered.has(issue.id)) continue;
+    targets.push({ id: issue.id, identifier: issue.identifier });
+    if (targets.length >= limit) break;
+  }
+  return targets;
+}
+
+/**
  * The route refs of the first `limit` rendered rows. Rows that are not
  * rendered are skipped; no row after the last one returned is read.
  */
 export function topRenderedTaskRefs(rows: Iterable<Pick<Issue, "id" | "identifier">>, rendered: ReadonlySet<string>, limit: number) {
-  const refs: string[] = [];
-  if (limit <= 0) return refs;
-  for (const issue of rows) {
-    if (!rendered.has(issue.id)) continue;
-    refs.push(issue.identifier ?? issue.id);
-    if (refs.length >= limit) break;
-  }
-  return refs;
+  return topRenderedTaskTargets(rows, rendered, limit).map((issue) => issue.identifier ?? issue.id);
 }
 
 /** Preloads the chats of a list's top rows. A component, so lists without it need no query client. */
-function TaskChatPreload({ companyId, refs }: { companyId: string; refs: readonly string[] }) {
-  usePreloadTaskChats(companyId, refs, true);
+function TaskChatPreload({ companyId, targets }: { companyId: string; targets: readonly ChatBootstrapTarget[] }) {
+  usePreloadTaskChats(companyId, targets, true);
   return null;
 }
 
@@ -178,7 +186,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
     }
     for (const groupRoots of groups.values()) for (const root of groupRoots) yield* branch(root);
   }
-  const preloadRefs = preloadCompanyId ? topRenderedTaskRefs(displayedRows(), renderedIds, CHAT_BOOTSTRAP_PRELOAD_LIMIT) : [];
+  const preloadTargets = preloadCompanyId ? topRenderedTaskTargets(displayedRows(), renderedIds, CHAT_BOOTSTRAP_PRELOAD_LIMIT) : [];
   return (
     <TaskListViewport visibleColumns={columns} columnOrder={columnOrder} controls={<TaskListColumnSettings visibleColumns={columns} onVisibleColumnsChange={updateColumns} onColumnOrderChange={setColumnOrder} onResetDefaults={() => setSort(undefined)} />}>
       <TaskListColumnHeader sort={sort && isTaskListColumnSort(sort) ? sort : undefined} onSortChange={setSort} onColumnOrderChange={setColumnOrder} />
@@ -197,7 +205,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
         <span>Rendering {Math.min(limit, rowIds.length)} of {rowIds.length} tasks</span>
         <Button variant="outline" size="sm" onClick={loadMore}>Show more tasks</Button>
       </div> : null}
-      {preloadCompanyId && preloadRefs.length ? <TaskChatPreload companyId={preloadCompanyId} refs={preloadRefs} /> : null}
+      {preloadCompanyId && preloadTargets.length ? <TaskChatPreload companyId={preloadCompanyId} targets={preloadTargets} /> : null}
     </TaskListViewport>
   );
 }

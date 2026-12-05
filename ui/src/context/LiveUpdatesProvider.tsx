@@ -1,5 +1,5 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
-import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
@@ -1636,6 +1636,155 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   });
 }
 
+const VISIBLE_ROW_DETAIL_DIRECT_ACTIVITY_ACTIONS = new Set([
+  "issue.recovery_action_resolved",
+  "issue.recovery_generation_replaced",
+  "issue.provider_limit_retry_settled",
+  "issue.retry_requested",
+  "issue.scheduled_retry_retry_now",
+  "issue.status_decision_recorded",
+]);
+
+const VISIBLE_ROW_DETAIL_RELATION_ACTIVITY_ACTIONS = new Set([
+  "board.task.blocked",
+  "board.task.unblocked",
+  "board.task.dependencies_changed",
+]);
+
+const ONBOARDING_TASK_STATUS_ACTIVITY_ACTIONS = new Set([
+  "issue.updated",
+  "issue.deleted",
+  "issue.status_decision_recorded",
+  "board.task.completed",
+  "board.task.cancelled",
+]);
+
+const STAR_PROMPT_DONE_ACTIVITY_ACTIONS = new Set([
+  "issue.updated",
+  "issue.deleted",
+  "issue.status_decision_recorded",
+  "board.task.completed",
+  "board.task.reopened",
+  "board.task.cancelled",
+]);
+
+const TERMINAL_OR_RETRY_RUN_STATUSES = new Set([
+  "scheduled_retry",
+  "succeeded",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
+
+function isSameQueryKeyPrefix(key: readonly unknown[], prefix: readonly unknown[]): boolean {
+  return prefix.length <= key.length && prefix.every((part, index) => JSON.stringify(key[index]) === JSON.stringify(part));
+}
+
+function invalidateVisibleRowDetails(
+  queryClient: QueryClient,
+  companyId: string,
+  issueId?: string | null,
+) {
+  const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
+  if (!issueId) {
+    queryClient.invalidateQueries({ queryKey: prefix });
+    return;
+  }
+  const matches = queryClient.getQueryCache().findAll({ queryKey: prefix });
+  for (const query of matches) {
+    const visibleIds = query.queryKey[3];
+    if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
+      queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    }
+  }
+}
+
+function shouldRefreshOnboardingFirstTask(
+  queryClient: QueryClient,
+  companyId: string,
+  action: string | null,
+): boolean {
+  const cached = queryClient.getQueryData<Array<{ originKind?: string | null; status?: string | null }>>(
+    queryKeys.issues.onboardingFirstTask(companyId),
+  );
+  if (!cached) return false;
+  if (cached.length === 0) return action === "issue.created";
+  const hasUnfinished = cached.some(
+    (issue) =>
+      issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
+      issue.status !== "done" &&
+      issue.status !== "cancelled",
+  );
+  return hasUnfinished && !!action && ONBOARDING_TASK_STATUS_ACTIVITY_ACTIONS.has(action);
+}
+
+function shouldRefreshStarPromptDone(
+  queryClient: QueryClient,
+  companyId: string,
+  action: string | null,
+): boolean {
+  if (!action || !STAR_PROMPT_DONE_ACTIVITY_ACTIONS.has(action)) return false;
+  return queryClient.getQueryCache().findAll({ queryKey: queryKeys.issues.starPromptDone(companyId) }).length > 0;
+}
+
+/**
+ * Patch an agent's status directly into the cached company roster so frequent
+ * `agent.status` socket events do not refetch the entire `/agents` list.
+ * Returns false (triggering a fallback invalidation) when the roster is not
+ * cached yet or the agent is unknown.
+ */
+function applyAgentStatusToList(
+  queryClient: QueryClient,
+  companyId: string,
+  payload: Record<string, unknown>,
+): boolean {
+  const agentId = readString(payload.agentId);
+  const status = readString(payload.status);
+  if (!agentId || !status) return false;
+  const listKey = queryKeys.agents.list(companyId);
+  const existing = queryClient.getQueryData<Agent[]>(listKey);
+  if (!Array.isArray(existing)) return false;
+  const index = existing.findIndex((agent) => agent.id === agentId);
+  if (index === -1) return false;
+  const current = existing[index]!;
+  if (current.status === status) return true;
+  const next = existing.slice();
+  next[index] = { ...current, status: status as Agent["status"] };
+  queryClient.setQueryData<Agent[]>(listKey, next);
+  return true;
+}
+
+/**
+ * Predicate for the first healthy socket open right after mount (never for
+ * reconnects or tab returns). Keeps live company lists reconciled while
+ * skipping static or derived reads that just loaded during page boot.
+ */
+function shouldReconcileOnInitialHealthyOpen(
+  companyId: string,
+  query: { queryKey: readonly unknown[]; state: { data: unknown } },
+): boolean {
+  if (!isLiveReconciledQuery(query)) return false;
+  const { queryKey } = query;
+  if (isSameQueryKeyPrefix(queryKey, queryKeys.auth.session) || isSameQueryKeyPrefix(queryKey, queryKeys.health)) {
+    return false;
+  }
+  if (isSameQueryKeyPrefix(queryKey, queryKeys.issues.labels(companyId))) return false;
+  if (isSameQueryKeyPrefix(queryKey, [...queryKeys.issues.list(companyId), "visible-row-details"])) return false;
+  if (isSameQueryKeyPrefix(queryKey, queryKeys.issues.starPromptDone(companyId))) return false;
+  if (isSameQueryKeyPrefix(queryKey, queryKeys.access.companyUserDirectory(companyId))) return false;
+  if (isSameQueryKeyPrefix(queryKey, queryKeys.issues.onboardingFirstTask(companyId))) {
+    const data = query.state.data;
+    if (Array.isArray(data) && !data.some((issue) => {
+      const record = readRecord(issue);
+      return readString(record?.originKind) === ONBOARDING_FIRST_TASK_ORIGIN_KIND
+        && record?.status !== "done" && record?.status !== "cancelled";
+    })) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function invalidateActivityQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
@@ -1775,9 +1924,36 @@ function invalidateActivityQueries(
     }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.list(companyId),
-      predicate: excludingQueryKeys(queryKeys.issues.mentionPool(companyId), queryKeys.issues.listIndex(companyId),
-        queryKeys.issues.summaries(companyId)),
+      predicate: excludingQueryKeys(
+        queryKeys.issues.mentionPool(companyId),
+        queryKeys.issues.listIndex(companyId),
+        queryKeys.issues.summaries(companyId),
+        queryKeys.issues.labels(companyId),
+        queryKeys.issues.onboardingFirstTask(companyId),
+        queryKeys.issues.starPromptDone(companyId),
+        [...queryKeys.issues.list(companyId), "visible-row-details"],
+      ),
     });
+    if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
+    }
+    if (shouldRefreshStarPromptDone(queryClient, companyId, action)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.starPromptDone(companyId) });
+    }
+    if (
+      action &&
+      (VISIBLE_ROW_DETAIL_RELATION_ACTIVITY_ACTIONS.has(action) ||
+        action.startsWith("issue.relation_") ||
+        action.startsWith("issue.blocker_"))
+    ) {
+      invalidateVisibleRowDetails(queryClient, companyId);
+    } else if (
+      action &&
+      (VISIBLE_ROW_DETAIL_DIRECT_ACTIVITY_ACTIONS.has(action) ||
+        action.startsWith("issue.thread_interaction_"))
+    ) {
+      invalidateVisibleRowDetails(queryClient, companyId, entityId);
+    }
     refreshTaskIndexForActivity(queryClient, companyId, ownActorActivity);
     refreshMentionPoolForActivity(
       queryClient,
@@ -1965,6 +2141,13 @@ function invalidateActivityQueries(
         }
       }
     }
+    return;
+  }
+
+  if (entityType === "label") {
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.issues.labels(companyId),
+    });
     return;
   }
 
@@ -2312,8 +2495,13 @@ function handleLiveEvent(
     }
     invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
     if (event.type === "heartbeat.run.status") {
-      if (["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(String(payload.status))) {
+      const runStatus = String(payload.status);
+      if (["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.attention(expectedCompanyId) }, { cancelRefetch: false });
+      }
+      if (TERMINAL_OR_RETRY_RUN_STATUSES.has(runStatus)) {
+        const issueId = readString(payload.issueId);
+        if (issueId) invalidateVisibleRowDetails(queryClient, expectedCompanyId, issueId);
       }
       const toast = buildRunStatusToast(payload, nameOf);
       if (toast && event.toastEligible === true && !suppressRunToast) {
@@ -2358,9 +2546,11 @@ function handleLiveEvent(
   }
 
   if (event.type === "agent.status") {
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.agents.list(expectedCompanyId),
-    });
+    if (!applyAgentStatusToList(queryClient, expectedCompanyId, payload)) {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.agents.list(expectedCompanyId),
+      });
+    }
     queryClient.invalidateQueries({
       queryKey: queryKeys.dashboard(expectedCompanyId),
     });
@@ -2491,6 +2681,8 @@ function closeSocketQuietly(
 export const __liveUpdatesTestUtils = {
   createLiveInvalidationBatcher,
   isAmbientCompanyQueryKey,
+  applyAgentStatusToList,
+  shouldReconcileOnInitialHealthyOpen,
   MENTION_POOL_REFRESH_WINDOW_MS,
   TASK_INDEX_REFRESH_WINDOW_MS,
   buildActivityToast,
@@ -2711,11 +2903,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         refreshPendingTaskBrowserReads(queryClient);
         void queryClient.invalidateQueries({
           type: "active",
-          predicate: initialHealthyOpen ? (query) => {
-            const key = JSON.stringify(query.queryKey);
-            return isLiveReconciledQuery(query)
-              && key !== JSON.stringify(queryKeys.auth.session) && key !== JSON.stringify(queryKeys.health);
-          } : isLiveReconciledQuery,
+          predicate: initialHealthyOpen
+            ? (query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query)
+            : isLiveReconciledQuery,
         }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };

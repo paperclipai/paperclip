@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type CompactIssue } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import { useAccountIdentity } from "@/api/companies-query";
 import type { HealthStatus } from "@/api/health";
@@ -28,17 +28,40 @@ export function useModalOpen(enabled: boolean, selector = MODAL_SELECTOR) {
 }
 
 const FINISHED_ONBOARDING_STATUSES = new Set(["done", "cancelled"]);
+const ONBOARDING_SETTLED_STALE_MS = 5 * 60_000;
+const ONBOARDING_ACTIVE_STALE_MS = 60_000;
+
+function hasUnfinishedOnboardingTask(
+  issues: readonly Pick<CompactIssue, "originKind" | "status">[] | undefined,
+) {
+  return Boolean(
+    issues?.some(
+      (issue) =>
+        issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
+        !FINISHED_ONBOARDING_STATUSES.has(issue.status),
+    ),
+  );
+}
 
 export function useOnboardingInProgress(companyId: string | null) {
   const query = useQuery({
     queryKey: queryKeys.issues.onboardingFirstTask(companyId ?? "__none__"),
-    queryFn: ({ signal }) => issuesApi.list(companyId!, { originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, limit: 1 }, { signal }),
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        companyId!,
+        { originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, projection: "index", limit: 1 },
+        { signal },
+      ),
     enabled: Boolean(companyId),
-    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    staleTime: (currentQuery) =>
+      currentQuery.state.data && !hasUnfinishedOnboardingTask(currentQuery.state.data)
+        ? ONBOARDING_SETTLED_STALE_MS
+        : ONBOARDING_ACTIVE_STALE_MS,
   });
   if (!companyId) return false;
   if (!query.isSuccess) return true;
-  return query.data.some((issue) => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND && !FINISHED_ONBOARDING_STATUSES.has(issue.status));
+  return hasUnfinishedOnboardingTask(query.data);
 }
 
 /**
@@ -54,11 +77,12 @@ export function AnnouncementWell({ health, placement = "floating" }: { health?: 
   const { onboardingOpen } = useDialogState();
   const toastActions = useOptionalToastActions();
   const toasts = useOptionalToastState();
-  const onboardingInProgress = useOnboardingInProgress(selectedCompanyId);
   const userId = health?.deploymentMode === "local_trusted" ? "local-board" : (settled ? accountId : null);
+  const onboardingCheckCompanyId = userId && !loading && !onboardingOpen ? selectedCompanyId : null;
+  const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
   const { announcement, dismiss } = useAnnouncement({
     userId, companyId: selectedCompanyId,
-    enabled: Boolean(userId && !loading && selectedCompanyId && !onboardingOpen && !onboardingInProgress),
+    enabled: Boolean(onboardingCheckCompanyId && !onboardingInProgress),
     onSaveFailure: (savedLocally) => toastActions?.pushToast({
       title: savedLocally ? "Dismissed in this browser" : "Dismissed for this visit",
       body: "Couldn’t save across devices. We’ll retry when you reconnect or return.",

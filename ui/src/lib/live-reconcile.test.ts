@@ -14,6 +14,8 @@ describe("live reconcile scope", () => {
       queryKeys.instance.experimentalSettings,
       queryKeys.instance.generalSettings,
       queryKeys.plugins.uiContributions,
+      queryKeys.cloud.stacks,
+      queryKeys.stagingCommit,
       queryKeys.workspacePreferences.mine("user-1"),
       queryKeys.sidebarPreferences.companyOrder("user-1"),
       queryKeys.sidebarPreferences.projectOrder("company-1", "user-1"),
@@ -47,6 +49,8 @@ describe("live reconcile scope", () => {
       queryKeys.instance.generalSettings,
       queryKeys.instance.experimentalSettings,
       queryKeys.plugins.uiContributions,
+      queryKeys.cloud.stacks,
+      queryKeys.stagingCommit,
       queryKeys.sidebarPreferences.companyOrder("user-1"),
     ]) {
       expect(client.defaultQueryOptions({ queryKey }).staleTime, JSON.stringify(queryKey)).toBe(LIVE_EVENT_FREE_STALE_TIME_MS);

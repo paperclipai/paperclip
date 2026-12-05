@@ -204,3 +204,86 @@ describe("ambient invalidation lane", () => {
     expect(isAmbientCompanyQueryKey(null, queryKeys.issues.list(COMPANY))).toBe(false);
   });
 });
+
+describe("issues?view=mine 60-second busy-company fan-out", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-09T12:00:00.000Z"));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps static/derived reads at 1 request and bounds ambient refetches across a 60s active-runs visit", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const live = liveWiring(client);
+    const counters: Record<string, Counter> = {};
+    const read = <T,>(name: string, data: T) => {
+      counters[name] ??= vi.fn(async () => data);
+      return counters[name] as unknown as () => Promise<T>;
+    };
+    const stale = { staleTime: 30_000 };
+    const agentsFixture = [
+      { id: "agent-0", name: "Agent 0", status: "idle" },
+      { id: "agent-1", name: "Agent 1", status: "idle" },
+      { id: "agent-2", name: "Agent 2", status: "idle" },
+      { id: "agent-3", name: "Agent 3", status: "idle" },
+    ];
+    const unsubscribes = [
+      observe(client, { queryKey: [...queryKeys.issues.listMineByMe(COMPANY), "index", 100, "viewer"], queryFn: read("inboxMine", []), ...stale }),
+      observe(client, { queryKey: queryKeys.issues.summaryBatch(COMPANY, "viewer", ["live-0", "live-1", "live-2", "live-3"]), queryFn: read("summaries", []), ...stale }),
+      observe(client, { queryKey: queryKeys.agents.list(COMPANY), queryFn: read("agents", agentsFixture), ...stale }),
+      observe(client, { queryKey: queryKeys.issues.labels(COMPANY), queryFn: read("labels", [{ id: "l1", name: "bug" }]), ...stale }),
+      observe(client, { queryKey: queryKeys.issues.onboardingFirstTask(COMPANY), queryFn: read("onboardingFirstTask", []), staleTime: 5 * 60_000 }),
+      observe(client, { queryKey: [...queryKeys.issues.list(COMPANY), "visible-row-details", ["live-0", "live-1", "live-2", "live-3"]], queryFn: read("visibleRowDetails", []), ...stale }),
+      observe(client, { queryKey: queryKeys.cloud.stacks, queryFn: read("cloudStacks", { stacks: [] }), staleTime: 5 * 60_000 }),
+      observe(client, { queryKey: queryKeys.access.companyUserDirectory(COMPANY), queryFn: read("userDirectory", { users: [] }), ...stale }),
+    ];
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Simulate initial healthy socket open reconciliation 300ms after mount.
+    await vi.advanceTimersByTimeAsync(300);
+    await client.invalidateQueries({
+      type: "active",
+      predicate: (query) => __liveUpdatesTestUtils.shouldReconcileOnInitialHealthyOpen(COMPANY, query),
+    }, { cancelRefetch: false });
+
+    // Deliver 60 seconds of 4 active live tasks emitting run ticks, agent.status, and comments.
+    const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
+    let seq = 0;
+    const deliver = (type: string, payload: Record<string, unknown>) =>
+      __liveUpdatesTestUtils.handleLiveEvent(live.client, COMPANY, "/issues?view=mine", {
+        id: ++seq, companyId: COMPANY, type, createdAt: new Date().toISOString(), payload,
+      } as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3], () => null, gate, ACTOR);
+
+    const timers = [
+      setInterval(() => deliver("heartbeat.run.status", {
+        runId: `run-${seq % 4}`, agentId: `agent-${seq % 4}`, issueId: `live-${seq % 4}`, status: "running",
+      }), 1_500),
+      setInterval(() => deliver("agent.status", {
+        agentId: `agent-${seq % 4}`, status: seq % 2 === 0 ? "running" : "idle",
+      }), 2_000),
+      setInterval(() => deliver("activity.logged", {
+        entityType: "issue", entityId: `live-${seq % 4}`, action: "issue.comment_added", actorType: "agent", actorId: `agent-${seq % 4}`,
+      }), 1_200),
+    ];
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    timers.forEach((timer) => clearInterval(timer));
+    unsubscribes.forEach((unsubscribe) => unsubscribe());
+    live.dispose();
+    client.clear();
+
+    const counts = Object.fromEntries(Object.entries(counters).map(([name, fn]) => [name, fn.mock.calls.length]));
+    console.info("issues?view=mine 60s fan-out (connected, 4 live tasks)", JSON.stringify(counts));
+
+    // Static / derived reads never refetch during steady-state live activity.
+    expect(counts.labels).toBe(1);
+    expect(counts.onboardingFirstTask).toBe(1);
+    expect(counts.visibleRowDetails).toBe(1);
+    expect(counts.cloudStacks).toBe(1);
+    expect(counts.userDirectory).toBe(1);
+    // Ambient company lists: mount + initial healthy open + at most 1 per 10s window (~7-8 max).
+    expect(counts.inboxMine).toBeLessThanOrEqual(8);
+    expect(counts.summaries).toBeLessThanOrEqual(8);
+    expect(counts.agents).toBeLessThanOrEqual(8);
+  });
+});
