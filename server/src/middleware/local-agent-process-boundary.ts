@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { logger } from "./logger.js";
@@ -12,7 +12,8 @@ export const AGENT_RUN_ENVIRONMENT_MARKERS = [
 
 const RUNNER_DAEMON_EXECUTABLE = "paperclip-runnerd";
 const MAX_ANCESTRY_DEPTH = 64;
-const COMMAND_TIMEOUT_MS = 5_000;
+const COMMAND_TIMEOUT_MS = 20_000;
+const COMMAND_ATTEMPTS = 2;
 
 export type LocalPeerClassification = "operator" | "agent_run" | "unsupported";
 
@@ -126,11 +127,31 @@ function parseEnvironmentBlock(entries: string[]): Map<string, string> {
   return environment;
 }
 
-function runCommand(command: string, args: string[]): Promise<string | null> {
+function execCommand(command: string, args: string[]): Promise<{ stdout: string } | { error: ExecFileException }> {
   return new Promise((resolve) => {
     execFile(command, args, { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
-      (error, stdout) => resolve(error ? null : stdout));
+      (error, stdout) => resolve(error ? { error } : { stdout }));
   });
+}
+
+async function runCommand(command: string, args: string[]): Promise<string | null> {
+  for (let attempt = 1; ; attempt += 1) {
+    const started = Date.now();
+    const result = await execCommand(command, args);
+    if ("stdout" in result) return result.stdout;
+    const { error } = result;
+    const timedOut = error.killed === true;
+    logger.warn({
+      command,
+      attempt,
+      timedOut,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      elapsedMs: Date.now() - started,
+      code: error.code ?? null,
+      signal: error.signal ?? null,
+    }, "Local process lookup failed; implicit board access for this request may be refused");
+    if (timedOut || attempt >= COMMAND_ATTEMPTS) return null;
+  }
 }
 
 function linuxParentPid(stat: string): number {
@@ -285,7 +306,7 @@ export function parseDarwinProcessEnvironmentLine(command: string): {
 const darwinInspector: LocalProcessInspector = {
   async findPeerPids(sockets) {
     const output = await runCommand("netstat", ["-anv", "-p", "tcp"]);
-    if (output === null) return "unsupported";
+    if (output === null) return sockets.map(() => null);
     return sockets.map((socket) => {
       const { peer, server } = endpoints(socket);
       return findPeerPidInDarwinNetstat(output, peer, server);
