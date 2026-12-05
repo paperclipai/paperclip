@@ -3599,6 +3599,13 @@
       "when": 1796362090964,
       "tag": "0515_fixed_grandmaster",
       "breakpoints": true
+    },
+    {
+      "idx": 516,
+      "version": "7",
+      "when": 1796435141126,
+      "tag": "0516_exotic_spectrum",
+      "breakpoints": true
     }
   ]
 }
