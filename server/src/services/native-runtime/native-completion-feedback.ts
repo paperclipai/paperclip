@@ -9,6 +9,7 @@ import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.j
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { resolveNativeBlockerOwner } from "./blocker-owner.js";
+import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
@@ -357,6 +358,9 @@ export async function nativeCompletionFeedback(
       }
     }
   }
+  await assertNativeHumanBlockerRequest(db, {
+    companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId, conversationMode: isConversation(issue),
+  }, result);
   if (interaction) {
     if (interaction.dismissedAt) {
       return `Completion report accepted; a deferred authorization request remains in conversation history (${interaction.id}). Do not repeat a reminder, reopen the request, or ask the user to dismiss it again. Dismissal does not authorize the protected action. Continue independent work; retain the existing gate until an authorized decision is recorded. Do not claim the gated work is complete.`;

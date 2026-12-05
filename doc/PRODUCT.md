@@ -102,6 +102,14 @@ Tasks have parentage. Every task exists in service of a parent task, all the way
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
 
+A native agent that stops for a human decision must save an answerable request
+and cite its receipt in the blocker report. A comment that says “decision needed”
+does not create a question. The request must require a human response and resume
+the work after the answer. Agents can reuse a current request, linked approval,
+or open decision. Muse's first-party task catalog also supports these durable
+human-input requests. Answered, dismissed, expired, and unrelated requests do
+not justify another wait.
+
 Task lists load additional pages as you scroll, with a **Load more tasks** button
 available as well. This applies to personal views, including Mine, Recent, Unread,
 Everything, and Blocked, and to organization views and their board layouts.
