@@ -37,6 +37,7 @@ export interface TaskPanelFileSource {
 
 export type TaskSidePanelTabPayload =
   | { kind: "browser"; browserId: string }
+  | { kind: "plugin-view"; pluginId: string; slotId: string; viewKey: string }
   | { kind: "plugin-panel"; pluginKey: string; slotId: string; entityId: string }
   | { kind: "properties" }
   | { kind: "issue-conversation"; issueId: string }
@@ -330,6 +331,16 @@ export function taskPanelAttachmentTab(attachmentId: string, title: string): Sid
 
 export function taskPanelBrowserTab(browserId: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: `browser:${browserId}`, type: "browser", label: "Browser", closable: true, contentMode: "full-bleed", payload: { kind: "browser", browserId } };
+}
+
+export function taskPanelPluginViewTab(
+  slot: { pluginId: string; id: string; displayName: string }, viewKey: string,
+): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  return {
+    id: `plugin-view:${encodeURIComponent(JSON.stringify([slot.pluginId, slot.id, viewKey]))}`,
+    type: "plugin-view", label: slot.displayName, closable: true, contentMode: "full-bleed",
+    payload: { kind: "plugin-view", pluginId: slot.pluginId, slotId: slot.id, viewKey },
+  };
 }
 
 export function taskPanelPluginTab(panel: { entityId: string; slot: { pluginKey: string; id: string; displayName: string } }): SidePanelTabRecord<TaskSidePanelTabPayload> {

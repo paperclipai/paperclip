@@ -278,7 +278,7 @@ import {
   IssueProperties,
   type IssuePropertiesDocumentDeepLink,
 } from "../components/IssueProperties";
-import { TaskSidePanel, type TaskSidePanelProps } from "../components/task-side-panel";
+import { TaskSidePanel, type TaskPluginViewOpenRequest, type TaskSidePanelProps } from "../components/task-side-panel";
 import { taskConversationTargetFromUrl, type TaskConversationTarget } from "@/lib/task-conversation-target";
 import { SidePanelToggleButton } from "../components/side-panel";
 import {
@@ -313,6 +313,7 @@ import {
   PluginSlotMount,
   PluginSlotOutlet,
   usePluginSlots,
+  type ResolvedPluginSlot,
 } from "@/plugins/slots";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { Separator } from "@/components/ui/separator";
@@ -4263,6 +4264,29 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const currentConversationRequests = useMemo(() =>
     taskConversationRequests.filter(request => request.ownerIssueId === issue?.id),
   [issue?.id, taskConversationRequests]);
+  const { slots: pluginViewSlots } = usePluginSlots({
+    slotTypes: ["detailTab"], entityType: "issue", companyId: issue?.companyId,
+    enabled: !!issue && !issue.id.startsWith("chat:"),
+  });
+  const [pluginViewOwner, setPluginViewOwner] = useState<string>();
+  const [pluginViewRequest, setPluginViewRequest] = useState<
+    (TaskPluginViewOpenRequest & { issueId: string }) | undefined
+  >();
+  const currentPluginView = pluginViewRequest?.issueId === issue?.id ? pluginViewRequest : undefined;
+  const markPluginViewOpened = useCallback((request: TaskPluginViewOpenRequest) => {
+    setPluginViewRequest(current => current === request ? undefined : current);
+  }, []);
+  const openTaskPluginView = (source: ResolvedPluginSlot, target: { slotId: string; viewKey: string }) => {
+    if (!issue?.id || typeof target?.viewKey !== "string" || !target.viewKey ||
+      target.viewKey.length > 256 || /[\u0000-\u001f\u007f]/.test(target.viewKey)) return false;
+    const slot = pluginViewSlots.find(slot => slot.pluginId === source.pluginId && slot.id === target.slotId);
+    if (!slot) return false;
+    setPluginViewOwner(issue.id);
+    setPluginViewRequest({ issueId: issue.id, slot, viewKey: target.viewKey });
+    openTaskSidePanel();
+    if (isMobile) setMobilePropsOpen(true);
+    return true;
+  };
   const handleAttachmentOpened = useCallback(() => setOpenAttachment(null), []);
   const handleOpenTextAttachment = useCallback((id: string, title: string) => {
     if (!issue?.id) return;
@@ -4306,6 +4330,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
   }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
+  const mobilePluginViewTabs = useMemo<NonNullable<TaskSidePanelProps["pluginViewTabsRef"]>>(
+    () => ({ current: null }),
+    [taskPanelAccountScope, issue?.companyId, issue?.id],
+  );
   const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled);
   const revealedPluginPanels = useRef(new Set<string>());
   const openedPluginPanelKeys = useRef(new Set<string>());
@@ -6539,7 +6567,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       openSkillName: openSkill?.name ?? null,
       onSkillOpened: handleSkillOpened,
     };
-    if (taskChatShellEnabled || taskConversationOwner === panelIssue.id) {
+    if (taskChatShellEnabled || taskConversationOwner === panelIssue.id || pluginViewOwner === panelIssue.id) {
       openPanel(
         <IssueGalleryContext.Provider value={openIssueGallery}>
           <TaskSidePanel
@@ -6549,6 +6577,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             onConversationResponse={noteTaskConversationResponse}
             conversationUserId={currentUserId}
             documentEditor={taskDocumentEditor}
+            pluginViewSlots={pluginViewSlots}
+            openPluginView={!isMobile ? currentPluginView : undefined}
+            onPluginViewOpened={markPluginViewOpened}
             pluginPanels={pluginPanels}
             pluginPanelsLoading={pluginPanelsLoading}
             openedPluginPanelKeys={openedPluginPanelKeys.current}
@@ -6582,6 +6613,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [
     pluginPanels,
     pluginPanelsLoading,
+    pluginViewSlots,
+    currentPluginView,
+    pluginViewOwner,
+    markPluginViewOpened,
     taskPanelAccountScope,
     openBrowserId,
     handleBrowserOpened,
@@ -8449,7 +8484,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       <PluginSlotOutlet
         slotTypes={["taskDetailView"]}
         entityType="issue"
-        componentProps={{ openTaskConversation, taskConversationRevision }}
+        componentProps={slot => ({
+          openTaskConversation,
+          taskConversationRevision,
+          openTaskPluginView: (target: { slotId: string; viewKey: string }) => openTaskPluginView(slot, target),
+        })}
         context={{
           companyId: issue.companyId,
           projectId: issue.projectId ?? null,
@@ -9285,7 +9324,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     : undefined
               }
             >
-              {taskChatShellEnabled || taskConversationOwner === issue.id ? (
+              {taskChatShellEnabled || taskConversationOwner === issue.id || pluginViewOwner === issue.id ? (
                 <>
                   <SheetHeader className="sr-only">
                     <SheetTitle>Task side panel</SheetTitle>
@@ -9297,6 +9336,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     onConversationResponse={noteTaskConversationResponse}
                     conversationUserId={currentUserId}
                     documentEditor={taskDocumentEditor}
+                    pluginViewSlots={pluginViewSlots}
+                    openPluginView={currentPluginView}
+                    onPluginViewOpened={markPluginViewOpened}
+                    pluginViewTabsRef={mobilePluginViewTabs}
                     pluginPanels={pluginPanels}
                     pluginPanelsLoading={pluginPanelsLoading}
                     openedPluginPanelKeys={openedPluginPanelKeys.current}

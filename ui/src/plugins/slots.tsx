@@ -734,11 +734,13 @@ function PluginWebComponentMount({
   slot,
   context,
   className,
+  viewKey,
 }: {
   tagName: string;
   slot: ResolvedPluginSlot;
   context: PluginSlotContext;
   className?: string;
+  viewKey?: string;
 }) {
   const ref = useRef<HTMLElement | null>(null);
 
@@ -748,10 +750,12 @@ function PluginWebComponentMount({
     const el = ref.current as HTMLElement & {
       pluginSlot?: ResolvedPluginSlot;
       pluginContext?: PluginSlotContext;
+      viewKey?: string;
     };
     el.pluginSlot = slot;
     el.pluginContext = context;
-  }, [context, slot]);
+    if (viewKey !== undefined) el.viewKey = viewKey;
+  }, [context, slot, viewKey]);
 
   return createElement(tagName, { ref, className });
 }
@@ -878,6 +882,7 @@ export function PluginSlotMount({
         slot={slot}
         context={context}
         className={className}
+        viewKey={slot.type === "detailTab" && typeof componentProps?.viewKey === "string" ? componentProps.viewKey : undefined}
       />
     </PluginSlotErrorBoundary>
   );
@@ -890,7 +895,7 @@ type PluginSlotOutletProps = {
   className?: string;
   itemClassName?: string;
   missingBehavior?: "hidden" | "placeholder";
-  componentProps?: Record<string, unknown>;
+  componentProps?: Record<string, unknown> | ((slot: ResolvedPluginSlot) => Record<string, unknown>);
 };
 
 /**
@@ -925,7 +930,7 @@ export function PluginSlotOutlet({
           context={context}
           className={itemClassName}
           missingBehavior={missingBehavior}
-          componentProps={componentProps}
+          componentProps={typeof componentProps === "function" ? componentProps(slot) : componentProps}
         />
       ))}
     </div>
