@@ -17,6 +17,7 @@ import type { InboxTab } from "./inbox";
  */
 export const TASK_VIEW_KEYS = [
   "mine",
+  "created",
   "unread",
   "blocked",
   "recent",
@@ -40,6 +41,10 @@ export interface TaskView {
   inboxTab?: InboxTab;
   /** Status filter applied on entry (`issues` surface only). */
   statuses?: string[];
+  /** Only tasks the signed-in user created (`createdByUserId=me`), in every status (`issues` surface only). */
+  createdByMe?: boolean;
+  /** Query params added when the view is opened from the Views menu, e.g. a default sort. */
+  params?: Record<string, string>;
   /** One-line description shown in the Views menu. */
   hint: string;
   coordinatorOnly?: boolean;
@@ -55,6 +60,7 @@ export const TASK_VIEW_GROUPS: TaskViewGroup[] = [
     label: "My work",
     views: [
       { key: "mine", label: "Mine", surface: "inbox", inboxTab: "mine", hint: "Assigned to you or waiting on you" },
+      { key: "created", label: "Created by me", surface: "issues", statuses: [], createdByMe: true, params: { sortField: "created", sortDir: "desc" }, hint: "Every task you created, any status, newest first" },
       { key: "unread", label: "Unread", surface: "inbox", inboxTab: "unread", hint: "Tasks you touched with new activity" },
       { key: "blocked", label: "Blocked", surface: "inbox", inboxTab: "blocked", hint: "Blocked tasks, grouped by blocker" },
       { key: "recent", label: "Recent", surface: "inbox", inboxTab: "recent", hint: "Everything you touched lately" },
@@ -96,7 +102,21 @@ export function normalizeTaskViewKey(value: string | null | undefined): TaskView
 }
 
 export function taskViewPath(key: TaskViewKey): string {
-  return `/issues?${TASK_VIEW_PARAM}=${key}`;
+  return `/issues?${withTaskViewDefaults(new URLSearchParams(), key).toString()}`;
+}
+
+/**
+ * Sets `?view=` and adds the view's default params (e.g. its sort) that the
+ * URL does not already carry, so a restored or bookmarked view opens the same
+ * way as one picked from the Views menu.
+ */
+export function withTaskViewDefaults(current: URLSearchParams, key: TaskViewKey): URLSearchParams {
+  const next = new URLSearchParams(current);
+  next.set(TASK_VIEW_PARAM, key);
+  for (const [name, value] of Object.entries(taskView(key).params ?? {})) {
+    if (!next.has(name)) next.set(name, value);
+  }
+  return next;
 }
 
 /** Inbox tab → view key, for redirecting the retired `/inbox/*` URLs. */

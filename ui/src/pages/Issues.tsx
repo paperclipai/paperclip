@@ -40,6 +40,8 @@ import {
   resolveInitialTaskView,
   saveLastTaskView,
   taskView,
+  taskViewPath,
+  withTaskViewDefaults,
   type TaskViewKey,
 } from "../lib/task-views";
 import { useTaskArchiveAction } from "../hooks/useTaskArchiveAction";
@@ -131,20 +133,17 @@ function StreamlinedTasks() {
   // Make the resolved view addressable without dropping the params that
   // brought the user here — and correct a requested view that was overridden
   // (an inbox view carrying an organization filter opens All tasks).
+  const missingViewDefaults = withTaskViewDefaults(searchParams, view).toString() !== searchParams.toString();
   useEffect(() => {
-    if (normalizeTaskViewKey(requestedView) === view) return;
-    setSearchParams((current) => {
-      const next = new URLSearchParams(current);
-      next.set(TASK_VIEW_PARAM, view);
-      return next;
-    }, { replace: true });
-  }, [requestedView, view, setSearchParams]);
+    if (normalizeTaskViewKey(requestedView) === view && !missingViewDefaults) return;
+    setSearchParams((current) => withTaskViewDefaults(current, view), { replace: true });
+  }, [requestedView, view, missingViewDefaults, setSearchParams]);
 
   const selectView = useCallback((next: TaskViewKey) => {
     saveLastTaskView(next);
     // A view switch starts clean: the previous view's search and filters are
     // its own, not the new view's.
-    navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
+    navigate(taskViewPath(next));
   }, [navigate]);
 
   const viewsMenu = (
@@ -169,14 +168,17 @@ function StreamlinedTasks() {
     );
   }
 
-  return <OrganizationIssues toolbarContext={viewsMenu} initialStatuses={definition.statuses} archiveView={view === "archived" ? "archived" : "include"} />;
+  // Key by view: a view switch starts clean, so the last view's status filter
+  // cannot hide part of the next view (both may preset `statuses: []`).
+  return <OrganizationIssues key={view} toolbarContext={viewsMenu} initialStatuses={definition.statuses} archiveView={view === "archived" ? "archived" : "include"} createdByMe={definition.createdByMe} />;
 }
 
 function OrganizationIssues({
   toolbarContext,
   initialStatuses,
   archiveView,
-}: { toolbarContext?: ReactNode; initialStatuses?: string[]; archiveView?: "archived" | "include" } = {}) {
+  createdByMe = false,
+}: { toolbarContext?: ReactNode; initialStatuses?: string[]; archiveView?: "archived" | "include"; createdByMe?: boolean } = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const issuesPresentation = resolveIssuesPresentation(streamlinedUiEnabled);
   const { selectedCompanyId } = useCompany();
@@ -238,6 +240,7 @@ function OrganizationIssues({
   const routineTasksOnly = searchParams.get("originKind") === "routine_execution";
   const includeAgentCreatedTasks = showAgentCreatedTasks || routineTasksOnly;
   const originKind = routineTasksOnly ? "routine_execution" : undefined;
+  const createdByUserId = createdByMe ? "me" : undefined;
   const handleRoutineTasksOnlyChange = useCallback((checked: boolean) => {
     writeTaskParams(next => {
       if (checked) next.set("originKind", "routine_execution");
@@ -313,6 +316,8 @@ function OrganizationIssues({
       "with-routine-executions",
       includeAgentCreatedTasks,
       originKind,
+      "created-by",
+      createdByUserId ?? "__all__",
       "infinite",
       syncedSearch.trim(),
       issuePageSize,
@@ -332,6 +337,7 @@ function OrganizationIssues({
       includeRoutineExecutions: true,
       includeAgentCreatedTasks,
       originKind,
+      createdByUserId,
       limit: issuePageSize,
       offset: pageParam,
       sortField: serverSortField,
@@ -417,8 +423,8 @@ function OrganizationIssues({
       loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
       onRetryLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
-        participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
+      searchFilters={participantAgentId || workspaceIdFilter || originKind || createdByUserId || includeBlockedBy || inboxArchive || updatedBefore ? {
+        participantAgentId, workspaceId: workspaceIdFilter, originKind, createdByUserId, inboxArchive, updatedBefore,
         ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
       } : undefined}
     />
