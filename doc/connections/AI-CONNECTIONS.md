@@ -434,6 +434,17 @@ task runs use the existing connection-request interaction, marked `purpose: ai`.
 A runtime-auth request cannot satisfy, reuse, or supersede a tool request for
 the same provider. AI-only methods are excluded from agent tool discovery.
 
+An unresolved AI repair request is retired automatically when the agent can use
+its currently selected account for the addressed responsible user. The source
+must be a failed authentication or missing-account run on the same task and
+agent. Reconnecting an account or changing a personal default notifies the
+existing connection delivery worker; startup reconciliation also covers older
+requests. Retirement records a system observation, not a human approval, and
+does not change the account selection, grants, or agent access. Delivery and
+native response projection recheck the account before continuing. A blocked
+task resumes only when that same failed run still owns its AI recovery action.
+Setup requests and unrelated failures keep their existing completion paths.
+
 Each invocation receives a private authentication home and only the selected
 grant's credentials. Inherited credential variables are cleared. Conflicting
 project authentication and provider-routing overrides are rejected. Managed

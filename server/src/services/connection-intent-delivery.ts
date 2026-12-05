@@ -86,6 +86,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
     issue: typeof issues.$inferSelect;
     interaction: typeof issueThreadInteractions.$inferSelect;
   }) {
+    const automatic = loaded.interaction.status === "expired";
     const publications: ActivityPublication[] = [];
     const restored = await db.transaction(async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(
@@ -110,15 +111,16 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       if (!recovery || recovery.cause !== "configuration_incomplete" || recovery.evidence.latestRunId !== latest.id) return null;
       const actorId = loaded.interaction.resolvedByUserId ?? loaded.interaction.addresseeUserId!;
       const updated = await issueService(db).update(issue.id, {
-        status: "in_progress", actorUserId: actorId, companyGuard: issue.companyId,
+        status: "in_progress", actorUserId: automatic ? null : actorId, companyGuard: issue.companyId,
       }, tx, publications);
       await recoveries.resolveActiveForIssue({ companyId: issue.companyId, sourceIssueId: issue.id,
-        actionId: recovery.id, status: "resolved", outcome: "restored", resolutionNote: "AI connection restored by the responsible user." }, tx);
+        actionId: recovery.id, status: "resolved", outcome: "restored", resolutionNote: automatic
+          ? "An already authorized AI connection is available." : "AI connection restored by the responsible user." }, tx);
       return updated;
     });
     for (const publication of publications) publishActivity(publication);
-    if (restored) await logActivity(db, { companyId: restored.companyId, actorType: "user",
-      actorId: loaded.interaction.resolvedByUserId ?? loaded.interaction.addresseeUserId!,
+    if (restored) await logActivity(db, { companyId: restored.companyId, actorType: automatic ? "system" : "user",
+      actorId: automatic ? "connection-reconciliation" : loaded.interaction.resolvedByUserId ?? loaded.interaction.addresseeUserId!,
       action: "issue.updated", entityType: "issue", entityId: restored.id,
       details: { status: restored.status, _previous: { status: "blocked" }, source: "ai_connection_restored", interactionId: loaded.interaction.id } });
     return restored;
@@ -227,7 +229,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       loaded.interaction = current.card;
       interaction = current.card;
     }
-    if (interaction.status === "accepted" && payload?.purpose === "ai" && loaded.issue.status === "blocked") {
+    if ((interaction.status === "accepted" || retiredForAvailableConnection) && payload?.purpose === "ai" && loaded.issue.status === "blocked") {
       const restored = await restoreAiBlockedTask(loaded);
       if (!restored) return;
       loaded.issue = restored;
