@@ -377,6 +377,30 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
     await expectRegenerablePresent(seeded.worktreePath, false);
   }, 30_000);
 
+  it.each([
+    ["local_data", { populate: true }],
+    ["unmerged", { populate: false, commitOnBranch: true }],
+  ] as const)("does not reschedule a local workspace refused as %s", async (_reason, seedOptions) => {
+    await seedWorkspace(seedOptions);
+    const svc = service({ terminalWorkspaceInspectionBackoffMs: 5 * 60 * 1000 });
+
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+    expect(svc.takeDueTerminalWorkspaceTargets().workspaceIds).toEqual([]);
+    expect(await svc.nextTerminalWorkspaceSweepAt()).toBeNull();
+  }, 30_000);
+
+  it("keeps only the pending compaction deadline for a refused local workspace", async () => {
+    await seedWorkspace({ terminalAgoMs: 10 * 60 * 1000 });
+    const svc = service({ workspaceCompactionDelayMs: HOUR_MS, terminalWorkspaceInspectionBackoffMs: 5 * 60 * 1000 });
+
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ compacted: 0, archived: 0, skippedUndelivered: 1 });
+    expect(svc.takeDueTerminalWorkspaceTargets().workspaceIds).toEqual([]);
+    const next = await svc.nextTerminalWorkspaceSweepAt();
+    expect(next).not.toBeNull();
+    expect(next!).toBeGreaterThan(Date.now());
+    expect(next!).toBeLessThan(Date.now() + HOUR_MS);
+  }, 30_000);
+
   it("leaves files alone while a run is active on the task", async () => {
     const seeded = await seedWorkspace();
     const runId = randomUUID();
