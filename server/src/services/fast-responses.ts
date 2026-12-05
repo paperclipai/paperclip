@@ -160,6 +160,89 @@ export async function fastResponseTurnQueued(
   });
 }
 
+/**
+ * Web-UI follow-up comments (`!endpointId && sourceCommentId`) submitted while
+ * another run is already running (or queued earlier) on the same issue go into
+ * the bottom queued-message tray rather than starting immediately. Suppress
+ * their fast responses so they neither inject premature acknowledgements into
+ * an active turn nor leave orphaned receipts if edited or discarded in the tray.
+ */
+async function isQueuedBehindActiveIssueRun(
+  db: Db,
+  request: Pick<
+    FastResponseSource,
+    "companyId" | "issueId" | "sourceCommentId" | "endpointId" | "acceptedAt"
+  >,
+  knownExecutionRunId?: string | null,
+): Promise<boolean> {
+  if (!request.issueId || !request.sourceCommentId || request.endpointId) {
+    return false;
+  }
+  const executionRunId =
+    knownExecutionRunId !== undefined
+      ? knownExecutionRunId
+      : (
+          await db
+            .select({ executionRunId: issues.executionRunId })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, request.companyId),
+                eq(issues.id, request.issueId),
+              ),
+            )
+            .limit(1)
+        )[0]?.executionRunId ?? null;
+  const issueMatch = executionRunId
+    ? or(
+        eq(heartbeatRuns.id, executionRunId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
+        sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+      )
+    : or(
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${request.issueId}`,
+        sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${request.issueId}`,
+      );
+  const runs = await db
+    .select({
+      status: heartbeatRuns.status,
+      createdAt: heartbeatRuns.createdAt,
+      context: heartbeatRuns.contextSnapshot,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, request.companyId),
+        inArray(heartbeatRuns.status, ["running", "queued"]),
+        issueMatch,
+      ),
+    );
+  return runs.some((run) => {
+    const ctx = run.context as Record<string, unknown> | null | undefined;
+    const wakeCommentId =
+      typeof ctx?.wakeCommentId === "string"
+        ? ctx.wakeCommentId
+        : typeof ctx?.commentId === "string"
+          ? ctx.commentId
+          : null;
+    const wakeCommentIds = Array.isArray(ctx?.wakeCommentIds)
+      ? ctx.wakeCommentIds
+      : [];
+    const firstTurnCommentIds = Array.isArray(ctx?.firstTurnCommentIds)
+      ? ctx.firstTurnCommentIds
+      : [];
+    const ownsTurn =
+      wakeCommentId === request.sourceCommentId ||
+      wakeCommentIds.includes(request.sourceCommentId) ||
+      firstTurnCommentIds.includes(request.sourceCommentId);
+    if (ownsTurn) return false;
+    return (
+      run.status === "running" ||
+      (run.status === "queued" && run.createdAt < request.acceptedAt)
+    );
+  });
+}
+
 /** Board chat streams without a heartbeat run; fence its receipt when real text begins. */
 export async function supersedeFastResponse(
   db: Db,
@@ -242,6 +325,8 @@ export async function enqueueFastResponse(
       )
         return;
       if (source.acceptedAt.getTime() + FAST_RESPONSE_DEADLINE_MS <= Date.now())
+        return;
+      if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
       await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
       if (source.endpointId && source.deliveryId) {
@@ -351,6 +436,8 @@ export async function fastResponseSourceCurrent(
       request.issueId,
     )
   )
+    return false;
+  if (await isQueuedBehindActiveIssueRun(tx, request, issue.executionRunId))
     return false;
   const [source] = request.sourceCommentId
     ? await tx

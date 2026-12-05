@@ -607,6 +607,7 @@ function createCommentMessage(args: {
     commentMetadata: comment.metadata ?? null,
     origin: comment.origin ?? "comment",
     fastResponseRequestId: comment.fastResponseRequestId ?? null,
+    fastResponseSourceCommentId: comment.fastResponseSourceCommentId ?? null,
     deletedAt: comment.deletedAt ? toDate(comment.deletedAt).toISOString() : null,
     deletedByType: comment.deletedByType ?? null,
     deletedByAgentId: comment.deletedByAgentId ?? null,

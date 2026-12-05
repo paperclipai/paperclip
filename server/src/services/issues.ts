@@ -127,6 +127,7 @@ import {
   companyMemberships,
   documentRevisions,
   documents,
+  fastResponseRequests,
   goals,
   heartbeatRuns,
   routineRuns,
@@ -7631,6 +7632,56 @@ export function issueService(db: Db) {
     }
   }
 
+  async function enrichCommentsWithFastResponseSource<
+    T extends {
+      companyId: string;
+      fastResponseRequestId?: string | null;
+    },
+  >(
+    comments: readonly T[],
+  ): Promise<(T & { fastResponseSourceCommentId?: string | null })[]> {
+    const requestIds = [
+      ...new Set(
+        comments
+          .map((comment) => comment.fastResponseRequestId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    ];
+    if (requestIds.length === 0) {
+      return comments as (T & { fastResponseSourceCommentId?: string | null })[];
+    }
+    const companyIds = [...new Set(comments.map((comment) => comment.companyId))];
+    const rows = await db
+      .select({
+        id: fastResponseRequests.id,
+        companyId: fastResponseRequests.companyId,
+        sourceCommentId: fastResponseRequests.sourceCommentId,
+      })
+      .from(fastResponseRequests)
+      .where(
+        and(
+          inArray(fastResponseRequests.companyId, companyIds),
+          inArray(fastResponseRequests.id, requestIds),
+        ),
+      );
+    const sourceByRequestKey = new Map(
+      rows.map(
+        (row) => [`${row.companyId}:${row.id}`, row.sourceCommentId ?? null] as const,
+      ),
+    );
+    return comments.map((comment) =>
+      comment.fastResponseRequestId
+        ? {
+            ...comment,
+            fastResponseSourceCommentId:
+              sourceByRequestKey.get(
+                `${comment.companyId}:${comment.fastResponseRequestId}`,
+              ) ?? null,
+          }
+        : comment,
+    );
+  }
+
   async function enrichCommentsWithDerivedAgentAttribution<
     T extends {
       id: string;
@@ -13955,8 +14006,10 @@ export function issueService(db: Db) {
       const comments = limit ? await query.limit(limit) : await query;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
       const projectedComments = await projectHistoricalRunComments(comments);
-      const enrichedComments =
+      const attributedComments =
         await enrichCommentsWithDerivedAgentAttribution(projectedComments);
+      const enrichedComments =
+        await enrichCommentsWithFastResponseSource(attributedComments);
       return enrichedComments.map((comment) =>
         redactIssueComment(comment, censorUsernameInLogs),
       );
@@ -13999,11 +14052,14 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!comment) return null;
       const [projectedComment] = await projectHistoricalRunComments([comment]);
-      const [enrichedComment] = await enrichCommentsWithDerivedAgentAttribution(
+      const [attributedComment] = await enrichCommentsWithDerivedAgentAttribution(
         [projectedComment ?? comment],
       );
+      const [enrichedComment] = await enrichCommentsWithFastResponseSource([
+        attributedComment ?? projectedComment ?? comment,
+      ]);
       return redactIssueComment(
-        enrichedComment ?? projectedComment ?? comment,
+        enrichedComment ?? attributedComment ?? projectedComment ?? comment,
         censorUsernameInLogs,
       );
     },
