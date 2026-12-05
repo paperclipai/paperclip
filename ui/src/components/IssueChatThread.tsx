@@ -176,6 +176,7 @@ import {
   type InlineEntityOption,
 } from "./InlineEntitySelector";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { ConfirmationContinuationStatus } from "./ConfirmationContinuationStatus";
 import {
   AssigneeChip,
   ComposerHandoffPreviewRow,
@@ -3813,6 +3814,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
+          {interaction.kind === "request_confirmation" && interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee" ? <ConfirmationContinuationStatus cardId={interaction.id} /> : null}
         </div>
       </div>
     );

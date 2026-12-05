@@ -17,6 +17,7 @@ import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import type { TaskChatInteractionItem } from "./task-chat-model";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { ConfirmationContinuationStatus } from "@/components/ConfirmationContinuationStatus";
 
 const welcomeChoicePayload = onboardingWelcomeQuestionPayload();
 
@@ -218,6 +219,7 @@ export function TaskChatInteractionCard({
           draftKey={draftKey}
           {...cardProps}
         />
+        {interaction.kind === "request_confirmation" && interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee" ? <ConfirmationContinuationStatus cardId={interaction.id} /> : null}
       </div>
     );
   }
@@ -236,6 +238,7 @@ export function TaskChatInteractionCard({
           draftKey={draftKey}
           {...cardProps}
         />
+        {interaction.kind === "request_confirmation" && interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee" ? <ConfirmationContinuationStatus cardId={interaction.id} /> : null}
       </div>
     );
   }
