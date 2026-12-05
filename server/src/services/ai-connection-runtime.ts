@@ -30,6 +30,7 @@ import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
+import { trackIdleWork } from "./task-admission.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -239,6 +240,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
     config: Record<string, unknown>;
+    currentRunId?: string;
   },
 ) {
   const configuredEnv =
@@ -314,7 +316,7 @@ export async function prepareManagedAiRuntime(
       // against a concurrent reconnect or explicit rotation.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const before = await readFreshness();
-        const value = await service.runtimeCredential(selection);
+        const value = await service.runtimeCredential(selection, { currentRunId: input.currentRunId });
         const after = await readFreshness();
         if (before && after && before.version === after.version && before.epoch === after.epoch) {
           return { value, freshness: after };
@@ -577,6 +579,9 @@ export async function prepareManagedAiRuntime(
           // recovery handoff must own the refresh before deleting its home.
           removalOnly = true;
           await removeHome();
+          if (!routing && input.binding.provider === "anthropic" && selection.attribution.method === "subscription") {
+            void trackIdleWork(service.runtimeCredential(selection).then(() => undefined, () => undefined));
+          }
         } catch (error) {
           if (!durableGoogleRefresh && !removalOnly) throw error;
           // Once native retirement and encrypted fsync transfer ownership, the
