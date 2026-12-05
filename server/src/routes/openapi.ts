@@ -2678,11 +2678,11 @@ const githubConfigurationResponseSchema = z.object({
 });
 const githubPersonResponseSchema = z.object({ githubUserId: z.string(), login: z.string() });
 const githubWizardInputSchema = z.object({ name: z.string().trim().min(1).max(34), ownerType: z.enum(["personal", "organization"]), ownerLogin: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/).optional() }).strict();
-const githubWizardCheckSchema = z.object({ key: z.string(), label: z.string(), ok: z.boolean(), detail: z.string() });
+const githubWizardCheckSchema = z.object({ key: z.string(), label: z.string(), ok: z.boolean(), detail: z.string(), code: z.string().optional() });
 const githubWizardResponseSchema = z.object({
   endpointId: z.string().uuid(), state: z.enum(["create", "install", "identity", "verify", "connected", "recovery", "enrollment"]),
   registration: z.object({ registrationUrl: z.string().url(), manifest: z.record(z.string(), z.unknown()), expiresAt: z.string() }).optional(),
-  installationUrl: z.string().url().optional(), identity: githubPersonResponseSchema.extend({ avatarUrl: z.string().nullable() }).optional(),
+  installationUrl: z.string().url().optional(), managementUrl: z.string().url().optional(), identity: githubPersonResponseSchema.extend({ avatarUrl: z.string().nullable() }).optional(),
   identityLinked: z.boolean().optional(), identityMethod: z.enum(["dedicated_app", "existing_connection"]).optional(),
   verification: z.object({ ready: z.boolean(), checks: z.array(githubWizardCheckSchema) }).optional(),
   runtimeChecks: z.array(githubWizardCheckSchema).optional(), message: z.string().optional(),
@@ -2720,7 +2720,7 @@ const githubBotOperations: Array<{
   {
     method: "post", suffix: "verify", summary: "Verify GitHub bot and assigned-agent capabilities",
     description: "Separately checks signed delivery, App identity, current repository permissions, effective tool access, and runtime support. Requires connection-management access.",
-    response: z.object({ ready: z.boolean(), checks: z.array(z.object({ key: z.string(), label: z.string(), ok: z.boolean(), detail: z.string() })) }),
+    response: z.object({ ready: z.boolean(), connectionReady: z.boolean().optional(), managementUrl: z.string().url().optional(), checks: z.array(githubWizardCheckSchema) }),
   },
   {
     method: "put", suffix: "progress", summary: "Save GitHub setup progress",

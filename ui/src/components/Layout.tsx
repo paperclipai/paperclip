@@ -622,6 +622,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               <main
               id="main-content"
               ref={mainContentRef}
+              data-mobile-nav={isMobile ? (mobileNavVisible ? "visible" : "hidden") : undefined}
               tabIndex={-1}
               // Publish the pinned-composer bottom offset to descendants
               // (PAP-495): while the auto-hiding mobile nav is on screen, raise
