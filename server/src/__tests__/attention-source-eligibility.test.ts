@@ -317,6 +317,52 @@ describe("attention summary enrichment helpers", () => {
     expect(results).toEqual(["a", "boom", "c", "d"]);
   });
 
+  it("transfers limiter slots atomically without admitting a concurrent continuation above the cap", async () => {
+    const limit = createConcurrencyLimiter(1);
+    let active = 0;
+    let peak = 0;
+    const order: string[] = [];
+
+    let resolveFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    const runTask = (label: string, gate?: Promise<void>) =>
+      limit(async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        order.push(label);
+        if (gate) await gate;
+        else await Promise.resolve();
+        active -= 1;
+        return label;
+      });
+
+    const first = runTask("t1", firstGate);
+    const second = runTask("t2");
+
+    // Microtask order after `resolveFirst()`:
+    // 1. `first`'s `await firstGate` resumes and returns, queueing `finally { release() }` (MT3).
+    // 2. This `firstGate.then` queues `startThird` via `queueMicrotask` (MT4).
+    // 3. `release()` runs and resolves `second`'s waiter (MT5).
+    // 4. `startThird` calls `limit(...)` AFTER `release()` and BEFORE `second` resumes!
+    let thirdPromise!: Promise<string>;
+    const thirdScheduled = firstGate.then(() => new Promise<void>((resolve) => {
+      queueMicrotask(() => {
+        thirdPromise = runTask("t3");
+        resolve();
+      });
+    }));
+    resolveFirst();
+
+    await thirdScheduled;
+    expect(await Promise.all([first, second, thirdPromise])).toEqual(["t1", "t2", "t3"]);
+    expect(peak).toBe(1);
+    expect(active).toBe(0);
+    expect(order).toEqual(["t1", "t2", "t3"]);
+  });
+
   it("caps concurrent SQL statement executions across nested fanouts and transactions without mutating db", async () => {
     let activeStatements = 0;
     let peakStatements = 0;

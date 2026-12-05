@@ -35,9 +35,14 @@ export function createConcurrencyLimiter(concurrency: number) {
   const queue: Array<() => void> = [];
 
   const release = () => {
-    active -= 1;
     const next = queue.shift();
-    if (next) next();
+    if (next) {
+      // Transfer the active slot directly to the queued waiter so no
+      // concurrent continuation can slip in during the microtask hand-off.
+      next();
+    } else {
+      active -= 1;
+    }
   };
 
   return async function runLimited<T>(task: () => Promise<T>): Promise<T> {
@@ -45,8 +50,9 @@ export function createConcurrencyLimiter(concurrency: number) {
       await new Promise<void>((resolve) => {
         queue.push(resolve);
       });
+    } else {
+      active += 1;
     }
-    active += 1;
     try {
       return await task();
     } finally {
@@ -72,6 +78,8 @@ type DrizzleDbLike = Db & {
   _?: { session?: DrizzleSessionLike } & Record<string, unknown>;
 };
 
+let warnedMissingDrizzleSession = false;
+
 /**
  * Wrap a Drizzle `Db` handle in a request-scoped read delegate whose individual
  * SQL statement executions (`prepareQuery().execute()`, `all()`, `query()`,
@@ -88,6 +96,13 @@ export function createStatementLimitedDb(db: Db, concurrency: number): Db {
   const drizzleDb = db as DrizzleDbLike;
   const baseSession = drizzleDb.session ?? drizzleDb._?.session;
   if (!baseSession || typeof baseSession.prepareQuery !== "function") {
+    if (!warnedMissingDrizzleSession && typeof (drizzleDb as { select?: unknown }).select === "function") {
+      warnedMissingDrizzleSession = true;
+      process.emitWarning(
+        "createStatementLimitedDb could not find Drizzle session.prepareQuery; attention reads will run without a per-statement concurrency cap.",
+        { code: "PAPERCLIP_ATTENTION_STATEMENT_LIMITER_UNAVAILABLE" },
+      );
+    }
     return db;
   }
 
