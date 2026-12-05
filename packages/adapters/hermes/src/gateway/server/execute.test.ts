@@ -847,9 +847,12 @@ describe("gateway connection failure reporting", () => {
     vi.stubGlobal("fetch", fetchMock);
     const ctx = makeCtx(config);
     ctx.onDispatch = vi.fn();
+    const before = Date.now();
     const result = await execute(ctx);
+    expect(Date.parse(result.retryNotBefore ?? "") - before).toBeGreaterThanOrEqual(1_000);
+    expect(Date.parse(result.retryNotBefore ?? "") - Date.now()).toBeLessThanOrEqual(1_000);
     expect(result).toMatchObject({ exitCode: 1, signal: null, timedOut: false,
-      errorCode: "hermes_gateway_upstream_error", errorFamily: "transient_upstream", retryNotBefore: "1",
+      errorCode: "hermes_gateway_upstream_error", errorFamily: "transient_upstream",
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
       resultJson: { connectionFailure: marker("create_run", "remote_unavailable") } });
     expect(ctx.onDispatch).toHaveBeenCalledOnce();
