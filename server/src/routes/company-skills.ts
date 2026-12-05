@@ -1401,6 +1401,19 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const companyId = req.params.companyId as string;
       const skillId = req.params.skillId as string;
       await assertCanMutateCompanySkills(req, companyId, "skills.edit", () => skillPolicyResource({ companyId, skillId }));
+      const recovery: { publication: ActivityPublication | null } = { publication: null };
+      const recoveryActor = getActorInfo(req);
+      await svc.recordFileStateOutsideVersionHistory(companyId, skillId, {
+        afterRecord: async (version, database) => {
+          const { publication } = await persistActivity(database, {
+            ...recoveryActor, companyId,
+            action: "company.skill_version_created", entityType: "company_skill_version", entityId: version.id,
+            details: { skillId, revisionNumber: version.revisionNumber, label: version.label, editedOutsideVersionHistory: true },
+          });
+          recovery.publication = publication;
+        },
+      });
+      if (recovery.publication) publishActivity(recovery.publication);
       const { idempotencyKey, expectedVersionId, ...input } = req.body;
       const installed = await svc.getById(companyId, skillId);
       if (installed?.sourceType === "managed") {
