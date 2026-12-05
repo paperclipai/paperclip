@@ -7,6 +7,7 @@ import { updateAgentConfigurationInTransaction } from "../services/agent-configu
 import { approvals, issueApprovals } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import * as claudeServer from "@paperclipai/adapter-claude-local/server";
 // Background plan observations have their own provider-fixture coverage. Runtime
 // auth tests must not send the selected fixture credentials to a real provider.
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
@@ -17,10 +18,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { promises as fs } from "node:fs";
-import { chmod, mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, inArray } from "drizzle-orm";
 import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
@@ -2703,6 +2704,63 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       reader.mockResolvedValue({ credential: "completed-before-restart", accountLabel: undefined });
       await expect(login.check(companyId, owner, { ...intent, agentIds: [] }, id)).resolves.toEqual({ status: "ready" });
     } finally { reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)); }
+  });
+  it("keeps a Claude sign-in due for the expiry worker until its Keychain item is deleted", async () => {
+    const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
+    const id = randomUUID();
+    const owner = "keychain-retry";
+    const intent = { provider: "anthropic", method: "subscription", ownership: "personal", name: "Locked Keychain", allAgents: false, agentIds: [] } as const;
+    await db.insert(adapterAuthSessions).values({ id, publicSessionId: id, companyId, environmentId: environment.id, startedByUserId: owner, adapterType: "claude_local", aiConnection: { ...intent, agentIds: [] }, connectionMethod: "local_subscription", status: "waiting_for_user", expiresAt: new Date(Date.now() + 60_000) });
+    const directory = path.join(home, "instances", "ai-connection-fixture", "ai-local-logins", id);
+    const read = async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)))[0]!;
+    const remove = vi.spyOn(claudeServer, "deleteIsolatedClaudeKeychainCredential").mockResolvedValue(false);
+    const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails");
+    try {
+      const login = localAiLoginService(db);
+      await mkdir(directory, { recursive: true });
+      await expect(login.cancel(companyId, owner, id)).rejects.toThrow("Keychain item");
+      expect(remove).toHaveBeenLastCalledWith(directory);
+      expect(await read()).toMatchObject({ status: "waiting_for_user", expiresAt: expect.any(Date) });
+      await db.update(adapterAuthSessions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(adapterAuthSessions.id, id));
+      await expect(login.reapExpired()).rejects.toThrow("cleanup failed");
+      expect(await read()).toMatchObject({ status: "waiting_for_user", expiresAt: expect.any(Date) });
+      await expect(stat(directory)).resolves.toBeTruthy();
+      expect(await login.nextCleanupAt()).not.toBeNull();
+      remove.mockResolvedValue(true);
+      await login.reapExpired();
+      expect(await read()).toMatchObject({ status: "cancelled", expiresAt: null });
+      await expect(stat(directory)).rejects.toThrow();
+      await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+      const replaced = await login.start(companyId, owner, { ...intent, agentIds: [] });
+      const completed = await login.start(companyId, owner, { ...intent, agentIds: [] }, true);
+      expect(remove).toHaveBeenLastCalledWith(path.join(path.dirname(directory), replaced.sessionId));
+      reader.mockResolvedValue({ credential: "fixture-local-token", accountLabel: undefined });
+      await login.complete(companyId, owner, completed.sessionId, { ...intent, agentIds: [] });
+      expect(remove).toHaveBeenLastCalledWith(path.join(path.dirname(directory), completed.sessionId));
+    } finally { remove.mockRestore(); reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner)); }
+  });
+  it("reaches later expired sign-ins while older ones continue to fail their cleanup", async () => {
+    const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
+    const attempt = (provider: "anthropic" | "openai", age: number) => {
+      const id = randomUUID();
+      return { id, publicSessionId: id, companyId, environmentId: environment.id, startedByUserId: `batch-${id}`, adapterType: provider === "anthropic" ? "claude_local" : "codex_local",
+        aiConnection: { provider, method: "subscription" as const, ownership: "personal" as const, name: "Expired sign-in", allAgents: false, agentIds: [] as string[] },
+        connectionMethod: "local_subscription" as const, status: "waiting_for_user" as const, expiresAt: new Date(Date.now() - age) };
+    };
+    const stuck = Array.from({ length: 16 }, (_, index) => attempt("anthropic", 120_000 - index));
+    const later = attempt("openai", 1000);
+    await db.insert(adapterAuthSessions).values([...stuck, later]);
+    const status = async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, later.id)))[0]!.status;
+    const remove = vi.spyOn(claudeServer, "deleteIsolatedClaudeKeychainCredential").mockResolvedValue(false);
+    try {
+      const login = localAiLoginService(db);
+      await expect(login.reapExpired()).rejects.toThrow("cleanup failed");
+      expect(await status()).toBe("waiting_for_user");
+      await expect(login.reapExpired()).rejects.toThrow("cleanup failed");
+      expect(await status()).toBe("timed_out");
+      expect(remove).toHaveBeenCalledTimes(31);
+      expect(await login.nextCleanupAt()).not.toBeNull();
+    } finally { remove.mockRestore(); await db.delete(adapterAuthSessions).where(inArray(adapterAuthSessions.id, [...stuck, later].map(row => row.id))); }
   });
   function signInRace(owner: string, abort?: (process: number) => void | Promise<void>) {
     const intent = { provider: "openai", method: "subscription", ownership: "personal", name: owner, allAgents: false, agentIds: [] as string[] } as const;

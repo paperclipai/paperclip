@@ -12,6 +12,7 @@ import { notFound, unprocessable } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { environmentService } from "./environments.js";
 import { readVerifiedLocalAiCredentialDetails } from "./local-ai-credentials.js";
+import { deleteIsolatedClaudeKeychainCredential } from "@paperclipai/adapter-claude-local/server";
 import { logActivity } from "./activity-log.js";
 import { startLocalBrowserLogin, type LocalBrowserLoginState } from "./local-ai-browser-login.js";
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
@@ -31,6 +32,12 @@ function loginHome(id: string) {
   try { canonicalRoot = realpathSync(root); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return path.join(canonicalRoot, "ai-local-logins", id);
+}
+async function removeLoginHome(id: string, provider: string | undefined) {
+  const directory = loginHome(id);
+  if (provider === "anthropic" && !(await deleteIsolatedClaudeKeychainCredential(directory)))
+    throw unprocessable("The Keychain item of this sign-in could not be deleted. Retry shortly.", { code: "ai_connection_busy" });
+  await rm(directory, { recursive: true, force: true });
 }
 function presentAttempt(id: string, expiresAt: Date): LocalAiLoginAttempt {
   return { sessionId: id, expiresAt: expiresAt.toISOString() };
@@ -184,12 +191,17 @@ export function localAiLoginService(db: Db) {
         }
         if (session.expiresAt.getTime() > Date.now()) return;
         await stopBrowserLoginUnderLock(id);
-        await rm(loginHome(id), { recursive: true, force: true });
+        await removeLoginHome(id, session.aiConnection?.provider);
         await tx.update(adapterAuthSessions).set({
           status: session.connectionId ? "authenticated" : session.failureReason === RETIREMENT_PENDING ? "cancelled" : "timed_out",
           failureReason: null,
           expiresAt: null, finishedAt: session.finishedAt ?? new Date(), updatedAt: new Date(),
         }).where(eq(adapterAuthSessions.id, id));
+      }).catch(async error => {
+        await db.update(adapterAuthSessions).set({ expiresAt: new Date() }).where(and(
+          eq(adapterAuthSessions.id, id), eq(adapterAuthSessions.connectionMethod, LOCAL_LOGIN_METHOD),
+          lte(adapterAuthSessions.expiresAt, new Date()))).catch(() => undefined);
+        throw error;
       });
       deferredRetirements.delete(id);
     }
@@ -240,7 +252,7 @@ export function localAiLoginService(db: Db) {
           throw unprocessable("Another sign-in is still open. Finish it, or choose Start sign-in again to replace a local attempt.");
         if (existing.id !== retiredAttemptId) throw unprocessable("The sign-in attempt changed. Retry Start sign-in again.");
         await stopBrowserLoginUnderLock(existing.id);
-        await rm(loginHome(existing.id), { recursive: true, force: true });
+        await removeLoginHome(existing.id, intent.provider);
         await tx.update(adapterAuthSessions).set({ status: "cancelled", expiresAt: null, failureReason: null, finishedAt: new Date(), updatedAt: new Date() })
           .where(eq(adapterAuthSessions.id, existing.id));
         await logActivity(tx as unknown as Db, {
@@ -444,7 +456,7 @@ export function localAiLoginService(db: Db) {
     });
     // Failed cleanup can be retried by the same completed attempt or reaper.
     await stopBrowserLogin(id);
-    await rm(loginHome(id), { recursive: true, force: true });
+    await removeLoginHome(id, intent.provider);
     deferredRetirements.delete(id);
     return result;
   }
@@ -465,7 +477,7 @@ export function localAiLoginService(db: Db) {
       )).for("update");
       if (!session) throw notFound("Local sign-in attempt not found.");
       await stopBrowserLoginUnderLock(id);
-      await rm(loginHome(id), { recursive: true, force: true });
+      await removeLoginHome(id, session.aiConnection?.provider);
       if (!session.connectionId && session.status !== "cancelled") {
         await tx.update(adapterAuthSessions).set({
           status: "cancelled", expiresAt: null, failureReason: null, finishedAt: new Date(), updatedAt: new Date(),
