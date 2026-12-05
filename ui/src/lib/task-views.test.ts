@@ -9,9 +9,43 @@ import {
   taskView,
   taskViewForInboxTab,
   taskViewPath,
+  writeTaskLinkFilters,
+  writeTaskStatusParams,
 } from "./task-views";
 
 describe("task views registry (PAP-670)", () => {
+  it("replaces or clears shareable statuses without dropping other filters", () => {
+    const params = new URLSearchParams("view=active&status=in_progress&q=deploy");
+    writeTaskStatusParams(params, ["blocked", "todo"]);
+    expect(params.toString()).toBe("view=all&q=deploy&status=blocked&status=todo");
+    writeTaskStatusParams(params, []);
+    expect(params.toString()).toBe("view=all&q=deploy");
+  });
+
+  it("keeps the archived collection when its statuses change", () => {
+    const params = new URLSearchParams("view=archived");
+    writeTaskStatusParams(params, ["done"]);
+    expect(params.toString()).toBe("view=archived&status=done");
+  });
+
+  it("edits and clears scopes supplied by a task link together with its statuses", () => {
+    const params = new URLSearchParams("view=active&assignee=a&workspace=w&status=todo&q=deploy");
+    writeTaskLinkFilters(params, { assignees: ["a", "b"] });
+    expect(params.getAll("assignee")).toEqual(["a", "b"]);
+    expect(params.get("view")).toBe("active");
+    writeTaskLinkFilters(params, { statuses: ["blocked"] });
+    expect(params.getAll("assignee")).toEqual(["a", "b"]);
+    expect(params.get("workspace")).toBe("w");
+    writeTaskLinkFilters(params, { statuses: [], assignees: [], workspaces: [] });
+    expect(params.toString()).toBe("view=all&q=deploy");
+  });
+
+  it("leaves local assignee and workspace preferences out of unscoped links", () => {
+    const params = new URLSearchParams("view=all");
+    writeTaskLinkFilters(params, { assignees: ["a"], workspaces: ["w"] });
+    expect(params.toString()).toBe("view=all");
+  });
+
   it("covers every legacy Inbox tab and task status preset exactly once", () => {
     const keys = TASK_VIEW_GROUPS.flatMap((group) => group.views.map((view) => view.key));
     expect(keys).toEqual([...TASK_VIEW_KEYS]);
