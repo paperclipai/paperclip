@@ -159,7 +159,13 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
     await mkdir(path.dirname(built), { recursive: true });
     await copyHostFixture("/bin/sh", built);
     const previousBuild = path.join(root, "previous-build");
-    await copyHostFixture(await standaloneSleep(), previousBuild);
+    // The staged host daemon must be a real host-arch executable (resolvePackagedRunnerBinary
+    // inspects its binary format), yet it is published under the `paperclip-runnerd` basename.
+    // A copied coreutils binary is rejected by uutils multicall builds (Ubuntu 26.04 ships Rust
+    // coreutils) because they resolve the applet from the file's own basename, not argv0. Use a
+    // shell binary, which runs regardless of its name: `bash -c "sleep ..."` blocks the same way.
+    // bash also differs in bytes from the /bin/sh `built` fixture, preserving the fresh-bytes check.
+    await copyHostFixture("/bin/bash", previousBuild);
     await stageRunnerBinary(previousBuild, hostTarget);
     await stageRunnerBinary(built, path.join(binaryRoot, "paperclip-runnerd"));
     const platforms = {}, releaseBytes = new Map();
@@ -185,7 +191,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
     const manifestPath = path.join(binaryRoot, "release-manifest.json");
     const manifest = JSON.stringify({ schema: "paperclip.runner.release-binaries.v1", sourceRevision: "a".repeat(40), platforms });
     await writeFile(manifestPath, manifest);
-    const old = start(hostTarget, ["30"], "sleep");
+    const old = start(hostTarget, ["-c", "sleep 30"]);
     await old.spawned;
     const requirement = { repoRoot: root, nativeRunnerRequired: true };
     assert.equal(paperclipRunnerBinaryNeedsBuild(requirement), true);
