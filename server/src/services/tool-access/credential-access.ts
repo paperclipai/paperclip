@@ -193,7 +193,8 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     try {
       const usesConnectionCredentialRefs =
         ["arcade", "executor"].includes(String(asRecord(connection.config)?.sourceTemplateKey)) &&
-        connection.authKind !== "oauth";
+        connection.authKind !== "oauth" &&
+        connection.credentialPolicy === "shared";
       grant = usesConnectionCredentialRefs
         ? null
         : connection.credentialPolicy === "shared"
