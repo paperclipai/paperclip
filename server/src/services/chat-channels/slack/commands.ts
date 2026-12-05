@@ -140,10 +140,10 @@ export function createSlackCommands(db: Db, options: SlackCommandsOptions) {
       // explicit confirmation by a company member in the board.
       if (principal.principal.kind !== "user" || principal.principal.isBot) return;
       const effect = await db.transaction(async (tx) => {
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${record.endpoint.companyId}:${principal.principal.id}`}, 0))`);
         if (!(await runtimeCallbackEndpoint(tx, event.endpointId, runtimeContext, ["verifying", "active"]))) {
           throw conflict("This Slack connection changed; send the connect command again");
         }
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${record.endpoint.companyId}:${principal.principal.id}`}, 0))`);
         const inserted = await tx.insert(chatActions).values({
           companyId: record.endpoint.companyId, endpointId: event.endpointId,
           principalId: principal.principal.id, kind: "slack_connect",
