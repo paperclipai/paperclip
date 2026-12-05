@@ -34,10 +34,16 @@ export async function activityToastIdentity(
       return actorIdentity;
     }
   }
+  // The committer inspected the locked issue and the final effects. The live
+  // hint carries no assessment, run, or linked-task identifiers.
+  if (issueId && payload.action === "issue.status_decision_recorded" && actorType === "system" &&
+      actorId === "native-status-committer" && payload.chatTaskPanelsUnchanged === true) {
+    return { ...actorIdentity, chatTaskPanelsUnchanged: true };
+  }
   if (!TOAST_ACTIONS.has(String(payload.action))) return actorIdentity;
   let issueIdentifier: string | null = null;
   let issueTitle: string | null = null;
-  let chatDisplayUpdate = false;
+  let chatTaskPanelsUnchanged = false;
   if (issueId) {
     try {
       const [issue] = await db
@@ -50,7 +56,7 @@ export async function activityToastIdentity(
       if (issue?.conversationAgentId && payload.action === "issue.updated") {
         // A chat's own title and status do not feed its linked-task projections.
         // Unknown edits can change access or scope and must still refresh them.
-        chatDisplayUpdate = (actorType === "system" && actorId === "conversation")
+        chatTaskPanelsUnchanged = (actorType === "system" && actorId === "conversation")
           || (Object.hasOwn(details, "status") || Object.hasOwn(details, "title"))
              && Object.keys(details).every(key => ["status", "title", "identifier", "previousStatus", "source",
                "reopened", "reopenedFrom", "_previous"].includes(key))
@@ -82,7 +88,7 @@ export async function activityToastIdentity(
     }
   }
   const identity = { ...actorIdentity, ...(issueId ? {
-    issueIdentifier, issueTitle, notificationDetails, ...(chatDisplayUpdate ? { chatDisplayUpdate: true } : {}),
+    issueIdentifier, issueTitle, notificationDetails, ...(chatTaskPanelsUnchanged ? { chatTaskPanelsUnchanged: true } : {}),
   } : {}) };
   if (!actorId) return identity;
 

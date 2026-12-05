@@ -358,7 +358,20 @@ describe("activity profile query boundaries", () => {
     const result = await activityToastIdentity(database(undefined, agent) as never, "company-A", {
       entityType: "issue", entityId: "task-A", action: "issue.updated", actorType, actorId, details,
     });
-    expect("chatDisplayUpdate" in result && result.chatDisplayUpdate === true).toBe(expected);
+    expect("chatTaskPanelsUnchanged" in result && result.chatTaskPanelsUnchanged === true).toBe(expected);
+  });
+
+  it("passes only the native committer's top-level panel hint without a database read", async () => {
+    const db = { select: vi.fn() };
+    const event = { action: "issue.status_decision_recorded", entityType: "issue", entityId: "chat-1",
+      actorType: "system", actorId: "native-status-committer", details: { runId: "private", chatTaskPanelsUnchanged: true } };
+    const actor = { actorType: event.actorType, actorId: event.actorId };
+    expect(await activityToastIdentity(db as never, "company", event)).toEqual(actor);
+    expect(await activityToastIdentity(db as never, "company", { ...event, chatTaskPanelsUnchanged: true }))
+      .toEqual({ ...actor, chatTaskPanelsUnchanged: true });
+    expect(await activityToastIdentity(db as never, "company", { ...event, actorType: "user", chatTaskPanelsUnchanged: true }))
+      .toEqual({ ...actor, actorType: "user" });
+    expect(db.select).not.toHaveBeenCalled();
   });
 
   it("only sends the steered comment ID from the authorized issue and company", async () => {

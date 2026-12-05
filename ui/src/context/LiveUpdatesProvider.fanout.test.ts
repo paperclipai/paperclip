@@ -8,6 +8,7 @@ import { createCoalescingQueryClient } from "../lib/query-invalidation-batcher";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { taskBrowsersQueryKey, taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
 import { queryKeys } from "../lib/queryKeys";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 
 const COMPANY = "company-1";
 const TASK_UUID = "11111111-1111-4111-8111-111111111111";
@@ -107,6 +108,48 @@ describe("open-task request fan-out", () => {
     vi.setSystemTime(new Date("2026-11-09T12:00:00.000Z"));
   });
   afterEach(() => vi.useRealTimers());
+
+  it.each([false, true])("replays completed-run assessments with mounted chat history and task panels (hint=%s)", async withHint => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const live = liveWiring(client);
+    const panels = vi.fn(async (_kind: string) => []);
+    const inputs = vi.fn(async () => []);
+    const history = vi.fn(async () => []);
+    const kinds = ["chat-handoffs", "pending-questions", "decision-receipts"];
+    const stops = [
+      ...kinds.map(kind => observe(client, { queryKey: ["issues", kind, TASK_UUID, ACTOR.userId],
+        initialData: [], queryFn: () => panels(kind) })),
+      observe(client, { queryKey: recentIssueActivityQueryKey(TASK_UUID), initialData: [], queryFn: history }),
+      ...Array.from({ length: 20 }, (_, i) => observe(client, {
+        queryKey: [...issueCommentInputFactsQueryKey(TASK_UUID), "batch", [`comment-${i}`]],
+        initialData: [], queryFn: inputs,
+      })),
+    ];
+    const gate = { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() };
+    let id = 0;
+    const event = (payload: Record<string, unknown>) => __liveUpdatesTestUtils.handleLiveEvent(live.client, COMPANY,
+      `/DEMO/issues/${TASK_UUID}`, { id: ++id, companyId: COMPANY, type: "activity.logged", createdAt: new Date().toISOString(), payload },
+      () => null, gate, ACTOR);
+    try {
+      event({ entityType: "issue", entityId: TASK_UUID, action: "issue.updated", actorType: "system",
+        actorId: "conversation", chatTaskPanelsUnchanged: true });
+      for (let i = 0; i < 13; i++) {
+        // Give each audit entry its own normal flush window. Signed-in events omit the old run IDs.
+        await vi.advanceTimersByTimeAsync(500);
+        event({ entityType: "issue", entityId: TASK_UUID, action: "issue.status_decision_recorded", actorType: "system",
+          actorId: "native-status-committer", ...(withHint ? { chatTaskPanelsUnchanged: true } : {}) });
+      }
+      event({ entityType: "environment_lease", entityId: "lease", action: "environment.lease_acquired" });
+      await vi.advanceTimersByTimeAsync(500);
+      for (const kind of kinds) expect(panels.mock.calls.filter(([value]) => value === kind)).toHaveLength(withHint ? 0 : 13);
+      expect(history).toHaveBeenCalledTimes(14);
+      expect(inputs).not.toHaveBeenCalled();
+    } finally {
+      stops.forEach(stop => stop());
+      live.dispose();
+      client.clear();
+    }
+  });
 
   it("bounds company-wide refetches and connected run and browser polling during a busy 17-second visit", async () => {
     const counts = await countRequests(true, liveWiring);

@@ -83,8 +83,10 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     const event = (action: string, entityId: string, hint = {}) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
       { action, entityType: "issue", entityId, ...hint }, { userId: "viewer", agentId: null });
     for (const [action, entityId, hint, refreshed] of [
-      ["issue.updated", "chat-1", { chatDisplayUpdate: true }, false],
+      ["issue.updated", "chat-1", { chatTaskPanelsUnchanged: true }, false],
       ["issue.updated", "linked-task", {}, true],
+      ["issue.status_decision_recorded", "linked-task", {}, true],
+      ["issue.status_decision_recorded", "chat-1", {}, true],
       ["issue.updated", "chat-1", {}, true],
       ["issue.conversation_session_started", "chat-1", {}, true],
     ] as const) {

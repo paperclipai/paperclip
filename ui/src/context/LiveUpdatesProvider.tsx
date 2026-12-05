@@ -1713,7 +1713,9 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
-    if (!(action === "issue.updated" && payload.chatDisplayUpdate === true)) {
+    const chatTaskPanelsUnchanged = payload.chatTaskPanelsUnchanged === true && entityType === "issue" &&
+      (action === "issue.updated" || action === "issue.status_decision_recorded");
+    if (!chatTaskPanelsUnchanged) {
       queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
       queryClient.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] });
       queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
