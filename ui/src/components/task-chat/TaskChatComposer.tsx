@@ -15,6 +15,7 @@ import {
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
+import { createUuid } from "@/lib/uuid";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
