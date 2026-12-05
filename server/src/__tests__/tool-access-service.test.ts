@@ -9013,11 +9013,18 @@ describeEmbeddedPostgres("tool access service", () => {
         },
         actor,
       );
-      expect(personal.connectionId).toBe(dedicated.connectionId);
+      expect(personal.connectionId).not.toBe(dedicated.connectionId);
       expect(personal.connection).toMatchObject({
         status: "draft",
         credentialPolicy: "per_user",
       });
+      // The removed dedicated identity stays archived with its revoked grant.
+      await expect(service.getConnection(dedicated.connectionId, company.id))
+        .resolves.toMatchObject({ status: "archived", credentialPolicy: "per_agent" });
+      await expect(service.listConnectionGrants(dedicated.connectionId, company.id))
+        .resolves.toMatchObject({
+          grants: [expect.objectContaining({ kind: "agent", subjectAgentId: agent.id, status: "revoked" })],
+        });
 
       const personalStart = await service.startOAuth(
         company.id,
@@ -9044,23 +9051,13 @@ describeEmbeddedPostgres("tool access service", () => {
         personal.connectionId,
         company.id,
       );
-      expect(grants.grants).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            kind: "agent",
-            subjectAgentId: agent.id,
-            status: "revoked",
-          }),
-          expect.objectContaining({
-            kind: "user",
-            subjectUserId: userId,
-            status: "active",
-          }),
-        ]),
-      );
-      expect(grants.grants.some((grant) => grant.kind === "organization")).toBe(
-        false,
-      );
+      expect(grants.grants).toEqual([
+        expect.objectContaining({
+          kind: "user",
+          subjectUserId: userId,
+          status: "active",
+        }),
+      ]);
     } finally {
       githubDefinition.ownershipAvailability = previousOwnershipAvailability;
     }
@@ -16602,7 +16599,7 @@ describeEmbeddedPostgres("tool access service", () => {
     });
   });
 
-  it("reuses and revives an existing application when connecting with applicationId", async () => {
+  it("reuses an archived application with a new connection when connecting with applicationId", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     mockToolsList([
@@ -16640,10 +16637,14 @@ describeEmbeddedPostgres("tool access service", () => {
     );
 
     expect(second.application.id).toBe(applicationId);
-    // The archived connection is revived in place, not duplicated.
-    expect(second.connectionId).toBe(first.connectionId);
+    // The app is revived, but the removed connection stays archived: adding a
+    // connection never inherits a removed connection's identity or history.
+    expect(second.connectionId).not.toBe(first.connectionId);
+    expect(second.connection.name).toBe("Reusable app");
     await expect(db.select().from(toolApplications)).resolves.toHaveLength(1);
-    await expect(db.select().from(toolConnections)).resolves.toHaveLength(1);
+    await expect(db.select().from(toolConnections)).resolves.toHaveLength(2);
+    await expect(service.getConnection(first.connectionId, company.id))
+      .resolves.toMatchObject({ status: "archived" });
     const [revived] = await db
       .select()
       .from(toolApplications)
@@ -16661,6 +16662,50 @@ describeEmbeddedPostgres("tool access service", () => {
         { actorType: "user", actorId: "board" },
       ),
     ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("creates a fresh Google Workspace connection after another member removed the previous one", async () => {
+    const company = await createCompany(db);
+    const ownerId = `workspace-owner-${randomUUID()}`;
+    const memberId = `workspace-member-${randomUUID()}`;
+    await grantBoardUser(db, company.id, ownerId, [], "owner");
+    await grantBoardUser(db, company.id, memberId, [], "member");
+    const owner = { actorType: "user" as const, actorId: ownerId };
+    const member = { actorType: "user" as const, actorId: memberId };
+    const service = createTestToolAccessService(db, {
+      paperclipCloudConnector: fakeGoogleWorkspaceConnector(company.id, ownerId, "workspace.all"),
+    });
+
+    const first = await service.connectGalleryApp(company.id, {
+      galleryKey: "google-workspace", connectionMethodKey: "paperclip-workspace", grantKind: "organization",
+    }, owner);
+    await service.archiveConnection(first.connectionId, company.id, owner);
+    await db.insert(toolConnectionContentDeletions).values({
+      companyId: company.id,
+      connectionId: first.connectionId,
+      status: "completed",
+      reason: "requested",
+      requestedByActorType: "user",
+      requestedByActorId: ownerId,
+      completedAt: new Date(Date.now() - 10 * 24 * 60 * 60_000),
+    });
+
+    const second = await service.connectGalleryApp(company.id, {
+      galleryKey: "google-workspace", connectionMethodKey: "paperclip-workspace", grantKind: "organization",
+    }, member);
+
+    expect(second.connectionId).not.toBe(first.connectionId);
+    expect(second.connection).toMatchObject({ status: "draft", name: first.connection.name });
+    const [fresh] = await db.select().from(toolConnections).where(eq(toolConnections.id, second.connectionId));
+    expect(fresh.createdByUserId).toBe(memberId);
+    await expect(db.select().from(toolConnectionContentDeletions)
+      .where(eq(toolConnectionContentDeletions.connectionId, second.connectionId))).resolves.toEqual([]);
+    // The removed connection keeps its creator and its deletion history.
+    const [removed] = await db.select().from(toolConnections).where(eq(toolConnections.id, first.connectionId));
+    expect(removed).toMatchObject({ status: "archived", createdByUserId: ownerId });
+    await expect(db.select().from(toolConnectionContentDeletions)
+      .where(eq(toolConnectionContentDeletions.connectionId, first.connectionId)))
+      .resolves.toEqual(expect.arrayContaining([expect.objectContaining({ status: "completed", requestedByActorId: ownerId })]));
   });
 
   it("creates a separate gallery app for the omitted organization default after personal removal", async () => {
@@ -16710,7 +16755,7 @@ describeEmbeddedPostgres("tool access service", () => {
     await expect(db.select().from(toolConnections)).resolves.toHaveLength(2);
   });
 
-  it("restores grants and credential policy when an identity-changing revival fails", async () => {
+  it("restores grants and credential policy when a reconnect revival fails", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16752,10 +16797,11 @@ describeEmbeddedPostgres("tool access service", () => {
         {
           galleryKey: "github",
           connectionMethodKey: "mcp-key",
-          grantKind: "user",
+          reconnectConnectionId: first.connectionId,
+          grantKind: "organization",
           name: "GitHub rollback",
           credentialValues: {
-            "credentials.authorization": "new-personal-token",
+            "credentials.authorization": "new-organization-token",
           },
         },
         actor,
@@ -16776,7 +16822,7 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(afterGrants.grants).toEqual(beforeGrants.grants);
   });
 
-  it("preserves a concurrent grant change when an identity-changing revival fails", async () => {
+  it("preserves a concurrent grant change when a reconnect revival fails", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16803,17 +16849,17 @@ describeEmbeddedPostgres("tool access service", () => {
     );
     await service.archiveConnection(first.connectionId, company.id, actor);
     fetchMock.mockImplementation(async () => {
-      const [personalGrant] = await db
+      const [organizationGrant] = await db
         .select()
         .from(connectionGrants)
         .where(
           and(
             eq(connectionGrants.connectionId, first.connectionId),
-            eq(connectionGrants.kind, "user"),
+            eq(connectionGrants.kind, "organization"),
           ),
         )
         .limit(1);
-      expect(personalGrant).toBeTruthy();
+      expect(organizationGrant).toMatchObject({ status: "active" });
       const concurrentUpdateAt = new Date(Date.now() + 2_000);
       await db
         .update(connectionGrants)
@@ -16823,7 +16869,7 @@ describeEmbeddedPostgres("tool access service", () => {
           revokedAt: concurrentUpdateAt,
           updatedAt: concurrentUpdateAt,
         })
-        .where(eq(connectionGrants.id, personalGrant!.id));
+        .where(eq(connectionGrants.id, organizationGrant!.id));
       throw new Error("provider unavailable");
     });
 
@@ -16833,10 +16879,11 @@ describeEmbeddedPostgres("tool access service", () => {
         {
           galleryKey: "github",
           connectionMethodKey: "mcp-key",
-          grantKind: "user",
+          reconnectConnectionId: first.connectionId,
+          grantKind: "organization",
           name: "GitHub concurrent rollback",
           credentialValues: {
-            "credentials.authorization": "new-personal-token",
+            "credentials.authorization": "new-organization-token",
           },
         },
         actor,
@@ -16853,19 +16900,17 @@ describeEmbeddedPostgres("tool access service", () => {
       first.connectionId,
       company.id,
     );
-    expect(afterGrants.grants).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ kind: "organization", status: "revoked" }),
-        expect.objectContaining({
-          kind: "user",
-          status: "revoked",
-          credentialSecretRefs: [],
-        }),
-      ]),
-    );
+    // The concurrent change is newer than this attempt, so rollback keeps it.
+    expect(afterGrants.grants).toEqual([
+      expect.objectContaining({
+        kind: "organization",
+        status: "revoked",
+        credentialSecretRefs: [],
+      }),
+    ]);
   });
 
-  it("preserves a concurrent connection update when an identity-changing revival fails", async () => {
+  it("preserves a concurrent connection update when a reconnect revival fails", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16919,43 +16964,43 @@ describeEmbeddedPostgres("tool access service", () => {
         {
           galleryKey: "github",
           connectionMethodKey: "mcp-key",
-          grantKind: "user",
+          reconnectConnectionId: first.connectionId,
+          grantKind: "organization",
           name: "GitHub concurrent connection rollback",
           credentialValues: {
-            "credentials.authorization": "new-personal-token",
+            "credentials.authorization": "new-organization-token",
           },
         },
         actor,
       ),
     ).rejects.toMatchObject({ status: 502 });
 
-    await expect(
-      service.getConnection(first.connectionId, company.id),
-    ).resolves.toMatchObject({
+    const preserved = await service.getConnection(first.connectionId, company.id);
+    expect(preserved).toMatchObject({
       status: "active",
       enabled: true,
-      credentialPolicy: "per_user",
+      credentialPolicy: "shared",
       config: expect.objectContaining({ concurrentOAuthCompletion: true }),
     });
     const afterGrants = await service.listConnectionGrants(
       first.connectionId,
       company.id,
     );
-    const personalGrant = afterGrants.grants.find(
-      (grant) => grant.kind === "user",
+    const organizationGrant = afterGrants.grants.find(
+      (grant) => grant.kind === "organization",
     );
-    expect(personalGrant).toMatchObject({ status: "active" });
-    expect(personalGrant?.credentialSecretRefs).toHaveLength(1);
+    expect(organizationGrant).toMatchObject({ status: "active" });
+    expect(organizationGrant?.credentialSecretRefs).toHaveLength(1);
     const [preservedSecret] = await db
       .select()
       .from(companySecrets)
       .where(
-        eq(companySecrets.id, personalGrant!.credentialSecretRefs[0]!.secretId),
+        eq(companySecrets.id, organizationGrant!.credentialSecretRefs[0]!.secretId),
       );
     expect(preservedSecret.deletedAt).toBeNull();
   });
 
-  it("fails closed when an identity-changing revival cannot roll back", async () => {
+  it("fails closed when a reconnect revival cannot roll back", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16985,7 +17030,7 @@ describeEmbeddedPostgres("tool access service", () => {
     await db.execute(sql`create function tool_health_rollback_failure() returns trigger language plpgsql as $$
       begin raise exception 'rollback unavailable'; end $$`);
     await db.execute(sql.raw(`create trigger tool_health_rollback_failure before update on tool_connections
-      for each row when (old.id = '${first.connectionId}'::uuid and old.credential_policy = 'per_user' and new.credential_policy = 'shared')
+      for each row when (old.id = '${first.connectionId}'::uuid and old.status = 'draft' and new.status = 'archived')
       execute function tool_health_rollback_failure()`));
     try {
 
@@ -16995,10 +17040,11 @@ describeEmbeddedPostgres("tool access service", () => {
           {
             galleryKey: "github",
             connectionMethodKey: "mcp-key",
-            grantKind: "user",
+            reconnectConnectionId: first.connectionId,
+            grantKind: "organization",
             name: "GitHub rollback failure",
             credentialValues: {
-              "credentials.authorization": "new-personal-token",
+              "credentials.authorization": "new-organization-token",
             },
           },
           actor,
@@ -18550,6 +18596,7 @@ describeEmbeddedPostgres("tool access service", () => {
           company.id,
           {
             galleryKey: "zapier",
+            reconnectConnectionId: first.connectionId,
             name: "Zapier reconnect defaults",
             credentialValues: { "credentials.authorization": "second-secret" },
           },

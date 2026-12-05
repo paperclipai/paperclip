@@ -763,16 +763,18 @@ describeEmbeddedPostgres("tool connection removal", () => {
       name: archived!.name,
       credentialValues: { [`headers.${HEADER.name}`]: HEADER.value },
     });
-    // Same connection identity, brand new credential.
-    expect(reconnected.connectionId).toBe(connectionId);
-    const [after] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    // A new connection under the same app, with a brand new credential. The
+    // removed connection stays archived with its history.
+    expect(reconnected.connectionId).not.toBe(connectionId);
+    expect(reconnected.application.id).toBe(archived!.applicationId);
+    const [stillArchived] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(stillArchived).toMatchObject({ status: "archived", credentialSecretRefs: archived!.credentialSecretRefs });
+    const [after] = await db.select().from(toolConnections).where(eq(toolConnections.id, reconnected.connectionId));
     expect(after!.credentialSecretRefs.length).toBeGreaterThan(0);
     const reconnectedSecretIds = after!.credentialSecretRefs.map((ref) => ref.secretId);
     // Not one of the revoked secrets came back.
     for (const secretId of originalSecretIds) expect(reconnectedSecretIds).not.toContain(secretId);
-    // A fresh connect recreates the deny-by-default profile, but does not restore installs.
-    await expect(db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connectionId}`)))
-      .resolves.toHaveLength(1);
-    expect(await service.listConnectionInstalls(connectionId, company.id)).toEqual([]);
+    // A fresh connect does not restore the removed connection's installs.
+    expect(await service.listConnectionInstalls(reconnected.connectionId, company.id)).toEqual([]);
   });
 });
