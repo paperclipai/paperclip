@@ -13,6 +13,28 @@ import type { MatrixExecution } from "./types.js";
 export const connectionDelay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const maxRetryAfterMs = 5_000;
+// Keep route templates explicit so dynamic path segments cannot enter evidence.
+const diagnosticOperations = new Set([
+  "/api/agents/:id", "/api/agents/:id/permissions", "/api/companies/:id",
+  "/api/companies/:id/activity", "/api/companies/:id/ai-connections", "/api/companies/:id/budgets/overview",
+  "/api/companies/:id/budgets/policies", "/api/companies/:id/chats/:id", "/api/companies/:id/projects",
+  "/api/heartbeat-runs/:id", "/api/instance/settings/experimental", "/api/issues/:id",
+  "/api/issues/:id/comments", "/api/issues/:id/runs", "/api/projects/:id", "/api/tool-connections/:id/installs",
+]);
+
+function requestFailureCause(error: unknown) {
+  // Playwright wraps Node transport failures. Its first line can identify the
+  // failure type, but the message and call log can contain request data.
+  if (!(error instanceof Error)) return "unknown";
+  const code = (error as NodeJS.ErrnoException).code;
+  const firstLine = error.message.split("\n", 1)[0]?.replace(/^apiRequestContext\.fetch: /, "") ?? "";
+  if (error.name === "TimeoutError" || code === "ETIMEDOUT" || /^Timeout \d+ms exceeded\.?$/.test(firstLine)) return "timeout";
+  if (code === "ECONNRESET" || /^(?:socket hang up|read ECONNRESET)$/.test(firstLine)) return "connection_reset";
+  if (code === "ECONNREFUSED" || /^connect ECONNREFUSED\b/.test(firstLine)) return "connection_refused";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || /^getaddrinfo (?:ENOTFOUND|EAI_AGAIN)\b/.test(firstLine)) return "dns";
+  return "unknown";
+}
+
 /** Bounded Retry-After in milliseconds (seconds form only), else the fixed backoff. */
 function retryDelay(response: { headers?: () => Record<string, string> } | undefined, attempt: number) {
   const seconds = Number(response?.headers?.()["retry-after"]);
@@ -39,8 +61,14 @@ export class ConnectionApi {
           timeout: attempt === 1 ? timeout : Math.max(1, deadline - Date.now()) });
         if (response.ok()) return response;
         failure = new ConnectionFailure(`api_status_${response.status()}`);
-      } catch {
-        failure = new ConnectionFailure("api_request_failed");
+      } catch (error) {
+        const operation = target.pathname.replace(/(?<=\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\/|$)/gi, ":id");
+        failure = new ConnectionFailure("api_request_failed", {
+          method: /^(GET|POST|PATCH|PUT|DELETE|HEAD)$/.test(method) ? method : "unknown",
+          operation: diagnosticOperations.has(operation) ? operation : "unknown",
+          cause: requestFailureCause(error),
+          attempt,
+        });
       }
       const wait = retryDelay(response, attempt);
       if (attempt >= attempts || !isTransientConnectionFailure(failure) || Date.now() + wait + 1_000 > deadline) throw failure;
