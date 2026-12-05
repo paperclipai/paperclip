@@ -715,6 +715,21 @@ export const chatActions = pgTable(
       .on(table.companyId, table.endpointId, sql`(${table.payload}->'session'->>'issueId')`, table.updatedAt)
       .where(sql`${table.kind} = 'github_review_publication' and ${table.status} = 'processed'`)
       .concurrently(),
+    index("chat_actions_github_run_publications_idx")
+      .on(
+        table.companyId,
+        table.endpointId,
+        sql`(${table.payload}->'session'->>'issueId')`,
+        sql`(${table.payload}->'session'->>'runId')`,
+      )
+      .where(sql`${table.kind} = 'github_review_publication'`)
+      .concurrently(),
+    index("chat_actions_pending_work_idx")
+      .on(table.kind, table.createdAt, table.id)
+      .where(
+        sql`${table.status} IN ('received', 'processing', 'queued', 'provider_confirmed', 'admitting', 'resolving', 'validating', 'dispatching') OR (${table.kind} = 'failed_run_retry' AND ${table.status} IN ('issued', 'processing')) OR (${table.status} = 'failed' AND ${table.result}->>'retryable' = 'true')`,
+      )
+      .concurrently(),
     index("chat_actions_github_terminal_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
       and ${table.status} = 'processed' and ${table.deliveryId} is not null
       and coalesce(${table.result}->>'final', 'false') <> 'true'`),
