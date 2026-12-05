@@ -1519,6 +1519,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
     }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
+    if (nativeReviewContext && issueId && !await getNativeReviewAssignment(db, {
+      companyId: run.companyId, issueId, agentId: run.agentId, contextSnapshot: context,
+      ignoreAgentInvokability: true,
+    })) {
+      const errorCode = "native_review_assignment_no_longer_available";
+      const cancelled = await cancelRunIfStillQueued(run.id, {
+        finishedAt: new Date(), error: "The review assignment is no longer available.", errorCode,
+      });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt ?? new Date(), error: errorCode });
+        await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn",
+          message: "Queued review run was cancelled because its review assignment is no longer available.", payload: { code: errorCode } });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      return null;
+    }
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
     if (
       issueId &&
