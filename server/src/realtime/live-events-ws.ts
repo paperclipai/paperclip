@@ -290,6 +290,17 @@ export function setupLiveEventsWebSocketServer(
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case" && (typeof event.payload.entityId !== "string"
         || !(await canActorReadCase(db, context!.actor, { id: event.payload.entityId, companyId: event.companyId })))) return null;
+      if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
+        // Recents receipts are personal: only the owner's connections receive
+        // them, with no details, so the owner's other clients refetch the list.
+        const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+          ? event.payload.details as Record<string, unknown> : {};
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        if (!viewerId || details.userId !== viewerId) return null;
+        return { ...event, payload: {
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+        } };
+      }
       if (context!.actor.source === "local_implicit") {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
           const identity = await readActivityIdentity(event);

@@ -111,7 +111,7 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
   const [refusedResume] = await input.tx.select({ reason: refusalReason }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, run.id),
     inArray(refusalReason, [...NATIVE_RESUME_REFUSAL_REASONS]),
-    sql`coalesce(${environmentLeases.metadata}->>'runnerTaskResumeFrom', '') <> ''`,
+    sql`coalesce(${environmentLeases.metadata}#>>'{runnerTaskAdmissionRejection,resumeFrom}', ${environmentLeases.metadata}->>'runnerTaskResumeFrom', '') <> ''`,
   )).limit(1);
   if (!refusedResume) return null;
   const reason = refusedResume.reason as NativeResumeRefusalReason;

@@ -3,9 +3,27 @@ import type { RequestHandler, Response } from "express";
 
 export const AUTHORIZATION_READ_MAX_AGE_MS = 2_000;
 
-type ReadScope = { open: boolean; entries: Map<string, { value: Promise<unknown>; readAt: number }> };
+type ReadScope = { open: boolean; check?: boolean; entries: Map<string, { value: Promise<unknown>; readAt: number }> };
 
 const reads = new AsyncLocalStorage<ReadScope>();
+
+/** One authorization pass, never the mutation or a later reauthorization. */
+export function withFreshAuthorizationReads<T>(check: () => Promise<T>): Promise<T> {
+  const scope: ReadScope = { open: true, check: true, entries: new Map() };
+  return reads.run(scope, async () => {
+    try { return await check(); }
+    finally { scope.open = false; scope.entries.clear(); }
+  });
+}
+
+export function readOncePerAuthorizationCheck<T>(key: string, read: () => Promise<T>): Promise<T> {
+  return authorizationCheckScopeActive() ? readOncePerRequest(key, read) : read();
+}
+
+export function authorizationCheckScopeActive(): boolean {
+  const scope = reads.getStore();
+  return scope?.check === true && scope.open;
+}
 
 function closeWhenResponseStarts(res: Response, close: () => void) {
   const { write, flushHeaders, writeHead } = res;

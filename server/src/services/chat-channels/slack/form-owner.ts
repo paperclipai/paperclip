@@ -5,7 +5,7 @@ import { reconcileSlackFormNormalAck } from "./form-ack-work.js";
 import { HttpError } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@paperclipai/db";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { resolveChatQuestionFormOpen, type ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
@@ -17,6 +17,24 @@ import { slackFormSetupRecord, parseSlackFormBinding, parseSlackFormPublicEnroll
 import { slackFormConnectorIdentity, type SlackFormConnectorIdentity } from "./cloud-consumer.js";
 
 type Tx = Pick<Db, "select" | "insert" | "update">;
+export const SLACK_FORM_ENROLLMENT_PENDING_REASON = "form_publication_enrollment_pending";
+export async function clearWaitingSlackFormPublicationDeadlines(
+  tx: Pick<Db, "update">,
+  endpoint: { companyId: string; id: string },
+): Promise<void> {
+  await tx
+    .update(chatPublications)
+    .set({ nextAttemptAt: null, updatedAt: new Date() })
+    .where(
+      and(
+        eq(chatPublications.companyId, endpoint.companyId),
+        eq(chatPublications.endpointId, endpoint.id),
+        eq(chatPublications.state, "retry"),
+        eq(chatPublications.redactedError, SLACK_FORM_ENROLLMENT_PENDING_REASON),
+        isNotNull(chatPublications.nextAttemptAt),
+      ),
+    );
+}
 export type SlackFormProtocol = (input: { subject: string; companyId: string; operation: Record<string, unknown> }) => Promise<unknown>;
 function attention(code: string): never { throw new SlackCloudReceiptError(code, "attention"); }
 function object(value: unknown): Record<string, unknown> {
@@ -53,6 +71,10 @@ export async function stageSlackFormEnrollment(tx: Tx, input: { enrollment: Slac
   const payload = { enrollment, subject: input.subject, environment: input.environment };
   if (existing) {
     if (existing.kind !== "slack_form_owner" || !Object.keys(payload).every(key => isDeepStrictEqual(existing.payload[key], Reflect.get(payload, key)))) return attention("form_owner_custody_changed");
+    if (existing.result?.phase === "enrolled") {
+      await notifyChatPublicationWork(tx);
+      await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: endpoint.companyId, id: endpoint.id });
+    }
     return existing.id;
   }
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.connectionEvents);
@@ -96,11 +118,12 @@ export async function reconcileSlackFormEnrollment(db: Db, input: { actionId: st
     const currentLive = intent.result?.desiredActive !== false && current && ["active", "verifying", "attention"].includes(current.status) && currentSetup?.runtimeGeneration === enrollment.runtimeGeneration
       && currentSetup?.slackCloudInstanceId === enrollment.instanceId && currentSetup?.slackCloudSubject === subject && isDeepStrictEqual(projectSlackFormPublicEnrollment(current), enrollment);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.connectionEvents);
+    await notifyChatPublicationWork(tx);
     await tx.update(chatActions).set({ payload: { ...intent.payload, binding }, result: { phase: currentLive ? "enrolled" : "retired_cleanup", nextAttemptAt: currentLive ? null : new Date().toISOString() }, updatedAt: new Date() }).where(eq(chatActions.id, intent.id));
     if (currentLive) {
       await tx.update(chatEndpoints).set({ setup: sql`jsonb_set(${chatEndpoints.setup}, '{slackCloudForms}', ${JSON.stringify(binding)}::jsonb)` }).where(and(eq(chatEndpoints.id, current.id), eq(chatEndpoints.companyId, current.companyId)));
-      await notifyChatPublicationWork(tx);
     }
+    await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: row.companyId, id: row.endpointId });
     });
     return;
   }
@@ -173,6 +196,7 @@ export async function stageSlackFormOwnerConfiguration(tx: Tx, endpointId: strin
   const [connection] = await tx.select().from(toolConnections).where(and(eq(toolConnections.id, endpoint.connectionId), eq(toolConnections.companyId, endpoint.companyId))).limit(1);
   const rows = await tx.select().from(chatActions).where(and(eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
     eq(chatActions.kind, "slack_form_owner"))).for("update");
+  let deactivated = false;
   for (const row of rows) {
     const enrollment = parseSlackFormPublicEnrollment(row.payload.enrollment);
     if (enrollment.instanceId !== identity.instanceId || row.payload.environment !== identity.environment || typeof row.payload.subject !== "string"
@@ -181,9 +205,16 @@ export async function stageSlackFormOwnerConfiguration(tx: Tx, endpointId: strin
       && enrollment.runtimeGeneration === setup.runtimeGeneration && setup.slackCloudRetiredGeneration !== enrollment.runtimeGeneration
       && isDeepStrictEqual(projectSlackFormPublicEnrollment(endpoint), enrollment)) continue;
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.connectionEvents);
+    if (!deactivated) {
+      await notifyChatPublicationWork(tx);
+      deactivated = true;
+    }
     await tx.update(chatActions).set({ status: "issued", result: { ...row.result, desiredActive: false,
       phase: row.payload.binding ? "retired_cleanup" : "staged", nextAttemptAt: new Date().toISOString() }, updatedAt: new Date() })
       .where(and(eq(chatActions.id, row.id), eq(chatActions.companyId, row.companyId)));
+  }
+  if (deactivated) {
+    await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: endpoint.companyId, id: endpoint.id });
   }
 }
 export async function reconcilePendingSlackFormWork(db: Db, input: { identity: SlackFormConnectorIdentity | null; protocol: SlackFormProtocol;
@@ -215,10 +246,13 @@ export async function reconcilePendingSlackFormWork(db: Db, input: { identity: S
         const [current] = await tx.select().from(chatActions).where(and(eq(chatActions.id, row.id), eq(chatActions.companyId, row.companyId))).for("update");
         if (!current || !isDeepStrictEqual(current, failureSnapshot)) return;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connectionEvents);
+        const wakePublications = row.kind === "slack_form_owner" && permanent;
+        if (wakePublications) await notifyChatPublicationWork(tx);
         const attempts = typeof current.result?.attempts === "number" ? Math.min(current.result.attempts + 1, 1000000) : 1;
         await tx.update(chatActions).set({ status: permanent ? "attention" : current.status, result: { ...current.result, attempts, failureCode: code,
           failureReason: error instanceof PaperclipCloudConnectorError ? error.brokerReason ?? null : null,
           nextAttemptAt: permanent ? null : new Date(Date.now() + Math.min(300000, 5000 * 2 ** Math.min(attempts - 1, 6))).toISOString() }, updatedAt: new Date() }).where(eq(chatActions.id, current.id));
+        if (wakePublications) await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: current.companyId, id: current.endpointId });
       });
     } catch (writeError) { throw new AggregateError([error, writeError], "Slack form owner failure and durable retry failure"); }
     input.report(code, row.id);

@@ -822,33 +822,10 @@ describe("native status authority", () => {
     }
   });
 
-  it.each(["current_track", "task_wide"] as const)("saves and wakes the agent a %s blocker names as its owner", (scope) => {
-    const action = "Review the release notes draft.";
-    expect(
-      arbitrate({
-        agentBlockerRecoverable: true,
-        assessment: assessment({
-          reportedDisposition: "blocked",
-          hasBlockingRemainingWork: true,
-          blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "reviewer", scope, unblockAction: action },
-        }),
-      }),
-    ).toEqual(
-      expect.objectContaining({
-        toStatus: "blocked",
-        handoffAgentId: "reviewer",
-        unblockDescriptor: { owner: { agentId: "reviewer" }, action },
-        // bind_blocker wakes a non-board owner; the reporting agent is not re-woken.
-        effects: [{ kind: "bind_blocker", owner: { agentId: "reviewer" }, action }],
-      }),
-    );
-  });
-
-  it.each(["current_track", "task_wide"] as const)("falls back to board without handoff when a %s named-agent blocker is assignment-locked", (scope) => {
+  it.each(["current_track", "task_wide"] as const)("falls back to board without reassigning when a non-dependency %s blocker names another agent", (scope) => {
     const action = "Review the release notes draft.";
     const decision = arbitrate({
       agentBlockerRecoverable: true,
-      blockerHandoffLocked: true,
       assessment: assessment({
         reportedDisposition: "blocked",
         hasBlockingRemainingWork: true,
@@ -862,34 +839,42 @@ describe("native status authority", () => {
         effects: [{ kind: "bind_blocker", owner: "board", action }],
       }),
     );
-    expect(decision.handoffAgentId).toBeUndefined();
+    expect("handoffAgentId" in decision).toBe(false);
   });
 
-  it("carries named-agent handoff on a dependency-gated block while preserving the dependency gate", () => {
-    const action = "Review after upstream finishes.";
-    const blocked = assessment({
+  it("keeps the reporting agent as owner on a dependency-gated block even when blocker.owner names another agent", () => {
+    const action = "Wait for the upstream dependency task to finish.";
+    const namedOther = assessment({
       reportedDisposition: "blocked",
       blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "reviewer", scope: "current_track", unblockAction: action },
     });
-    expect(arbitrate({ assessment: blocked, hasUnresolvedIssueBlockers: true })).toEqual(
+    const decision = arbitrate({ assessment: namedOther, hasUnresolvedIssueBlockers: true });
+    expect(decision).toEqual(
       expect.objectContaining({
         toStatus: "blocked",
         reasonCode: "durable_dependency_blocker_bound",
-        handoffAgentId: "reviewer",
-        unblockDescriptor: { owner: { agentId: "reviewer" }, action },
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
         effects: [],
       }),
     );
-    const locked = arbitrate({ assessment: blocked, hasUnresolvedIssueBlockers: true, blockerHandoffLocked: true });
-    expect(locked).toEqual(
+    expect("handoffAgentId" in decision).toBe(false);
+
+    // An unresolved or deprecated agent name on a dependency-gated block also
+    // stays with the reporting agent rather than paging the board.
+    const unresolvedAgent = assessment({
+      reportedDisposition: "blocked",
+      blocker: { boardOwned: true, ownerKind: "agent", ownerAgentId: null, scope: "current_track", unblockAction: action },
+    });
+    const unresolvedDecision = arbitrate({ assessment: unresolvedAgent, hasUnresolvedIssueBlockers: true });
+    expect(unresolvedDecision).toEqual(
       expect.objectContaining({
         toStatus: "blocked",
         reasonCode: "durable_dependency_blocker_bound",
-        unblockDescriptor: { owner: "board", action },
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
         effects: [],
       }),
     );
-    expect(locked.handoffAgentId).toBeUndefined();
+    expect("handoffAgentId" in unresolvedDecision).toBe(false);
   });
 
   it("preserves an authorized task monitor wait even when unresolved issue blockers exist", () => {

@@ -1,6 +1,6 @@
 import { useState } from "react";
-import type { BudgetIncident } from "@paperclipai/shared";
-import { AlertOctagon, AlertTriangle, ArrowUpRight, PauseCircle } from "lucide-react";
+import type { BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
+import { AlertOctagon, AlertTriangle, ArrowUpRight } from "lucide-react";
 import { formatCents } from "../lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,20 +27,33 @@ function incidentStateLabel(incident: BudgetIncident) {
 
 export function BudgetIncidentCard({
   incident,
+  policy,
   onRaiseAndResume,
+  onAllowUnpricedUsage,
   onKeepPaused,
   isMutating,
 }: {
   incident: BudgetIncident;
+  policy?: BudgetPolicySummary | null;
   onRaiseAndResume: (amountCents: number) => void;
+  onAllowUnpricedUsage?: () => void;
   onKeepPaused: () => void;
   isMutating?: boolean;
 }) {
   const isWarning = incident.thresholdType === "soft";
+  const effectiveObserved = policy ? policy.observedAmount : incident.amountObserved;
+  const effectiveLimit = policy ? policy.amount : incident.amountLimit;
+  const isIncompleteAccountingHardStop =
+    incident.thresholdType === "hard" &&
+    (policy
+      ? (policy.unpricedUsageBlocked ??
+        (policy.unpricedUsagePolicy !== "allow" &&
+          (policy.unpricedEventCount > 0 || (policy.status === "hard_stop" && policy.observedAmount < policy.amount))))
+      : incident.amountObserved < incident.amountLimit);
   const [draftAmount, setDraftAmount] = useState(
     centsInputValue(isWarning
-      ? Math.max(incident.amountObserved, incident.amountLimit) + 1000
-      : Math.max(incident.amountObserved + 1000, incident.amountLimit)),
+      ? Math.max(effectiveObserved, effectiveLimit) + 1000
+      : Math.max(effectiveObserved + 1000, effectiveLimit)),
   );
   const parsed = parseDollarInput(draftAmount);
   const stateLabel = incidentStateLabel(incident);
@@ -62,9 +75,11 @@ export function BudgetIncidentCard({
             </div>
             <CardTitle className={isWarning ? "mt-1 text-base" : "mt-1 text-base text-red-950 dark:text-red-50"}>{incident.scopeName}</CardTitle>
             <CardDescription className={isWarning ? "mt-1" : "mt-1 text-red-900/75 dark:text-red-100/70"}>
-              {incident.thresholdType === "hard" && incident.amountObserved < incident.amountLimit
-                ? `Accounting is incomplete. Known spend is ${formatCents(incident.amountObserved)}; review pending or unpriced usage in the budget policy.`
-                : `Spending reached ${formatCents(incident.amountObserved)} against a limit of ${formatCents(incident.amountLimit)}.`}
+              {isIncompleteAccountingHardStop
+                ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused on unpriced or pending usage.`
+                : isWarning
+                  ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · work continues.`
+                  : `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused.`}
             </CardDescription>
           </div>
           {isWarning ? (
@@ -79,57 +94,56 @@ export function BudgetIncidentCard({
         </div>
       </CardHeader>
       <CardContent className="space-y-4 px-5 pb-5 pt-0">
-        {isWarning ? (
-          <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-950/90 dark:text-amber-50/90">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              Spending crossed the warning threshold. This warning does not pause work.
+        {isIncompleteAccountingHardStop ? null : (
+          <div className="rounded-xl border border-border/60 bg-background/60 p-3">
+            <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+              New budget (USD)
+            </label>
+            <div className="mt-2 flex flex-col gap-3 sm:flex-row">
+              <Input
+                value={draftAmount}
+                onChange={(event) => setDraftAmount(event.target.value)}
+                inputMode="decimal"
+                placeholder="0.00"
+              />
+              <Button
+                className="gap-2"
+                disabled={isMutating || parsed === null || parsed <= effectiveObserved}
+                onClick={() => {
+                  if (typeof parsed === "number") onRaiseAndResume(parsed);
+                }}
+              >
+                <ArrowUpRight className="h-4 w-4" />
+                {isMutating ? "Applying..." : isWarning ? "Raise budget" : "Raise budget & resume"}
+              </Button>
             </div>
-          </div>
-        ) : (
-          <div className="flex items-start gap-2 rounded-xl border border-red-400/20 bg-red-500/10 px-3 py-2 text-sm text-red-950/90 dark:text-red-50/90">
-            <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              {incident.scopeType === "project"
-                ? "Project execution is paused. New work in this project will not start until you resolve the budget incident."
-                : "This scope is paused. New heartbeats will not start until you resolve the budget incident."}
-            </div>
+            {parsed !== null && parsed <= effectiveObserved ? (
+              <p className="mt-2 text-xs text-red-700 dark:text-red-200/80">
+                Must exceed current spend.
+              </p>
+            ) : null}
           </div>
         )}
 
-        <div className="rounded-xl border border-border/60 bg-background/60 p-3">
-          <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
-            New budget (USD)
-          </label>
-          <div className="mt-2 flex flex-col gap-3 sm:flex-row">
-            <Input
-              value={draftAmount}
-              onChange={(event) => setDraftAmount(event.target.value)}
-              inputMode="decimal"
-              placeholder="0.00"
-            />
-            <Button
-              className="gap-2"
-              disabled={isMutating || parsed === null || parsed <= incident.amountObserved}
-              onClick={() => {
-                if (typeof parsed === "number") onRaiseAndResume(parsed);
-              }}
-            >
-              <ArrowUpRight className="h-4 w-4" />
-              {isMutating ? "Applying..." : isWarning ? "Raise budget" : "Raise budget & resume"}
-            </Button>
-          </div>
-          {parsed !== null && parsed <= incident.amountObserved ? (
-            <p className="mt-2 text-xs text-red-700 dark:text-red-200/80">
-              The new budget must exceed current observed spend.
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {isIncompleteAccountingHardStop && !onAllowUnpricedUsage ? (
+            <p className="text-xs text-muted-foreground">
+              Allow unpriced usage in the budget policy to resume.
             </p>
+          ) : (
+            <Button variant="ghost" size="sm" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
+              {isWarning ? "Dismiss warning" : "Keep paused"}
+            </Button>
+          )}
+          {isIncompleteAccountingHardStop && onAllowUnpricedUsage ? (
+            <Button size="sm" disabled={isMutating} onClick={onAllowUnpricedUsage}>
+              {isMutating ? "Applying..." : "Allow unpriced usage"}
+            </Button>
+          ) : isIncompleteAccountingHardStop ? (
+            <Button variant="ghost" size="sm" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
+              Keep paused
+            </Button>
           ) : null}
-        </div>
-
-        <div className="flex justify-end">
-          <Button variant="ghost" className="text-muted-foreground" disabled={isMutating} onClick={onKeepPaused}>
-            {isWarning ? "Dismiss warning" : "Keep paused"}
-          </Button>
         </div>
       </CardContent>
     </Card>

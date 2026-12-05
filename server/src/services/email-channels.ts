@@ -1332,7 +1332,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             current.companyId,
             current.assignedAgentId,
           );
-          const defaults = resolveChatExecutionDefaults(current.executionDefaults, null);
+          const defaults = resolveChatExecutionDefaults(current.provider, current.executionDefaults, null);
           if ("projectId" in placement && defaults.projectId !== undefined && defaults.projectId !== placement.projectId) {
             throw forbidden("Default project conflicts with the assigned agent's trust boundary");
           }

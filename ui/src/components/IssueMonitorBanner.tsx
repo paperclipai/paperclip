@@ -47,9 +47,10 @@ export function isWaitingMonitorState(state: MonitorDisplayState): boolean {
   return WAITING_STATES.includes(state);
 }
 
-export function hasVisibleMonitorSurface(issue: Issue): boolean {
+export function hasVisibleMonitorSurface(issue: Issue, hasActiveRun = false): boolean {
   const derived = deriveMonitorState(issue);
-  return isWaitingMonitorState(derived.state) && derived.nextCheckAt !== null;
+  return isWaitingMonitorState(derived.state) && derived.nextCheckAt !== null
+    && !(derived.source === "monitor" && hasActiveRun);
 }
 
 export interface MonitorSurfaceCopy {
@@ -61,15 +62,13 @@ export interface MonitorSurfaceCopy {
   bannerMeta: string[];
   /** Muted detail line for the composer strip. */
   stripMeta: string[];
+  /** Optional state-specific hint rendered beneath the strip metadata inside the left column. */
+  stripHint?: string;
   /** `warning` (amber) once overdue, `info` (blue) while still on schedule. */
   tone: "info" | "warning";
   workspaceWait?: boolean;
   pullRequestReview?: boolean;
-  automaticChecksPaused?: boolean;
   checkUnavailable?: boolean;
-  executionWait?: boolean;
-  /** Waiting for AI account usage; a reply rechecks usage instead of starting work outright. */
-  usageWait?: boolean;
 }
 
 function capitalize(value: string): string {
@@ -90,6 +89,7 @@ export function buildMonitorSurfaceCopy(
   hasActiveRun = false,
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
+  if (derived.source === "monitor" && hasActiveRun) return null;
 
   if (derived.source === "monitor" && areAutomaticMonitorChecksPaused({ status: issueStatus })) {
     const canCheckNow = canCheckIssueMonitorNow({ status: issueStatus }, derived.serviceName);
@@ -102,7 +102,6 @@ export function buildMonitorSurfaceCopy(
       bannerMeta: [hint],
       stripMeta: [hint],
       tone: "info",
-      automaticChecksPaused: true,
       checkUnavailable: !canCheckNow,
     };
   }
@@ -113,6 +112,7 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Waiting for the sandbox provider",
       bannerMeta: ["The sandbox provider is unavailable. Work continues automatically when it is back."],
       stripMeta: ["Work continues automatically when the sandbox provider is back."],
+      stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
     };
@@ -124,6 +124,7 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Waiting for workspace",
       bannerMeta: ["Another task is using this workspace. Work starts automatically when it is available."],
       stripMeta: ["Work starts automatically when the workspace is available."],
+      stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
     };
@@ -132,25 +133,13 @@ export function buildMonitorSurfaceCopy(
   const eta = formatMonitorEta(derived.nextCheckAt, now); // "in 2h 12m" | "due now" | "overdue by 18m"
   const absolute = formatMonitorAbsolute(derived.nextCheckAt, {}, now); // local time, e.g. "Today, 4:08 PM"
   const awaitingPullRequestReview = derived.source === "monitor" && derived.serviceName?.toLowerCase() === "github" && pendingPullRequestReviews > 0;
-  if (derived.source === "monitor" && hasActiveRun) {
-    const hint = "The check can start after the current run finishes saving its work.";
-    return {
-      bannerTitle: "Monitor waits for current run",
-      stripTitle: "Monitor waits for current run",
-      bannerMeta: [hint, `Scheduled for ${absolute} (your time)`],
-      stripMeta: [hint, `Scheduled for ${absolute}`],
-      tone: "info",
-      executionWait: true,
-      checkUnavailable: true,
-      pullRequestReview: awaitingPullRequestReview,
-    };
-  }
   if (awaitingPullRequestReview) {
     return {
       bannerTitle: "Pull request review requested",
       stripTitle: "Pull request review requested",
       bannerMeta: [`Next check ${eta} · ${absolute} (your time)`],
       stripMeta: [`Next check ${eta} · ${absolute}`],
+      stripHint: "Review on GitHub, then check status to have the agent verify the result.",
       tone: derived.state === "overdue" ? "warning" : "info",
       pullRequestReview: true,
     };
@@ -161,8 +150,8 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Pool exhausted",
       bannerMeta: [`Usage recheck ${eta} · ${absolute} (your time)`, "Tasks with a selected account keep it while waiting. Work resumes when usage permits or the agent uses a different account."],
       stripMeta: [`Usage recheck ${eta} · ${absolute}`, "Tasks with a selected account keep it while waiting."],
+      stripHint: "Sending a reply checks usage again now. The agent starts as soon as usage is available.",
       tone: "info",
-      usageWait: true,
     };
   }
 
@@ -321,7 +310,7 @@ export function IssueMonitorBanner({
       tone={copy.tone}
       icon={Clock}
       title={copy.bannerTitle}
-      className={cn("relative my-3", canCancel && "pr-12")}
+      className={cn("relative my-3 sm:items-center", canCancel && "pr-12")}
       actions={onCheckNow && !copy.workspaceWait && !copy.checkUnavailable ? <CheckNowButton onCheckNow={onCheckNow} checkingNow={checkingNow} reviewRequested={copy.pullRequestReview} /> : null}
     >
       {canCancel ? <CancelMonitorButton key={issue.id} onCancel={onCancelMonitor} /> : null}
@@ -336,8 +325,7 @@ export function IssueMonitorBanner({
 
 /**
  * Slim, inline (not sticky) strip anchored directly above the reply composer.
- * Mirrors the banner's monitor state and reminds the reader that replying wakes
- * the agent early (PAP-14557 decisions 2 + wireframe 02).
+ * Mirrors the banner's monitor state.
  */
 export function IssueMonitorComposerStrip({
   issue,
@@ -356,32 +344,22 @@ export function IssueMonitorComposerStrip({
     <div
       role="note"
       data-testid="issue-monitor-composer-strip"
-      className={cn("rounded-lg border border-border bg-muted/30 px-3 py-2", className)}
+      className={cn("flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 px-3 py-2", className)}
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 items-start gap-2">
-          <Clock className={cn("mt-0.5 h-4 w-4 shrink-0", issue.displayStatus === "monitoring" ? "text-(--status-task-icon-monitoring)" : "text-muted-foreground")} aria-hidden="true" />
-          <div className="flex min-w-0 flex-col gap-2">
-            <div className="text-sm font-medium text-foreground">{copy.stripTitle}</div>
-            {copy.pullRequestReview ? <IssuePullRequestLinks products={reviews} /> : null}
-            <div className="text-xs text-muted-foreground">{copy.stripMeta.join(" · ")}</div>
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex min-w-0 items-start gap-2">
+            <Clock className={cn("mt-0.5 h-4 w-4 shrink-0", issue.displayStatus === "monitoring" ? "text-(--status-task-icon-monitoring)" : "text-muted-foreground")} aria-hidden="true" />
+            <div className="flex min-w-0 flex-col gap-2">
+              <div className="text-sm font-medium text-foreground">{copy.stripTitle}</div>
+              {copy.pullRequestReview ? <IssuePullRequestLinks products={reviews} /> : null}
+              <div className="text-xs text-muted-foreground">{copy.stripMeta.join(" · ")}</div>
+            </div>
           </div>
+          {copy.stripHint ? <p className="text-xs text-muted-foreground">{copy.stripHint}</p> : null}
         </div>
         {onCheckNow && !copy.workspaceWait && !copy.checkUnavailable ? <CheckNowButton onCheckNow={onCheckNow} checkingNow={checkingNow} reviewRequested={copy.pullRequestReview} /> : null}
       </div>
-      {!copy.automaticChecksPaused ? (
-        <p className="mt-1.5 text-xs text-muted-foreground">
-          {copy.pullRequestReview && copy.executionWait
-            ? "Review on GitHub while the current run finishes saving its work."
-            : copy.pullRequestReview
-            ? "Review on GitHub, then check status to have the agent verify the result."
-            : copy.workspaceWait || copy.executionWait
-            ? "You can keep sending instructions while the agent waits."
-            : copy.usageWait
-            ? "Sending a reply checks usage again now. The agent starts as soon as usage is available."
-            : "Sending a reply wakes the agent now — before the scheduled check."}
-        </p>
-      ) : null}
       {checkError ? <p role="alert" className="text-sm text-destructive">{checkError}</p> : null}
     </div>
   );
