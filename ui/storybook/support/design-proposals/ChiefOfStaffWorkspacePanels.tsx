@@ -13,10 +13,12 @@ import {
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
+import { Identity, deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { AgentStatusCapsule, IssueStatusBadge } from "@/components/StatusBadge";
 import { StatusIcon } from "@/components/StatusIcon";
 import { TaskRowGroup } from "@/components/TaskRowGroup";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -26,10 +28,56 @@ import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { cn } from "@/lib/utils";
 import {
   chiefOfStaffAgent,
+  getTaskAssigneeLabel,
   workspaceAgents,
   type DelegatedTaskRecord,
   type WorkspaceDocumentRecord,
 } from "./chief-of-staff-workspace-data";
+
+export function TaskAssigneeInline({
+  record,
+  avatarSize = 16,
+  emphasize = false,
+  className,
+}: {
+  record: DelegatedTaskRecord;
+  avatarSize?: 16 | 20;
+  emphasize?: boolean;
+  className?: string;
+}) {
+  if (record.assignee) {
+    return (
+      <span className={cn("inline-flex min-w-0 items-center gap-1", emphasize && "gap-1.5", className)}>
+        <AgentAvatar agent={record.assignee} size={avatarSize} />
+        <span className={cn("truncate", emphasize && "font-semibold")}>{record.assignee.name}</span>
+      </span>
+    );
+  }
+  if (record.assigneeUser) {
+    return (
+      <Identity
+        name={record.assigneeUser.name}
+        size="sm"
+        className={cn(emphasize && "font-semibold", className)}
+      />
+    );
+  }
+  return <span className={cn("truncate text-muted-foreground", className)}>Unassigned</span>;
+}
+
+function TaskAssigneeAvatarOnly({ record }: { record: DelegatedTaskRecord }) {
+  if (record.assignee) {
+    return <AgentAvatar agent={record.assignee} size={16} />;
+  }
+  if (record.assigneeUser) {
+    return (
+      <Avatar size="xs" aria-hidden="true">
+        <AvatarFallback>{deriveInitials(record.assigneeUser.name)}</AvatarFallback>
+      </Avatar>
+    );
+  }
+  return null;
+}
 
 export type TaskStatusFilter = "all" | "active" | "in_review" | "blocked" | "done";
 
@@ -55,7 +103,7 @@ function matchesFilter(task: DelegatedTaskRecord, filter: TaskStatusFilter) {
 function matchesSearch(task: DelegatedTaskRecord, query: string) {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
-  return `${task.issue.identifier ?? ""} ${task.issue.title} ${task.assignee.name}`.toLowerCase().includes(needle);
+  return `${task.issue.identifier ?? ""} ${task.issue.title} ${getTaskAssigneeLabel(task)}`.toLowerCase().includes(needle);
 }
 
 export function TasksPanel({
@@ -278,10 +326,7 @@ export function TasksPanel({
                           <span className="text-destructive">· Blocked</span>
                         ) : null}
                       </span>
-                      <span className="inline-flex min-w-0 items-center gap-1">
-                        <AgentAvatar agent={root.assignee} size={16} />
-                        <span className="truncate">{root.assignee.name}</span>
-                      </span>
+                      <TaskAssigneeInline record={root} />
                     </span>
                   </button>
                 </div>
@@ -333,10 +378,7 @@ export function TasksPanel({
                                   <span className="text-destructive">· Needs decision</span>
                                 ) : null}
                               </span>
-                              <span className="inline-flex min-w-0 items-center gap-1">
-                                <AgentAvatar agent={child.assignee} size={16} />
-                                <span className="truncate">{child.assignee.name}</span>
-                              </span>
+                              <TaskAssigneeInline record={child} />
                             </span>
                           </button>
                         </div>
@@ -394,10 +436,7 @@ export function TaskDetailPanel({
         <CardContent className="space-y-3 px-4">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="shrink-0 text-muted-foreground">Assignee</span>
-            <span className="inline-flex min-w-0 items-center gap-1.5 text-foreground">
-              <AgentAvatar agent={task.assignee} size={20} />
-              <span className="truncate font-semibold">{task.assignee.name}</span>
-            </span>
+            <TaskAssigneeInline record={task} avatarSize={20} emphasize className="text-foreground" />
           </div>
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="text-muted-foreground">Status</span>
@@ -453,7 +492,7 @@ export function TaskDetailPanel({
                   <span className="block truncate text-sm text-foreground">{subtask.issue.title}</span>
                   <span className="font-mono text-xs text-muted-foreground">{subtask.issue.identifier}</span>
                 </span>
-                <AgentAvatar agent={subtask.assignee} size={16} />
+                <TaskAssigneeAvatarOnly record={subtask} />
               </button>
             ))}
           </div>
@@ -465,11 +504,14 @@ export function TaskDetailPanel({
         variant="outline"
         size="sm"
         className="w-full"
-        onClick={() =>
+        onClick={() => {
+          const ownerLabel = task.assignee?.name ?? task.assigneeUser?.name ?? null;
           onAskChiefOfStaff(
-            `Give me a quick status check on ${task.issue.identifier} (${task.issue.title}) and whether ${task.assignee.name} needs anything.`,
-          )
-        }
+            ownerLabel
+              ? `Give me a quick status check on ${task.issue.identifier} (${task.issue.title}) and whether ${ownerLabel} needs anything.`
+              : `Give me a quick status check on ${task.issue.identifier} (${task.issue.title}) and who should pick it up.`,
+          );
+        }}
       >
         <Sparkles className="size-3.5" aria-hidden />
         Ask Chief of Staff about {task.issue.identifier}
@@ -549,7 +591,7 @@ export function ContextPanel({
         <h3 className="text-sm font-semibold text-foreground">Delegated team</h3>
         <div className="divide-y divide-border rounded-lg border border-border bg-card">
           {workspaceAgents.map((agent) => {
-            const assignedCount = tasks.filter((item) => item.assignee.id === agent.id).length;
+            const assignedCount = tasks.filter((item) => item.assignee?.id === agent.id).length;
             return (
               <div key={agent.id} className="flex items-center gap-2.5 px-3 py-2.5">
                 <AgentAvatar agent={agent} size={24} />
@@ -680,7 +722,7 @@ export function TeamPanel({
       </div>
       <div className="space-y-3">
         {specialists.map((agent) => {
-          const owned = tasks.filter((record) => record.assignee.id === agent.id);
+          const owned = tasks.filter((record) => record.assignee?.id === agent.id);
           return (
             <Card key={agent.id} elevation="low" className="gap-2 py-3">
               <CardContent className="space-y-2.5 px-3.5">

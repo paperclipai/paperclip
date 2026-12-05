@@ -1,7 +1,8 @@
 import type { Agent, AttentionItem, Issue } from "@paperclipai/shared";
 import type { TaskChatMessageItem } from "@/components/task-chat/task-chat-model";
 import { pendingAskUserQuestionsInteraction } from "@/fixtures/issueThreadInteractionFixtures";
-import { createIssue, storybookAgents, storybookHiredAgent } from "../../fixtures/paperclipData";
+import { formatAssigneeUserLabel } from "@/lib/assignees";
+import { createIssue, storybookAgents, storybookAuthSession, storybookHiredAgent } from "../../fixtures/paperclipData";
 
 const BASE_TIME = new Date("2026-10-27T15:30:00.000Z").getTime();
 const minutesAgo = (minutes: number) => new Date(BASE_TIME - minutes * 60_000);
@@ -80,12 +81,29 @@ export const workspaceAgents: Agent[] = [
 
 export const workspaceAgentMap = new Map(workspaceAgents.map((agent) => [agent.id, agent]));
 
+const WORKSPACE_USER_LABELS = new Map<string, string>([
+  ["user-board", "Board Operator"],
+  ["user-product", "Product Lead"],
+]);
+
+export interface DelegatedTaskAssigneeUser {
+  id: string;
+  name: string;
+}
+
 export interface DelegatedTaskRecord {
   issue: Issue;
-  assignee: Agent;
+  assignee: Agent | null;
+  assigneeUser?: DelegatedTaskAssigneeUser | null;
   summary: string;
   latestUpdate: string;
   blockedReason?: string;
+}
+
+export function getTaskAssigneeLabel(record: DelegatedTaskRecord): string {
+  if (record.assignee) return record.assignee.name;
+  if (record.assigneeUser) return record.assigneeUser.name;
+  return "Unassigned";
 }
 
 function makeDelegatedTask(input: {
@@ -94,13 +112,16 @@ function makeDelegatedTask(input: {
   title: string;
   status: Issue["status"];
   parentId?: string | null;
-  assignee: Agent;
+  assignee?: Agent | null;
+  assigneeUser?: DelegatedTaskAssigneeUser | null;
   updatedMinutesAgo: number;
   summary: string;
   latestUpdate: string;
   blockedReason?: string;
 }): DelegatedTaskRecord {
   const updatedAt = minutesAgo(input.updatedMinutesAgo);
+  const assignee = input.assignee ?? null;
+  const assigneeUser = assignee ? null : (input.assigneeUser ?? null);
   const issue = createIssue({
     id: input.id,
     identifier: `PAP-${input.number}`,
@@ -109,8 +130,8 @@ function makeDelegatedTask(input: {
     description: input.summary,
     status: input.status,
     parentId: input.parentId ?? null,
-    assigneeAgentId: input.assignee.id,
-    assigneeUserId: null,
+    assigneeAgentId: assignee?.id ?? null,
+    assigneeUserId: assigneeUser?.id ?? null,
     createdByAgentId: chiefOfStaffAgent.id,
     createdByUserId: null,
     checkoutRunId: input.status === "in_progress" ? `run-${input.id}` : null,
@@ -123,7 +144,8 @@ function makeDelegatedTask(input: {
 
   return {
     issue,
-    assignee: input.assignee,
+    assignee,
+    assigneeUser,
     summary: input.summary,
     latestUpdate: input.latestUpdate,
     blockedReason: input.blockedReason,
@@ -137,15 +159,23 @@ export function createDelegatedTaskRecord(input: {
   status?: Issue["status"];
   priority?: Issue["priority"];
   assigneeAgentId?: string | null;
+  assigneeUserId?: string | null;
   parentId?: string | null;
 }): DelegatedTaskRecord {
-  const assignee =
-    (input.assigneeAgentId ? workspaceAgentMap.get(input.assigneeAgentId) : undefined) ??
-    engineerAgent;
+  const assignee = input.assigneeAgentId ? (workspaceAgentMap.get(input.assigneeAgentId) ?? null) : null;
+  const currentUserId = storybookAuthSession.user?.id ?? null;
+  const assigneeUser =
+    !assignee && input.assigneeUserId
+      ? {
+          id: input.assigneeUserId,
+          name: formatAssigneeUserLabel(input.assigneeUserId, currentUserId, WORKSPACE_USER_LABELS) ?? "Board member",
+        }
+      : null;
   const status: Issue["status"] = input.status ?? "todo";
   const summary =
     input.description?.trim() ||
     "Created from the Chief of Staff workspace and queued for specialist execution.";
+  const assigneeLabel = assignee?.name ?? assigneeUser?.name ?? null;
   const record = makeDelegatedTask({
     id: `cos-task-${input.number}`,
     number: input.number,
@@ -153,9 +183,10 @@ export function createDelegatedTaskRecord(input: {
     status,
     parentId: input.parentId ?? null,
     assignee,
+    assigneeUser,
     updatedMinutesAgo: 0,
     summary,
-    latestUpdate: `Assigned to ${assignee.name} via New task.`,
+    latestUpdate: assigneeLabel ? `Assigned to ${assigneeLabel} via New task.` : "Created via New task (unassigned).",
   });
 
   if (input.priority) {

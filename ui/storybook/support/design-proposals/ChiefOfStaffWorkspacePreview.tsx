@@ -41,6 +41,7 @@ import {
   ContextPanel,
   DocumentDetailPanel,
   FilesPanel,
+  TaskAssigneeInline,
   TaskDetailPanel,
   TasksPanel,
   TeamPanel,
@@ -56,6 +57,7 @@ import {
   createDelegatedTaskRecord,
   createInitialDelegatedTasks,
   createInitialMessages,
+  getTaskAssigneeLabel,
   workspaceAgentMap,
   workspaceAgents,
   workspaceDocuments,
@@ -187,6 +189,7 @@ function installChiefOfStaffWorkspaceFixtures({
             ? (body.priority as Issue["priority"])
             : "medium";
         const assigneeAgentId = typeof body.assigneeAgentId === "string" ? body.assigneeAgentId : null;
+        const assigneeUserId = typeof body.assigneeUserId === "string" ? body.assigneeUserId : null;
         const parentId = typeof body.parentId === "string" ? body.parentId : null;
 
         const record = createDelegatedTaskRecord({
@@ -196,6 +199,7 @@ function installChiefOfStaffWorkspaceFixtures({
           status: rawStatus,
           priority: rawPriority,
           assigneeAgentId,
+          assigneeUserId,
           parentId,
         });
         onTaskCreated(record);
@@ -216,6 +220,16 @@ function installChiefOfStaffWorkspaceFixtures({
       path: /\/api\/companies\/[^/]+\/agents$/,
       method: "GET",
       read: () => workspaceAgents,
+    },
+    {
+      path: /\/api\/companies\/[^/]+\/skills$/,
+      method: "GET",
+      read: () => [],
+    },
+    {
+      path: /\/api\/companies\/[^/]+\/routines$/,
+      method: "GET",
+      read: () => [],
     },
   ]);
 }
@@ -256,8 +270,7 @@ function DelegatedTaskReferenceRow({
         </span>
       ) : null}
       <span className="hidden shrink-0 items-center gap-1.5 sm:inline-flex">
-        <AgentAvatar agent={record.assignee} size={16} />
-        <span className="text-xs text-muted-foreground">{record.assignee.name}</span>
+        <TaskAssigneeInline record={record} className="text-xs text-muted-foreground" />
       </span>
       <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" aria-hidden />
     </button>
@@ -575,7 +588,7 @@ function ChiefOfStaffWorkspaceContent({
         items: tasks.slice(0, 6).map((record) => ({
           id: `task:${record.issue.id}`,
           label: `${record.issue.identifier} · ${record.issue.title}`,
-          description: record.assignee.name,
+          description: getTaskAssigneeLabel(record),
           icon: <StatusIcon {...taskStatusIconProps(record.issue)} size="sm" />,
           alreadyOpen: openIds.has(`task:${record.issue.id}`),
         })),
