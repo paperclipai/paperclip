@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseEnvContents } from "dotenv";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import {
   activityLog,
   agents,
@@ -3913,8 +3913,17 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     expect(worktreeOp!.metadata!.baseRef).toBe("origin/master");
   }, 10_000);
 
-  it("removes a created git worktree and branch during cleanup", async () => {
+  it.each([
+    { layout: "standard", separate: false, hasProject: true },
+    { layout: "separate Git directory", separate: true, hasProject: true },
+    { layout: "separate Git directory without a project path", separate: true, hasProject: false },
+  ])("removes a created git worktree and branch during cleanup ($layout)", async ({ separate, hasProject }) => {
     const repoRoot = await createTempRepo();
+    if (separate) {
+      const storage = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-git-"));
+      onTestFinished(() => fs.rm(storage, { recursive: true, force: true }));
+      await runGit(repoRoot, ["init", "--separate-git-dir", path.join(storage, "metadata")]);
+    }
 
     const workspace = await realizeExecutionWorkspace({
       base: {
@@ -3964,7 +3973,7 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
         },
       },
       projectWorkspace: {
-        cwd: repoRoot,
+        cwd: hasProject ? repoRoot : null,
         cleanupCommand: null,
       },
     });
