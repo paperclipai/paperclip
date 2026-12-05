@@ -15,6 +15,13 @@ function confirmationAudienceKey(row: { issueId: string; addresseeUserId?: strin
   return `${row.issueId}:${row.addresseeUserId ?? ""}:${row.addresseeAgentId ?? ""}`;
 }
 
+const PLAN_DOCUMENT_TARGET = { type: "issue_document", key: "plan" } as const;
+
+export function isPlanDocumentTarget(payload: unknown) {
+  const target = (payload as { target?: Partial<typeof PLAN_DOCUMENT_TARGET> } | null)?.target;
+  return target?.type === PLAN_DOCUMENT_TARGET.type && target.key === PLAN_DOCUMENT_TARGET.key;
+}
+
 function payloadFlag(payload: unknown, key: string) {
   return Boolean(payload && typeof payload === "object" && key in payload && (payload as Record<string, unknown>)[key]);
 }
@@ -48,7 +55,9 @@ export function collapsePendingConfirmationsToNewest<T extends {
   addresseeUserId?: string | null;
   addresseeAgentId?: string | null;
 }>(rows: T[], newestSettledConfirmationAt: ReadonlyMap<string, Date> = new Map()) {
-  const independent = (row: T) => payloadFlag(row.payload, "qualityReview") || governedAction(row.payload);
+  const independent = (row: T) => isPlanDocumentTarget(row.payload)
+    || payloadFlag(row.payload, "qualityReview")
+    || governedAction(row.payload);
   const newestByGroup = new Map<string, T>();
   for (const row of rows) {
     if (row.kind !== "request_confirmation" || independent(row)) continue;
@@ -90,6 +99,10 @@ export async function loadNewestSettledConfirmationAt(db: Db, companyId: string,
     inArray(issueThreadInteractions.status, [...SETTLED_CONFIRMATION_STATUSES]),
     sql`jsonb_typeof(${issueThreadInteractions.payload}->'qualityReview') is distinct from 'object'`,
     sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
+    sql`(
+      ${issueThreadInteractions.payload}->'target'->>'type' = ${PLAN_DOCUMENT_TARGET.type}
+      and ${issueThreadInteractions.payload}->'target'->>'key' = ${PLAN_DOCUMENT_TARGET.key}
+    ) is not true`,
   )).groupBy(issueThreadInteractions.issueId, issueThreadInteractions.addresseeUserId, issueThreadInteractions.addresseeAgentId);
   return new Map(rows.map((row) => [confirmationAudienceKey(row), new Date(row.createdAt)]));
 }

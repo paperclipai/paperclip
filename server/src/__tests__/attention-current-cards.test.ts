@@ -210,6 +210,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     addresseeUserId?: string | null;
     payload?: typeof issueThreadInteractions.$inferInsert.payload;
     ageDays?: number;
+    status?: "accepted" | "rejected" | "answered" | "expired";
     dismissedAt?: Date | null;
   }) {
     const id = randomUUID();
@@ -219,7 +220,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       companyId: input.companyId,
       issueId: input.issueId,
       kind: input.kind ?? "request_confirmation",
-      status: "pending",
+      status: input.status ?? "pending",
       title: "Approve the plan",
       createdByAgentId: input.workerId,
       addresseeUserId: input.addresseeUserId ?? null,
@@ -234,6 +235,46 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
   async function list(companyId: string, userId: string, view?: AttentionFeedView) {
     return (await attentionService(db).list(companyId, { userId, view })).items;
   }
+
+  it("keeps pending plan approvals and ordinary confirmations independent of settled plan revisions", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const issueId = await insertIssue({ companyId, createdByUserId: SCOTT });
+    const common = { companyId, issueId, workerId, addresseeUserId: SCOTT };
+    const documentPayload = (key: string) => ({
+      version: 1 as const, prompt: "Approve this revision?",
+      target: { type: "issue_document" as const, key, revisionId: randomUUID() },
+    });
+    const oldOrdinary = await insertInteraction({ ...common, ageDays: 8 });
+    const plan = await insertInteraction({ ...common, ageDays: 7, payload: documentPayload("plan") });
+    const settledOrdinary = await insertInteraction({ ...common, ageDays: 6, status: "accepted", payload: documentPayload("notes") });
+    const currentOrdinary = await insertInteraction({ ...common, ageDays: 5 });
+    for (const [index, status] of (["accepted", "rejected", "answered", "expired"] as const).entries()) {
+      await insertInteraction({ ...common, ageDays: 4 - index, status, payload: documentPayload("plan") });
+    }
+    const otherRecipient = await insertInteraction({ ...common, addresseeUserId: DOTTA, ageDays: 8 });
+
+    const [mine, all, otherMine] = await Promise.all([
+      list(companyId, SCOTT, "mine"),
+      list(companyId, SCOTT, "all"),
+      list(companyId, DOTTA, "mine"),
+    ]);
+    const interactionIds = (items: AttentionItem[]) => items
+      .filter(item => item.sourceKind === "issue_thread_interaction")
+      .map(item => item.subject.id);
+    expect(interactionIds(mine)).toEqual(expect.arrayContaining([plan, currentOrdinary]));
+    expect(interactionIds(mine)).toHaveLength(2);
+    expect(interactionIds(all)).toEqual(interactionIds(mine));
+    expect(interactionIds(otherMine)).toEqual([otherRecipient]);
+    const summary = await attentionService(db).summary(companyId, { userId: SCOTT });
+    expect(summary.deskBadgeCount).toBe(interactionIds(mine).length);
+
+    await db.update(issueThreadInteractions).set({ status: "cancelled" })
+      .where(eq(issueThreadInteractions.id, currentOrdinary));
+    const afterCancellation = interactionIds(await list(companyId, SCOTT, "mine"));
+    expect(afterCancellation).toEqual([plan]);
+    expect(afterCancellation).not.toContain(oldOrdinary);
+    expect(afterCancellation).not.toContain(settledOrdinary);
+  });
 
   it.each(["done", "cancelled"])("keeps unresolved ownership recovery visible when a task is %s", async (status) => {
     const { companyId } = await seedCompany();
