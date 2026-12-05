@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { chatIdentityLinks, type Db } from "@paperclipai/db";
 import { logActivity } from "../../activity-log.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -9,20 +9,23 @@ export async function revokeGitHubEndpointIdentityLinks(
   endpoint: { id: string; companyId: string; connectionId: string },
   audit: ConnectionManagementContext["audit"],
 ) {
-  const linkedLinks = and(
+  // Revoke pending links too: a confirm that read the endpoint as active
+  // before this removal would otherwise turn its pending row into a linked
+  // row on an archived endpoint.
+  const liveLinks = and(
     eq(chatIdentityLinks.companyId, endpoint.companyId),
     eq(chatIdentityLinks.endpointId, endpoint.id),
-    eq(chatIdentityLinks.status, "linked"),
+    ne(chatIdentityLinks.status, "revoked"),
   );
   // Register the authority-change intent before the write, per
   // rules/sleep-aware-background-work.mdc.
-  const linked = await tx
+  const live = await tx
     .select({ id: chatIdentityLinks.id })
     .from(chatIdentityLinks)
-    .where(linkedLinks)
+    .where(liveLinks)
     .for("update");
   let revoked: { id: string }[] = [];
-  if (linked.length > 0) {
+  if (live.length > 0) {
     await notifyChatCompanyAuthorityChange(tx, { companyId: endpoint.companyId });
     const revokedAt = new Date();
     revoked = await tx
@@ -34,7 +37,7 @@ export async function revokeGitHubEndpointIdentityLinks(
         revokedAt,
         updatedAt: revokedAt,
       })
-      .where(linkedLinks)
+      .where(liveLinks)
       .returning({ id: chatIdentityLinks.id });
   }
   await logActivity(tx, {

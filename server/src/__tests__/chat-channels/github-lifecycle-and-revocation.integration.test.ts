@@ -940,6 +940,22 @@ describeEmbeddedPostgres("chat channels: github lifecycle and revocation", () =>
       }
     });
 
+    it("removal revokes a pending link of the endpoint along with its linked ones", async () => {
+      const f = await reviewBotFixture();
+      const [pendingPrincipal] = await db.insert(chatExternalPrincipals).values({
+        companyId: f.companyId, provider: "github", providerAccountId: f.principal.providerAccountId,
+        externalId: "43", kind: "user", displayName: "Pending", handle: "pending-user", isBot: false,
+      }).returning();
+      await db.insert(chatIdentityLinks).values({ companyId: f.companyId, endpointId: f.endpoint.id,
+        principalId: pendingPrincipal.id, status: "pending", confirmationTokenHash: "pending-token" });
+      expect(await f.service.configure(f.endpoint.id, { action: "remove" }, "owner-user"))
+        .toMatchObject({ status: "archived" });
+      const links = await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.endpointId, f.endpoint.id));
+      expect(links).toHaveLength(2);
+      for (const link of links) expect(link).toMatchObject({ status: "revoked", paperclipUserId: null,
+        confirmationTokenHash: null, revokedAt: expect.any(Date) });
+    });
+
     it("rolls back archival and revocation when the removal audit fails", async () => {
       const f = await reviewBotFixture();
       const before = await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.endpointId, f.endpoint.id));
