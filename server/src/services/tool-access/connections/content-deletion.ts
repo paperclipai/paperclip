@@ -162,6 +162,22 @@ export function settledRunSql(runId: SQL | typeof toolInvocations.runId): SQL {
       and f.phase not in ('committed', 'terminal_failure', 'applied')))`;
 }
 
+function invocationWorkLiveSql(companyId: string): SQL {
+  return sql`((${toolInvocations.runId} is not null and not ${settledRunSql(sql`${toolInvocations.runId}`)})
+    or (${toolInvocations.runId} is null and ${toolInvocations.updatedAt} > now() - interval '10 minutes')
+    or exists (select 1 from ${toolActionRequests} request where request.company_id = ${companyId}
+      and request.invocation_id = ${toolInvocations.id}
+      and request.status in (${listSql(UNSETTLED_ACTION_REQUEST_STATUSES)})))`;
+}
+
+export function openInvocationSql(companyId: string): SQL {
+  return sql`(${toolInvocations.status} in (${listSql(UNSETTLED_INVOCATION_STATUSES)}) and ${invocationWorkLiveSql(companyId)})`;
+}
+
+export function abandonedInvocationSql(companyId: string): SQL {
+  return sql`(${toolInvocations.status} in (${listSql(UNSETTLED_INVOCATION_STATUSES)}) and not ${invocationWorkLiveSql(companyId)})`;
+}
+
 function runsCallingConnectionSql(scope: Scope & { connectionId: string; cutoff: Date }): SQL {
   const calls = sql`${toolInvocations.companyId} = ${scope.companyId} and ${toolInvocations.connectionId} = ${scope.connectionId}
     and ${toolInvocations.createdAt} <= ${scope.cutoff.toISOString()}::timestamptz`;
@@ -349,7 +365,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
   async function invocationsStep(tx: Db, scope: Scope, progress: Progress, deletedAt: string) {
     const cursor = progress.cursor;
     const page = await tx
-      .select({ id: toolInvocations.id, createdAt: toolInvocations.createdAt, runId: toolInvocations.runId, status: toolInvocations.status })
+      .select({ id: toolInvocations.id, createdAt: toolInvocations.createdAt, runId: toolInvocations.runId, open: sql<boolean>`${openInvocationSql(scope.companyId)}` })
       .from(toolInvocations)
       .where(and(
         eq(toolInvocations.companyId, scope.companyId),
@@ -361,7 +377,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .limit(BATCH_SIZE);
     if (page.length === 0) return true;
     const settledRuns = await settledRunIds(tx, [...new Set(page.flatMap((row) => row.runId ? [row.runId] : []))]);
-    const eligible = page.filter((row) => !UNSETTLED_INVOCATION_STATUSES.includes(row.status) && (!row.runId || settledRuns.has(row.runId)));
+    const eligible = page.filter((row) => !row.open && (!row.runId || settledRuns.has(row.runId)));
     progress.counts.itemsInProgress += page.length - eligible.length;
     const ids = eligible.map((row) => row.id);
     if (ids.length > 0) {
@@ -809,7 +825,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       (select count(*) from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${scope.companyId}
         and ${runsInScope} and not ${settledRunSql(sql`${heartbeatRuns.id}`)})
       + (select count(*) from ${toolInvocations} where ${toolInvocations.companyId} = ${scope.companyId}
-        and ${calls} and ${toolInvocations.status} in (${listSql(UNSETTLED_INVOCATION_STATUSES)}))
+        and ${calls} and ${openInvocationSql(scope.companyId)})
       + (select count(*) from ${toolActionRequests} join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId}
         where ${toolActionRequests.companyId} = ${scope.companyId} and ${calls}
           and ${toolActionRequests.status} in (${listSql(UNSETTLED_ACTION_REQUEST_STATUSES)}))
