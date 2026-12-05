@@ -1035,7 +1035,7 @@ describe("the fixture's port probe sees what a wildcard guest's bind sees", () =
   // The CI flake: an outbound socket the kernel autobound on the runner's own
   // address held port 52000, the loopback probe called it free, and the
   // wildcard guests then failed on `EADDRINUSE` with no host listener behind it.
-  it.skipIf(!nonLoopbackIpv4)("reports a port held by an outbound socket on another local address as taken", async () => {
+  it.skipIf(!nonLoopbackIpv4 || process.platform !== "linux")("reports a port held by an outbound socket on another local address as taken", async () => {
     const server = net.createServer().listen(0, nonLoopbackIpv4);
     await new Promise((resolve) => server.once("listening", resolve));
     const client = net.connect({ host: nonLoopbackIpv4, port: (server.address() as net.AddressInfo).port });
