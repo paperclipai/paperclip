@@ -41,6 +41,12 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
+import {
+  CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+  createCloudFastResponseKeyStore,
+  setDefaultCloudFastResponseKeyStore,
+} from "../services/cloud-fast-response-key-store.js";
+import { responsibilitySummaryModelGenerator } from "../services/responsibility-summary-generator.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
@@ -1203,6 +1209,492 @@ describe("fast response accepted turns", () => {
       await instanceSettingsService(db).updateExperimental({
         enableCloudTrialInference: false,
       });
+    }
+  });
+
+  it("uses dedicated cloud_sponsored mode on hosted stacks, overrides legacy company_fast_responses, supports external sponsored turns, and skips customer budgets/costEvents", async () => {
+    const f = await fixture();
+    // Insert a $0 customer budget policy that would block any customer-billed fast response
+    await db.insert(budgetPolicies).values({
+      companyId: f.companyId,
+      scopeType: "company",
+      scopeId: f.companyId,
+      windowKind: "calendar_month_utc",
+      amount: 0,
+      reservationCents: "5",
+      notifyEnabled: false,
+    });
+    // Also mark legacy company_fast_responses as disabled with an old connection to prove cloud_sponsored takes precedence
+    await db
+      .update(companyFastResponses)
+      .set({ enabled: false })
+      .where(eq(companyFastResponses.companyId, f.companyId));
+
+    const sponsoredKey = "sk-or-v1-cloud-sponsored-secret-key-never-leak";
+    const hostedEnv = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-hosted-test",
+      PAPERCLIP_CLOUD_STACK_ID: "stack-hosted-fr",
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 9).toString("base64url"),
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+          status: "active",
+          limitUsdCents: 1000,
+          limitReset: "monthly",
+          spentUsdCents: 10,
+          remainingUsdCents: 990,
+          defaultModel: "openrouter/openai/gpt-oss-120b",
+          apiKey: sponsoredKey,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const keyStore = createCloudFastResponseKeyStore({
+      env: hostedEnv,
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudFastResponseKeyStore(keyStore);
+
+    const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    try {
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const authorizeExternal = vi.fn().mockResolvedValue({
+        agentName: "Alex",
+        message: "Ping from Slack unlinked user",
+        queued: false,
+      });
+      const service = fastResponseService(db, {
+        provider,
+        authorizeExternal,
+        cloudFastResponseKeyStore: keyStore,
+        env: hostedEnv,
+      });
+
+      // Settings report cloud-managed without leaking raw key
+      const settings = await service.settings(f.companyId);
+      expect(settings).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        provider: "openrouter",
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        allowSponsored: true,
+        managedByCloud: true,
+      });
+      expect(JSON.stringify(settings)).not.toContain(sponsoredKey);
+      expect(await service.availability(f.companyId, "alice")).toEqual({ available: true });
+
+      // 1. Authenticated human turn succeeds despite legacy disabled config AND $0 customer budget
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, f.source, {
+          env: hostedEnv,
+          cloudFastResponseKeyStore: keyStore,
+        }),
+      );
+      const [humanReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, f.companyId));
+      expect(humanReq).toBeTruthy();
+
+      const humanResult = await service.process(humanReq!);
+      expect(humanResult.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0]![0]).toMatchObject({
+        credential: sponsoredKey,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        metadata: { provider: "openrouter", method: "api_key" },
+      });
+
+      // Zero customer costEvents and zero customer budgetReservations
+      expect(
+        await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)),
+      ).toHaveLength(0);
+
+      // Receipt comment published
+      const receipts = await db
+        .select()
+        .from(issueComments)
+        .where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.origin, "fast_response")));
+      expect(receipts).toHaveLength(1);
+
+      // History labels Paperclip Cloud and never leaks key
+      const history = await service.history(f.companyId, {
+        type: "board",
+        userId: "alice",
+        source: "session",
+        companyIds: [f.companyId],
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+      });
+      expect(history[0]).toMatchObject({
+        provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        connectionName: "Paperclip Cloud",
+        costCents: null,
+      });
+      expect(JSON.stringify(history)).not.toContain(sponsoredKey);
+
+      // 2. External sponsored turn (e.g. unlinked Slack/email sender) also succeeds
+      const [extComment] = await db
+        .insert(issueComments)
+        .values({
+          companyId: f.companyId,
+          issueId: f.issueId,
+          authorUserId: null,
+          body: "Hello from external Slack user",
+        })
+        .returning();
+      const endpointId = randomUUID();
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            companyId: f.companyId,
+            issueId: f.issueId,
+            agentId: f.agentId,
+            responsibleUserId: null,
+            sponsored: true,
+            endpointId,
+            sourceCommentId: extComment.id,
+            sourceKey: `comment:${extComment.id}`,
+            acceptedAt: new Date(),
+          },
+          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+        ),
+      );
+      const [extReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `comment:${extComment.id}`));
+      expect(extReq).toBeTruthy();
+
+      const extResult = await service.process(extReq!);
+      expect(extResult.status).toBe("succeeded");
+      expect(authorizeExternal).toHaveBeenCalled();
+      expect(
+        await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
+      ).toHaveLength(0);
+
+      // 3. Invalid sponsored turn with linked responsibleUserId is still rejected
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            companyId: f.companyId,
+            issueId: f.issueId,
+            agentId: f.agentId,
+            responsibleUserId: "alice",
+            sponsored: true,
+            endpointId,
+            sourceCommentId: extComment.id,
+            sourceKey: `invalid-sponsored:${randomUUID()}`,
+            acceptedAt: new Date(),
+          },
+          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+        ),
+      );
+      const allReqs = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, f.companyId));
+      expect(allReqs).toHaveLength(2);
+
+      // 4. Stale running cloud_sponsored row settles via sweepPending with zero costEvents/reservations
+      const staleId = randomUUID();
+      await db.insert(fastResponseRequests).values({
+        id: staleId,
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: f.agentId,
+        responsibleUserId: "alice",
+        sourceKey: `stale:${staleId}`,
+        status: "running",
+        provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        acceptedAt: new Date(Date.now() - 120_000),
+        startedAt: new Date(Date.now() - 120_000),
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+      await service.sweepPending();
+      const [settledStale] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.id, staleId));
+      expect(settledStale).toMatchObject({
+        status: "failed",
+        errorCode: "interrupted",
+        costEventId: null,
+        publicationStatus: "suppressed",
+      });
+      expect(
+        await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)),
+      ).toHaveLength(0);
+
+      // 5. Hosted stack without company_fast_responses leaves responsibility summaries cleanly unavailable
+      await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+      const summaryGenerator = responsibilitySummaryModelGenerator(db);
+      expect(
+        await summaryGenerator.availability({
+          companyId: f.companyId,
+          actor: {
+            type: "board",
+            userId: "alice",
+            source: "session",
+            companyIds: [f.companyId],
+            memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+          },
+          feature: "responsibilities.where_things_stand",
+        }),
+      ).toBe(false);
+    } finally {
+      if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+      else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
+      setDefaultCloudFastResponseKeyStore(createCloudFastResponseKeyStore());
+    }
+  });
+
+  it("fails completely silently on hosted cloud errors, OpenRouter 402 cap hits, and enqueue DB hiccups without aborting task creation or touching trial state", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: true,
+      enableCloudTrialInference: false,
+    });
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Hosted Silent Failure Co",
+      issuePrefix: `SF${++sequence}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Morgan",
+      adapterType: "codex_local",
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "alice",
+      membershipRole: "owner",
+      status: "active",
+    });
+
+    const hostedEnv = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-silent-test",
+      PAPERCLIP_CLOUD_STACK_ID: "stack-silent-1",
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 11).toString("base64url"),
+    };
+
+    // Simulate cloud returning active key, then OpenRouter returning HTTP 402 (monthly cap hit)
+    let cloudCalls = 0;
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).endsWith("/v1/tenant/fast-response-key")) {
+        cloudCalls += 1;
+        return new Response(
+          JSON.stringify({
+            provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+            status: "active",
+            limitUsdCents: 1000,
+            limitReset: "monthly",
+            spentUsdCents: 999,
+            remainingUsdCents: 1,
+            defaultModel: FAST_RESPONSE_DEFAULT_MODEL,
+            apiKey: "sk-or-v1-capped-fast-response-key",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const keyStore = createCloudFastResponseKeyStore({
+      env: hostedEnv,
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudFastResponseKeyStore(keyStore);
+
+    const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    // Also attach a trial-inference controller to verify cloud_sponsored NEVER touches trial state
+    const trialController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-trial-key-untouched",
+      },
+      fetchImpl: vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ data: { usage: 0.05, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    });
+    setDefaultCloudTrialInferenceController(trialController);
+    try {
+      // Task + comment creation succeeds even if enqueueFastResponse encounters an internal DB error
+      const createdInTx = await db.transaction(async (tx) => {
+        const [createdIssue] = await tx
+          .insert(issues)
+          .values({
+            id: issueId,
+            companyId,
+            title: "Critical customer task",
+            status: "in_progress",
+            assigneeAgentId: agentId,
+          })
+          .returning();
+        // Force a SQL FK error inside enqueueFastResponse (non-existent companyId) — savepoint must isolate it!
+        await enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            companyId: randomUUID(),
+            issueId: createdIssue.id,
+            agentId,
+            responsibleUserId: "alice",
+            sourceKey: `bad-fk:${randomUUID()}`,
+            acceptedAt: new Date(),
+          },
+          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+        );
+        const [comment] = await tx
+          .insert(issueComments)
+          .values({
+            companyId,
+            issueId: createdIssue.id,
+            authorUserId: "alice",
+            body: "Please inspect this",
+          })
+          .returning();
+        await enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            companyId,
+            issueId: createdIssue.id,
+            agentId,
+            responsibleUserId: "alice",
+            sourceCommentId: comment.id,
+            sourceKey: `comment:${comment.id}`,
+            acceptedAt: comment.createdAt,
+          },
+          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+        );
+        return { createdIssue, comment };
+      });
+      expect(createdInTx.createdIssue.id).toBe(issueId);
+
+      const [req] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, companyId));
+      expect(req).toBeTruthy();
+
+      const provider = vi.fn(async (_input, opts?: { fetch?: typeof fetch }) => {
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return {
+          errorCode: "provider_failed",
+          receipt: fastResponseReceipt(),
+        };
+      });
+      const service = fastResponseService(db, {
+        provider,
+        cloudFastResponseKeyStore: keyStore,
+        env: hostedEnv,
+      });
+
+      const result = await service.process(req!);
+      expect(result.status).toBe("failed");
+      expect(cloudCalls).toBe(1);
+      expect(keyStore.isInCooldown()).toBe(true);
+      // Trial controller state is strictly isolated and never marked exhausted by fast-response 402
+      const trialStatus = await trialController.getCompanyStatus(db, companyId);
+      expect(trialStatus.status).not.toBe("exhausted");
+      expect(trialStatus.llmBlocked).toBe(false);
+
+      // No error comment posted to issue, issue still in_progress, zero customer cost/reservations
+      const comments = await db
+        .select()
+        .from(issueComments)
+        .where(eq(issueComments.issueId, issueId));
+      expect(comments).toHaveLength(1);
+      expect(comments[0]!.origin).toBe("comment");
+      expect(
+        (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status,
+      ).toBe("in_progress");
+      expect(
+        await db.select().from(costEvents).where(eq(costEvents.companyId, companyId)),
+      ).toHaveLength(0);
+
+      // During cooldown, new turns skip enqueuing silently and availability is false
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            companyId,
+            issueId,
+            agentId,
+            responsibleUserId: "alice",
+            sourceKey: `comment:${randomUUID()}`,
+            acceptedAt: new Date(),
+          },
+          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+        ),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.companyId, companyId)),
+      ).toHaveLength(1);
+
+      // Hosted dormant when enableFastResponses is false: legacy row never runs and cloud key store is untouched
+      await instanceSettingsService(db).updateExperimental({ enableFastResponses: false });
+      const freshStore = createCloudFastResponseKeyStore({
+        env: hostedEnv,
+        fetchImpl: vi.fn<typeof fetch>(),
+      });
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            companyId,
+            issueId,
+            agentId,
+            responsibleUserId: "alice",
+            sourceKey: `dormant:${randomUUID()}`,
+            acceptedAt: new Date(),
+          },
+          { env: hostedEnv, cloudFastResponseKeyStore: freshStore },
+        ),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.companyId, companyId)),
+      ).toHaveLength(1);
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+      else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
+      setDefaultCloudFastResponseKeyStore(createCloudFastResponseKeyStore());
     }
   });
 });

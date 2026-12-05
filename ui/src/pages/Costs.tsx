@@ -10,15 +10,16 @@ import { CostDataQualityNotice } from "../components/CostDataQualityNotice";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type {
-  BudgetPolicySummary,
-  CostByAgentModel,
-  CostByBiller,
-  CostByProviderModel,
-  CostWindowSpendRow,
-  FinanceEvent,
-  QuotaWindow,
-  ProviderQuotaResult,
+import {
+  hidesCompanySection,
+  type BudgetPolicySummary,
+  type CostByAgentModel,
+  type CostByBiller,
+  type CostByProviderModel,
+  type CostWindowSpendRow,
+  type FinanceEvent,
+  type QuotaWindow,
+  type ProviderQuotaResult,
 } from "@paperclipai/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
 import { budgetsApi } from "../api/budgets";
@@ -38,7 +39,9 @@ import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -179,6 +182,11 @@ export function Costs({
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const cloudInstance = useCloudInstance();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const hideFastResponsesTab =
+    cloudInstance?.managed === true ||
+    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
 
   const [searchParams, setSearchParams] = useSearchParams();
   const scopedAgentId = searchParams.get("agentId");
@@ -211,8 +219,17 @@ export function Costs({
 
   useEffect(() => {
     const tab = searchParams.get("tab");
-    setMainTab(!lockTab && tab && ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"].includes(tab) ? tab as CostsMainTab : initialTab);
-  }, [initialTab, lockTab, searchParams]);
+    const allowedTabs: CostsMainTab[] = hideFastResponsesTab
+      ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
+      : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
+    const fallbackTab: CostsMainTab =
+      hideFastResponsesTab && initialTab === "fast-responses" ? "overview" : initialTab;
+    setMainTab(
+      !lockTab && tab && allowedTabs.includes(tab as CostsMainTab)
+        ? (tab as CostsMainTab)
+        : fallbackTab,
+    );
+  }, [hideFastResponsesTab, initialTab, lockTab, searchParams]);
 
   const [today, setToday] = useState(() => new Date().toDateString());
   const todayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -751,12 +768,12 @@ export function Costs({
               <TabsTrigger value="billers">Billers</TabsTrigger>
               <TabsTrigger value="finance">Finance</TabsTrigger>
               <TabsTrigger value="decisions">Decisions</TabsTrigger>
-              <TabsTrigger value="fast-responses">Fast responses</TabsTrigger>
+              {!hideFastResponsesTab ? <TabsTrigger value="fast-responses">Fast responses</TabsTrigger> : null}
             </TabsList>
           </div>
         ) : null}
 
-        <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent>
+        {!hideFastResponsesTab ? <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent> : null}
         <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
         <TabsContent value="overview" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
