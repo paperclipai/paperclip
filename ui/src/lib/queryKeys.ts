@@ -20,6 +20,8 @@ export const queryKeys = {
       ["agent-chats", companyId, userId] as const,
     detail: (companyId: string | null, userId: string | null, agentId: string | undefined) =>
       ["agent-chat", companyId, userId, agentId] as const,
+    byRef: (companyId: string | null, agentRef: string | undefined) =>
+      ["agent-chat", "by-ref", companyId, agentRef] as const,
   },
   companies: {
     /**
@@ -684,6 +686,11 @@ export const queryKeys = {
       ["sidebar-preferences", "company-order", userId] as const,
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
+  },
+  recentTasks: {
+    all: (companyId: string) => ["recent-tasks", companyId] as const,
+    list: (companyId: string, userId: string | null | undefined) =>
+      ["recent-tasks", companyId, userId ?? "__local_board__"] as const,
   },
   primaryAgent: {
     mine: (companyId: string, userId: string) => ["primary-agent", companyId, userId] as const,

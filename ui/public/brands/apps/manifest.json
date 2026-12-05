@@ -318,6 +318,12 @@
       "darkAsset": "/brands/apps/linear-dark.svg"
     },
     {
+      "slug": "linkedin",
+      "provider": "LinkedIn",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/linkedin.svg"
+    },
+    {
       "slug": "local-falcon",
       "provider": "Local Falcon",
       "catalogVisible": false,

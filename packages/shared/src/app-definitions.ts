@@ -26,6 +26,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "aws",
   "posthog",
   "linear",
+  "linkedin",
   "google-sheets",
   "context7",
   "shopify",

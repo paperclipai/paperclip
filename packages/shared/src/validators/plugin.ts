@@ -401,6 +401,8 @@ const runtimeActivityIdentifierSchema = z.string().min(1)
   .refine(value => Array.from(value).length <= 160, "Activity identifiers must contain at most 160 code points")
   .regex(/^[^\u0000-\u001f\u007f]+$/);
 
+const taskSidePanelPathSchema = z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*:entityId(?:\/[a-zA-Z0-9_-]+)*$/);
+
 export const pluginUiSlotDeclarationSchema = z.object({
   type: z.enum(PLUGIN_UI_SLOT_TYPES),
   id: z.string().min(1),
@@ -409,7 +411,8 @@ export const pluginUiSlotDeclarationSchema = z.object({
   entityTypes: z.array(z.enum(PLUGIN_UI_SLOT_ENTITY_TYPES)).optional(),
   agentEnvironmentDriver: z.string().min(1).optional(),
   taskSidePanel: z.object({
-    availabilityPath: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*:entityId(?:\/[a-zA-Z0-9_-]+)*$/),
+    availabilityPath: taskSidePanelPathSchema,
+    closePath: taskSidePanelPathSchema.optional(),
     activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict().optional(),
   }).strict().optional(),
   routePath: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, {
@@ -1069,10 +1072,14 @@ export const pluginManifestV1Schema = z.object({
 
   for (const [index, slot] of (manifest.ui?.slots ?? []).entries()) {
     if (!slot.taskSidePanel) continue;
-    const route = manifest.apiRoutes?.find(route => route.path === slot.taskSidePanel!.availabilityPath && route.method === "GET");
-    if (!route || route.auth !== "board" || route.transport
-      || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel availability requires a declared board GET route scoped to agent :entityId", path: ["ui", "slots", index, "taskSidePanel"] });
+    const required = [{ name: "availability", path: slot.taskSidePanel.availabilityPath, method: "GET" }];
+    if (slot.taskSidePanel.closePath) required.push({ name: "close", path: slot.taskSidePanel.closePath, method: "POST" });
+    for (const { name, path, method } of required) {
+      const route = manifest.apiRoutes?.find(route => route.path === path && route.method === method);
+      if (!route || route.auth !== "board" || route.transport
+        || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `taskSidePanel ${name} requires a declared board ${method} route scoped to agent :entityId`, path: ["ui", "slots", index, "taskSidePanel"] });
+      }
     }
   }
 

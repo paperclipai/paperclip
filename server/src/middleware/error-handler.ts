@@ -315,6 +315,16 @@ export function errorHandler(
     return;
   }
 
+  // multer (multipart uploads) rejects with a plain `Error: Request aborted` or
+  // `Error: Request closed` when the client drops the connection before the
+  // body ends. Treat it as a disconnect only when the request stream really
+  // stopped early, so the same text from a connected request is still reported.
+  if (isMultipartClientDisconnect(rootError, req)) {
+    if (!res.headersSent) res.status(499);
+    res.end();
+    return;
+  }
+
   // A route that cancels its work when the response closes (for example a
   // storage read) rejects with AbortError after the client has gone. That
   // rejection is the cancellation, not a server fault. An AbortError while
@@ -401,6 +411,17 @@ export function errorHandler(
       ? { message: rootError.message }
       : {}),
   });
+}
+
+const MULTIPART_CLIENT_DISCONNECT_MESSAGES = new Set(["Request aborted", "Request closed"]);
+
+function isMultipartClientDisconnect(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    req.readableAborted === true
+  );
 }
 
 function shouldExposeTrustedCloudTenantImportError(req: Request) {

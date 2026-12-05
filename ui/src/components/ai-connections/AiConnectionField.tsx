@@ -108,10 +108,14 @@ export function AiConnectionField({
   routerAdapterType?: string;
   onUseHarnessAuth?: () => void;
 }) {
-  const piProvider = adapterType === "pi_local" ? model?.split("/")[0] : undefined;
-  const provider = adapterType === "pi_local" && ["anthropic", "openai", "google", "openrouter"].includes(piProvider ?? "")
-    ? piProvider as AiProvider
-    : adapterType === "pi_local" && value && value.mode !== "router" ? value.provider : aiProviderForAdapter(adapterType);
+  const multiProviderHarness = adapterType === "pi_local" || adapterType === "opencode_local";
+  const supportedMultiProviders = adapterType === "opencode_local"
+    ? ["anthropic", "openai", "google", "openrouter", "xai"]
+    : ["anthropic", "openai", "google", "openrouter"];
+  const modelProvider = multiProviderHarness ? model?.split("/")[0] : undefined;
+  const provider = multiProviderHarness && supportedMultiProviders.includes(modelProvider ?? "")
+    ? modelProvider as AiProvider
+    : multiProviderHarness && value && value.mode !== "router" ? value.provider : aiProviderForAdapter(adapterType);
   const returnFocus = useRef<HTMLElement | null>(null);
   const restoreFocus = (event: Event) => { event.preventDefault(); returnFocus.current?.focus(); };
   const [adopting, setAdopting] = useState(false);
@@ -170,9 +174,12 @@ export function AiConnectionField({
     selectDefault.reset();
     setConnecting(true);
   };
-  const method: AiAuthMethod = (value && value.mode !== "router" && value.mode !== "responsible_user" ? value.method : undefined)
-    ?? accounts.data?.connections.find((account) => account.provider === provider && account.isDefault)?.method
-    ?? (provider === "openrouter" || provider === "google" || provider === "github" ? "api_key" : "subscription");
+  const apiKeyOnlyHarness = adapterType === "pi_local" || adapterType === "opencode_local";
+  const method: AiAuthMethod = apiKeyOnlyHarness
+    ? "api_key"
+    : (value && value.mode !== "router" && value.mode !== "responsible_user" ? value.method : undefined)
+      ?? accounts.data?.connections.find((account) => account.provider === provider && account.isDefault)?.method
+      ?? (provider === "openrouter" || provider === "google" || provider === "github" ? "api_key" : "subscription");
   const compatiblePools = agentId ? accounts.data?.pools?.filter(pool => pool.enabled && pool.members.some(member => isAiConnectionCompatible(member.binding, routerAdapterType ?? adapterType, member.profile.model, member.profile.provider, member.profile.acpxAgent))) ?? [] : [];
   if (!provider) return null;
   if (legacy && !value && !adopting)
@@ -302,7 +309,7 @@ export function AiConnectionField({
             companyId={companyId}
             provider={provider}
             initialMethod={reconnecting?.method ?? method}
-            fixedMethod={Boolean(reconnecting)}
+            fixedMethod={Boolean(reconnecting) || apiKeyOnlyHarness}
             connectionId={reconnecting?.id}
             name={reconnecting?.name ?? `My ${provider === "anthropic" ? "Claude" : provider === "openai" ? "OpenAI" : provider === "xai" ? "Grok" : provider === "google" ? "Antigravity" : provider === "github" ? "GitHub Copilot" : "OpenRouter"} ${method === "subscription" ? "subscription" : "API"}`}
             ownership="personal"

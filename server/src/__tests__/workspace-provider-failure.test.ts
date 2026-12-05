@@ -17,6 +17,7 @@ import {
 import { HttpError } from "../errors.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import {
+  findRetryableWorkspaceStorageSetupCode,
   findWorkspaceProviderFailure,
   readWorkspaceProviderFailure,
   workspaceProviderCallFailure,
@@ -94,7 +95,7 @@ describe("workspace provider call failures", () => {
   });
 
   it("gives every reason a fixed message and a retry decision", () => {
-    const transient = new Set(["storage_pending", "runtime_unavailable", "remote_incomplete", "context_changed", "deadline_exceeded"]);
+    const transient = new Set(["storage_pending", "runtime_unavailable", "runtime_updating", "remote_incomplete", "context_changed", "deadline_exceeded"]);
     for (const reason of WORKSPACE_OPERATION_FAILURE_REASONS) {
       const failure = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private provider text",
         data: { schema: "paperclip/workspace-operation-error/v1", reason } }));
@@ -172,6 +173,48 @@ describe("workspace provider call failures", () => {
       sourceRun: { id: id(13), status: "failed", errorCode: "workspace_storage_pending" },
     });
     expect(JSON.stringify(notice.presentation)).toContain("Project storage was still being prepared");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
+    const saved = readWorkspaceProviderFailure({
+      workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
+    });
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
+      recoveryActionId: id(14),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(15),
+        status: "failed",
+        errorCode: "workspace_storage_incomplete",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Workspace storage operation did not finish");
+    expect(JSON.stringify(notice.metadata)).toContain("Workspace storage operation is incomplete");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("waits for an updating runtime in its own setup lane and names it when that wait ends", async () => {
+    const failure = workspaceProviderCallFailure(await providerRejection(
+      new PluginWorkspaceOperationError("runtime_updating", "private fence holder text")));
+    expect(failure.summary()).toEqual({ kind: "provider", reason: "runtime_updating", retryable: true });
+    expect(failure.message).toBe("The selected runtime is updating; retry the same workspace after the update");
+    expect(failure.message).not.toContain("private");
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_runtime_updating");
+
+    const saved = readWorkspaceProviderFailure({ workspaceProviderFailure: failure.summary() });
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
+      recoveryActionId: id(16),
+      recoveryOwner: null,
+      sourceRun: { id: id(17), status: "failed", errorCode: "workspace_runtime_updating",
+        errorSummary: workspaceProviderFailureMessage(saved) },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Agent computer was still updating");
     expect(notice.body).toContain("no agent work started");
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });

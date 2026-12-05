@@ -2151,25 +2151,8 @@ function StreamlinedInbox({
         if (presence !== "unknown") confirmLocalInboxArchive(context.companyId, id);
       }
     },
-    onSuccess: (_data, id, context) => {
+    onSuccess: (_data, id) => {
       setUndoableArchiveIssueIds((prev) => [...prev.filter((issueId) => issueId !== id), id]);
-      if (surfaceLabel === "Tasks" && context?.account) {
-        const { account } = context;
-        pushToast({
-          id: `archive:${context.companyId}:${id}`,
-          dedupe: false,
-          title: "Task archived",
-          body: issueById.get(id)?.identifier ?? id,
-          tone: "success",
-          ttlMs: 8000,
-          action: {
-            label: "Undo",
-            onClick: () => {
-              if (account.isCurrentAccount()) unarchiveIssueMutation.mutate(id);
-            },
-          },
-        });
-      }
     },
   });
 
