@@ -17,6 +17,7 @@ import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } fr
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import { isGitHubAccessErrorCode } from "../services/tool-access/github-access-errors.js";
 import { forbidden, HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { accessService } from "../services/index.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
