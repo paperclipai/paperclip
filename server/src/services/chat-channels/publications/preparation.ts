@@ -10,6 +10,7 @@ import {
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
+import type { DbTransaction } from "../runtime-types.js";
 
 import {
   chatEndpoints,
@@ -23,6 +24,14 @@ import {
   renderPublicationTransportText,
   splitNativePublicationText,
 } from "../../chat-publication-text-parts.js";
+
+/** Returned only before provider invocation; waiting does not consume a delivery attempt. */
+export type ChatPublicationPreparationWait = Readonly<{
+  kind: "wait";
+  reason: string;
+  retryAfterMs: number;
+  stillWaiting?: (tx: DbTransaction) => Promise<boolean>;
+}>;
 
 type PublicationPreparationOptions = {
   runPublicationToReplace: ReturnType<typeof createChatPublicationReplacement>["runPublicationToReplace"];

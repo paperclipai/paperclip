@@ -157,7 +157,7 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
       issueId,
       authorUserId: "board-user-1",
       body: "secret deleted body",
-      presentation: { kind: "system_notice", tone: "warning" },
+      presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: false },
       metadata: {
         version: 1,
         sections: [{ rows: [{ type: "text", text: "secret metadata" }] }],
@@ -282,6 +282,9 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
       requestedCount: 2,
       includedCount: 1,
       missingCount: 1,
+      cutCount: 0,
+      cutCommentIds: [],
+      cutAttachmentCount: 0,
     });
     expect(JSON.stringify(wakePayload)).not.toContain("FOREIGN-ISSUE-SECRET");
   });
