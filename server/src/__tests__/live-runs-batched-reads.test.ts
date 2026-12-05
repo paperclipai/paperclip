@@ -4,10 +4,11 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { heartbeatRunWatchdogDecisions, heartbeatRuns, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunWatchdogDecisions, heartbeatRuns, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { hasPendingRunCleanup, pendingRunCleanupRunIds } from "../services/execution-blocker.js";
 import {
   canActorReadHeartbeatRun, getHeartbeatRunReadDecisions, redactHeartbeatRunListRow,
 } from "../services/heartbeat-run-privacy.js";
@@ -237,9 +238,86 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     const largeRes = await liveRuns(actorFor(large), large.companyId, second.db);
     expect(smallRes.status).toBe(200);
     expect(largeRes.status).toBe(200);
+    expect(smallRes.headers["server-timing"]).toMatch(/paperclip_live_runs;dur=\d+\.\d+/);
+    expect(largeRes.headers["server-timing"]).toMatch(/paperclip_live_runs;dur=\d+\.\d+/);
     expect(smallRes.body).toHaveLength(smallRuns.length + 1);
     expect(largeRes.body).toHaveLength(largeRuns.length + 1);
     expect(second.statements.length).toBe(first.statements.length);
-    expect(second.statements.length).toBeLessThanOrEqual(24);
+    expect(second.statements.length).toBeLessThanOrEqual(20);
+  });
+
+  it("batches predecessor cleanup checks identically to single-run checks and emits Server-Timing on issue live runs", async () => {
+    const taskId = f.publicIds[0]!;
+    const predActiveLeaseId = randomUUID();
+    const predCleanId = randomUUID();
+    const queuedWithPendingPredId = randomUUID();
+    const tBase = NOW.getTime() - 10 * 60 * 1000;
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: predActiveLeaseId,
+        companyId: f.companyId,
+        agentId: f.readerAgentId,
+        scopeKind: "issue",
+        issueId: taskId,
+        nativeIssueId: taskId,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: taskId },
+      },
+      {
+        id: predCleanId,
+        companyId: f.companyId,
+        agentId: f.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: f.publicIds[1]!,
+        nativeIssueId: f.publicIds[1]!,
+        status: "succeeded",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: f.publicIds[1]! },
+      },
+      {
+        id: queuedWithPendingPredId,
+        companyId: f.companyId,
+        agentId: f.readerAgentId,
+        scopeKind: "issue",
+        issueId: taskId,
+        nativeIssueId: taskId,
+        status: "queued",
+        runtimeMode: "native",
+        createdAt: new Date(tBase + 10_000),
+        contextSnapshot: { issueId: taskId },
+      },
+    ]);
+    await ctx.db.insert(environmentLeases).values({
+      companyId: f.companyId,
+      issueId: taskId,
+      heartbeatRunId: predActiveLeaseId,
+      provider: "local",
+      status: "active",
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+
+    const [singleActive, singleClean, batchedPending] = await Promise.all([
+      hasPendingRunCleanup(ctx.db, f.companyId, predActiveLeaseId),
+      hasPendingRunCleanup(ctx.db, f.companyId, predCleanId),
+      pendingRunCleanupRunIds(ctx.db, f.companyId, [predActiveLeaseId, predCleanId]),
+    ]);
+    expect(singleActive).toBe(true);
+    expect(singleClean).toBe(false);
+    expect([...batchedPending]).toEqual([predActiveLeaseId]);
+
+    const issueRes = await request(app(f.actors["board owner"])).get(`/api/issues/${taskId}/live-runs`);
+    expect(issueRes.status).toBe(200);
+    expect(issueRes.headers["server-timing"]).toMatch(/paperclip_issue_live_runs;dur=\d+\.\d+/);
+    const queuedRow = (issueRes.body as Array<{ id: string; execution?: { cause?: string; phase?: string } }>)
+      .find((row) => row.id === queuedWithPendingPredId);
+    expect(queuedRow?.execution?.phase).toBe("queued");
+    expect(queuedRow?.execution?.cause).toBe("previous_run_settling");
   });
 });
