@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, ne, or, sql } from "drizzle-orm";
 import { connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
+import { readAgentProviderLimitEvidenceAfter } from "../agent-provider-rate-limits.js";
 
 /** Categories that report an exhausted account or request allowance. */
 const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
@@ -117,13 +118,20 @@ function credentialEvidenceFilter(credential: ProviderLimitCredential) {
  * account. Without one no account can be held, so callers skip resolving the
  * account the next run would use. Never decides that a limit applies.
  */
+function evidenceStartedAfterFilter(evidenceAfter: Date | null | undefined) {
+  return evidenceAfter ? [gt(heartbeatRuns.startedAt, evidenceAfter)] : [];
+}
+
 export async function agentHasProviderLimitEvidence(db: Db, input: {
   companyId: string; agentId: string; runId?: string; now: Date;
+  /** Ignores limit runs at or before this time (harness or account change). */
+  evidenceAfter?: Date | null;
 }): Promise<boolean> {
   const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId),
     gte(heartbeatRuns.startedAt, new Date(input.now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    ...evidenceStartedAfterFilter(input.evidenceAfter),
     ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
     or(
       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
@@ -162,6 +170,8 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   /** The quota scope being checked (see PROVIDER_QUOTA_SCOPE_CONTEXT_KEY); null or absent is the default quota. */
   quotaScope?: string | null;
   now: Date;
+  /** Ignores limit runs at or before this time (harness or account change). */
+  evidenceAfter?: Date | null;
 }): Promise<AgentProviderLimitCooldown | null> {
   if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
   const now = input.now.getTime();
@@ -181,6 +191,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+      ...evidenceStartedAfterFilter(input.evidenceAfter),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       ...credentialEvidenceFilter(input.credential),
       // Another quota's limits, and its successes, say nothing about this one.
@@ -229,6 +240,27 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   };
 }
 
+/** True when a succeeded run on this credential and quota finished after `after`. */
+export async function providerLimitHoldClearedBySuccess(db: Db, input: {
+  companyId: string;
+  agentId: string;
+  credential: ProviderLimitCredential;
+  quotaScope: string | null;
+  after: Date;
+  evidenceAfter?: Date | null;
+}): Promise<boolean> {
+  const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.status, "succeeded"),
+    sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) > ${input.after.toISOString()}::timestamptz`,
+    ...evidenceStartedAfterFilter(input.evidenceAfter),
+    ...credentialEvidenceFilter(input.credential),
+    quotaScopeEvidenceFilter(input.quotaScope),
+  )).limit(1);
+  return Boolean(row);
+}
+
 /**
  * Schedules a same-run bootstrap retry after a failure that provably came
  * before provider work. The attempt budget stays with the coordinator; this
@@ -246,6 +278,8 @@ export async function planNativeStartupRetry(input: {
     return { nextAttemptAt: null, providerCooldownAt: null };
   // Limit evidence only refines the schedule. A failed read must not stop the
   // failure from settling, so the retry falls back to plain backoff.
+  const evidenceAfter = await readAgentProviderLimitEvidenceAfter(input.db, input.binding)
+    .then(value => value?.at ?? null, () => null);
   const providerCooldownAt = await input.db
     .select({ contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.binding.companyId), eq(heartbeatRuns.id, input.binding.runId)))
@@ -257,6 +291,7 @@ export async function planNativeStartupRetry(input: {
       // The failure was reported on the account this run started with.
       credential: runProviderLimitCredential(run?.contextSnapshot),
       quotaScope: runProviderQuotaScope(run?.contextSnapshot, run?.runnerProfileJson),
+      evidenceAfter,
       now: input.now,
     })).then((cooldown) => cooldown?.resetAt ?? null, (error: unknown) => {
     logger.warn({ err: error, runId: input.binding.runId }, "native provider limit evidence unavailable");

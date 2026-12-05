@@ -10,6 +10,10 @@ export const PROVIDER_RATE_LIMITS_NOTICE_CATEGORY = "provider.rate_limits";
 export const PROVIDER_RATE_LIMITS_SCHEMA = "paperclip.provider.rate_limits.v1";
 export const PROVIDER_RATE_LIMITS_NOTICE_DETAIL = "rateLimits";
 export const PROVIDER_RATE_LIMITS_STATE_KEY = "providerRateLimits";
+/** ISO timestamp: provider-limit evidence before this time is ignored for the agent. */
+export const PROVIDER_LIMIT_EVIDENCE_AFTER_KEY = "providerLimitEvidenceAfter";
+/** Live quota probe after a harness or account change; scoped to {@link PROVIDER_LIMIT_EVIDENCE_AFTER_KEY}. */
+export const PROVIDER_LIMIT_ADMISSION_PROBE_KEY = "providerLimitAdmissionProbe";
 export const PROVIDER_RATE_LIMIT_WARN_PERCENT = 80;
 
 export type ProviderRateLimitProvider = "openai" | "anthropic";
@@ -155,6 +159,57 @@ export function mergeProviderRateLimitSnapshots(
 
 export function readProviderRateLimits(stateJson: Record<string, unknown> | null | undefined): ProviderRateLimitSnapshot | null {
   return parseProviderRateLimitSnapshot(stateJson?.[PROVIDER_RATE_LIMITS_STATE_KEY]);
+}
+
+export function readProviderLimitEvidenceAfter(stateJson: Record<string, unknown> | null | undefined): string | null {
+  const value = stateJson?.[PROVIDER_LIMIT_EVIDENCE_AFTER_KEY];
+  if (typeof value !== "string" || value.length === 0) return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+export interface ProviderLimitAdmissionProbe {
+  /** Matches the agent's current {@link PROVIDER_LIMIT_EVIDENCE_AFTER_KEY}. */
+  evidenceAfter: string;
+  checkedAt: string;
+  limited: boolean;
+  resetsAt?: string | null;
+  /** Grant the live probe checked; omitted on legacy records. */
+  grantId?: string | null;
+  /** Quota scope checked; null is the credential default. */
+  quotaScope?: string | null;
+}
+
+export interface ProviderLimitAdmissionProbeIdentity {
+  evidenceAfter: string;
+  grantId: string | null;
+  quotaScope: string | null;
+}
+
+export function parseProviderLimitAdmissionProbe(value: unknown): ProviderLimitAdmissionProbe | null {
+  const raw = value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  if (!raw || typeof raw.evidenceAfter !== "string" || typeof raw.checkedAt !== "string" || typeof raw.limited !== "boolean") return null;
+  if (!Number.isFinite(Date.parse(raw.evidenceAfter)) || !Number.isFinite(Date.parse(raw.checkedAt))) return null;
+  const resetsAt = typeof raw.resetsAt === "string" && Number.isFinite(Date.parse(raw.resetsAt)) ? raw.resetsAt : null;
+  const grantId = raw.grantId === undefined ? undefined
+    : (typeof raw.grantId === "string" && raw.grantId.length > 0 ? raw.grantId : null);
+  const quotaScope = raw.quotaScope === undefined ? undefined
+    : (typeof raw.quotaScope === "string" && raw.quotaScope.length > 0 ? raw.quotaScope : null);
+  return { evidenceAfter: raw.evidenceAfter, checkedAt: raw.checkedAt, limited: raw.limited, resetsAt, grantId, quotaScope };
+}
+
+export function readProviderLimitAdmissionProbe(stateJson: Record<string, unknown> | null | undefined): ProviderLimitAdmissionProbe | null {
+  return parseProviderLimitAdmissionProbe(stateJson?.[PROVIDER_LIMIT_ADMISSION_PROBE_KEY]);
+}
+
+/** True when a stored probe covers this cutoff, grant, and quota scope. */
+export function providerLimitAdmissionProbeMatches(
+  stateJson: Record<string, unknown> | null | undefined,
+  identity: ProviderLimitAdmissionProbeIdentity,
+): boolean {
+  const probe = readProviderLimitAdmissionProbe(stateJson);
+  if (!probe || probe.evidenceAfter !== identity.evidenceAfter) return false;
+  if (probe.grantId === undefined) return false;
+  return (probe.grantId ?? null) === identity.grantId && (probe.quotaScope ?? null) === identity.quotaScope;
 }
 
 export interface ProviderRateLimitSummary {
