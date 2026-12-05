@@ -127,7 +127,11 @@ an existing item in Recents does not move it to the top; items re-sort only
 when new activity occurs. Any task a person opens is eligible for their Recents,
 including routine, channel, and agent-created tasks. When a person runs a
 routine manually, the task that run creates goes to the top of their Recents at
-once, before they open it. Neither of these adds the task to Mine.
+once, before they open it. Neither of these adds the task to Mine. The server
+keeps each person’s recent tasks per company (the newest 200), so every browser
+and device shows the same list in the same order, and a change on one client
+reaches the others through live updates. The first visit after this change
+imports the list that the browser kept locally.
 
 Standard Recents also shows recent chats and projects.
 The Coordinator sidebar pins **Plugins** above **More** by default. Users can

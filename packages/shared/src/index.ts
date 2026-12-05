@@ -1908,6 +1908,17 @@ export {
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
 export {
+  importRecentTasksSchema,
+  recordRecentTaskSchema,
+  type ImportRecentTasks,
+  type RecordRecentTask,
+} from "./validators/recent-tasks.js";
+export {
+  RECENT_TASKS_MAX_ENTRIES,
+  type RecentTaskList,
+  type RecentTaskRecord,
+} from "./types/recent-tasks.js";
+export {
   resourceMembershipStateSchema,
   updateDocumentResourceMembershipSchema,
   updateResourceMembershipSchema,
