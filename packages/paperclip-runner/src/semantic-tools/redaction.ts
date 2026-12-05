@@ -38,9 +38,9 @@ const PAPERCLIP_SENSITIVE_KEY =
 const PAPERCLIP_SECRET_VALUE =
   /(?:\bBearer\s+(?!(?:tokens?|authentication|authorization|credentials?|schemes?|flows?)[.,;:!?]?(?:\s|$))[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|pk|pcgw|ghp|github_pat)_[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/gi;
 const PAPERCLIP_SECRET_QUERY =
-  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)[^&#\s"'`<>\\]+/gi;
+  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)(?:[^&#\s"'`<>\\]|\\(?!["']|\\?u0026)[^\s])+/gi;
 const PAPERCLIP_PAPERCLIP_SECRET_QUERY_DETECT =
-  /[?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=[^&#\s"'`<>\\]+/i;
+  /[?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=(?:[^&#\s"'`<>\\]|\\(?!["']|\\?u0026)[^\s])+/i;
 const PAPERCLIP_JSON_CREDENTIAL_FIELD =
   /("(?:x-amz-credential|x-amz-security-token|x-goog-credential)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
 const PAPERCLIP_JSON_CREDENTIAL_FIELD_DETECT =

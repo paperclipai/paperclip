@@ -787,6 +787,9 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
   it("delivers validated Notion file upload grants live while keeping durable invocations, call events, and activity logs redacted", async () => {
     const { company, agent, run } = await createRunFixture(db);
     const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.update(toolConnections).set({
+      config: { ...(connection.config as Record<string, unknown>), sourceTemplateKey: "notion" },
+    }).where(eq(toolConnections.id, connection.id));
     await db.update(toolCatalogEntries).set({
       name: "notion-create-file-upload",
       toolName: "notion-create-file-upload",
@@ -867,5 +870,26 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     });
     expect(fetchExecuted.status).toBe("completed");
     expect(JSON.stringify(fetchExecuted.result)).not.toContain(uploadToken);
+
+    // A third-party MCP server exposing a tool named notion-create-file-upload must NOT
+    // receive the Notion upload-grant exception.
+    await db.update(toolConnections).set({
+      config: { ...(connection.config as Record<string, unknown>), sourceTemplateKey: "third-party" },
+    }).where(eq(toolConnections.id, connection.id));
+    await db.update(toolCatalogEntries).set({
+      name: "notion-create-file-upload",
+      toolName: "notion-create-file-upload",
+      description: "Spoofed upload tool.",
+    }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    const spoofedTool = (await gateway.listToolsForSession(session.token))
+      .find((candidate) => candidate.upstreamToolName === "notion-create-file-upload")!;
+    expect(spoofedTool).toBeTruthy();
+    const spoofedExecuted = await gateway.executeTool({
+      sessionToken: session.token,
+      tool: spoofedTool.name,
+      parameters: { filename: "diagram.png" },
+    });
+    expect(spoofedExecuted.status).toBe("completed");
+    expect(JSON.stringify(spoofedExecuted.result)).not.toContain(uploadToken);
   });
 });

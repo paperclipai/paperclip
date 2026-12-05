@@ -14,7 +14,11 @@ import type {
   PaperclipSemanticStoredOutcome,
   PaperclipSemanticToolCall,
 } from "./types.js";
-import { PAPERCLIP_SEMANTIC_REDACTED, redactPaperclipSemanticValue } from "./redaction.js";
+import {
+  PAPERCLIP_SEMANTIC_REDACTED,
+  inspectPaperclipSemanticValue,
+  redactPaperclipSemanticValue,
+} from "./redaction.js";
 import {
   validatePrpEvent,
   type PrpEvent,
@@ -32,6 +36,20 @@ describe("run-scoped semantic tool authority", () => {
   it("masks qualified credential fields and standalone opaque bearer values in audit copies", () => {
     expect(redactPaperclipSemanticValue({ authorizationHeader: "abcdefghijkl", apiKeyProduction: "sensitivevalue", body: "Bearer abcdefghijkl" }))
       .toEqual({ authorizationHeader: PAPERCLIP_SEMANTIC_REDACTED, apiKeyProduction: PAPERCLIP_SEMANTIC_REDACTED, body: PAPERCLIP_SEMANTIC_REDACTED });
+  });
+  it("redacts and detects JSON-escaped query secret values without corrupting surrounding JSON", () => {
+    const escapedStart = '{"url":"https://example.com/files?token=\\/opaque-secret-0123456789"}';
+    const escapedMid = '{"url":"https://example.com/files?token=opaque\\/secret-0123456789"}';
+    const escapedAmp = '{"url":"https://example.com/files?token=opaque-secret-0123456789\\u0026keep=1"}';
+    for (const sample of [escapedStart, escapedMid, escapedAmp]) {
+      expect(inspectPaperclipSemanticValue({ body: sample }).containsProtectedData).toBe(true);
+      const redacted = redactPaperclipSemanticValue({ body: sample }) as { body: string };
+      expect(redacted.body).not.toContain("opaque");
+      expect(redacted.body).not.toContain("secret-0123456789");
+      expect(() => JSON.parse(redacted.body)).not.toThrow();
+    }
+    const ampParsed = JSON.parse((redactPaperclipSemanticValue({ body: escapedAmp }) as { body: string }).body) as { url: string };
+    expect(ampParsed.url).toBe("https://example.com/files?token=[REDACTED]&keep=1");
   });
   it("preserves credential-related prose and metadata in diagnostic copies", () => {
     const value = {

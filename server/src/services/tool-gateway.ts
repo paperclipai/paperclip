@@ -652,6 +652,7 @@ type ConnectedToolErrorDetails = { toolCode?: string; retryable?: true; papercli
 
 type RemoteHttpExecutionResult = {
   result: unknown;
+  sourceTemplateKey?: string | null;
   errorDetails?: ConnectedToolErrorDetails;
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
@@ -1122,10 +1123,14 @@ function sessionTtlMs(value: number | undefined) {
   );
 }
 
-function isNotionFileUploadTool(tool: {
-  name?: string | null;
-  upstreamToolName?: string | null;
-}): boolean {
+function isNotionFileUploadTool(
+  tool: {
+    name?: string | null;
+    upstreamToolName?: string | null;
+  },
+  sourceTemplateKey?: string | null,
+): boolean {
+  if (sourceTemplateKey !== "notion") return false;
   const candidate = (tool.upstreamToolName ?? tool.name ?? "")
     .trim()
     .toLowerCase()
@@ -9233,7 +9238,7 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -10419,7 +10424,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(args.session, args.tool, args.invocationId, { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) }),
-        preserveNotionUploadGrant: isNotionFileUploadTool(args.tool),
+        preserveNotionUploadGrant: isNotionFileUploadTool(args.tool, connectedMcpExecution.sourceTemplateKey),
       });
       const providerResult = asRecord(resultValidation.value);
       if (providerResult?.error) {
@@ -11308,7 +11313,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
-        preserveNotionUploadGrant: isNotionFileUploadTool(tool),
+        preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -14343,7 +14348,7 @@ export function createToolGatewayService(
           direction: "result",
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
-          preserveNotionUploadGrant: isNotionFileUploadTool(tool),
+          preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"

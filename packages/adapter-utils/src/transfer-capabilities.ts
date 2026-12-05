@@ -44,7 +44,6 @@ const MAX_TRANSFER_JWT_TTL_SECONDS = 24 * 60 * 60;
 const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
   "sub",
   "role",
-  "scope",
   "scp",
   "permissions",
   "email",
@@ -56,11 +55,12 @@ const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
   "azp",
   "client_id",
   "aud",
-  "iss",
   "org_id",
   "tenant_id",
   "user_id",
 ]);
+const ALLOWED_TRANSFER_JWT_ISSUERS = new Set(["supabase-storage"]);
+const ALLOWED_TRANSFER_JWT_SCOPES = new Set(["signed-url", "signed-upload"]);
 const REQUIRED_TRANSFER_JWT_FILE_CLAIMS = [
   "url",
   "path",
@@ -202,6 +202,18 @@ export function isShortLivedExpiringJwt(
     }
     for (const claim of Object.keys(payload)) {
       if (FORBIDDEN_TRANSFER_JWT_CLAIMS.has(claim)) return false;
+    }
+    if (
+      payload.iss !== undefined &&
+      (typeof payload.iss !== "string" || !ALLOWED_TRANSFER_JWT_ISSUERS.has(payload.iss))
+    ) {
+      return false;
+    }
+    if (
+      payload.scope !== undefined &&
+      (typeof payload.scope !== "string" || !ALLOWED_TRANSFER_JWT_SCOPES.has(payload.scope))
+    ) {
+      return false;
     }
     if (options?.requireUrlClaim) {
       return (

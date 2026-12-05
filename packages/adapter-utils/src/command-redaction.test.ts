@@ -387,8 +387,30 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const expiringJwt = [
     Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
-    Buffer.from(JSON.stringify({ url: "bucket/report.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+    Buffer.from(
+      JSON.stringify({
+        url: "bucket/report.pdf",
+        iss: "supabase-storage",
+        scope: "signed-url",
+        upsert: false,
+        iat: nowSeconds,
+        exp: nowSeconds + 900,
+      }),
+    ).toString("base64url"),
     "signed_payload_signature_value_012345",
+  ].join(".");
+  const oauthScopedJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(
+      JSON.stringify({
+        url: "bucket/report.pdf",
+        iss: "https://auth.example.com",
+        scope: "read write",
+        iat: nowSeconds,
+        exp: nowSeconds + 900,
+      }),
+    ).toString("base64url"),
+    "oauth_scoped_signature_value_0123456",
   ].join(".");
   const nonExpiringJwt = [
     Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
@@ -490,6 +512,7 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
       `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${nonExpiringJwt}`,
       `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${longLivedServiceRoleJwt}`,
       `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${loginJwt}`,
+      `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${oauthScopedJwt}`,
       `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${farFutureTransferJwt}`,
       `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${["sk", "smuggledsecret123456"].join("-")}`,
       `https://storage.example.com/uploads/file.pdf?key=${["AIza", "SyExampleApiKey1234567890123"].join("")}`,
