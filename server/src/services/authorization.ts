@@ -699,12 +699,23 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     select 1 from ${channels} ch
     where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
   ) or ${issueChannelMember})`;
-  // A standalone open task without a project or private channel has no restricted ancestor.
-  // Keep the recursive predicate for every other shape, including inherited
-  // privacy and delegated principals. This avoids one recursive walk per row
-  // in large readable-child aggregates.
-  return sql<boolean>`(${channelPrivacyGate} and ((${issues.visibility} = 'open'
-    and ${issues.privacyParentIssueId} is null and ${issues.projectId} is null) or exists (
+  // A task with no private ancestor (open, no privacy parent, and either no
+  // project or a non-private project) — or one where this principal already
+  // holds implicit access directly on the row — satisfies the privacy check
+  // without running the recursive ancestor walk per row. Private channel gates
+  // stay outside this OR so channel privacy is always enforced.
+  const directImplicit = principal?.type === "agent"
+    ? sql`${issues.assigneeAgentId} = ${principal.id}`
+    : principal?.type === "user"
+      ? sql`(${issues.responsibleUserId} = ${principal.id} or ${issues.createdByUserId} = ${principal.id} or ${issues.assigneeUserId} = ${principal.id})`
+      : null;
+  const openUnrestricted = sql`(${issues.visibility} = 'open'
+    and ${issues.privacyParentIssueId} is null
+    and (${issues.projectId} is null or not exists (
+      select 1 from ${projects} pp
+      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
+    )))`;
+  return sql<boolean>`(${channelPrivacyGate} and (${openUnrestricted}${directImplicit ? sql` or ${directImplicit}` : sql``} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id

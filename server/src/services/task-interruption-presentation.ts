@@ -87,7 +87,7 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   queuedComment?: boolean };
 type ProjectionState = {
   run?: ProjectionRun;
-  action?: typeof issueRecoveryActions.$inferSelect;
+  action?: Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">;
   wait?: ProjectionWait;
   retryWait?: ProjectionWait;
   /** The pending queued message this run was interrupted for, if any. */
@@ -487,7 +487,7 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   const agentIds = selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []);
   const projectIds = selected.flatMap(issue => issue.projectId ? [issue.projectId] : []);
   const startingIssueIds = selected.filter(issue => issue.status === "todo" && issue.assigneeAgentId).map(issue => issue.id);
-  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows, admissionWaits] = await Promise.all([
+  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows, admissionWaits, recoveryRows] = await Promise.all([
     db.select({ issueId: requestedIssueId, id: heartbeatRuns.id, status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId,
       nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode, startedAt: heartbeatRuns.startedAt,
@@ -617,40 +617,93 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       agentId: agentWakeupRequests.agentId })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, startingIssueIds)))
       .orderBy(wakeIssue, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)) : [],
+    // One batched recovery-action read serves all recovery/continuation/restore-hold checks below.
+    db.select({
+      sourceIssueId: issueRecoveryActions.sourceIssueId,
+      status: issueRecoveryActions.status,
+      cause: issueRecoveryActions.cause,
+      ownerType: issueRecoveryActions.ownerType,
+      ownerUserId: issueRecoveryActions.ownerUserId,
+      updatedAt: issueRecoveryActions.updatedAt,
+      runId: sql<string | null>`${issueRecoveryActions.evidence}->>'runId'`,
+      sourceRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'sourceRunId'`,
+      continuationDelivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'`,
+      continuationRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationRunId'`,
+      hasSystemRecovery: sql<boolean>`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+      systemRecovery: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecovery'`,
+      systemRecoveryActiveAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'`,
+      hasFreshContinuation: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
+      hasFreshSettlement: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationSettlement'`,
+      hasFreshCheck: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationCheck'`,
+      freshSchema: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}'`,
+      freshRecordedAt: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`,
+      hasExecutionReconciliation: sql<boolean>`${issueRecoveryActions.evidence} ? 'executionReconciliation'`,
+      reconciledRunId: sql<string | null>`${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
+      checkKind: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}'`,
+      nextCheckAt: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}'`,
+      hasOwnerGoneOrExplicit: sql<boolean>`${issueRecoveryActions.evidence} ?| array['ownerGoneAttestation', 'explicitUserContinuation']`,
+      hasWorkspaceOwnerStop: sql<boolean>`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is not null`,
+      workspaceOwnerRecoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}'`,
+      workspaceRestoreFailure: sql<string | null>`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure'`,
+      workspaceRestoreRecoverySchema: sql<string | null>`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema'`,
+    }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids)))
+      .orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.createdAt)),
   ]);
-  // Advertise a pending resume only when the scheduler would admit it, using
-  // its own check, so the task never hides Retry behind a deferred candidate
-  // and never offers Retry beside a resume that will run. Rare rows only.
-  // Candidates are failed native runs inside an active coordinator retry, so
-  // there are few. Their rows load in three batched reads; admission itself
-  // runs a few bounded reads per candidate, four at a time.
-  const resumeCandidates = runs.filter(run => run.nativeResumeAt);
-  if (resumeCandidates.length) {
-    const { readNativeSessionResumptionAgent } = await import("./native-runtime/native-session-resumption-admission.js");
-    const candidateIds = resumeCandidates.map(run => run.id);
-    const [fullRuns, coordinators] = await Promise.all([
-      db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, candidateIds))),
-      db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
-        inArray(nativeRunFinalizations.runId, candidateIds))),
-    ]);
-    const issueIds = [...new Set(fullRuns.flatMap(run => run.nativeIssueId ? [run.nativeIssueId] : []))];
-    const issueRows = issueIds.length ? await db.select().from(issues).where(and(eq(issues.companyId, companyId),
-      inArray(issues.id, issueIds))) : [];
-    const runById = new Map(fullRuns.map(run => [run.id, run]));
-    const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
-    const issueById = new Map(issueRows.map(row => [row.id, row]));
-    for (let start = 0; start < resumeCandidates.length; start += 4) {
-      await Promise.all(resumeCandidates.slice(start, start + 4).map(async candidate => {
-        const run = runById.get(candidate.id);
-        const issue = run?.nativeIssueId ? issueById.get(run.nativeIssueId) : undefined;
-        const coordinator = coordinatorByRun.get(candidate.id);
-        const admitted = run && issue && coordinator
-          && (awaitsExactRemoteResume(issue, run, coordinator)
-            || await readNativeSessionResumptionAgent(db, { issue, run, coordinator }).catch(() => null));
-        if (!admitted) candidate.nativeResumeAt = null;
-      }));
+  const byIssue = <T extends { issueId: string }>(rows: T[]) => new Map(rows.map(row => [row.issueId, row]));
+  const runMap = byIssue(runs), waitMap = new Map<string, typeof waits[number]>();
+  const runIds = runs.map(run => run.id);
+  const runIdSet = new Set(runIds);
+  const reconciliationCauses = new Set<string>(EXECUTION_RECONCILIATION_CAUSES);
+  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
+  for (const row of recoveryRows) {
+    if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
+    if (!actionMap.has(row.sourceIssueId)) {
+      actionMap.set(row.sourceIssueId, {
+        updatedAt: row.updatedAt,
+        evidence: {
+          systemRecovery: row.systemRecovery,
+          ...(row.systemRecoveryActiveAt !== null ? { systemRecoveryActiveAt: row.systemRecoveryActiveAt } : {}),
+        },
+      });
     }
   }
+  const freshRows = recoveryRows
+    .filter(row => row.runId && runIdSet.has(row.runId) && (row.hasFreshSettlement || row.hasFreshCheck))
+    .map(row => ({
+      issueId: row.sourceIssueId, runId: row.runId!, delivery: row.continuationDelivery, recorded: row.hasFreshContinuation,
+      status: row.status, schema: row.freshSchema, recordedAt: row.freshRecordedAt, reconciledRunId: row.reconciledRunId,
+      checkKind: row.checkKind, nextCheckAt: row.nextCheckAt,
+    }));
+  const dispositionRows = recoveryRows
+    .filter(row => row.runId && runIdSet.has(row.runId)
+      && (row.status === "active" || row.status === "escalated") && row.ownerType === "system"
+      && reconciliationCauses.has(row.cause) && row.ownerUserId === null
+      && !row.hasSystemRecovery && !row.hasExecutionReconciliation && !row.hasFreshContinuation
+      && !row.hasFreshCheck && !row.hasOwnerGoneOrExplicit)
+    .map(row => ({ issueId: row.sourceIssueId, runId: row.runId!, updatedAt: row.updatedAt }));
+  const recoveringRunIdSet = new Set(runs.flatMap(run => run.providerRecoveryAt ? [run.id] : []));
+  const handedToPerson = new Set(recoveringRunIdSet.size ? recoveryRows
+    .filter(row => row.runId && recoveringRunIdSet.has(row.runId)
+      && (row.hasOwnerGoneOrExplicit || !["exact_recovery_pending", "backoff"].includes(row.checkKind ?? "exact_recovery_pending")))
+    .map(row => row.sourceIssueId) : []);
+  const queuedContinuationIds = runs.filter(run => run.status === "queued" && run.createdAt
+    && run.createdAt.getTime() <= Date.now() - WAITING_CONTINUATION_MOVE_FORWARD_MS).map(run => run.id);
+  const queuedContinuationIdSet = new Set(queuedContinuationIds);
+  const waitingContinuationRunIds = new Set(queuedContinuationIdSet.size ? recoveryRows
+    .filter(row => row.hasFreshContinuation && row.continuationDelivery === "delivered"
+      && row.continuationRunId && queuedContinuationIdSet.has(row.continuationRunId))
+    .map(row => row.continuationRunId!) : []);
+  const ownerStopRequired = new Set(recoveryRows
+    .filter(row => row.cause === "native_workspace_finalization_owner_unverified" && row.ownerType === "board"
+      && (row.status === "active" || row.status === "escalated") && row.runId && runIdSet.has(row.runId)
+      && !row.hasWorkspaceOwnerStop && (row.workspaceOwnerRecoveryState ?? "") !== "resuming")
+    .map(row => `${row.sourceIssueId}:${row.runId}`));
+  const unfinished = runs.filter(run => ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
+    && selected.some(issue => issue.id === run.issueId && !["done", "cancelled"].includes(issue.status)));
+  const continuationCandidateRuns = unfinished.filter(run => recoveryRows.some(row =>
+    row.sourceIssueId === run.issueId && (row.runId ?? row.sourceRunId) === run.id
+    && reconciliationCauses.has(row.cause) && !row.hasExecutionReconciliation && !row.hasFreshContinuation));
   // A queued-message Interrupt records its queue on the stopped run. Newer
   // input can hide that wake from the latest-wait read, so load it by id.
   // The click's recorded intent is the authority, not the wake's requester:
@@ -660,41 +713,151 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     return typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : null;
   };
   const interruptQueueIds = runs.flatMap(run => interruptQueueId(run) ?? []);
-  const interruptWaits = interruptQueueIds.length ? await db.select({ issueId: wakeIssue, id: agentWakeupRequests.id,
-    requestedAt: agentWakeupRequests.requestedAt,
-    queuedInterruptRequestedAt: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{queuedCommentInterrupt,requestedAt}'`, 40) })
-    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, interruptQueueIds),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}#>>'{queuedCommentInterrupt,actorId}' is not null`)) : [];
+  const blockedSucceededRunIds = runs.filter(run => run.status === "succeeded"
+    && selected.some(issue => issue.id === run.issueId && issue.status === "blocked")).map(run => run.id);
+  // A Retry belongs to the run it observed. New conversation work supersedes
+  // that authority, even before dispatch retires the old receipt. Retained
+  // ordinary input is independent and must still be shown as waiting.
+  const currentWaits = waits.filter(wait => !wait.sourceRunId || wait.sourceRunId === runMap.get(wait.issueId)?.id);
+  const decisionWaits = currentWaits.filter(wait => wait.executionWaitReason === "decision_pending");
+  const retryWaitMap = byIssue(currentWaits.filter(wait => wait.sourceRunId));
+  const retryIssueIds = [...retryWaitMap.keys()];
+  const settledIssueIds = [...runMap.values()].filter(run => run.completedTurnCleanup).map(run => run.issueId);
+  const parentIds = selected.filter(issue => issue.status === "blocked" && runMap.get(issue.id)?.status === "succeeded"
+    && currentWaits.some(wait => wait.issueId === issue.id && wait.queuedComment)).map(issue => issue.id);
+  const deniedIssues = selected.filter(issue => issue.assigneeAgentId && !["done", "cancelled"].includes(issue.status)
+    && deniedProjectId(issue, runMap.get(issue.id)) !== undefined);
+  const resumeCandidates = runs.filter(run => run.nativeResumeAt);
+  const cleanupEntries = [...runMap].flatMap(([issueId, run]) => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId, run }] : []);
+  const needsFreshModule = freshRows.some(row => row.delivery === "pending") || continuationCandidateRuns.length > 0 || dispositionRows.length > 0;
+  const freshModulePromise = needsFreshModule ? import("./fresh-continuation-fallback.js") : null;
+
+  const [
+    ,
+    interruptWaits,
+    awaitingSystemContinuation,
+    freshMod,
+    personRows,
+    agentBlockerHandoffRows,
+    ,
+    retryDependencyMap,
+    waitingOnBlockers,
+    openSubtaskRows,
+    requirementsAndAccess,
+    cleanupSettling,
+  ] = await Promise.all([
+    // Advertise a pending resume only when the scheduler would admit it, using
+    // its own check, so the task never hides Retry behind a deferred candidate
+    // and never offers Retry beside a resume that will run. Rare rows only.
+    (async () => {
+      if (!resumeCandidates.length) return;
+      const { readNativeSessionResumptionAgent } = await import("./native-runtime/native-session-resumption-admission.js");
+      const candidateIds = resumeCandidates.map(run => run.id);
+      const [fullRuns, coordinators] = await Promise.all([
+        db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, candidateIds))),
+        db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+          inArray(nativeRunFinalizations.runId, candidateIds))),
+      ]);
+      const issueIds = [...new Set(fullRuns.flatMap(run => run.nativeIssueId ? [run.nativeIssueId] : []))];
+      const issueRows = issueIds.length ? await db.select().from(issues).where(and(eq(issues.companyId, companyId),
+        inArray(issues.id, issueIds))) : [];
+      const runById = new Map(fullRuns.map(run => [run.id, run]));
+      const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
+      const issueById = new Map(issueRows.map(row => [row.id, row]));
+      for (let start = 0; start < resumeCandidates.length; start += 4) {
+        await Promise.all(resumeCandidates.slice(start, start + 4).map(async candidate => {
+          const run = runById.get(candidate.id);
+          const issue = run?.nativeIssueId ? issueById.get(run.nativeIssueId) : undefined;
+          const coordinator = coordinatorByRun.get(candidate.id);
+          const admitted = run && issue && coordinator
+            && (awaitsExactRemoteResume(issue, run, coordinator)
+              || await readNativeSessionResumptionAgent(db, { issue, run, coordinator }).catch(() => null));
+          if (!admitted) candidate.nativeResumeAt = null;
+        }));
+      }
+    })(),
+    interruptQueueIds.length ? db.select({ issueId: wakeIssue, id: agentWakeupRequests.id,
+      requestedAt: agentWakeupRequests.requestedAt,
+      queuedInterruptRequestedAt: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{queuedCommentInterrupt,requestedAt}'`, 40) })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, interruptQueueIds),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.payload}#>>'{queuedCommentInterrupt,actorId}' is not null`)) : Promise.resolve([]),
+    continuationCandidateRuns.length
+      ? freshModulePromise!.then(mod => mod.runsAwaitingSystemContinuation(db, companyId,
+          continuationCandidateRuns.map(run => run.issueId), continuationCandidateRuns.map(run => run.id)))
+      : Promise.resolve(new Set<string>()),
+    freshModulePromise ?? Promise.resolve(null),
+    queuedContinuationIds.length ? db.select({ runId: agentWakeupRequests.runId }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.runId, queuedContinuationIds),
+      eq(agentWakeupRequests.requestedByActorType, "user"))) : Promise.resolve([]),
+    blockedSucceededRunIds.length ? db.select({ runId: statusDecisions.runId })
+      .from(statusDecisions).where(and(eq(statusDecisions.companyId, companyId), inArray(statusDecisions.runId, blockedSucceededRunIds),
+        eq(statusDecisions.reasonCode, NATIVE_AGENT_BLOCKER_HANDOFF_CODE), eq(statusDecisions.applicationState, "applied"))) : Promise.resolve([]),
+    (async () => {
+      if (!decisionWaits.length) return;
+      const { pendingContinuationDecisionWaits } = await import("./explicit-native-continuation.js");
+      const held = await pendingContinuationDecisionWaits(db, companyId, decisionWaits.flatMap(wait => wait.requestedByActorId
+        ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }] : []));
+      for (const wait of decisionWaits) if (!held.has(wait.id)) wait.executionWaitReason = null;
+    })(),
+    (async () => {
+      const map = new Map<string, RetryDependencies>();
+      if (!retryIssueIds.length) return map;
+      const { issueService } = await import("./issues.js");
+      const readiness = await issueService(db).listDependencyReadiness(companyId, retryIssueIds);
+      const blockerIds = [...new Set([...readiness.values()].flatMap(row => row.unresolvedBlockerIssueIds))];
+      const statusRows = blockerIds.length ? await db.select({ id: issues.id, status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, blockerIds))) : [];
+      const statusById = new Map(statusRows.map(row => [row.id, row.status]));
+      for (const [waitingIssueId, row] of readiness) {
+        const blockerList = [...new Set(row.unresolvedBlockerIssueIds)];
+        if (!blockerList.length) continue;
+        const statuses = blockerList.map(id => statusById.get(id));
+        const saving = new Set(row.pendingFinalizeBlockerIssueIds);
+        map.set(waitingIssueId, { count: blockerList.length,
+          blocked: statuses.includes("blocked"), cancelled: statuses.includes("cancelled"),
+          savingFilesOnly: blockerList.every(id => saving.has(id)) });
+      }
+      return map;
+    })(),
+    (async () => {
+      const set = new Set<string>();
+      if (!settledIssueIds.length) return set;
+      const { issueService } = await import("./issues.js");
+      const readiness = await issueService(db).listDependencyReadiness(companyId, settledIssueIds);
+      for (const [waitingIssueId, row] of readiness)
+        if (row.unresolvedBlockerIssueIds.length) set.add(waitingIssueId);
+      return set;
+    })(),
+    parentIds.length ? db.selectDistinct({ parentId: issues.parentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, parentIds), notInArray(issues.status, ["done", "cancelled"])))
+      : Promise.resolve([]),
+    (async () => {
+      const currentAccess = new Map<string, boolean>();
+      if (!deniedIssues.length) {
+        return { requirements: new Map<string, { projectIds: string[]; available: boolean }>(), currentAccess };
+      }
+      const requirements = await taskWorkspaceProjectRequirements(db, companyId, deniedIssues.map(issue => issue.id));
+      const deniedByAgent = new Map<string, Set<string>>();
+      for (const issue of deniedIssues) {
+        const reqIds = deniedByAgent.get(issue.assigneeAgentId!) ?? new Set<string>();
+        for (const projectId of requirements.get(issue.id)?.projectIds ?? []) reqIds.add(projectId);
+        if (reqIds.size) deniedByAgent.set(issue.assigneeAgentId!, reqIds);
+      }
+      const authorization = authorizationService(db);
+      await Promise.all([...deniedByAgent].map(async ([agentId, reqIds]) => {
+        const targetProjectIds = [...reqIds];
+        const decisions = await authorization.decideReads({ type: "agent", agentId, companyId, source: "agent_key" },
+          targetProjectIds.map(projectId => ({ type: "project" as const, companyId, projectId })));
+        targetProjectIds.forEach((projectId, index) => currentAccess.set(`${agentId}:${projectId}`, decisions[index]?.allowed === true));
+      }));
+      return { requirements, currentAccess };
+    })(),
+    quarantineCleanupSettling(db, companyId, cleanupEntries),
+  ]);
+
   const interruptWaitById = new Map(interruptWaits.map(wait => [wait.id, wait]));
-  const runIds = runs.map(run => run.id);
-  const actions = runIds.length ? await db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-    inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, runIds),
-    sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
-  )).orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.createdAt)) : [];
-  // The fresh-continuation fallback's records for these runs.
-  const freshRows = runIds.length ? await db.select({ issueId: issueRecoveryActions.sourceIssueId,
-    runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'`,
-    delivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'`,
-    recorded: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
-    status: issueRecoveryActions.status,
-    schema: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}'`,
-    recordedAt: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`,
-    reconciledRunId: sql<string | null>`${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
-    checkKind: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}'`,
-    nextCheckAt: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}'` })
-    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-      inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, runIds),
-      sql`(${issueRecoveryActions.evidence} ? 'freshContinuationSettlement' or ${issueRecoveryActions.evidence} ? 'freshContinuationCheck')`)) : [];
-  const pendingSchema = freshRows.some(row => row.delivery === "pending")
-    ? (await import("./fresh-continuation-fallback.js")).FRESH_CONTINUATION_SCHEMA : null;
-  const unfinished = runs.filter(run => ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
-    && selected.some(issue => issue.id === run.issueId && !["done", "cancelled"].includes(issue.status)));
-  const awaitingSystemContinuation = unfinished.length
-    ? await (await import("./fresh-continuation-fallback.js")).runsAwaitingSystemContinuation(db, companyId,
-      unfinished.map(run => run.issueId), unfinished.map(run => run.id))
-    : new Set<string>();
+  const pendingSchema = freshRows.some(row => row.delivery === "pending") ? (freshMod?.FRESH_CONTINUATION_SCHEMA ?? null) : null;
   const freshContinuationFor = (issueId: string, runId: string | undefined): ProjectionState["freshContinuation"] => {
     const rows = freshRows.filter(row => row.issueId === issueId && row.runId === runId);
     // Only the primary record (it carries `freshContinuation`) says whether a
@@ -710,140 +873,26 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       return { state: "continuing" };
     return scheduled ? { state: "scheduled", nextCheckAt: scheduled } : undefined;
   };
-  const dispositionRows = runIds.length ? await db.select({ issueId: issueRecoveryActions.sourceIssueId,
-    runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'`, updatedAt: issueRecoveryActions.updatedAt })
-    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
-      inArray(issueRecoveryActions.sourceIssueId, ids), inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, runIds),
-      inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.ownerType, "system"),
-      inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), isNull(issueRecoveryActions.ownerUserId),
-      sql`not (${issueRecoveryActions.evidence} ?| array['systemRecovery', 'executionReconciliation', 'freshContinuation',
-        'freshContinuationCheck', 'ownerGoneAttestation', 'explicitUserContinuation'])`)) : [];
-  const recoveringRunIds = runs.flatMap(run => run.providerRecoveryAt ? [run.id] : []);
-  const handedToPerson = new Set((recoveringRunIds.length ? await db.select({ issueId: issueRecoveryActions.sourceIssueId })
-    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-      inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, recoveringRunIds),
-      sql`(${issueRecoveryActions.evidence} ?| array['ownerGoneAttestation', 'explicitUserContinuation']
-        or coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}', 'exact_recovery_pending') not in ('exact_recovery_pending', 'backoff'))`)) : [])
-    .map(row => row.issueId));
   const automaticDispositionAt = new Map<string, number>();
-  if (dispositionRows.length) {
-    const { isPersonOwnedFailureCode } = await import("./fresh-continuation-fallback.js");
+  if (dispositionRows.length && freshMod) {
     for (const row of dispositionRows) {
       const run = runs.find(candidate => candidate.issueId === row.issueId && candidate.id === row.runId);
-      if (!run || isPersonOwnedFailureCode(run.errorCode)) continue;
+      if (!run || freshMod.isPersonOwnedFailureCode(run.errorCode)) continue;
       automaticDispositionAt.set(row.issueId, Math.max(automaticDispositionAt.get(row.issueId) ?? 0, row.updatedAt.getTime()));
     }
   }
-  const queuedContinuationIds = runs.filter(run => run.status === "queued" && run.createdAt
-    && run.createdAt.getTime() <= Date.now() - WAITING_CONTINUATION_MOVE_FORWARD_MS).map(run => run.id);
-  const [continuationRows, personRows] = queuedContinuationIds.length ? await Promise.all([
-    db.select({ runId: sql<string>`${issueRecoveryActions.evidence}->>'continuationRunId'` }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-      sql`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered'`,
-      inArray(sql`${issueRecoveryActions.evidence}->>'continuationRunId'`, queuedContinuationIds))),
-    db.select({ runId: agentWakeupRequests.runId }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.runId, queuedContinuationIds),
-      eq(agentWakeupRequests.requestedByActorType, "user"))),
-  ]) : [[], []];
-  const waitingContinuationRunIds = new Set(continuationRows.map(row => row.runId));
   const personRequestedRunIds = new Set(personRows.flatMap(row => row.runId ? [row.runId] : []));
   const waitingContinuationFor = (run: typeof runs[number] | undefined): ProjectionState["waitingContinuation"] =>
     run?.createdAt && waitingContinuationRunIds.has(run.id)
       ? { queuedAt: run.createdAt.getTime(), personRequested: personRequestedRunIds.has(run.id) } : undefined;
-  const ownerStops = runIds.length ? await db.select({ issueId: issueRecoveryActions.sourceIssueId,
-    runId: sql<string>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-    eq(issueRecoveryActions.cause, "native_workspace_finalization_owner_unverified"), eq(issueRecoveryActions.ownerType, "board"),
-    inArray(issueRecoveryActions.status, ["active", "escalated"]),
-    inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, runIds),
-    sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
-    sql`coalesce(${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}', '') <> 'resuming'`,
-  )) : [];
-  const ownerStopRequired = new Set(ownerStops.map(row => `${row.issueId}:${row.runId}`));
-  const blockedSucceededRunIds = runs.filter(run => run.status === "succeeded"
-    && selected.some(issue => issue.id === run.issueId && issue.status === "blocked")).map(run => run.id);
-  const agentBlockerHandoffRunIds = new Set(blockedSucceededRunIds.length ? (await db.select({ runId: statusDecisions.runId })
-    .from(statusDecisions).where(and(eq(statusDecisions.companyId, companyId), inArray(statusDecisions.runId, blockedSucceededRunIds),
-      eq(statusDecisions.reasonCode, NATIVE_AGENT_BLOCKER_HANDOFF_CODE), eq(statusDecisions.applicationState, "applied"))))
-    .map(row => row.runId) : []);
-  const byIssue = <T extends { issueId: string }>(rows: T[]) => new Map(rows.map(row => [row.issueId, row]));
-  const runMap = byIssue(runs), waitMap = new Map<string, typeof waits[number]>();
-  // A Retry belongs to the run it observed. New conversation work supersedes
-  // that authority, even before dispatch retires the old receipt. Retained
-  // ordinary input is independent and must still be shown as waiting.
-  const currentWaits = waits.filter(wait => !wait.sourceRunId || wait.sourceRunId === runMap.get(wait.issueId)?.id);
-  const decisionWaits = currentWaits.filter(wait => wait.executionWaitReason === "decision_pending");
-  if (decisionWaits.length) {
-    const { pendingContinuationDecisionWaits } = await import("./explicit-native-continuation.js");
-    const held = await pendingContinuationDecisionWaits(db, companyId, decisionWaits.flatMap(wait => wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }] : []));
-    for (const wait of decisionWaits) if (!held.has(wait.id)) wait.executionWaitReason = null;
-  }
-  const retryWaitMap = byIssue(currentWaits.filter(wait => wait.sourceRunId));
-  const retryIssueIds = [...retryWaitMap.keys()];
-  const retryDependencyMap = new Map<string, RetryDependencies>();
-  if (retryIssueIds.length) {
-    const { issueService } = await import("./issues.js");
-    const readiness = await issueService(db).listDependencyReadiness(companyId, retryIssueIds);
-    const blockerIds = [...new Set([...readiness.values()].flatMap(row => row.unresolvedBlockerIssueIds))];
-    const statusRows = blockerIds.length ? await db.select({ id: issues.id, status: issues.status }).from(issues)
-      .where(and(eq(issues.companyId, companyId), inArray(issues.id, blockerIds))) : [];
-    const statusById = new Map(statusRows.map(row => [row.id, row.status]));
-    for (const [waitingIssueId, row] of readiness) {
-      const ids = [...new Set(row.unresolvedBlockerIssueIds)];
-      if (!ids.length) continue;
-      const statuses = ids.map(id => statusById.get(id));
-      const saving = new Set(row.pendingFinalizeBlockerIssueIds);
-      retryDependencyMap.set(waitingIssueId, { count: ids.length,
-        blocked: statuses.includes("blocked"), cancelled: statuses.includes("cancelled"),
-        savingFilesOnly: ids.every(id => saving.has(id)) });
-    }
-  }
-  // A completed turn refused only by the cleanup gate shows the task's own
-  // blocker wait. Read readiness for those tasks only.
-  const settledIssueIds = [...runMap.values()].filter(run => run.completedTurnCleanup).map(run => run.issueId);
-  const waitingOnBlockers = new Set<string>();
-  if (settledIssueIds.length) {
-    const { issueService } = await import("./issues.js");
-    const readiness = await issueService(db).listDependencyReadiness(companyId, settledIssueIds);
-    for (const [waitingIssueId, row] of readiness)
-      if (row.unresolvedBlockerIssueIds.length) waitingOnBlockers.add(waitingIssueId);
-  }
-  const parentIds = selected.filter(issue => issue.status === "blocked" && runMap.get(issue.id)?.status === "succeeded"
-    && currentWaits.some(wait => wait.issueId === issue.id && wait.queuedComment)).map(issue => issue.id);
-  const waitingOnOpenSubtasks = new Set(parentIds.length ? (await db.selectDistinct({ parentId: issues.parentId }).from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, parentIds), notInArray(issues.status, ["done", "cancelled"]))))
-    .flatMap(row => row.parentId ? [row.parentId] : []) : []);
+  const agentBlockerHandoffRunIds = new Set(agentBlockerHandoffRows.map(row => row.runId));
+  const waitingOnOpenSubtasks = new Set(openSubtaskRows.flatMap(row => row.parentId ? [row.parentId] : []));
   for (const wait of currentWaits) {
     const current = waitMap.get(wait.issueId);
     if (!current || wait.requestedAt > current.requestedAt ||
         (wait.requestedAt.getTime() === current.requestedAt.getTime() && wait.id > current.id)) waitMap.set(wait.issueId, wait);
   }
-  // Recheck current authority, including standard trust, root-issue grants and
-  // project policy. Do not reuse the failed run's frozen policy for a new retry.
-  // Only denied tasks need these reads; deduplicate projects and batch per agent.
-  // A task's organizational project can differ from its retained source. Old
-  // failures did not record the denied project, and even typed failures can
-  // become obsolete after a workspace selection changes.
-  const deniedIssues = selected.filter(issue => issue.assigneeAgentId && !["done", "cancelled"].includes(issue.status)
-    && deniedProjectId(issue, runMap.get(issue.id)) !== undefined);
-  const requirements = await taskWorkspaceProjectRequirements(db, companyId, deniedIssues.map(issue => issue.id));
-  const deniedByAgent = new Map<string, Set<string>>();
-  for (const issue of deniedIssues) {
-    const ids = deniedByAgent.get(issue.assigneeAgentId!) ?? new Set<string>();
-    for (const projectId of requirements.get(issue.id)?.projectIds ?? []) ids.add(projectId);
-    if (ids.size) deniedByAgent.set(issue.assigneeAgentId!, ids);
-  }
-  const currentAccess = new Map<string, boolean>();
-  const authorization = authorizationService(db);
-  for (const [agentId, ids] of deniedByAgent) {
-    const projectIds = [...ids];
-    const decisions = await authorization.decideReads({ type: "agent", agentId, companyId, source: "agent_key" },
-      projectIds.map(projectId => ({ type: "project" as const, companyId, projectId })));
-    projectIds.forEach((projectId, index) => currentAccess.set(`${agentId}:${projectId}`, decisions[index]?.allowed === true));
-  }
-  const actionMap = new Map(actions.map(action => [action.sourceIssueId, action]));
+  const { requirements, currentAccess } = requirementsAndAccess;
   const interruptWaitFor = (issueId: string) => {
     const run = runMap.get(issueId);
     const wait = run ? interruptWaitById.get(interruptQueueId(run) ?? "") : undefined;
@@ -859,9 +908,7 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     const run = runMap.get(issueId);
     return run && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing" ? [{ issueId, run }] : [];
   });
-  const launchRefusals = await unidentifiedLocalLaunchRefusals(db, launchWaits.map(entry => entry.run));
-  const cleanupSettling = await quarantineCleanupSettling(db, companyId,
-    [...runMap].flatMap(([issueId, run]) => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId, run }] : []));
+  const launchRefusals = launchWaits.length ? await unidentifiedLocalLaunchRefusals(db, launchWaits.map(entry => entry.run)) : new Map();
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
   const now = Date.now();
   for (const issue of selected) {
@@ -900,7 +947,14 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
         agentAdapter: run.agentAdapter ?? "unknown" });
     }
   }
-  const offered = [...result].flatMap(([issueId, presentation]) => presentation?.canRetry ? [issueId] : []);
+  const restoreHoldCandidateIssueIds = new Set(recoveryRows
+    .filter(row => row.cause === "native_workspace_sync_out_unrecoverable"
+      || row.cause === "native_workspace_sync_out_retry_exhausted"
+      || row.workspaceRestoreFailure === "restore_unsafe_archive"
+      || row.workspaceRestoreRecoverySchema !== null)
+    .map(row => row.sourceIssueId));
+  const offered = [...result].flatMap(([issueId, presentation]) =>
+    presentation?.canRetry && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
   if (offered.length) {
     const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
       await import("./execution-blocker.js");

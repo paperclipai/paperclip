@@ -27,6 +27,22 @@ describe("privacy ancestry query work", () => {
     expect(work.inspectedRows).toBe(0);
     expect(work.inspectedRows).toBeLessThanOrEqual(f.ids.length * 3);
     expect(work.projectProbes).toBeLessThanOrEqual(f.ids.length * 3);
+
+    // Open tasks in an open project also bypass the recursive privacy walk,
+    // while open tasks in a private project stay hidden from non-members.
+    const [openProject, privateProject] = await db.insert(projects).values([
+      { companyId: f.companyId, name: "Open project", visibility: "open" },
+      { companyId: f.companyId, name: "Private project", visibility: "private" },
+    ]).returning();
+    const openIds = f.ids.slice(0, f.ids.length - 1);
+    const privateTaskId = f.ids[f.ids.length - 1]!;
+    await db.update(issues).set({ projectId: openProject!.id, createdByUserId: "someone-else" }).where(inArray(issues.id, openIds));
+    await db.update(issues).set({ projectId: privateProject!.id, createdByUserId: "someone-else" }).where(eq(issues.id, privateTaskId));
+    expect((await query).map(row => row.id)).toEqual([...openIds].sort());
+    const [projExplain] = await db.$client.unsafe(`explain (analyze,buffers,format json) ${statement.sql}`, statement.params as never[]);
+    const projWork = recursiveIssueWork(projExplain["QUERY PLAN"][0].Plan);
+    // Only the single private-project task should invoke the recursive check.
+    expect(projWork.inspectedRows).toBeLessThanOrEqual(3);
   });
   it("retains grant direction, private-only traversal, cycles and tenant boundaries", async () => {
     const companyId = randomUUID(), otherCompany = randomUUID(), userId = randomUUID();

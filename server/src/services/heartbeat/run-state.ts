@@ -77,14 +77,14 @@ const heartbeatRunListColumns = {
   invocationSource: heartbeatRuns.invocationSource,
   triggerDetail: heartbeatRuns.triggerDetail,
   status: heartbeatRuns.status,
-  inputTokens: sql<number | null>`(${heartbeatRuns.usageJson} ->> 'inputTokens')::numeric`.as("inputTokens"),
-  cachedInputTokens: sql<number | null>`(${heartbeatRuns.usageJson} ->> 'cachedInputTokens')::numeric`.as("cachedInputTokens"),
-  outputTokens: sql<number | null>`(${heartbeatRuns.usageJson} ->> 'outputTokens')::numeric`.as("outputTokens"),
-  totalTokens: sql<number | null>`(${heartbeatRuns.usageJson} ->> 'totalTokens')::numeric`.as("totalTokens"),
+  inputTokens: sql<number | null>`(run_usage."inputTokens")::numeric`.as("inputTokens"),
+  cachedInputTokens: sql<number | null>`(run_usage."cachedInputTokens")::numeric`.as("cachedInputTokens"),
+  outputTokens: sql<number | null>`(run_usage."outputTokens")::numeric`.as("outputTokens"),
+  totalTokens: sql<number | null>`(run_usage."totalTokens")::numeric`.as("totalTokens"),
   costUsd: sql<number | null>`coalesce(
-    (${heartbeatRuns.resultJson} ->> 'costUsd')::numeric,
-    (${heartbeatRuns.resultJson} ->> 'cost_usd')::numeric,
-    (${heartbeatRuns.resultJson} ->> 'total_cost_usd')::numeric
+    (run_cost."costUsd")::numeric,
+    (run_cost."cost_usd")::numeric,
+    (run_cost."total_cost_usd")::numeric
   )`.as("costUsd"),
   startedAt: heartbeatRuns.startedAt,
   finishedAt: heartbeatRuns.finishedAt,
@@ -145,6 +145,16 @@ const heartbeatRunListContextRecord = sql`lateral jsonb_to_record(
 ) as run_context("issueId" text, "taskId" text, "taskKey" text,
   "commentId" text, "wakeCommentId" text, "wakeReason" text,
   "wakeSource" text, "wakeTriggerDetail" text)`;
+
+const heartbeatRunListUsageRecord = sql`lateral jsonb_to_record(
+  case when jsonb_typeof(${heartbeatRuns.usageJson}) = 'object'
+    then ${heartbeatRuns.usageJson} else '{}'::jsonb end
+) as run_usage("inputTokens" text, "cachedInputTokens" text, "outputTokens" text, "totalTokens" text)`;
+
+const heartbeatRunListCostRecord = sql`lateral jsonb_to_record(
+  case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
+    then ${heartbeatRuns.resultJson} else '{}'::jsonb end
+) as run_cost("costUsd" text, "cost_usd" text, "total_cost_usd" text)`;
 
 const heartbeatRunListContextColumns = {
   contextIssueId: sql<string | null>`coalesce(
@@ -1804,45 +1814,112 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean } = {},
+      options: { summary?: boolean; latestFailuresOnly?: boolean } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
-      const rows = await retryIdempotentDatabaseOperation(async () => {
-        const query = db
-          .select(
-            summary
-              ? {
-                  ...heartbeatRunSummaryListColumns,
-                  ...heartbeatRunListContextColumns,
-                }
-              : safeForLegacyEncoding
-                ? {
-                    ...heartbeatRunListColumns,
-                    error: sql<string | null>`NULL`.as("error"),
-                    ...heartbeatRunListContextColumns,
-                  }
-                : {
-                    ...heartbeatRunListColumns,
-                    ...heartbeatRunListContextColumns,
-                    ...heartbeatRunListResultColumns,
-                  },
+      const latestFailuresOnly = options.latestFailuresOnly === true;
+      const boundedLimit = Number.isFinite(limit)
+        ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, Math.trunc(limit!)))
+        : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
+      const scopeWhere = agentId
+        ? and(
+            eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, agentId),
           )
+        : eq(heartbeatRuns.companyId, companyId);
+      const selectColumns = summary
+        ? {
+            ...heartbeatRunSummaryListColumns,
+            ...heartbeatRunListContextColumns,
+          }
+        : safeForLegacyEncoding
+          ? {
+              ...heartbeatRunListColumns,
+              error: sql<string | null>`NULL`.as("error"),
+              ...heartbeatRunListContextColumns,
+            }
+          : {
+              ...heartbeatRunListColumns,
+              ...heartbeatRunListContextColumns,
+              ...heartbeatRunListResultColumns,
+            };
+      const rows = await retryIdempotentDatabaseOperation(async () => {
+        if (latestFailuresOnly) {
+          // Window the latest `boundedLimit` runs using only narrow scalar columns
+          // so TOASTed JSONB blobs are detoasted only for the winning failed runs.
+          const bounded = db
+            .select({
+              id: heartbeatRuns.id,
+              agentId: heartbeatRuns.agentId,
+              status: heartbeatRuns.status,
+              createdAt: heartbeatRuns.createdAt,
+            })
+            .from(heartbeatRuns)
+            .where(scopeWhere)
+            .orderBy(desc(heartbeatRuns.createdAt))
+            .limit(boundedLimit)
+            .as("bounded_runs");
+          const recentRuns = db.$with("recent_runs").as(
+            db
+              .select({
+                id: bounded.id,
+                agentId: bounded.agentId,
+                status: bounded.status,
+                createdAt: bounded.createdAt,
+                observedOrder: sql<number>`row_number() over ()`.as("observed_order"),
+              })
+              .from(bounded),
+          );
+          const rankedRuns = db
+            .select({
+              id: recentRuns.id,
+              status: recentRuns.status,
+              observedOrder: recentRuns.observedOrder,
+              agentRank: sql<number>`row_number() over (partition by ${recentRuns.agentId} order by ${recentRuns.createdAt} desc, ${recentRuns.observedOrder} asc)`.as("agent_rank"),
+            })
+            .from(recentRuns)
+            .as("ranked_runs");
+          const latestFailures = db.$with("latest_failures").as(
+            db
+              .select({
+                id: rankedRuns.id,
+                observedOrder: rankedRuns.observedOrder,
+              })
+              .from(rankedRuns)
+              .where(
+                and(
+                  sql`${rankedRuns.agentRank} = 1`,
+                  sql`${rankedRuns.status} in ('failed', 'timed_out')`,
+                ),
+              ),
+          );
+          return await db
+            .with(recentRuns, latestFailures)
+            .select(selectColumns)
+            .from(latestFailures)
+            .innerJoin(
+              heartbeatRuns,
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.id, latestFailures.id),
+              ),
+            )
+            .leftJoin(heartbeatRunListContextRecord, sql`true`)
+            .leftJoin(heartbeatRunListUsageRecord, sql`true`)
+            .leftJoin(heartbeatRunListCostRecord, sql`true`)
+            .orderBy(asc(latestFailures.observedOrder));
+        }
+
+        const query = db
+          .select(selectColumns)
           .from(heartbeatRuns)
           .leftJoin(heartbeatRunListContextRecord, sql`true`)
-          .where(
-            agentId
-              ? and(
-                  eq(heartbeatRuns.companyId, companyId),
-                  eq(heartbeatRuns.agentId, agentId),
-                )
-              : eq(heartbeatRuns.companyId, companyId),
-          )
+          .leftJoin(heartbeatRunListUsageRecord, sql`true`)
+          .leftJoin(heartbeatRunListCostRecord, sql`true`)
+          .where(scopeWhere)
           .orderBy(desc(heartbeatRuns.createdAt));
 
-        const boundedLimit = Number.isFinite(limit)
-          ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, Math.trunc(limit!)))
-          : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
         return await query.limit(boundedLimit);
       });
       return rows.map((row) => {

@@ -95,10 +95,18 @@ export function directHumanCommentCondition() {
     AND ${issueComments.derivedAuthorAgentId} IS NULL
     AND ${issueComments.createdByRunId} IS NULL
     AND COALESCE(${issueComments.authorType}, 'user') = 'user'
-    AND COALESCE(${issueComments.metadata}->>'sourceChannel', '') = ''
-    AND NOT jsonb_path_exists(
-      COALESCE(${issueComments.metadata}, '{}'::jsonb),
-      '$.sections[*] ? (@.title like_regex " sender$" && exists(@.rows[*] ? (@.type == "key_value" && @.label == "Provider ID")))'
+    AND (
+      ${issueComments.metadata} IS NULL
+      OR (
+        COALESCE(${issueComments.metadata}->>'sourceChannel', '') = ''
+        AND (
+          NOT (${issueComments.metadata} ? 'sections')
+          OR NOT jsonb_path_exists(
+            ${issueComments.metadata},
+            '$.sections[*] ? (@.title like_regex " sender$" && exists(@.rows[*] ? (@.type == "key_value" && @.label == "Provider ID")))'
+          )
+        )
+      )
     )
     AND NOT EXISTS (
       SELECT 1 FROM ${chatConversations}
@@ -114,11 +122,9 @@ export function directHumanCommentCondition() {
   )`;
 }
 
-export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
+export function pendingUserRequestInteractionCondition(companyId: string, userId: string, after?: SQL) {
   return sql<boolean>`(${issueThreadInteractions.companyId} = ${companyId}
-      AND ${issueThreadInteractions.issueId} = ${issues.id}
       AND ${issueThreadInteractions.status} = 'pending'
-      AND ${issues.status} NOT IN ('done', 'cancelled')
       AND ${activeIssueInteractionCondition()}
       AND ${issueThreadInteractions.addresseeUserId} = ${userId}
       AND ${issueThreadInteractions.addresseeAgentId} IS NULL
@@ -127,6 +133,13 @@ export function pendingUserRequestRowCondition(companyId: string, userId: string
         OR ${issueThreadInteractions.createdByUserId} IS DISTINCT FROM ${userId}
       )
       ${after ? sql`AND ${issueThreadInteractions.createdAt} > ${after}` : sql``}
+  )`;
+}
+
+export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
+  return sql<boolean>`(${issueThreadInteractions.issueId} = ${issues.id}
+      AND ${issues.status} NOT IN ('done', 'cancelled')
+      AND ${pendingUserRequestInteractionCondition(companyId, userId, after)}
   )`;
 }
 
@@ -143,20 +156,32 @@ export function userParticipationActivityCondition(companyId: string, userId: st
     AND ${activityLog.companyId} = ${companyId}
     AND ${activityLog.actorType} = 'user'
     AND ${activityLog.actorId} = ${userId}
+    AND ${activityLog.action} IN (${sql.join(
+      ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
+      sql`, `,
+    )})
     AND NOT ${automaticReadRecoveryCleanupCondition()}
     AND COALESCE(${activityLog.details}->>'source', '') <> 'needs_you_responsibility_repair'
     AND NOT (
       ${activityLog.action} = 'issue.inbox_touched'
       AND COALESCE(${activityLog.details}->>'source', '') = 'manual_routine_run'
     )
-    AND ${activityLog.action} IN (${sql.join(
-      ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
-      sql`, `,
-    )})
   )`;
 }
 
-export function touchedByUserCondition(companyId: string, userId: string, directCommentExists?: SQL<boolean>) {
+export function touchedByUserCondition(
+  companyId: string,
+  userId: string,
+  directCommentExists?: SQL<boolean>,
+  options?: { scopedIssueIds?: readonly string[] },
+) {
+  const scopedIds = options?.scopedIssueIds;
+  const activityScope = scopedIds?.length
+    ? sql`AND ${activityLog.entityId} IN (${sql.join(scopedIds.map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
+  const commentScope = scopedIds?.length
+    ? sql`AND ${issueComments.issueId} IN (${sql.join(scopedIds.map((id) => sql`${id}::uuid`), sql`, `)})`
+    : sql``;
   return sql<boolean>`
     (
       (${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()})
@@ -166,12 +191,14 @@ export function touchedByUserCondition(companyId: string, userId: string, direct
         SELECT 1
         FROM ${activityLog}
         WHERE ${activityLog.entityId} = ${issues.id}::text
+          ${activityScope}
           AND ${userParticipationActivityCondition(companyId, userId)}
       )
       OR ${directCommentExists ?? sql<boolean>`EXISTS (
         SELECT 1
         FROM ${issueComments}
         WHERE ${issueComments.issueId} = ${issues.id}
+          ${commentScope}
           AND ${issueComments.companyId} = ${companyId}
           AND ${issueComments.authorUserId} = ${userId}
           AND ${directHumanCommentCondition()}

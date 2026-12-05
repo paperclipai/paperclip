@@ -21,6 +21,7 @@ import * as legacy from "../heartbeat.js";
 import * as extracted from "./run-state.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { decideQueuedCommentQueueSteering } from "../issue-queued-comment-queue.js";
+import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 // SQL_ASCII needs a separate database cluster. Inspect its selected SQL here;
@@ -554,5 +555,79 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.clearTaskSessions(companyId, agent.id, { taskKey: issue.id, expectedRunId: run.id })).toBe(0);
     const [retained] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, saved!.id));
     expect(retained.sessionDisplayId).toBe("retained");
+  });
+
+  it("matches latestFailedRunsByAgent within the bounded window with single-pass JSONB extraction", async () => {
+    const { companyId, agent: failedAgent, issue, state } = await fixture();
+    const [timedOutAgent, supersededAgent, windowCutoffAgent, tiedAgent] = await db.insert(agents).values([
+      { companyId, name: "Timed out agent", adapterType: "process" },
+      { companyId, name: "Superseded agent", adapterType: "process" },
+      { companyId, name: "Outside window agent", adapterType: "process" },
+      { companyId, name: "Tied timestamp agent", adapterType: "process" },
+    ]).returning();
+    const largeBlob = randomBytes(96 * 1024).toString("hex");
+    const tiedAt = new Date("2026-06-01T00:00:05Z");
+    await db.insert(heartbeatRuns).values([
+      // Outside the 6-run window: should be excluded by both SQL and JS filtering.
+      {
+        companyId, agentId: windowCutoffAgent!.id, status: "failed", createdAt: new Date("2026-06-01T00:00:01Z"),
+        resultJson: { costUsd: 9.99 },
+      },
+      // Superseded failure: newer succeeded run hides the older failed run.
+      {
+        companyId, agentId: supersededAgent!.id, status: "failed", createdAt: new Date("2026-06-01T00:00:02Z"),
+        resultJson: { cost_usd: 1.5, blob: largeBlob },
+        usageJson: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, totalTokens: 120 },
+      },
+      {
+        companyId, agentId: supersededAgent!.id, status: "succeeded", createdAt: new Date("2026-06-01T00:00:04Z"),
+        contextSnapshot: { issueId: issue.id, prompt: largeBlob },
+        resultJson: { total_cost_usd: 2.25, blob: largeBlob },
+      },
+      // Active failed run with snake_case cost_usd and TOASTed context/result.
+      {
+        companyId, agentId: failedAgent.id, issueId: issue.id, status: "failed", createdAt: new Date("2026-06-01T00:00:03Z"),
+        contextSnapshot: { issueId: issue.id, prompt: largeBlob },
+        usageJson: { inputTokens: 250, cachedInputTokens: 50, outputTokens: 75, totalTokens: 325 },
+        resultJson: { summary: "Failed cleanly", cost_usd: 0.42, blob: largeBlob },
+      },
+      // Active timed_out run with non-object usageJson/resultJson.
+      {
+        companyId, agentId: timedOutAgent!.id, status: "timed_out", createdAt: tiedAt,
+        usageJson: ["legacy-array"] as never,
+        resultJson: ["legacy-array"] as never,
+      },
+      // Timestamp tie on another agent with total_cost_usd fallback.
+      {
+        companyId, agentId: tiedAgent!.id, status: "failed", createdAt: tiedAt,
+        resultJson: { total_cost_usd: "0.75" },
+      },
+      // Newer succeeded run on a different agent inside the window.
+      {
+        companyId, agentId: supersededAgent!.id, status: "succeeded", createdAt: new Date("2026-06-01T00:00:06Z"),
+      },
+    ]);
+
+    for (const summary of [true, false]) {
+      const fullWindow = await state.listRuns(companyId, undefined, 6, { summary });
+      const expected = latestFailedRunsByAgent(fullWindow);
+      const actual = await state.listRuns(companyId, undefined, 6, { summary, latestFailuresOnly: true });
+      expect(actual).toEqual(expected);
+      expect(actual.map((row) => row.agentId)).not.toContain(supersededAgent!.id);
+      expect(actual.map((row) => row.agentId)).not.toContain(windowCutoffAgent!.id);
+      const failedRow = actual.find((row) => row.agentId === failedAgent.id)!;
+      expect(Number(failedRow.costUsd)).toBeCloseTo(0.42);
+      expect(Number(failedRow.inputTokens)).toBe(250);
+      expect(Number(failedRow.totalTokens)).toBe(325);
+      const timedOutRow = actual.find((row) => row.agentId === timedOutAgent!.id)!;
+      expect(timedOutRow.costUsd).toBeNull();
+      expect(timedOutRow.inputTokens).toBeNull();
+      const tiedRow = actual.find((row) => row.agentId === tiedAgent!.id)!;
+      expect(Number(tiedRow.costUsd)).toBeCloseTo(0.75);
+      // Agent-scoped latestFailuresOnly returns empty when the agent's latest run succeeded.
+      expect(await state.listRuns(companyId, supersededAgent!.id, 6, { summary, latestFailuresOnly: true })).toEqual([]);
+      expect(await state.listRuns(companyId, failedAgent.id, 6, { summary, latestFailuresOnly: true }))
+        .toEqual(latestFailedRunsByAgent(await state.listRuns(companyId, failedAgent.id, 6, { summary })));
+    }
   });
 });
