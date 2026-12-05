@@ -302,9 +302,6 @@ describe("stripSecretBearingUrlParts", () => {
 
 describe("flattened credential paths", () => {
   it("redacts an api_key connector setup body whose credential fields are dotted config paths", () => {
-    // The Apps setup screen posts every vaulted credential field as a
-    // `credentials.<field>` path inside `credentialValues`. A rejected provider
-    // check answers 422 and the failure log keeps the body for diagnosis.
     const out = redactSensitive({
       galleryKey: "tailscale",
       connectionMethodKey: "oauth_client",
@@ -323,9 +320,6 @@ describe("flattened credential paths", () => {
   });
 
   it("redacts dotted credential paths that appear outside a known envelope", () => {
-    // The envelope name is only one half of the policy. A flattened path keeps
-    // its sensitive segment, so a payload that carries the same keys under a
-    // different or missing envelope must still lose the values.
     const out = redactSensitive({
       "credentials.oauthClientId": "client-id-canary",
       "credentials.oauthClientSecret": "client-secret-canary",
@@ -362,8 +356,6 @@ describe("flattened credential paths", () => {
       oauth_client_secret: "snake-secret-canary",
     }) as Record<string, unknown>;
 
-    // The client id identifies the OAuth app and keeps a failed setup
-    // debuggable; only the secret is credential material.
     expect(out.oauthClientId).toBe("client-id");
     expect(out.oauthClientSecret).toBe("[REDACTED]");
     expect(out.oauth_client_secret).toBe("[REDACTED]");
