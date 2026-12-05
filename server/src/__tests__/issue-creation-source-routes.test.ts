@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, channels, companies, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
@@ -261,6 +261,22 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
       projectId: sourceProjectId,
       requestedProjectId: otherProjectId,
     });
+  });
+
+  it("does not create a channel for a rejected child project", async () => {
+    const denied = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/issues/${sourceId}/children`)
+      .send({
+        title: "Child with a conflicting project and a new channel",
+        projectId: otherProjectId,
+        channel: "review/no-orphan",
+      });
+    expect(denied.status, JSON.stringify(denied.body)).toBe(422);
+    const created = await db.select({ id: channels.id }).from(channels).where(and(
+      eq(channels.companyId, companyId),
+      eq(channels.path, "review/no-orphan"),
+    ));
+    expect(created).toHaveLength(0);
   });
 
   it("allows an agent to create a child under a task in another project", async () => {

@@ -14168,16 +14168,6 @@ export function issueRoutes(
           : {}),
       };
       assertActorMayWriteIssueScope(req, createBody.scope);
-      const {
-        channelPublications: childChannelPublications,
-        patch: structuredChildPatch,
-      } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
-        rawChannel: rawChildChannel,
-        kvLabels: createBody.kvLabels,
-        resultSchemaRef: createBody.resultSchemaRef,
-        schemaBlocks: createBody.schemaBlocks,
-        description: createBody.description,
-      });
       // Board users nest freely, and watchdog follow-ups are located by parent.
       // Other agents build at most parent → child trees: a child of a child is
       // placed beside it instead (never rejected).
@@ -14231,6 +14221,16 @@ export function issueRoutes(
         parent,
         effectiveParentId: parent.id,
         body: createBody,
+      });
+      const {
+        channelPublications: childChannelPublications,
+        patch: structuredChildPatch,
+      } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
+        rawChannel: rawChildChannel,
+        kvLabels: createBody.kvLabels,
+        resultSchemaRef: createBody.resultSchemaRef,
+        schemaBlocks: createBody.schemaBlocks,
+        description: createBody.description,
       });
       await assertIssueEnvironmentSelection(
         parent.companyId,
