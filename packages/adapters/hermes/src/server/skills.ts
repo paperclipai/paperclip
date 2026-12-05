@@ -8,6 +8,7 @@ import type {
 } from "@paperclipai/adapter-utils";
 import {
   ensurePaperclipSkillSymlink,
+  isPaperclipManagedSkillInstallation,
   isPaperclipSkillSourceMissing,
   readInstalledSkillTargets,
   readPaperclipRuntimeSkillEntries,
@@ -248,7 +249,7 @@ export async function reconcileHermesPaperclipSkills(
   for (const [name, installedEntry] of installed.entries()) {
     const available = availableByRuntimeName.get(name);
     if (!available || desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
+    if (!isPaperclipManagedSkillInstallation(installedEntry, available.source)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 
