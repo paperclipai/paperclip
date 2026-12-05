@@ -95,6 +95,32 @@ describe("failed native run owner release", () => {
   const coordinator = async (runId: string) =>
     (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
 
+  it.each(["failed", "running"])("defers %s recovery while the agent's run cap is full and resumes when free", async status => {
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agentId));
+    const { runId } = await nativeRun({ status, errorCode: "native_session_interrupted",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    const competingRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: competingRunId, companyId, agentId, status: "running" });
+    const before = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+    const now = new Date();
+    const onError = vi.fn();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now, onError }))
+      .toEqual([]);
+    expect(await coordinator(runId)).toMatchObject({ phase: "retryable_failure", leaseOwner: null,
+      leaseExpiresAt: null, attempt: 1, nextAttemptAt: new Date(now.getTime() + 30_000) });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toEqual(before);
+    expect(onError).not.toHaveBeenCalled();
+
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, competingRunId));
+    const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId],
+      now: new Date(now.getTime() + 30_001), onError });
+    expect(claim).toEqual({ runId, leaseOwner: expect.stringContaining("default:resume:"), attempt: 1 });
+    expect(await coordinator(runId)).toMatchObject({ phase: "observed", leaseOwner: claim!.leaseOwner, nextAttemptAt: null });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+      .toMatchObject({ status: "running", finishedAt: null, errorCode: null });
+  });
+
   /** What the heartbeat setup-failure path writes; it never touches the coordinator. */
   async function failRunDuringSetup(runId: string, errorCode = "setup_failed", error = LEASE_FAILURE) {
     await db.update(heartbeatRuns).set({ status: "failed", errorCode, error, finishedAt: new Date() })
