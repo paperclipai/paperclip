@@ -86,7 +86,7 @@ describe("execution projection read retries", () => {
     expect(reads[1]).toEqual(reads[0]);
     expect(reads[2]).toEqual(reads[0]);
     expect(reads[0].params).toContain(companyId);
-    expect(reads[0].params).toContain(table === "heartbeat_runs" || table === "native_run_finalizations" ? runId : issueId);
+    expect(reads[0].params).toContainEqual([table === "heartbeat_runs" || table === "native_run_finalizations" ? runId : issueId]);
     if (table === "issue_thread_interactions") expect(reads[0].params).toContain("pending");
     if (table === "issue_recovery_actions") expect(reads[0].order).toEqual(['"issue_recovery_actions"."updated_at" desc']);
     expect(test.update).not.toHaveBeenCalled();
