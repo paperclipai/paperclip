@@ -213,7 +213,11 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
     const f = await seedSlackEndpoint();
     const svc = chatChannelService(db, { heartbeat: {} as never });
 
-    let releaseEndpointWork!: () => void;
+    let releaseEndpointWork = () => {};
+    let proceedAgentTx = () => {};
+    const agentCanProceed = new Promise<void>((resolve) => {
+      proceedAgentTx = resolve;
+    });
     const reachedEndpointWork = new Promise<void>((resolve) => {
       endpointWorkGate.reached = resolve;
     });
@@ -238,7 +242,7 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
         .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)))
         .for("no key update");
       agentLocked();
-      await reachedEndpointWork;
+      await agentCanProceed;
       const [member] = await tx
         .select({ role: companyMemberships.membershipRole })
         .from(companyMemberships)
@@ -255,50 +259,122 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
     });
     void concurrentAgentTx.catch(() => undefined);
 
-    await agentIsLocked;
+    let finishPromise: Promise<unknown> | null = null;
+    try {
+      await agentIsLocked;
+
+      finishPromise = svc.finishSlackSetup(f.endpointId, f.userId);
+      void finishPromise.catch(() => undefined);
+
+      // Wait until finishSlackSetup either queues cleanly behind Transaction B's
+      // agent lock (fixed) or reaches notifyChatEndpointWork (legacy order).
+      await Promise.race([
+        reachedEndpointWork,
+        vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThan(0), {
+          timeout: 5_000,
+          interval: 20,
+        }),
+      ]);
+
+      proceedAgentTx();
+      releaseEndpointWork();
+
+      const [finishResult, concurrentResult] = await Promise.allSettled([
+        finishPromise,
+        concurrentAgentTx,
+      ]);
+
+      expect(concurrentResult).toMatchObject({
+        status: "fulfilled",
+        value: "operator",
+      });
+      expect(finishResult).toMatchObject({ status: "fulfilled" });
+      // Must succeed on the first attempt without triggering deadlock retry.
+      expect(endpointWorkGate.calls).toBe(1);
+
+      const [updated] = await db
+        .select({ status: chatEndpoints.status })
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, f.endpointId));
+      expect(updated?.status).toBe("active");
+    } finally {
+      endpointWorkGate.armed = false;
+      proceedAgentTx();
+      releaseEndpointWork();
+      await Promise.allSettled(
+        finishPromise ? [finishPromise, concurrentAgentTx] : [concurrentAgentTx],
+      );
+    }
+  }, 30_000);
+
+  it("finishSlackSetup and concurrent revokeLink share one lock order and do not deadlock", async () => {
+    const f = await seedSlackEndpoint();
+    const svc = chatChannelService(db, { heartbeat: {} as never });
+
+    let releaseEndpointWork = () => {};
+    const reachedEndpointWork = new Promise<void>((resolve) => {
+      endpointWorkGate.reached = resolve;
+    });
+    endpointWorkGate.release = new Promise<void>((resolve) => {
+      releaseEndpointWork = resolve;
+    });
+    endpointWorkGate.calls = 0;
+    endpointWorkGate.armed = true;
 
     const finishPromise = svc.finishSlackSetup(f.endpointId, f.userId);
     void finishPromise.catch(() => undefined);
+    let revokePromise: Promise<unknown> | null = null;
 
-    await Promise.race([
-      reachedEndpointWork,
-      finishPromise.then(() => {
-        throw new Error(
-          "finishSlackSetup completed before reaching notifyChatEndpointWork",
-        );
-      }),
-    ]);
+    try {
+      await Promise.race([
+        reachedEndpointWork,
+        finishPromise.then(() => {
+          throw new Error(
+            "finishSlackSetup completed before reaching notifyChatEndpointWork",
+          );
+        }),
+      ]);
 
-    // Give Transaction B a moment either to complete (fixed) or to block on
-    // company_memberships (buggy) before releasing finishSlackSetup.
-    await Promise.race([
-      concurrentAgentTx,
-      vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThan(0), {
-        timeout: 1_000,
+      // finishSlackSetup now holds the ordered company-agent locks and has not
+      // yet acquired the identity advisory lock. revokeLink must wait on the
+      // company-agent locks first rather than taking the advisory lock in the
+      // opposite order.
+      revokePromise = svc.revokeLink(f.endpointId, f.principalId);
+      void revokePromise.catch(() => undefined);
+
+      await vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThan(0), {
+        timeout: 5_000,
         interval: 20,
-      }).catch(() => undefined),
-    ]);
+      });
 
-    releaseEndpointWork();
+      releaseEndpointWork();
 
-    const [finishResult, concurrentResult] = await Promise.allSettled([
-      finishPromise,
-      concurrentAgentTx,
-    ]);
+      const [finishResult, revokeResult] = await Promise.allSettled([
+        finishPromise,
+        revokePromise,
+      ]);
 
-    expect(concurrentResult).toMatchObject({
-      status: "fulfilled",
-      value: "operator",
-    });
-    expect(finishResult).toMatchObject({ status: "fulfilled" });
-    // Must succeed on the first attempt without triggering deadlock retry.
-    expect(endpointWorkGate.calls).toBe(1);
+      expect(finishResult).toMatchObject({ status: "fulfilled" });
+      expect(revokeResult).toMatchObject({ status: "fulfilled" });
+      expect(endpointWorkGate.calls).toBe(1);
 
-    const [updated] = await db
-      .select({ status: chatEndpoints.status })
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, f.endpointId));
-    expect(updated?.status).toBe("active");
+      const [link] = await db
+        .select({ status: chatIdentityLinks.status })
+        .from(chatIdentityLinks)
+        .where(
+          and(
+            eq(chatIdentityLinks.endpointId, f.endpointId),
+            eq(chatIdentityLinks.principalId, f.principalId),
+          ),
+        );
+      expect(link?.status).toBe("revoked");
+    } finally {
+      endpointWorkGate.armed = false;
+      releaseEndpointWork();
+      await Promise.allSettled(
+        revokePromise ? [finishPromise, revokePromise] : [finishPromise],
+      );
+    }
   }, 30_000);
 
   it("lockCurrentPrincipalAuthorization uses FOR SHARE so concurrent membership readers do not block while revocation still serializes", async () => {
@@ -308,7 +384,7 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
       runtimeCallbackEndpoint: async () => null,
     });
 
-    let releaseAuthTx!: () => void;
+    let releaseAuthTx = () => {};
     let authLocked!: () => void;
     const isAuthLocked = new Promise<void>((resolve) => {
       authLocked = resolve;
@@ -329,53 +405,61 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
     });
     void authTx.catch(() => undefined);
 
-    await isAuthLocked;
+    let revocationTx: Promise<void> | null = null;
+    try {
+      await isAuthLocked;
 
-    // A concurrent FOR SHARE NOWAIT reader (like githubChatPrincipalAccess)
-    // must succeed immediately without blocking on lockCurrentPrincipalAuthorization.
-    const shareRead = await db.transaction(async (tx) => {
-      const [row] = await tx
-        .select({ role: companyMemberships.membershipRole })
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, f.companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, f.userId),
-            eq(companyMemberships.status, "active"),
-          ),
-        )
-        .for("share", { noWait: true });
-      return row?.role ?? null;
-    });
-    expect(shareRead).toBe("operator");
+      // A concurrent FOR SHARE NOWAIT reader (like githubChatPrincipalAccess)
+      // must succeed immediately without blocking on lockCurrentPrincipalAuthorization.
+      const shareRead = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .select({ role: companyMemberships.membershipRole })
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.companyId, f.companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, f.userId),
+              eq(companyMemberships.status, "active"),
+            ),
+          )
+          .for("share", { noWait: true });
+        return row?.role ?? null;
+      });
+      expect(shareRead).toBe("operator");
 
-    // A concurrent membership revocation (UPDATE) must still be blocked until
-    // the authorization transaction commits.
-    let revocationCommitted = false;
-    const revocationTx = db.transaction(async (tx) => {
-      await tx
-        .update(companyMemberships)
-        .set({ status: "suspended" })
-        .where(
-          and(
-            eq(companyMemberships.companyId, f.companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, f.userId),
-          ),
-        );
-      revocationCommitted = true;
-    });
-    await vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThan(0), {
-      timeout: 5_000,
-      interval: 20,
-    });
-    expect(revocationCommitted).toBe(false);
+      // A concurrent membership revocation (UPDATE) must still be blocked until
+      // the authorization transaction commits.
+      let revocationCommitted = false;
+      revocationTx = db.transaction(async (tx) => {
+        await tx
+          .update(companyMemberships)
+          .set({ status: "suspended" })
+          .where(
+            and(
+              eq(companyMemberships.companyId, f.companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, f.userId),
+            ),
+          );
+        revocationCommitted = true;
+      });
+      void revocationTx.catch(() => undefined);
 
-    releaseAuthTx();
-    const [authResult] = await Promise.all([authTx, revocationTx]);
-    expect(authResult.allowed).toBe(true);
-    expect(revocationCommitted).toBe(true);
+      await vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThan(0), {
+        timeout: 5_000,
+        interval: 20,
+      });
+      expect(revocationCommitted).toBe(false);
+
+      releaseAuthTx();
+      const [authResult] = await Promise.all([authTx, revocationTx]);
+      expect(authResult.allowed).toBe(true);
+      expect(revocationCommitted).toBe(true);
+    } finally {
+      releaseAuthTx();
+      await Promise.allSettled(revocationTx ? [authTx, revocationTx] : [authTx]);
+    }
   }, 30_000);
 
   it("admitInboundMessage locks chat_endpoints FOR NO KEY UPDATE so child FK inserts do not block or deadlock", async () => {
@@ -402,7 +486,7 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
       DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: 1_000,
     });
 
-    let releaseDeliveryWork!: () => void;
+    let releaseDeliveryWork = () => {};
     const reachedDeliveryWork = new Promise<void>((resolve) => {
       deliveryWorkGate.reached = resolve;
     });
@@ -449,38 +533,44 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
     );
     void admissionPromise.catch(() => undefined);
 
-    await Promise.race([
-      reachedDeliveryWork,
-      admissionPromise.then(() => {
-        throw new Error(
-          "admitInboundMessage finished before reaching notifyChatDeliveryWork",
-        );
-      }),
-    ]);
+    try {
+      await Promise.race([
+        reachedDeliveryWork,
+        admissionPromise.then(() => {
+          throw new Error(
+            "admitInboundMessage finished before reaching notifyChatDeliveryWork",
+          );
+        }),
+      ]);
 
-    // While admitInboundMessage holds its lock on chat_endpoints, a concurrent
-    // child-table INSERT referencing chat_endpoints(company_id, id) takes
-    // FOR KEY SHARE on chat_endpoints. With FOR UPDATE this blocks (and can
-    // deadlock); with FOR NO KEY UPDATE it succeeds immediately.
-    const childInsert = await db.transaction(async (tx) => {
-      await tx.execute(sql`set local lock_timeout = '500ms'`);
-      const [lease] = await tx
-        .insert(chatEndpointLeases)
-        .values({
-          companyId: f.companyId,
-          endpointId: f.endpointId,
-          leaseKey: `fk-check-${randomUUID()}`,
-          token: randomUUID(),
-          expiresAt: new Date(Date.now() + 60_000),
-        })
-        .returning({ id: chatEndpointLeases.id });
-      return lease?.id ?? null;
-    });
+      // While admitInboundMessage holds its lock on chat_endpoints, a concurrent
+      // child-table INSERT referencing chat_endpoints(company_id, id) takes
+      // FOR KEY SHARE on chat_endpoints. With FOR UPDATE this blocks (and can
+      // deadlock); with FOR NO KEY UPDATE it succeeds immediately.
+      const childInsert = await db.transaction(async (tx) => {
+        await tx.execute(sql`set local lock_timeout = '500ms'`);
+        const [lease] = await tx
+          .insert(chatEndpointLeases)
+          .values({
+            companyId: f.companyId,
+            endpointId: f.endpointId,
+            leaseKey: `fk-check-${randomUUID()}`,
+            token: randomUUID(),
+            expiresAt: new Date(Date.now() + 60_000),
+          })
+          .returning({ id: chatEndpointLeases.id });
+        return lease?.id ?? null;
+      });
 
-    releaseDeliveryWork();
-    const admissionResult = await admissionPromise;
+      releaseDeliveryWork();
+      const admissionResult = await admissionPromise;
 
-    expect(childInsert).toBeTruthy();
-    expect(admissionResult?.accepting).toBe(true);
+      expect(childInsert).toBeTruthy();
+      expect(admissionResult?.accepting).toBe(true);
+    } finally {
+      deliveryWorkGate.armed = false;
+      releaseDeliveryWork();
+      await Promise.allSettled([admissionPromise]);
+    }
   }, 30_000);
 });

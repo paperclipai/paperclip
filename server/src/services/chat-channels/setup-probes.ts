@@ -1,4 +1,5 @@
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import { lockCompanyAgentsForConnectorMutation } from "./connector-runtime-locks.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
 
@@ -310,6 +311,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
           const publications: ActivityPublication[] = [];
           await db.transaction(async (tx) => {
             await credentialLease.assertOwned(tx);
+            await lockCompanyAgentsForConnectorMutation(tx, endpoint.companyId);
             await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
             const [activated] = await tx
               .update(chatEndpoints)

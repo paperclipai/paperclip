@@ -1,4 +1,5 @@
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
+import { lockCompanyAgentsForConnectorMutation } from "./connector-runtime-locks.js";
 import { githubIdentityFields } from "./github/identity-links.js";
 import { createSlackIdentityLinks, type SlackIdentityEffectStager } from "./slack/identity-links.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -250,6 +251,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
     const confirmationRuntime = connectReceipt ? await confirmationRuntimeFor(endpointRecordForLink.endpoint) : null;
     let confirmationEffectId: string | null = null;
     const confirmed = await db.transaction(async (tx) => {
+      await lockCompanyAgentsForConnectorMutation(tx, link.companyId);
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${link.companyId}:${link.principalId}`}, 0))`,
       );
@@ -372,6 +374,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
       .then((rows) => rows[0] ?? null);
     if (!link) throw notFound("Identity link not found");
     const revoked = await db.transaction(async (tx) => {
+      await lockCompanyAgentsForConnectorMutation(tx, link.companyId);
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${link.companyId}:${principalId}`}, 0))`,
       );
