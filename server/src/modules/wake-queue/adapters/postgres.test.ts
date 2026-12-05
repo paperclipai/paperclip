@@ -19,6 +19,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   subscribeDatabaseWork,
@@ -79,6 +80,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issueRecoveryActions);
+    await db.delete(issueThreadInteractions);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -1334,6 +1336,50 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(successor.contextSnapshot).toMatchObject({ wakeCommentIds: [comment.id] });
     await release({ companyId, runId, now: new Date() });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(2);
+  });
+
+  async function releaseReviewParticipantRun(input: {
+    retryReason?: string;
+    interactionStatus: "pending" | "accepted" | null;
+  }) {
+    const companyId = await seedCompany();
+    const executorId = await seedAgent({ companyId, name: "Executor" });
+    const reviewerId = await seedAgent({ companyId, name: "Reviewer" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: executorId, status: "in_review" });
+    await db.update(issues).set({ executionState: { status: "pending", currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: reviewerId } } }).where(eq(issues.id, issueId));
+    const runId = await seedRun({ companyId, agentId: reviewerId, status: "succeeded", contextSnapshot: {
+      issueId, wakeReason: "execution_review_requested", ...(input.retryReason ? { retryReason: input.retryReason } : {}) } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    if (input.interactionStatus) {
+      await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation",
+        status: input.interactionStatus, continuationPolicy: "wake_assignee", createdByAgentId: reviewerId,
+        sourceRunId: runId, payload: { version: 1, prompt: "Approve this stage?" } });
+    }
+    const escalateStrandedAssignedIssue = vi.fn(async () => undefined);
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const result = await release({ companyId, runId, now: new Date() });
+    const reviewerRuns = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, reviewerId)));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    return { result, reviewerRuns, issue, escalateStrandedAssignedIssue };
+  }
+
+  it.each([undefined, "execution_review_participant_recovery"])(
+    "leaves a review waiting on a pending wake_assignee interaction (retryReason %s)", async (retryReason) => {
+    const { result, reviewerRuns, issue, escalateStrandedAssignedIssue } =
+      await releaseReviewParticipantRun({ retryReason, interactionStatus: "pending" });
+    expect(result.outcome.kind).toBe("released");
+    expect(reviewerRuns).toHaveLength(1);
+    expect(issue.status).toBe("in_review");
+    expect(escalateStrandedAssignedIssue).not.toHaveBeenCalled();
+  });
+
+  it.each(["accepted", null] as const)("still recovers the review participant without a pending interaction (%s)", async (interactionStatus) => {
+    const { result, reviewerRuns } = await releaseReviewParticipantRun({ interactionStatus });
+    expect(result.outcome.kind).toBe("queued_review_participant_recovery");
+    expect(reviewerRuns).toHaveLength(2);
   });
 
   it("leaves deferred work untouched until the effective execution hold clears", async () => {
