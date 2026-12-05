@@ -1,4 +1,10 @@
 import { PatchLines } from "./PatchLines";
+import {
+  parseJsonSchemaBlock,
+  parseSchemaFenceMeta,
+  SchemaBlockCard,
+  type ParsedFencedSchemaBlock,
+} from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
 import { isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -6,11 +12,13 @@ import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { useCoordinatorChatReference } from "./coordinator/CoordinatorChatReferences";
 import { SidebarDocumentLink } from "./SidebarDocumentLink";
-import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import Markdown, { defaultUrlTransform, type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
+import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
 import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
@@ -49,6 +57,7 @@ import {
   externalObjectProviderLabel,
 } from "../lib/external-objects";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
+import { safeNavigableUrl } from "../lib/safe-url";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type {
   Agent,
@@ -128,10 +137,11 @@ interface MarkdownBodyProps {
   resolveImageSrc?: (src: string) => string | null;
   /** Resolve file links to app routes; null leaves the label without a link. */
   resolveLinkHref?: (href: string) => string | null;
+  documentIssueId?: string;
   /** Called when a user clicks an inline image */
   onImageClick?: (src: string, image: HTMLImageElement) => void;
-  /** Keep untrusted decision media inert: image references and diagram source only. */
-  mediaMode?: "render" | "reference";
+  /** Keep media inert as references, or omit images in compact text previews. */
+  mediaMode?: "render" | "reference" | "omit";
   /**
    * Resolver that decides which inline-code workspace file paths may be linked
    * to the issue file viewer. Omitting it (or returning null) leaves every
@@ -141,6 +151,13 @@ interface MarkdownBodyProps {
    * openable, so the markdown re-parses with the new answers.
    */
   resolveWorkspaceFileRef?: WorkspaceFileRefResolver;
+  /**
+   * How session replay treats this text. `customer` (default) always masks.
+   * `work` is for task descriptions, document bodies and artifact contents:
+   * it shows only when the company holds no Google or Slack data
+   * (`ANALYTICS_WORK_CONTENT_CLASS`).
+   */
+  replayContent?: "customer" | "work";
 }
 
 let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
@@ -279,6 +296,18 @@ function MarkdownExternalLink({
     `${displayKey} — ${statusLabel}${livenessSuffix}`,
   ];
   const title = titleParts.filter(Boolean).join(" · ");
+  if (recognizeLinkPreview(href)) {
+    const knownState: LinkPreviewState = reference.statusIconKey === "git-merge" || reference.statusLabel === "Merged" ? "merged"
+      : reference.statusLabel === "Merge conflicts" ? "conflicts"
+      : reference.statusLabel === "Draft" ? "draft"
+      : reference.statusCategory === "open" ? "open"
+      : reference.statusCategory === "closed" ? "closed" : "unknown";
+    return <MarkdownUrlLink href={href} title={title} knownState={knownState}
+      externalStatus={{ category: reference.statusCategory, liveness: reference.liveness,
+        ariaLabel: `${displayKey} ${statusLabel}${livenessSuffix}: ${reference.displayTitle ?? href}` }}>
+      {children}
+    </MarkdownUrlLink>;
+  }
   return (
     <a
       href={href}
@@ -407,6 +436,9 @@ function flattenText(value: ReactNode): string {
   if (value == null) return "";
   if (typeof value === "string" || typeof value === "number") return String(value);
   if (Array.isArray(value)) return value.map((item) => flattenText(item)).join("");
+  if (isValidElement<{ children?: ReactNode }>(value)) {
+    return flattenText(value.props.children);
+  }
   return "";
 }
 
@@ -418,14 +450,65 @@ function extractMermaidSource(children: ReactNode): string | null {
   return flattenText(childProps.children).replace(/\n$/, "");
 }
 
+function extractSchemaBlockSource(children: ReactNode): ParsedFencedSchemaBlock | null {
+  const code = Array.isArray(children) ? children.find(isValidElement) : children;
+  if (!isValidElement(code)) return null;
+  const childProps = code.props as {
+    className?: unknown;
+    children?: ReactNode;
+    "data-paperclip-schema-ref"?: unknown;
+  };
+  if (typeof childProps.className !== "string") return null;
+  if (!/\blanguage-json\b/i.test(childProps.className)) return null;
+  const explicitRef =
+    typeof childProps["data-paperclip-schema-ref"] === "string"
+      ? childProps["data-paperclip-schema-ref"]
+      : null;
+  const rawCode = flattenText(childProps.children).replace(/\n$/, "");
+  return parseJsonSchemaBlock(rawCode, explicitRef);
+}
+
+function remarkSchemaCodeBlocks() {
+  return (tree: MarkdownAstNode) => {
+    const visit = (node: MarkdownAstNode) => {
+      if (
+        node.type === "code" &&
+        typeof node.lang === "string" &&
+        node.lang.toLowerCase() === "json"
+      ) {
+        const parsedMeta = parseSchemaFenceMeta(node.meta);
+        if (parsedMeta) {
+          node.data = {
+            ...node.data,
+            hProperties: {
+              ...node.data?.hProperties,
+              "data-paperclip-schema-ref": parsedMeta.ref,
+            },
+          };
+        }
+      }
+      if (!node.children) return;
+      for (const child of node.children) {
+        visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
 function safeMarkdownUrlTransform(url: string): string {
   if (url.startsWith(WORKSPACE_FILE_HREF_PREFIX)) return url;
-  return parseMentionChipHref(url) ? url : defaultUrlTransform(url);
+  const mention = parseMentionChipHref(url);
+  if (!mention) return defaultUrlTransform(url);
+  if (mention.kind === "issue") return safeNavigableUrl(url) ?? "";
+  return url;
 }
 
 type MarkdownAstNode = {
   type?: string;
   value?: string;
+  lang?: string | null;
+  meta?: string | null;
   children?: MarkdownAstNode[];
   url?: string;
   title?: string | null;
@@ -457,6 +540,19 @@ function parseWikiLinkBody(body: string): ParsedWikiLink | null {
     target,
     label: label || target,
   };
+}
+
+/**
+ * Agents sometimes write a company link as `//PAP/agents/...`. A browser reads
+ * that as a protocol-relative URL for a host named after the company prefix,
+ * which leaves the app. When the "host" is exactly a known company prefix, the
+ * link can only mean the company path, so render it as `/PAP/agents/...`.
+ */
+export function companyPathFromProtocolRelativeHref(href: string | undefined, knownPrefixes?: readonly string[]): string | undefined {
+  if (!href || !knownPrefixes?.length) return href;
+  const match = /^\/\/([^/?#]+)((?:[/?#].*)?)$/.exec(href.trim());
+  if (!match || !knownPrefixes.includes(match[1]!)) return href;
+  return `/${match[1]}${match[2] || ""}`;
 }
 
 function encodeWikiLinkTarget(target: string): string | null {
@@ -748,13 +844,20 @@ function MarkdownBodyImpl({
   externalReferences,
   resolveImageSrc,
   resolveLinkHref,
+  documentIssueId,
   onImageClick,
   mediaMode = "render",
   resolveWorkspaceFileRef,
+  replayContent = "customer",
 }: MarkdownBodyProps) {
   const { theme } = useTheme();
   const coordinator = useCoordinatorPresentation();
   const streamWords = useContext(MarkdownWordStreaming);
+  const scopedUrlTransform = useCallback((url: string, key: string) => {
+    const safeUrl = safeMarkdownUrlTransform(url);
+    const target = key === "href" && documentIssueId ? parseDocumentAnnotationHash(safeUrl) : null;
+    return target && !target.documentIssueId ? buildDocumentAnnotationHash({ ...target, documentIssueId }) : safeUrl;
+  }, [documentIssueId]);
   // Read company prefixes non-throwingly: MarkdownBody renders in surfaces that
   // may lack a CompanyProvider. A null context (or no companies yet) leaves
   // knownPrefixes undefined, which keeps issue auto-linking permissive.
@@ -765,6 +868,10 @@ function MarkdownBodyImpl({
   const knownPrefixes = useMemo(
     () => (companies?.length ? companies.map((c) => c.issuePrefix) : undefined),
     [companies],
+  );
+  const knownPrefixSet = useMemo(
+    () => (knownPrefixes ? new Set(knownPrefixes.map((prefix) => prefix.toUpperCase())) : undefined),
+    [knownPrefixes],
   );
   const externalReferenceLookup = useMemo<MarkdownExternalReferenceMap | null>(() => {
     if (!externalReferences) return null;
@@ -782,7 +889,11 @@ function MarkdownBodyImpl({
   // parent re-renders frequently (see PAP-10767). Memoize both so re-renders
   // that don't change the inputs are cheap and non-destructive.
   const remarkPlugins = useMemo<NonNullable<Options["remarkPlugins"]>>(() => {
-    const plugins: NonNullable<Options["remarkPlugins"]> = [remarkGfm, remarkDropHtmlComments];
+    const plugins: NonNullable<Options["remarkPlugins"]> = [
+      remarkGfm,
+      remarkDropHtmlComments,
+      remarkSchemaCodeBlocks,
+    ];
     if (enableWikiLinks) {
       plugins.push(createRemarkWikiLinks({ wikiLinkRoot, resolveWikiLinkHref }));
     }
@@ -818,7 +929,12 @@ function MarkdownBodyImpl({
       </blockquote>
     ),
     table: ({ node: _node, style: tableStyle, children: tableChildren, ...tableProps }) => (
-      <div className="paperclip-markdown-table-scroll" role="region" aria-label="Scrollable table" tabIndex={0}>
+      <div
+        className="paperclip-markdown-table-scroll max-w-full overflow-x-auto"
+        role="region"
+        aria-label="Scrollable table"
+        tabIndex={0}
+      >
         <table {...tableProps} style={tableStyle as React.CSSProperties | undefined}>
           {tableChildren}
         </table>
@@ -839,6 +955,10 @@ function MarkdownBodyImpl({
       if (mermaidSource && mediaMode === "render") {
         return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
       }
+      const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
+      if (schemaBlock) {
+        return <SchemaBlockCard block={schemaBlock.block} rawJson={schemaBlock.rawJson} />;
+      }
       return <CodeBlock preProps={preProps}>{preChildren}</CodeBlock>;
     },
     code: ({ node: _node, style: codeStyle, children: codeChildren, ...codeProps }) => (
@@ -846,7 +966,8 @@ function MarkdownBodyImpl({
         {codeChildren}
       </code>
     ),
-    a: ({ node: _node, href, style: linkStyle, children: linkChildren, ...anchorProps }) => {
+    a: ({ node: _node, href: rawHref, style: linkStyle, children: linkChildren, ...anchorProps }) => {
+      const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
       const workspaceFileRef = parseWorkspaceFileHref(href);
       if (workspaceFileRef) {
         return (
@@ -873,7 +994,7 @@ function MarkdownBodyImpl({
         );
       }
 
-      const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href) : null;
+      const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
       const documentHash = href?.includes("#") ? href.slice(href.indexOf("#")) : null;
       const documentLink = Boolean(coordinator && documentHash && parseDocumentAnnotationHash(documentHash));
       if (documentLink && href?.startsWith("#")) {
@@ -953,7 +1074,9 @@ function MarkdownBodyImpl({
       );
     },
     };
-    if (mediaMode === "reference") {
+    if (mediaMode === "omit") {
+      map.img = () => null;
+    } else if (mediaMode === "reference") {
       map.img = ({ src, alt, title }) => (
         <span data-markdown-image-reference title={title}>
           Image: {alt || "Untitled image"}{src ? ` (${src})` : ""}
@@ -963,38 +1086,42 @@ function MarkdownBodyImpl({
       map.img = ({ node: _node, src, alt, ...imgProps }) => {
         const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
         const finalSrc = resolved ?? src;
+        const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
         return (
           <img
             {...imgProps}
             src={finalSrc}
             alt={alt ?? ""}
-            role={onImageClick && finalSrc ? "button" : undefined}
-            tabIndex={onImageClick && finalSrc ? 0 : undefined}
-            aria-label={onImageClick && finalSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
-            onClick={onImageClick && finalSrc ? (e) => {
+            role={clickSrc ? "button" : undefined}
+            tabIndex={clickSrc ? 0 : undefined}
+            aria-label={clickSrc ? `Open image: ${alt || "Untitled image"}` : undefined}
+            onClick={onImageClick && clickSrc ? (e) => {
               e.preventDefault();
               e.stopPropagation();
-              onImageClick(finalSrc, e.currentTarget);
+              onImageClick(clickSrc, e.currentTarget);
             } : undefined}
-            onKeyDown={onImageClick && finalSrc ? (e) => {
+            onKeyDown={onImageClick && clickSrc ? (e) => {
               if (e.key !== "Enter" && e.key !== " ") return;
               e.preventDefault();
               e.stopPropagation();
-              onImageClick(finalSrc, e.currentTarget);
+              onImageClick(clickSrc, e.currentTarget);
             } : undefined}
-            className={cn(imgProps.className, onImageClick && "cursor-pointer")}
+            className={cn(imgProps.className, clickSrc && "cursor-pointer")}
           />
         );
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode]);
+  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
 
   return (
     <div
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
         theme === "dark" && "prose-invert",
+        // Customer content always masks in session replay; work content masks
+        // unless the company holds no Google or Slack data. Autocapture skips both.
+        replayContent === "work" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS,
         className,
       )}
       style={mergeWrapStyle(style)}
@@ -1003,7 +1130,7 @@ function MarkdownBodyImpl({
         remarkPlugins={remarkPlugins}
         rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
         components={components}
-        urlTransform={safeMarkdownUrlTransform}
+        urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
       >
         {children}
       </Markdown>

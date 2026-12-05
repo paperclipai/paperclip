@@ -66,10 +66,11 @@ export function retainAiCredentialCleanup(input: {
   // Accept legacy Google home metadata for compatibility. Only the explicit
   // bindRetainedAiCredentialHome mapping grants home-to-account authority.
   scope: RetainedAiCleanupScope; cleanup: () => Promise<void>; retired?: Promise<void>; retryRetirement?: () => Promise<void>; home?: string;
-}): void {
+}): () => Promise<void> {
   const scopeKey = key(input.scope);
   const entries = retained.get(scopeKey) ?? new Set<Cleanup>();
-  if ([...entries].some(entry => entry.cleanup === input.cleanup)) return;
+  const existing = [...entries].find(entry => entry.cleanup === input.cleanup);
+  if (existing) return () => attempt(existing);
   const entry: Cleanup = { scope: { ...input.scope }, home: input.home, cleanup: input.cleanup, retryRetirement: input.retryRetirement,
     retired: input.retired ? "pending" : "confirmed" };
   entries.add(entry); retained.set(scopeKey, entries);
@@ -77,6 +78,7 @@ export function retainAiCredentialCleanup(input: {
     entry.retired = "confirmed";
     return attempt(entry).catch(() => undefined);
   }, () => { entry.retired = "failed"; warn(entry); });
+  return () => attempt(entry);
 }
 
 export async function reconcileRetainedAiCleanup(scope: RetainedAiCleanupScope): Promise<void> {
@@ -100,7 +102,7 @@ export async function reconcileRetainedAiCleanupForHome(home: string): Promise<v
 }
 export function retainAiCredentialCleanupForHome(home: string, input: {
   cleanup: () => Promise<void>; retired?: Promise<void>; retryRetirement?: () => Promise<void>;
-}): void {
+}): (() => Promise<void>) | undefined {
   const scope = homes.get(home);
-  if (scope) retainAiCredentialCleanup({ ...input, scope, home });
+  if (scope) return retainAiCredentialCleanup({ ...input, scope, home });
 }

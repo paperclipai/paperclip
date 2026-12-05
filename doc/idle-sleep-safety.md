@@ -5,6 +5,16 @@ instance-wide `idleSleepSafety` report for instance administrators and signed
 Cloud control callers. Ordinary task drains keep their existing behavior.
 Company members and agents cannot read this report.
 
+Cloud callers carrying full idle catalogs use `POST /api/instance/task-drain/status`
+with the same read query and `{ "idleCapabilities": ... }` JSON body. A short
+`task-drain:read-body` control JWT binds the exact raw-body SHA256. The existing
+10 MiB JSON limit, fatal UTF8 decoding, strict catalog parsing, stack/action/expiry
+checks and exact byte digest all apply before consuming the single-use request ID
+or installing any capability. Embedded catalogs and body digests cannot be mixed.
+Unsigned bodies and browser authority alone cannot authorize this Cloud-only read.
+GET remains compatible; POST drain start and DELETE stop are unchanged.
+
+
 Instance administrators and signed Cloud control callers may add
 `idleSleepDiagnostics=1` to an owned safety request for fixed-key blocker
 diagnostics. This explicit one-shot read evaluates all current predicates in
@@ -48,7 +58,7 @@ and `Retry-After: 1`. Health checks and authenticated task-drain control remain
 available. Ordinary deploy drains do not enable this HTTP gate. The host must
 handle retry/wake at its ingress before enabling automatic sleep.
 Health and control mutations remain tracked through completion, including
-signed bootstrap writes. Only the task-drain read skips request tracking.
+signed bootstrap writes. Only the exact GET task-drain read and POST task-drain/status body read skip request tracking.
 Its authentication finishes under a separate work token before entering the
 report, so it counts concurrent writes without blocking on its own scan.
 
@@ -156,6 +166,26 @@ its obligation to the exact cleanup lease, and only the owning successful cleanu
 can resolve that creation. Settled startup cancellations without a committed
 native result manifest remain conservatively blocked by native finalization;
 their cleanup marker alone is not a history exemption.
+
+A retained remote workspace can be passive when its authority has no dirty files
+or unfinished writer and names a committed archive for the same company and workspace.
+The archive must retain its object reference, hashes, size, key and completed
+save or migration operation. The key must use the supported stored encryption
+scheme with correctly shaped IV, tag and ciphertext fields. Inspection does not
+decrypt the archive. An unchanged save may reuse an older snapshot;
+the snapshot epoch must not be newer than the workspace authority.
+If the authority still names an allocation, its exact lease must be released
+with successful cleanup and a bound stop or host cleanup receipt. A status
+label, missing lease, or elapsed expiry does not establish this proof.
+An unused reservation can remain passive after an explicitly failed bootstrap:
+its run must have ended before provider work, have no retry or live controller,
+and carry no native finalization. Every allocation of that run needs exact
+release evidence. A reservation without a snapshot must also have no remote
+location or retained recovery-file references. These checks retain the source
+recipe and reservation; they do not claim that missing file contents were saved.
+Inspection does not remove archives, clear allocation references or manufacture
+receipts. Dirty files, writers, unknown providers, runtime configuration, due
+cleanup and all independent run, operation, lease and recovery checks still block.
 
 Workspace runtime inspection also reads the owner's process-local resource
 state. Startup reconstruction must succeed before that probe becomes quiet.
