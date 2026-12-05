@@ -179,7 +179,7 @@ import {
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
-  ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS,
   isVerifiedIssueTreeControlInteractionWake,
   pauseSuppressionResult,
 } from "../issue-tree-control.js";
@@ -1368,7 +1368,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         unresolvedBlockerCount > 0 &&
         !allowsDependencyBlockedWake(
           context,
-          ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+          DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS,
           blockerStallVerified,
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
@@ -4505,7 +4505,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
-          // bounded interaction mode so the assignee can answer or triage.
+          // bounded interaction mode so the assignee can answer or triage. An
+          // assignment that carries a comment (reassign + comment in one PATCH)
+          // counts as a comment wake; a bare assignment does not.
           // A stalled child or blocker (issue_blocker_stalled, once per stall)
           // is the other exception: the assignee must be able to re-delegate,
           // escalate or block with a reason while that dependency is stuck.
@@ -4525,7 +4527,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !dependencyReadiness.isDependencyReady &&
             allowsDependencyBlockedWake(
               enrichedContextSnapshot,
-              ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+              DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS,
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
