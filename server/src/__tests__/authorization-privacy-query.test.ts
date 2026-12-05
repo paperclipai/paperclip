@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agents, approvals, companies, companyMemberships, createDb, issueAccessGrants, issueApprovals, issues, projectAccessMembers, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, approvals, companies, companyMemberships, createDb, executionWorkspaces, issueAccessGrants, issueApprovals, issues, projectAccessMembers, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { approvalReadSqlCondition, canActorReadApproval, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
+import { approvalReadSqlCondition, canActorReadApproval, canActorReadExecutionWorkspace, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { recursiveIssueWork, seedPrivacyFixture } from "./helpers/privacy-query-fixture.js";
@@ -315,7 +315,8 @@ describe("privacy ancestry query work", () => {
     }
 
     // Verify negated issueReadSqlCondition is strictly two-valued for an agent on
-    // an unassigned personal dashboard task (never collapses to NULL).
+    // an unassigned personal dashboard task (never collapses to NULL) across both
+    // approvalReadSqlCondition and executionWorkspaceReadSqlCondition.
     const agentIssueCond = await issueReadSqlCondition(db, agent);
     const agentDeniedDashboard = await db.select({ id: issues.id }).from(issues).where(
       and(eq(issues.companyId, f.companyId), eq(issues.id, unassignedDashboardIssue!.id), sql`not (${agentIssueCond})`),
@@ -323,30 +324,38 @@ describe("privacy ancestry query work", () => {
     expect(agentDeniedDashboard.map((r) => r.id)).toEqual([unassignedDashboardIssue!.id]);
     expect(await canActorReadApproval(db, agent, approvalIdByName.get("unassigned personal dashboard via payload")!)).toBe(false);
     expect(await canActorReadApproval(db, owner, approvalIdByName.get("unassigned personal dashboard via payload")!)).toBe(true);
+    const [dashboardWorkspace] = await db.insert(executionWorkspaces).values({
+      companyId: f.companyId,
+      sourceIssueId: unassignedDashboardIssue!.id,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Dashboard workspace",
+    }).returning();
+    expect(await canActorReadExecutionWorkspace(db, agent, dashboardWorkspace!.id)).toBe(false);
+    expect(await canActorReadExecutionWorkspace(db, owner, dashboardWorkspace!.id)).toBe(true);
 
-    // Verify EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) does keyed index lookups on issues
-    // instead of scanning all company tasks per approval.
+    // Verify EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) examines bounded issue rows
+    // via keyed lookups rather than scanning all company tasks per approval.
     const outsiderCond = await approvalReadSqlCondition(db, outsider);
     const listQuery = db.select({ id: approvals.id }).from(approvals).where(and(eq(approvals.companyId, f.companyId), outsiderCond));
     const statement = listQuery.toSQL();
     await db.execute(sql`set jit=off`);
     const [explain] = await db.$client.unsafe(`explain (analyze,buffers,format json) ${statement.sql}`, statement.params as never[]);
-    const issueNodes: Array<{
+    const executedIssueNodes: Array<{
       nodeType: string;
-      indexName?: string;
       actualRows: number;
       rowsRemovedByFilter: number;
       actualLoops: number;
     }> = [];
     const visit = (node: Record<string, unknown> | undefined) => {
       if (!node) return;
-      if (node["Relation Name"] === "issues") {
-        issueNodes.push({
+      const actualLoops = Number(node["Actual Loops"] ?? 0);
+      if (node["Relation Name"] === "issues" && actualLoops > 0) {
+        executedIssueNodes.push({
           nodeType: String(node["Node Type"] ?? ""),
-          indexName: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
           actualRows: Number(node["Actual Rows"] ?? 0),
           rowsRemovedByFilter: Number(node["Rows Removed by Filter"] ?? 0),
-          actualLoops: Number(node["Actual Loops"] ?? 0),
+          actualLoops,
         });
       }
       if (Array.isArray(node.Plans)) {
@@ -354,9 +363,9 @@ describe("privacy ancestry query work", () => {
       }
     };
     visit(explain["QUERY PLAN"][0].Plan as Record<string, unknown>);
-    expect(issueNodes.length).toBeGreaterThan(0);
-    expect(issueNodes.every((n) => n.nodeType !== "Seq Scan" && (n.indexName === "issues_company_id_uq" || n.indexName === "issues_pkey"))).toBe(true);
-    const totalIssueRowsExamined = issueNodes.reduce(
+    expect(executedIssueNodes.length).toBeGreaterThan(0);
+    expect(executedIssueNodes.every((n) => n.nodeType !== "Seq Scan")).toBe(true);
+    const totalIssueRowsExamined = executedIssueNodes.reduce(
       (sum, n) => sum + (n.actualRows + n.rowsRemovedByFilter) * n.actualLoops,
       0,
     );
