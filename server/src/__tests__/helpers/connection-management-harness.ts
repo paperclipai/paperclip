@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
-import { companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { companies, heartbeatRuns, issues, principalPermissionGrants } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { startRunnerApiTestServer } from "./runner-api-server.js";
 import { configureAgentLifecycle } from "../../services/agent-lifecycle.js";
@@ -10,6 +10,13 @@ import { agentService } from "../../services/agents.js";
 import { accessService } from "../../services/access.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { PaperclipRunnerToolAuthority } from "../../services/native-runtime/paperclip-runner-tool-authority.js";
+
+export const TOOL_MANAGEMENT_GRANT_KEYS = [
+  "tools:manage_connections",
+  "tools:manage_profiles",
+  "tools:use",
+  "tools:manage_runtime",
+] as const;
 
 export type ConnectionManagementProviderHandler = (
   url: string,
@@ -98,6 +105,16 @@ export function createConnectionManagementHarness(
     await vi.waitFor(
       async () => expect((await agentService(server.db).getById(agent.id))?.status).toBe("idle"),
       { timeout: 10_000 },
+    );
+    await server.db.insert(principalPermissionGrants).values(
+      TOOL_MANAGEMENT_GRANT_KEYS.map((permissionKey) => ({
+        companyId: base.companyId,
+        principalType: "agent",
+        principalId: agent.id,
+        permissionKey,
+        scope: null,
+        grantedByUserId: userId,
+      })),
     );
     await server.db
       .update(heartbeatRuns)

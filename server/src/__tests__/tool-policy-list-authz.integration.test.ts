@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, heartbeatRuns, issues, toolConnections } from "@paperclipai/db";
+import { companies, heartbeatRuns, issues, principalPermissionGrants, toolConnections } from "@paperclipai/db";
+import { TOOL_MANAGEMENT_GRANT_KEYS } from "./helpers/connection-management-harness.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { agentService } from "../services/agents.js";
@@ -49,6 +50,8 @@ describe("tool policy list for agent callers", () => {
     expect(created.status, JSON.stringify(agent)).toBe(201);
     await lifecycle.process(agent.id);
     await vi.waitFor(async () => expect((await agentService(server.db).getById(agent.id))?.status).toBe("idle"), { timeout: 10_000 });
+    await server.db.insert(principalPermissionGrants).values(TOOL_MANAGEMENT_GRANT_KEYS.map(permissionKey => ({
+      companyId: base.companyId, principalType: "agent", principalId: agent.id, permissionKey, scope: null, grantedByUserId: userId })));
     await server.db.update(heartbeatRuns).set({ agentId: agent.id }).where(eq(heartbeatRuns.id, base.runId));
     await server.db.update(issues).set({ assigneeAgentId: agent.id, responsibleUserId: userId }).where(eq(issues.id, base.issueId));
     const key = await agentService(server.db).createApiKey(agent.id, "integration", { kind: "standard" }, { responsibleUserId: userId });
