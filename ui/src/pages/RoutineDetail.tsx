@@ -452,9 +452,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   );
   // The list's "Edit" action lands here with `?edit=1`; wait for the routine and
   // the responsibilities flag so the form never opens on partial data.
-  const { loaded: responsibilitiesFlagLoaded } = useResponsibilitiesEnabled();
-  useRoutineEditRequest({
-    ready: view === "routine" && hasRoutine && responsibilitiesFlagLoaded,
+  const responsibilitiesFlag = useResponsibilitiesEnabled();
+  const editRequest = useRoutineEditRequest({
+    ready: view === "routine" && hasRoutine && responsibilitiesFlag.loaded,
     canEdit: !archived,
     open: () => void handlers.current.edit(),
   });
@@ -521,6 +521,10 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...options.loadErrors,
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
+      : []),
+    // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
+    ...(editRequest.pending && responsibilitiesFlag.error
+      ? [{ action: "load your settings to open the editor", error: responsibilitiesFlag.error, retry: responsibilitiesFlag.retry, retrying: false }]
       : []),
   ];
   const webhooks = routine.triggers.filter((trigger) => trigger.kind === "webhook");

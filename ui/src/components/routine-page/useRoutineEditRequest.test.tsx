@@ -17,8 +17,9 @@ afterEach(() => {
 });
 
 let currentSearch = "";
+let currentPending = false;
 function Probe(props: { ready: boolean; canEdit: boolean; open: () => void }) {
-  useRoutineEditRequest(props);
+  currentPending = useRoutineEditRequest(props).pending;
   currentSearch = useLocation().search;
   return null;
 }
@@ -57,5 +58,19 @@ describe("useRoutineEditRequest", () => {
     render("/routines/r?edit=1", { ready: true, canEdit: false, open });
     expect(open).not.toHaveBeenCalled();
     expect(currentSearch).toBe("");
+  });
+
+  it("reports a pending request until it is ready, so the page can show a load failure", () => {
+    const open = vi.fn();
+    render("/routines/r?edit=1", { ready: false, canEdit: true, open });
+    expect(currentPending).toBe(true);
+
+    render("/routines/r?edit=1", { ready: true, canEdit: true, open });
+    expect(currentPending).toBe(false);
+  });
+
+  it("is not pending without the flag", () => {
+    render("/routines/r", { ready: false, canEdit: true, open: vi.fn() });
+    expect(currentPending).toBe(false);
   });
 });
