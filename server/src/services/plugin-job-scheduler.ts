@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { pluginJobs, pluginJobRuns, type Db } from "@paperclipai/db";
+import { JsonRpcCallError, normalizeJobResult } from "@paperclipai/plugin-sdk/protocol";
 import { pluginJobStore, type PluginJobStore } from "./plugin-job-store.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -80,14 +81,17 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   async function execute(job: Job, runId: string, trigger: Trigger) {
     const startedAt = Date.now();
     let error: string | undefined;
+    let logs: string[] | undefined;
     try {
       await jobStore.markRunning(runId);
-      await workerManager.call(job.pluginId, "runJob", {
+      const result = await workerManager.call(job.pluginId, "runJob", {
         job: { jobKey: job.jobKey, runId, trigger,
           scheduledAt: (trigger === "schedule" ? job.nextRunAt! : new Date()).toISOString() },
       }, jobTimeoutMs);
+      logs = normalizeJobResult(result)?.logs;
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
+      if (err instanceof JsonRpcCallError) logs = normalizeJobResult(err.data)?.logs;
       log.error({ jobId: job.id, runId, err }, "plugin job failed");
     }
     const finishedAt = new Date();
@@ -97,6 +101,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       await store.completeRun(runId, {
         status: error === undefined ? "succeeded" : "failed", error,
         durationMs: finishedAt.getTime() - startedAt,
+        logs,
       });
       if (trigger === "schedule") {
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");

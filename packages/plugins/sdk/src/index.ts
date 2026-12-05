@@ -330,6 +330,7 @@ export type {
   EventFilter,
   PluginEvent,
   PluginJobContext,
+  PluginJobResult,
   PluginLauncherRegistration,
   ToolRunContext,
   ToolResult,

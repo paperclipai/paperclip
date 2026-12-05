@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -103,6 +104,59 @@ describe("worker resource lifecycle delivery", () => {
       expect(await call("resourceLifecycle", { id: "17", companyId: "company", resourceType: "project", resourceId: "project", action: "delete", createdAt: "2020-01-01T00:00:00Z" }))
         .toMatchObject({ result: { eventId: "17", status: "retry" } });
     } finally { worker.stop(); lines.close(); stdin.destroy(); stdout.destroy(); }
+  });
+});
+
+describe("job result RPC", () => {
+  it("forwards opt-in summaries and keeps the legacy reply and error message", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const details = { kind: "paperclip.job-result.v1" as const, logs: ["Delivery accepted"] };
+    const plugin = definePlugin({
+      async setup(ctx) {
+        ctx.jobs.register("report", async () => details);
+        ctx.jobs.register("legacy", async () => {});
+        ctx.jobs.register("failed", async () => {
+          throw Object.assign(new Error("Delivery rejected"), { data: details });
+        });
+        ctx.jobs.register("legacy-failed", async () => {
+          throw Object.assign(new Error("Legacy failure"), { data: { unrelated: true } });
+        });
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    async function call(method: string, params: unknown) {
+      const response = once(lines, "line");
+      stdin.write(serializeMessage(createRequest(method, params, method)));
+      const [line] = await response;
+      return parseMessage(line);
+    }
+    const run = (jobKey: string) => call("runJob", {
+      job: { jobKey, runId: "run", trigger: "manual", scheduledAt: "2026-01-01T00:00:00Z" },
+    });
+    try {
+      expect(await call("initialize", {
+        manifest: {
+          id: "test.jobs", apiVersion: 1, version: "1.0.0", displayName: "Jobs",
+          description: "Job fixture", author: "Tests", categories: ["automation"],
+          capabilities: ["jobs.schedule"], entrypoints: { worker: "worker.js" },
+        },
+        config: {}, databaseNamespace: null,
+      })).toMatchObject({ result: { ok: true } });
+      expect(await run("report")).toMatchObject({ result: details });
+      expect(await run("legacy")).toMatchObject({ result: null });
+      expect(await run("failed")).toMatchObject({ error: { message: "Delivery rejected", data: details } });
+      expect(await run("legacy-failed")).toMatchObject({
+        error: { code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Legacy failure" },
+      });
+      expect(await run("legacy-failed")).not.toHaveProperty("error.data");
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
   });
 });
 

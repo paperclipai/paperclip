@@ -77,6 +77,7 @@ import type {
   PluginContext,
   PluginEvent,
   PluginJobContext,
+  PluginJobResult,
   PluginLauncherRegistration,
   ScopeKey,
   ToolRunContext,
@@ -154,6 +155,7 @@ import {
   isJsonRpcErrorResponse,
   JsonRpcParseError,
   JsonRpcCallError,
+  normalizeJobResult,
   encodeChannelBytes,
 } from "./protocol.js";
 
@@ -373,7 +375,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
   // Plugin handler registrations (populated during setup())
   const eventHandlers: EventRegistration[] = [];
-  const jobHandlers = new Map<string, (job: PluginJobContext) => Promise<void>>();
+  const jobHandlers = new Map<string, (job: PluginJobContext) => Promise<void | PluginJobResult>>();
   const launcherRegistrations = new Map<string, PluginLauncherRegistration>();
   const dataHandlers = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
   const actionHandlers = new Map<
@@ -609,7 +611,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       },
 
       jobs: {
-        register(key: string, fn: (job: PluginJobContext) => Promise<void>): void {
+        register(key: string, fn: (job: PluginJobContext) => Promise<void | PluginJobResult>): void {
           jobHandlers.set(key, fn);
         },
       },
@@ -1690,7 +1692,8 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : method === "environmentStopLease" ? environmentStopErrorData(err)
           : method === "environmentResumeLease" ? environmentResumeErrorData(err)
           : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err)
-          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err) : undefined));
+          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err)
+          : method === "runJob" && err instanceof Error && "data" in err ? normalizeJobResult(err.data) : undefined));
     } finally {
       done?.();
     }
@@ -2088,12 +2091,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     }
   }
 
-  async function handleRunJob(params: RunJobParams): Promise<void> {
+  async function handleRunJob(params: RunJobParams): Promise<PluginJobResult | undefined> {
     const handler = jobHandlers.get(params.job.jobKey);
     if (!handler) {
       throw new Error(`No handler registered for job "${params.job.jobKey}"`);
     }
-    await handler(params.job);
+    return normalizeJobResult(await handler(params.job));
   }
 
   async function handleWebhook(params: PluginWebhookInput): Promise<void> {
