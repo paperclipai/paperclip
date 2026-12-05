@@ -25,8 +25,7 @@
       "transport": "mcp_remote",
       "auth": "oauth",
       "ownershipModes": [
-        "dcr",
-        "customer"
+        "dcr"
       ],
       "whenToUse": "Use browser sign-in for Okara's hosted MCP server.",
       "defaults": {
@@ -39,7 +38,7 @@
       "guidanceMd": "Sign in to Okara and approve read and draft access for your projects. Paperclip requests mcp:read and mcp:write by default so agents can run audits and prepare drafts without external publishing or paid ad spend.",
       "warnings": [
         "The connection reaches every Okara project owned by or shared with the signed-in user.",
-        "External publishing (mcp:publish) and paid ad spend (mcp:spend) are omitted from the default OAuth request. Review write actions in Permissions before agents run unattended."
+        "External publishing (mcp:publish) and paid ad spend (mcp:spend) are omitted from the default OAuth request. New connections start write and destructive actions on Ask first, and newly added tools are quarantined on refresh until reviewed."
       ],
       "consoleLinks": {
         "docs": "https://okara.ai/mcp"

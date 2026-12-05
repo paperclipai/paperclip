@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { companies, createDb } from "@paperclipai/db";
+import { companies, companyMemberships, createDb, toolPolicies } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
 import { DAYTONA_API_URL, DAYTONA_METHOD } from "../services/daytona.js";
@@ -12,6 +13,7 @@ describe("reviewed connector risk dispatch", () => {
     for (const [source, name] of [
       ["railway", "list-projects"], ["daytona", "daytona_api_list_sandboxes"],
       ["enterpret", "run_graph_query"], ["braintrust", "sql_query"],
+      ["spreadjam", "get_me"], ["okara", "get_audit_report"],
     ]) {
       for (const annotations of [{ destructiveHint: true }, { destructive: true }]) {
         expect(classifyRisk({ name, annotations }, source)).toBe("destructive");
@@ -56,6 +58,39 @@ describe("reviewed connector risk dispatch", () => {
     expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(false);
   });
 
+  it("classifies SpreadJam reviewed read, write, and destructive tools conservatively", () => {
+    for (const name of ["get_me", "get_analytics_overview", "list_prompts", "list_actions", "get_credits"]) {
+      expect(classifyRisk({ name }, "spreadjam")).toBe("read");
+    }
+    for (const name of [
+      "publish_content",
+      "create_research_request",
+      "create_site_change_pull_request",
+      "create_action_execution",
+      "create_plan_batch",
+      "set_billing_allocations",
+      "remove_prompt",
+      "revoke_api_key",
+      "delete_webhook",
+    ]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "spreadjam")).toBe("destructive");
+    }
+    expect(classifyRisk({ name: "add_prompt", annotations: { readOnlyHint: true } }, "spreadjam")).toBe("write");
+    expect(classifyRisk({ name: "unlisted_future_tool", annotations: { readOnlyHint: true } }, "spreadjam")).toBe("write");
+    expect(classifyRisk({ name: "get_me", annotations: { writeHint: true } }, "spreadjam")).toBe("write");
+    expect(connectorToolPolicy("spreadjam").quarantineNewEntries).toBe(true);
+  });
+
+  it("classifies Okara dynamic MCP tools conservatively and quarantines drift", () => {
+    expect(classifyRisk({ name: "audit_seo", annotations: { readOnlyHint: true } }, "okara")).toBe("read");
+    expect(classifyRisk({ name: "draft_reddit_post" }, "okara")).toBe("write");
+    expect(classifyRisk({ name: "draft_reddit_post", annotations: { readOnlyHint: false } }, "okara")).toBe("write");
+    for (const name of ["publish_article", "spend_ad_budget", "delete_draft", "launch_campaign"]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "okara")).toBe("destructive");
+    }
+    expect(connectorToolPolicy("okara").quarantineNewEntries).toBe(true);
+  });
+
   it("retains generic risk behavior when the connector has no reviewed override", () => {
     expect(classifyRisk({ name: "get_object" }, "custom")).toBe("read");
     expect(classifyRisk({ name: "new_tool", annotations: { readOnlyHint: true } }, "custom")).toBe("read");
@@ -64,7 +99,7 @@ describe("reviewed connector risk dispatch", () => {
 });
 
 describe("reviewed connector catalog policies", () => {
-  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust"])("declares the initial drift policy for %s", source => {
+  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara"])("declares the initial drift policy for %s", source => {
     expect(connectorToolPolicy(source).quarantineNewEntries).toBe(true);
   });
 
@@ -142,5 +177,153 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
     expect(refreshed.connection.config?.sourceTemplateKey).toBe("custom");
     expect(request).toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      galleryKey: "spreadjam",
+      issuer: "https://api.spreadjam.com",
+      serverUrl: "https://api.spreadjam.com/mcp",
+      readTool: { name: "get_me", annotations: { readOnlyHint: true } },
+      writeTool: { name: "add_prompt" },
+      destructiveTool: { name: "create_research_request" },
+    },
+    {
+      galleryKey: "okara",
+      issuer: "https://okara.ai",
+      serverUrl: "https://okara.ai/api/mcp",
+      readTool: { name: "audit_seo", annotations: { readOnlyHint: true } },
+      writeTool: { name: "draft_reddit_post" },
+      destructiveTool: { name: "publish_article" },
+    },
+  ])("completes a fresh $galleryKey OAuth connection with Ask-first policies on write and destructive tools", async ({
+    galleryKey,
+    issuer,
+    serverUrl,
+    readTool,
+    writeTool,
+    destructiveTool,
+  }) => {
+    const [company] = await db.insert(companies).values({
+      name: `${galleryKey} OAuth policy fixture`,
+      issuePrefix: `OP${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "policy-reviewer",
+      status: "active",
+      membershipRole: "admin",
+    });
+    let tools: McpToolDescriptor[] = [readTool, writeTool, destructiveTool];
+    const redirectUri = "http://localhost:3100/api/tools/oauth/callback";
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/.well-known/oauth-protected-resource")) {
+        return Response.json({ resource: serverUrl, authorization_servers: [issuer] });
+      }
+      if (url.includes("/.well-known/oauth-authorization-server")) {
+        return Response.json({
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          registration_endpoint: `${issuer}/oauth/register`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      }
+      if (url === `${issuer}/oauth/register`) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          client_id: `${galleryKey}-dcr-client`,
+          redirect_uris: body.redirect_uris ?? [redirectUri],
+          grant_types: body.grant_types ?? ["authorization_code", "refresh_token"],
+          response_types: body.response_types ?? ["code"],
+          token_endpoint_auth_method: body.token_endpoint_auth_method ?? "none",
+        });
+      }
+      if (url === `${issuer}/oauth/token`) {
+        return Response.json({
+          access_token: `${galleryKey}-access-token`,
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url === serverUrl) {
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: galleryKey, version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    });
+    const actor = { actorType: "user" as const, actorId: "policy-reviewer" };
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      { galleryKey, connectionMethodKey: "mcp-oauth" },
+      actor,
+    );
+    const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
+    const state = new URL(start.authorizationUrl).searchParams.get("state")!;
+    const completed = await service.completeOAuthCallback({
+      state,
+      code: "test-auth-code",
+      iss: issuer,
+      redirectUri,
+      actor,
+    });
+
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: galleryKey,
+      quarantineNewEntries: true,
+    });
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get(readTool.name)).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get(writeTool.name)).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get(destructiveTool.name)).toMatchObject({ riskLevel: "destructive", status: "active" });
+
+    const policies = await db
+      .select()
+      .from(toolPolicies)
+      .where(
+        and(
+          eq(toolPolicies.companyId, company!.id),
+          eq(toolPolicies.policyType, "require_approval"),
+          eq(toolPolicies.enabled, true),
+        ),
+      );
+    const askFirstIds = new Set(
+      policies.map((policy) => (policy.selectors as { catalogEntryId?: string } | null)?.catalogEntryId),
+    );
+    expect(askFirstIds.has(byName.get(readTool.name)!.id)).toBe(false);
+    expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(true);
+    expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(true);
+
+    tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
   });
 });
