@@ -94,6 +94,7 @@ import { activityApi, type RunForIssue } from "../api/activity";
 import {
   fetchRecentIssueActivity,
   fetchRecentIssueRunWindow,
+  invalidateCommentInputFacts,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
   recentIssueActivityQueryKey,
@@ -2499,6 +2500,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // control as soon as delivery is acknowledged, even on a slow refetch.
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
+          invalidateCommentInputFacts(queryClient, issueQueryRef, commentId),
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(issueId),
           }),
