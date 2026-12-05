@@ -128,6 +128,9 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if(normalizedPatch.adapterType!==undefined&&normalizedPatch.adapterType!==existing.adapterType
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
+  if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.adapterConfig !== undefined || normalizedPatch.adapterType !== undefined) {
+    await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
+  }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
   await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId });
   await notifyDeferredExecutionEligibility(db, { companyId: existing.companyId });

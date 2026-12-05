@@ -1484,6 +1484,17 @@ export function routineService(
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
           )`,
+          sql`not (
+            ${activityLog.actorType} = 'system'
+            and exists (
+              select 1
+              from ${issues} own_source_issue
+              where own_source_issue.company_id = ${routine.companyId}
+                and own_source_issue.id::text = ${activityLog.details} ->> 'sourceIssueId'
+                and own_source_issue.origin_kind = 'routine_execution'
+                and own_source_issue.origin_id = ${routine.id}
+            )
+          )`,
           projectScopeCondition,
         ),
       )

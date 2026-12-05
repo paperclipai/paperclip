@@ -12,7 +12,7 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
+import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -390,6 +390,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     wakeComment: safeWakeCommentContext,
     wakeComments: safeWakeComments,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
+    addressedInteraction: paperclipWakePayload?.addressedInteraction ?? null,
     externalChatProvider: paperclipWakePayload?.externalChatProvider,
     slackCommand: issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatSlackCommand
@@ -453,14 +454,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ? await loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
     : null;
   // A wake with no task builds no task markdown; never let that read as "null".
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean }) =>
+  const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
-  const taskMarkdownCompact = markdown({ includeDescription: false });
-  const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includeWakeComments: false });
+  const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
+  const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,

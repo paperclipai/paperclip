@@ -309,5 +309,9 @@ export const heartbeatRuns = pgTable(
         nullif(${table.contextSnapshot}->>'taskKey', '')
       )`)
       .concurrently(),
+    companyAgentUnkeyedCreatedIdx: index("heartbeat_runs_company_agent_unkeyed_created_idx")
+      .on(table.companyId, table.agentId, table.createdAt.desc())
+      .where(sql`coalesce(${table.contextSnapshot} ->> 'issueId', ${table.contextSnapshot} ->> 'taskId', '') = ''`)
+      .concurrently(),
   }),
 );

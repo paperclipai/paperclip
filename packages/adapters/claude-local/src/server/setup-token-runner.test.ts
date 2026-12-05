@@ -96,6 +96,37 @@ async function flush(): Promise<void> {
 }
 
 describe("runSetupTokenLogin", () => {
+  it("accepts a code#state paste when the authorization URL uses the claude 2.1.333+ opaque query format", async () => {
+    const opaqueOutput = PROMPT_OUTPUT.replace(
+      VALID_URL,
+      "https://claude.ai/oauth/authorize?IQ2RDWoHouqywHRo76dCv-ms1Qxya8PGzuNNvHH1OX8o",
+    );
+    const fake = createFakeDriver({ chunks: [opaqueOutput] });
+    let stream!: (chunk: string) => void;
+    const start = fake.driver.start.bind(fake.driver);
+    fake.driver.start = (command, onData) => { stream = onData; return start(command, onData); };
+    const write = fake.driver.write.bind(fake.driver);
+    fake.driver.write = input => {
+      write(input);
+      if (input === CODE_SUBMISSION_TERMINATOR) {
+        stream(SUCCESS_OUTPUT);
+        fake.resolveExit(0);
+      }
+    };
+    const onCredential = vi.fn(async () => {});
+    const pasted = `${BROWSER_CODE}#opaque-state-value`;
+    const result = await runSetupTokenLogin(fake.driver, {
+      onPrompt: () => {},
+      provideCode: async () => pasted,
+      onCredential,
+      codeSubmitSettleMs: 0,
+      timeoutMs: 1000,
+    });
+    expect(result).toMatchObject({ outcome: "success", codeSubmitted: true, credentialDelivered: true });
+    expect(fake.writes).toContain(pasted);
+    expect(onCredential).toHaveBeenCalledOnce();
+  });
+
   it("reports a rejected OAuth code immediately even while the CLI waits for Enter to retry", async () => {
     const fake = createFakeDriver({ chunks: [PROMPT_OUTPUT] });
     let stream!: (chunk: string) => void;

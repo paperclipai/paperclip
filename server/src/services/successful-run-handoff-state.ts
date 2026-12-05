@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
 import type { SuccessfulRunHandoffState } from "@paperclipai/shared";
@@ -6,6 +6,16 @@ import { logActivity } from "./activity-log.js";
 
 export const SUCCESSFUL_RUN_HANDOFF_LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 export const SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
+
+/**
+ * Literal SQL status predicate matching the `agent_wakeup_requests` active-wake
+ * partial indexes (`status IN ('queued', 'deferred_issue_execution', 'claimed')`).
+ * Emitting literals instead of `inArray` parameters lets PostgreSQL prove
+ * partial-index eligibility even under generic prepared plans.
+ */
+export function activeWakeupRequestStatusCondition() {
+  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`;
+}
 
 const heartbeatRunIssueId = sql<string>`coalesce(
   ${heartbeatRuns.contextSnapshot} ->> 'issueId',
@@ -36,15 +46,34 @@ export async function hydrateSuccessfulRunHandoffLiveness(
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         inArray(heartbeatRuns.status, [...SUCCESSFUL_RUN_HANDOFF_LIVE_RUN_STATUSES]),
-        inArray(heartbeatRunIssueId, unresolvedIssueIds),
+        or(
+          inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, unresolvedIssueIds),
+          and(
+            sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') IS NULL`,
+            inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`, unresolvedIssueIds),
+          ),
+        ),
       )),
     dbOrTx
       .select({ issueId: wakeRequestIssueId })
       .from(agentWakeupRequests)
       .where(and(
         eq(agentWakeupRequests.companyId, companyId),
-        inArray(agentWakeupRequests.status, [...SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES]),
-        inArray(wakeRequestIssueId, unresolvedIssueIds),
+        activeWakeupRequestStatusCondition(),
+        or(
+          inArray(sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`, unresolvedIssueIds),
+          and(
+            sql`(${agentWakeupRequests.payload} ->> 'issueId') IS NULL`,
+            inArray(
+              sql<string>`coalesce(
+                ${agentWakeupRequests.payload} ->> 'taskId',
+                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+              )`,
+              unresolvedIssueIds,
+            ),
+          ),
+        ),
       )),
   ]);
 

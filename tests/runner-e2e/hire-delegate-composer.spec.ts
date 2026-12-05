@@ -27,7 +27,13 @@ test("raw fill escapes mention syntax in the real production composer", async ({
 for (const [review, mode] of [[false, "production"], [true, "streamlined"]] as const) {
   test(`normal mention controls preserve the exact ${review ? "review" : "checklist"} body in ${mode} composer`, async ({ page }) => {
     const key = mode; await open(page, key, "valid", mode); const text = message(review);
-    await sendHireHandoffMessage(page, text, references, Date.now() + 10_000);
+    let intentSaved = false;
+    await sendHireHandoffMessage(page, text, references, Date.now() + 10_000, async () => {
+      expect(await saved(page, key)).toEqual([]);
+      await expect(page.locator('a[data-mention-kind]')).toHaveCount(2);
+      intentSaved = true;
+    });
+    expect(intentSaved).toBe(true);
     await expect.poll(async () => (await saved(page, key)).length).toBe(1);
     expect(await saved(page, key)).toEqual([{ id: "1", body: text }]);
   });
@@ -35,7 +41,8 @@ for (const [review, mode] of [[false, "production"], [true, "streamlined"]] as c
 for (const variant of ["wrong-agent", "duplicate", "missing-project"] as const) {
   test(`normal mention controls reject ${variant} without sending`, async ({ page }) => {
     await open(page, variant, variant);
-    const send = sendHireHandoffMessage(page, message(), references, Date.now() + (variant === "missing-project" ? 5_000 : 10_000));
+    let intentSaved = false;
+    const send = sendHireHandoffMessage(page, message(), references, Date.now() + (variant === "missing-project" ? 5_000 : 10_000), async () => { intentSaved = true; });
     if (variant !== "missing-project") await expect(send).rejects.toMatchObject({
       code: variant === "wrong-agent" ? "hire_handoff_mention_mismatch" : "hire_handoff_mention_ambiguous",
     });
@@ -44,6 +51,30 @@ for (const variant of ["wrong-agent", "duplicate", "missing-project"] as const) 
       await expect(page.locator('a[data-mention-kind="agent"]')).toHaveCount(1);
       await expect(page.locator('a[data-mention-kind="project"]')).toHaveCount(0);
     }
+    expect(intentSaved).toBe(false);
     expect(await saved(page, variant)).toEqual([]);
   });
 }
+
+test("a failed intent save stops submission after valid composer preparation", async ({ page }) => {
+  await open(page, "intent-save-failed");
+  const failure = new Error("intent_save_failed");
+  let attempts = 0;
+  await expect(sendHireHandoffMessage(page, message(true), references, Date.now() + 10_000, async () => {
+    attempts++;
+    throw failure;
+  })).rejects.toBe(failure);
+  expect(attempts).toBe(1);
+  expect(await saved(page, "intent-save-failed")).toEqual([]);
+});
+
+test("page loss after intent persistence keeps the intent without replaying Send", async ({ page }) => {
+  await open(page, "page-loss-after-intent");
+  const intents: string[] = [];
+  await expect(sendHireHandoffMessage(page, message(true), references, Date.now() + 10_000, async () => {
+    intents.push("review");
+    await page.close();
+  })).rejects.toThrow(/closed/);
+  expect(intents).toEqual(["review"]);
+  expect(await saved(page, "page-loss-after-intent")).toEqual([]);
+});
