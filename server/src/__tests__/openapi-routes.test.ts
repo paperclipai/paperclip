@@ -365,6 +365,20 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("keeps creation-only instruction bundles out of the agent PATCH contract", () => {
+    const paths = buildOpenApiSpec().paths;
+    const patch = paths["/api/agents/{id}"].patch.requestBody.content["application/json"].schema;
+    expect(patch.properties).not.toHaveProperty("instructionsBundle");
+    expect(patch.properties).toHaveProperty("runner");
+    expect(patch.properties).toHaveProperty("desiredSkills");
+    const create = paths["/api/companies/{companyId}/agents"].post.requestBody.content["application/json"].schema;
+    expect(create.properties).toHaveProperty("instructionsBundle");
+    const file = paths["/api/agents/{id}/instructions-bundle/file"].put.requestBody.content["application/json"].schema;
+    expect(file.properties).toHaveProperty("content");
+    expect(file.properties).toHaveProperty("baseRevisionId");
+    expect(file.properties).toHaveProperty("baseHash");
+  });
+
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;
