@@ -69,6 +69,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { createUuid } from "@/lib/uuid";
 import { retryTransientOnly } from "@/lib/query-client";
 import { useConnectivity } from "@/lib/connectivity";
 import { describeError } from "@/api/errors";
@@ -1119,7 +1120,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       onSelect: () => {
         if (row.aggregatorApp && isInstalled(row)) setAggregatorToManage({ app: row.aggregatorApp, connectionId: row.upstreamApps?.find(app => app.accounts.length > 0)?.connectionId });
         else if (row.aggregatorApp) connectAggregator(row.aggregatorApp);
-        else if (action.href) navigate(row.slug === "agentmail" ? `${action.href}&setupId=${crypto.randomUUID()}` : action.href);
+        else if (action.href) navigate(row.slug === "agentmail" ? `${action.href}&setupId=${createUuid()}` : action.href);
       },
     };
   };
@@ -1459,7 +1460,7 @@ export function ConnectorCard({
   const onPrimaryAction = () => {
     if (row.aggregatorApp && isInstalled(row)) onManageAggregator?.(row.aggregatorApp, row.upstreamApps?.find(app => app.accounts.length > 0)?.connectionId);
     else if (row.aggregatorApp) onConnectAggregator?.(row.aggregatorApp);
-    else if (action.href) onNavigate(row.slug === "agentmail" ? `${action.href}&setupId=${crypto.randomUUID()}` : action.href);
+    else if (action.href) onNavigate(row.slug === "agentmail" ? `${action.href}&setupId=${createUuid()}` : action.href);
   };
   return (
     <div
