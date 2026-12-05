@@ -73,3 +73,33 @@ it("marks the agent default only when a row carries no facts of its own", () => 
   expect(container.textContent).toContain("Agent default");
   expect(container.querySelector('[role="option"]')?.getAttribute("aria-selected")).toBe("true");
 });
+
+it("renders a catalog of several hundred models with provider facts", () => {
+  const models = Array.from({ length: 400 }, (_, index) => ({
+    id: `vendor/model-${index}`,
+    label: `Vendor: Model ${index}`,
+    provider: "openrouter",
+    detail: "$0.10/M in · $0.20/M out · 200k ctx",
+  }));
+
+  render(
+    <div role="listbox" aria-label="Models">
+      {models.map((model) => (
+        <ModelCatalogRow
+          key={model.id}
+          model={model}
+          showProvider
+          selected={false}
+          configured={false}
+          onSelect={() => {}}
+        />
+      ))}
+    </div>,
+  );
+
+  const options = container.querySelectorAll('[role="option"]');
+  expect(options).toHaveLength(400);
+  expect(container.querySelectorAll('span[title*="openrouter"]')).toHaveLength(400);
+  expect(options[0]?.textContent).toContain("Vendor: Model 0");
+  expect(options[399]?.textContent).toContain("Vendor: Model 399");
+});

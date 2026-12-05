@@ -41,6 +41,12 @@ export function describePricing(input: {
   return describeModelFacts([price, formatContextWindow(input.contextWindow)]);
 }
 
+export function normalizeOpenRouterModelId(harness: string, id: string): string {
+  const keepsPrefix = harness === "opencode_local" || harness === "pi_local";
+  if (keepsPrefix) return id.startsWith("openrouter/") ? id : `openrouter/${id}`;
+  return id.replace(/^openrouter\//, "");
+}
+
 export function mergeModelsWithCatalogFacts(
   declared: AdapterModel[],
   catalog: AdapterModel[],
