@@ -3,10 +3,11 @@ import type {
   IssueCommentDerivedAuthorSource,
   IssueCommentMetadata,
   IssueCommentPresentation,
+  SchemaBlock,
   SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
-import { pgTable, uuid, text, timestamp, index, jsonb, unique, integer } from "drizzle-orm/pg-core";
+import { pgTable, uuid, text, timestamp, index, jsonb, unique, integer, boolean } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 import { agents } from "./agents.js";
@@ -43,6 +44,10 @@ export const issueComments = pgTable(
     deletedByAgentId: uuid("deleted_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     deletedByUserId: text("deleted_by_user_id"),
     deletedByRunId: uuid("deleted_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
+    actorProfile: text("actor_profile"),
+    kvLabels: jsonb("kv_labels").$type<Record<string, string>>().notNull().default({}),
+    schemaBlocks: jsonb("schema_blocks").$type<SchemaBlock[]>().notNull().default([]),
+    noSync: boolean("no_sync").notNull().default(false),
     sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

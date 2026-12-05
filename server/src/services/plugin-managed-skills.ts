@@ -280,6 +280,7 @@ export function pluginManagedSkillService(
     companyId: string,
     declaration: PluginManagedSkillDeclaration,
     mode: "reconcile" | "reset",
+    skipInventoryRefresh = false,
   ) {
     const beforeByKey = mode === "reconcile"
       ? await skills.getByKey(companyId, canonicalSkillKey(options.pluginKey, declaration.skillKey))
@@ -291,7 +292,7 @@ export function pluginManagedSkillService(
     const results = await skills.importPackageFiles(
       companyId,
       buildPackageFiles(options.pluginKey, declaration),
-      { onConflict: "replace", allowSlugCollision: true },
+      { onConflict: "replace", allowSlugCollision: true, skipInventoryRefresh },
     );
     const imported = results.find((result) =>
       result.skill.key === canonicalSkillKey(options.pluginKey, declaration.skillKey)
@@ -314,14 +315,14 @@ export function pluginManagedSkillService(
     return resolvedSkill(companyId, declaration, skill, skill ? "resolved" : "missing");
   }
 
-  async function reconcile(skillKey: string, companyId: string) {
+  async function reconcile(skillKey: string, companyId: string, reconciliation: { skipInventoryRefresh?: boolean } = {}) {
     const declaration = declarationFor(skillKey);
     const current = await get(skillKey, companyId);
     if (current.skill) {
       await upsertBinding(companyId, declaration, current.skill.id);
       return current;
     }
-    const imported = await importDeclaredSkill(companyId, declaration, "reconcile");
+    const imported = await importDeclaredSkill(companyId, declaration, "reconcile", reconciliation.skipInventoryRefresh);
     await logActivity(db, {
       companyId,
       actorType: "plugin",

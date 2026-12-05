@@ -104,28 +104,36 @@ async function readJsonObject(filepath: string): Promise<Record<string, unknown>
   }
 }
 
+/**
+ * OpenCode's built-in Google provider (@ai-sdk/google) reads
+ * GOOGLE_GENERATIVE_AI_API_KEY, whereas Paperclip's Google/Antigravity setup
+ * and managed connections supply GEMINI_API_KEY. Mirror a non-empty
+ * GEMINI_API_KEY into GOOGLE_GENERATIVE_AI_API_KEY when the latter is absent
+ * or empty, while leaving explicit blank managed isolation untouched.
+ */
+export function applyOpenCodeProviderEnvAliases(
+  env: Record<string, string>,
+): Record<string, string> {
+  const geminiKey = env.GEMINI_API_KEY?.trim();
+  const googleGenAiKey = env.GOOGLE_GENERATIVE_AI_API_KEY?.trim();
+  if (!googleGenAiKey && geminiKey) {
+    return {
+      ...env,
+      GOOGLE_GENERATIVE_AI_API_KEY: geminiKey,
+    };
+  }
+  return env;
+}
+
 export async function prepareOpenCodeRuntimeConfig(input: {
   env: Record<string, string>;
   config: Record<string, unknown>;
-  targetIsRemote?: boolean;
   sandboxToolOomPreference?: boolean;
 }): Promise<PreparedOpenCodeRuntimeConfig> {
   const skipPermissions = asBoolean(input.config.dangerouslySkipPermissions, true);
+  const aliasedEnv = applyOpenCodeProviderEnvAliases(input.env);
 
-  // For remote execution targets the host XDG_CONFIG_HOME path is meaningless
-  // (and actively harmful — it leaks a macOS-only path into the remote Linux
-  // env). Callers that need to ship a runtime opencode config to the remote
-  // box do that via prepareAdapterExecutionTargetRuntime in execute.ts; this
-  // host-fs helper is local-only.
-  if (input.targetIsRemote) {
-    return {
-      env: input.env,
-      notes: [],
-      cleanup: async () => {},
-    };
-  }
-
-  const sourceConfigDir = path.join(resolveXdgConfigHome(input.env), "opencode");
+  const sourceConfigDir = path.join(resolveXdgConfigHome(aliasedEnv), "opencode");
   const runtimeConfigHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-config-"));
   const runtimeConfigDir = path.join(runtimeConfigHome, "opencode");
   const runtimeConfigPath = path.join(runtimeConfigDir, "opencode.json");
@@ -241,7 +249,7 @@ export async function prepareOpenCodeRuntimeConfig(input: {
 
   return {
     env: {
-      ...input.env,
+      ...aliasedEnv,
       XDG_CONFIG_HOME: runtimeConfigHome,
       ...(inlineContent ? { OPENCODE_CONFIG_CONTENT: inlineConfig
         ? JSON.stringify({ ...inlineConfig, provider: nextProvider }) : inlineContent } : {}),

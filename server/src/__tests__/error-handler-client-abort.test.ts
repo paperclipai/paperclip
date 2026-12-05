@@ -1,5 +1,6 @@
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import express from "express";
+import multer from "multer";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -45,6 +46,59 @@ function createApp(onReadStarted: () => void, onErrorHandled: (err: unknown) => 
     }
   });
   return app;
+}
+
+/** An upload route whose multipart parsing failures reach the error handler. */
+function createUploadApp(onUploadStarted: () => void, onErrorHandled: (err: unknown) => void) {
+  const app = express();
+  const upload = multer({ storage: multer.memoryStorage() });
+  app.post(
+    "/upload",
+    (_req, _res, next) => {
+      onUploadStarted();
+      next();
+    },
+    upload.single("file"),
+    (_req, res) => {
+      res.status(201).end();
+    },
+  );
+  // A route that throws the same text while its client is still connected.
+  app.post("/upload-failure", () => {
+    throw new Error("Request aborted");
+  });
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    try {
+      errorHandler(err, req, res, next);
+    } finally {
+      onErrorHandled(err);
+    }
+  });
+  return app;
+}
+
+/** Starts a multipart upload, sends part of the file, then drops the connection. */
+async function abandonUpload(baseUrl: string, uploadStarted: Promise<void>) {
+  const boundary = "paperclip-client-abort";
+  const head = [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="file"; filename="large.bin"',
+    "Content-Type: application/octet-stream",
+    "",
+    "",
+  ].join("\r\n");
+  const clientRequest = httpRequest(`${baseUrl}/upload`, {
+    method: "POST",
+    headers: {
+      "content-type": `multipart/form-data; boundary=${boundary}`,
+      "content-length": String(10 * 1024 * 1024),
+    },
+  });
+  clientRequest.on("error", () => {});
+  clientRequest.write(head);
+  clientRequest.write(Buffer.alloc(64 * 1024, 1));
+  await uploadStarted;
+  clientRequest.destroy();
 }
 
 async function withServer(app: express.Express, run: (baseUrl: string) => Promise<void>) {
@@ -96,5 +150,28 @@ describe("errorHandler client aborts", () => {
       name: "AbortError",
       message: "Request aborted",
     }));
+  });
+
+  it("does not report an upload the client abandoned mid-body", async () => {
+    let uploadStarted!: () => void;
+    const started = new Promise<void>((resolve) => { uploadStarted = resolve; });
+    let errorHandled!: (err: unknown) => void;
+    const handled = new Promise<unknown>((resolve) => { errorHandled = resolve; });
+    await withServer(createUploadApp(() => uploadStarted(), (err) => errorHandled(err)), async (baseUrl) => {
+      await abandonUpload(baseUrl, started);
+      // multer rejects with a plain Error once Node reports the aborted request.
+      await expect(handled).resolves.toMatchObject({ message: expect.stringMatching(/^Request (aborted|closed)$/) });
+    });
+
+    expect(captureExceptionMock).not.toHaveBeenCalled();
+  });
+
+  it("still reports a request-aborted error while the client is connected", async () => {
+    await withServer(createUploadApp(() => {}, () => {}), async (baseUrl) => {
+      const response = await request(baseUrl).post("/upload-failure");
+      expect(response.status).toBe(500);
+    });
+
+    expect(captureExceptionMock).toHaveBeenCalledWith(expect.objectContaining({ message: "Request aborted" }));
   });
 });

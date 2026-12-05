@@ -36,6 +36,11 @@ import {
   fastResponseReceipt,
   type FastResponseOutcome,
 } from "../services/fast-response-provider.js";
+import { FAST_RESPONSE_DEFAULT_MODEL } from "@paperclipai/shared";
+import {
+  createCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "../services/cloud-trial-inference.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
@@ -780,5 +785,424 @@ describe("fast response accepted turns", () => {
         .from(issueComments)
         .where(eq(issueComments.companyId, f.companyId)),
     ).toHaveLength(1);
+  });
+
+  it("enables fast responses by default with the Cloud starter inference key and cleanly hands off after connecting a model", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const starterKey = "sk-or-v1-starter-secret-key-do-not-leak";
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.05, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Starter Trial Fast Response Co",
+        issuePrefix: `ST${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Welcome chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: agentId,
+        issueNumber: 1,
+        identifier: `ST${sequence}-1`,
+      });
+      const [comment] = await db
+        .insert(issueComments)
+        .values({
+          companyId,
+          issueId,
+          authorUserId: "alice",
+          body: "Help me plan our product launch.",
+        })
+        .returning();
+
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const service = fastResponseService(db, { provider });
+
+      // Settings & availability report default starter inference without leaking raw key
+      const settings = await service.settings(companyId);
+      expect(settings).toMatchObject({
+        companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        provider: "openrouter",
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        allowSponsored: false,
+        usingCloudTrialDefault: true,
+      });
+      expect(JSON.stringify(settings)).not.toContain(starterKey);
+      expect(await service.availability(companyId, "alice")).toEqual({ available: true });
+
+      // Enqueue and process even while experimental enableFastResponses is false
+      const source = {
+        companyId,
+        issueId,
+        agentId,
+        responsibleUserId: "alice",
+        sourceCommentId: comment.id,
+        sourceKey: `comment:${comment.id}`,
+        acceptedAt: new Date(),
+      };
+      await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, source));
+      const [request] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, companyId));
+      expect(request).toBeTruthy();
+
+      const result = await service.process(request!);
+      expect(result.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0][0]).toMatchObject({
+        credential: starterKey,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        metadata: { provider: "openrouter", method: "api_key" },
+      });
+
+      const receipts = await db
+        .select()
+        .from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.origin, "fast_response")));
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0].body).toBe(outcome.text);
+
+      // History labels starter inference clearly and never leaks the raw key
+      const history = await service.history(companyId, {
+        type: "board",
+        userId: "alice",
+        source: "session",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      });
+      expect(history[0]).toMatchObject({
+        provider: "openrouter",
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+        connectionName: "Paperclip Starter Inference",
+      });
+      expect(JSON.stringify(history)).not.toContain(starterKey);
+
+      // Work gate (`work_requires_model`) blocks fast responses
+      await controller.holdIssueForWorkGate(db, companyId, {
+        id: randomUUID(),
+        identifier: `ST${sequence}-2`,
+        title: "Held subtask",
+        assigneeAgentId: agentId,
+      });
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, {
+          ...source,
+          sourceKey: `comment:${randomUUID()}`,
+        }),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.companyId, companyId)),
+      ).toHaveLength(1);
+
+      // Explicit company_fast_responses opt-out (`enabled: false`) takes precedence over starter default
+      const optOutController = createCloudTrialInferenceController({
+        env: {
+          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
+        },
+        fetchImpl: fetchMock,
+      });
+      setDefaultCloudTrialInferenceController(optOutController);
+      await db.insert(companyFastResponses).values({
+        companyId,
+        enabled: false,
+        connectionId: null,
+        grantId: null,
+        provider: null,
+        model: null,
+        allowSponsored: false,
+      });
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, companyId));
+
+      // Clean handoff once user connects their own model provider
+      const resetController = createCloudTrialInferenceController({
+        env: {
+          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
+        },
+        fetchImpl: fetchMock,
+      });
+      setDefaultCloudTrialInferenceController(resetController);
+      await aiConnectionService(db).save(
+        companyId,
+        "alice",
+        {
+          name: "User OpenAI",
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          apiKey: "sk-user-owned-key",
+          agentIds: [],
+          allAgents: true,
+        },
+        "sk-user-owned-key",
+      );
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      expect(await service.settings(companyId)).toMatchObject({
+        enabled: false,
+        connectionId: null,
+      });
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
+  });
+
+  it("marks Cloud starter inference exhausted when OpenRouter returns HTTP 402 during a fast response", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.99, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-exhausted-test",
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Starter Exhausted Fast Response Co",
+        issuePrefix: `SE${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+
+      const provider = vi.fn(async (_input, opts?: { fetch?: typeof fetch }) => {
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return {
+          errorCode: "provider_failed",
+          receipt: fastResponseReceipt(),
+        };
+      });
+      const service = fastResponseService(db, { provider });
+      const res = await service.test(companyId, "alice");
+      expect(res.status).toBe("failed");
+
+      // Subsequent availability and status reflect exhaustion immediately
+      expect(await service.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      const status = await controller.getCompanyStatus(db, companyId);
+      expect(status.status).toBe("exhausted");
+      expect(status.llmBlocked).toBe(true);
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
+  });
+
+  it("uses configurable starter fast-response model, respects custom OpenRouter upstream base, and never fetches Cloud config inside enqueueFastResponse", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: false,
+      enableCloudTrialInference: true,
+    });
+    const customModel = "openai/gpt-4o-mini";
+    const customUpstream = "https://openrouter-proxy.example.test/api/v1";
+    const observedUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      observedUrls.push(target);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.01, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+        PAPERCLIP_CLOUD_STACK_ID: "stack-test-fast",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 7).toString("base64url"),
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-custom-upstream",
+        PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL: `openrouter/${customModel}`,
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: customUpstream,
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Custom Upstream Fast Response Co",
+        issuePrefix: `CU${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Custom upstream chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: agentId,
+        issueNumber: 1,
+        identifier: `CU${sequence}-1`,
+      });
+      const [comment] = await db
+        .insert(issueComments)
+        .values({
+          companyId,
+          issueId,
+          authorUserId: "alice",
+          body: "Ping",
+        })
+        .returning();
+
+      // enqueueFastResponse must NOT trigger remote /v1/tenant/onboarding-config inside the transaction
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, {
+          companyId,
+          issueId,
+          agentId,
+          responsibleUserId: "alice",
+          sourceCommentId: comment.id,
+          sourceKey: `comment:${comment.id}`,
+          acceptedAt: new Date(),
+        }),
+      );
+      expect(observedUrls.some((u) => u.includes("/v1/tenant/onboarding-config"))).toBe(false);
+
+      const provider = vi.fn(async (input, opts?: { fetch?: typeof fetch }) => {
+        expect(input.model).toBe(customModel);
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return structuredClone(outcome);
+      });
+      const service = fastResponseService(db, { provider });
+      expect(await service.settings(companyId)).toMatchObject({
+        enabled: true,
+        model: customModel,
+        usingCloudTrialDefault: true,
+      });
+
+      const [request] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, companyId));
+      const result = await service.process(request!);
+      expect(result.status).toBe("succeeded");
+      expect(observedUrls).toContain(`${customUpstream}/chat/completions`);
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
+    }
   });
 });

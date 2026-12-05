@@ -42,7 +42,7 @@ function observations() {
   return { skill, assignments, run, events, notifications };
 }
 type Observations = ReturnType<typeof observations>;
-const read = (value: Observations) => savedSkillReadReceipts(value.events, binding, fixture,
+const read = (value: Observations, sourceFixture = fixture) => savedSkillReadReceipts(value.events, binding, sourceFixture,
   savedSkillReadRuntimeName(value.skill, value.assignments, value.run),
   savedSkillReadAssignment(value.skill, value.assignments, value.run), value.run);
 const completed = (v: Observations) => v.events[1]!.payload.prpEvent.payload;
@@ -62,6 +62,18 @@ describe("saved-skill native OpenCode builtin loader", () => {
   it("accepts an absolute local directory with a space and its optional trailing slash", () => {
     const value = observations(); output(value, text => text.replace("/workspace/", "/work space/")
       .replace(`${runtimeName}\n`, `${runtimeName}/\n`)); expect(read(value)).toHaveLength(1);
+  });
+  it.each(["1: ", "2|", "3→"])("preserves literal native skill procedure prefixes %s", prefix => {
+    const procedure = `${prefix}${fixture.procedure}`;
+    const sourceFixture = { ...fixture, procedure, markdown: fixture.markdown.replace(fixture.procedure, procedure) };
+    const value = observations();
+    output(value, text => text.replace(fixture.procedure.trim(), procedure.trim()));
+    expect(read(value, sourceFixture)).toHaveLength(1);
+  });
+  it("accepts omitted null targets in retained native loader events", () => {
+    const value = observations();
+    for (const row of value.events) delete row.payload.prpEvent.payload.target;
+    expect(read(value)).toHaveLength(1);
   });
   it.each([
     ["missing start", (v: Observations) => { v.events.shift(); }],
