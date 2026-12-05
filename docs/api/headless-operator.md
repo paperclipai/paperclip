@@ -47,7 +47,9 @@ Exact OpenAPI paths. One-line purpose each:
 | `POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer` | Transfer a request |
 | `POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close` | Close a card |
 | `POST /api/agents/{id}/pause` | Pause an agent |
+| `POST /api/agents/{id}/resume` | Resume a paused agent |
 | `POST /api/approvals/{id}/approve` | Approve a governed action |
+| `POST /api/companies/{companyId}/budget-incidents/{incidentId}/resolve` | Resolve a budget hard-stop incident |
 | `GET` / `POST /api/board-api-keys` | List or create board API keys |
 | `DELETE /api/board-api-keys/{keyId}` | Revoke a board API key |
 
@@ -71,21 +73,65 @@ in DEVELOPING, then continue here.
 4. Create a goal-linked issue and check it out or assign it.
 5. Steer queued comments or approve governed actions as needed.
 
-Worked example: list goal-linked issues with pagination and render them in an
-external client (**5 calls**; first **goal-linked issue** visible under **2 s**
-after the last call). A second user sees only their company; another company is
+### Worked example (5 calls, hired agent)
+
+Assume `local_trusted` loopback on `http://127.0.0.1:3100`, a known
+`companyId`, and a board-hired `agentId`. Replace UUIDs with your values.
+Auth for authenticated mode: session cookie or
+`Authorization: Bearer <board_api_key>`.
+
+```bash
+BASE=http://127.0.0.1:3100
+COMPANY_ID=00000000-0000-0000-0000-000000000001
+AGENT_ID=00000000-0000-0000-0000-0000000000a1
+
+# 1) List goals
+curl -sS "$BASE/api/companies/$COMPANY_ID/goals"
+
+# 2) Create a goal (skip if you already have goalId)
+GOAL_ID=$(curl -sS -X POST "$BASE/api/companies/$COMPANY_ID/goals" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Ship operator sidecar"}' | jq -r '.id')
+
+# 3) Create a goal-linked issue assigned to the hired agent
+ISSUE_ID=$(curl -sS -X POST "$BASE/api/companies/$COMPANY_ID/issues" \
+  -H 'Content-Type: application/json' \
+  -d "{\"title\":\"List issues from sidecar\",\"goalId\":\"$GOAL_ID\",\"assigneeAgentId\":\"$AGENT_ID\",\"status\":\"todo\"}" \
+  | jq -r '.id')
+
+# 4) Page issues (limit/offset; follow X-Paperclip-Has-More / X-Paperclip-Next-Offset)
+curl -sS -D - "$BASE/api/companies/$COMPANY_ID/issues?view=rows&limit=10&offset=0" -o /tmp/issues-page.json
+
+# 5) Checkout the issue (atomic single-assignee)
+curl -sS -X POST "$BASE/api/issues/$ISSUE_ID/checkout" \
+  -H 'Content-Type: application/json' \
+  -d "{\"agentId\":\"$AGENT_ID\",\"expectedStatuses\":[\"todo\",\"backlog\"]}"
+```
+
+After call 4, the new goal-linked issue should appear in the page JSON. A second
+user or company membership sees only their company; another company is
 invisible. No plugin.
+
+Issue list paging details: [Issues](issues.md). Goal and issue field shapes:
+[Goals](goals-and-projects.md) and [Issues](issues.md).
 
 ## Hard-stop on the API path
 
-When budget hard-stop fires:
+When budget hard-stop fires (`hardStopEnabled`, spend at the limit):
 
-1. Agent pause / no new run.
-2. Attention (or budget alert) surfaces the next action.
-3. Operator approve/resume only via allowed membership paths.
+1. The scope pauses with pause reason `budget`. New runs are refused.
+2. Open a budget incident; Attention / budget overview shows the next action.
+   See [Costs](costs.md) (`GET /api/companies/{companyId}/budgets/overview`).
+3. Board operator recovery (API):
+   - Raise and resume:
+     `POST /api/companies/{companyId}/budget-incidents/{incidentId}/resolve`
+     with `{ "action": "raise_budget_and_resume", "amount": <cents_above_spend> }`
+   - Or keep paused: same route with `{ "action": "keep_paused" }`
+   - Resume a manually paused agent: `POST /api/agents/{id}/resume`
+     ([Agents](agents.md))
 
-Document pause → Attention → approve/resume continuation for API clients. Mirror
-solo board recovery in DEVELOPING. Recover via the board / Attention UI.
+Mirror the board path in DEVELOPING’s Solo board checklist: recover from the
+board / Attention UI when you are not driving the API.
 
 ## Mode matrix
 
@@ -96,8 +142,11 @@ solo board recovery in DEVELOPING. Recover via the board / Attention UI.
 | `authenticated` | private | Session or board API key; membership gates |
 | `authenticated` | public / shared host | **Authenticated required** before any public sidecar |
 
-Cite [DEPLOYMENT-MODES.md](https://github.com/paperclipai/paperclip/blob/master/doc/DEPLOYMENT-MODES.md).
-Plugin auth and HTTPS webhooks are **future**.
+See [DEPLOYMENT-MODES.md](https://github.com/paperclipai/paperclip/blob/master/doc/DEPLOYMENT-MODES.md).
+Routine HTTPS webhooks are already shipped
+(`POST /api/routine-triggers/public/{publicId}/fire` with bearer or HMAC).
+See [Routines](routines.md). Plugin-host auth beyond that remains out of scope
+for this page.
 
 ## Solo board checklist (mirror)
 
@@ -115,15 +164,24 @@ for the API path after hire.
 
 ## Redaction
 
-`live-runs`, Attention expand/excerpts, and any live payloads **never** include
-secret refs, tool args, or raw run logs.
+Summary surfaces that exclude run transcripts — `live-runs` list payloads and
+Attention summary/expand excerpts — omit secret refs and tool-argument dumps.
+They are not a full privacy guarantee for every live channel.
+
+Live WebSocket / event-stream traffic can still deliver run output. In
+particular, `heartbeat.run.log` events carry `payload.chunk` to callers allowed
+to read that run. Sidecars must not forward transcript events (or other raw run
+chunks) as “safe summaries.” Treat transcript streams as sensitive run content
+even when known secrets are redacted in some paths.
 
 ## Upgrade-stranded (shipped only)
 
-Document existing `runner_revision_mismatch` when a Runner revision does not
-match what a plugin or environment task expects. Cite shipped recovery and
-heartbeat tests in-repo. **Do not** invent or reserve unshipped codes in this
-Core doc.
+`runner_revision_mismatch` is a shipped environment-task error: the installed
+Runner revision does not match what the plugin expects. Core retries a run that
+has not started provider work for up to 10 minutes; agent verification rechecks
+about once a minute; the task is not blocked during that wait. Details:
+[Plugin environment tasks](https://github.com/paperclipai/paperclip/blob/master/doc/plugins/PLUGIN_ENVIRONMENT_TASKS.md#error-codes).
+Do not invent or reserve unshipped error codes in this Core doc.
 
 ## Who can approve / claim (today’s APIs)
 
