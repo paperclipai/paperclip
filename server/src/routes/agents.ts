@@ -38,6 +38,7 @@ import { pipelineToResponse } from "../http/response-pipeline.js";
 import { resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
 import { clearGatewayModelsCache, listGatewayModels } from "../services/gateway-models.js";
+import { mergeModelsWithCatalogFacts } from "../services/model-catalog-format.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
@@ -3194,6 +3195,7 @@ export function agentRoutes(
   ): Promise<AdapterModel[] | null> {
     const agent = await svc.getById(agentId);
     if (!agent || agent.companyId !== companyId) return null;
+    await assertCanReadAgent(req, agent);
     const binding = aiRuntimeConnectionBindingSchema
       .safeParse(asRecord(agent.runtimeConfig)?.aiConnection).data;
     if (!binding || binding.mode === "router") return null;
@@ -3215,17 +3217,13 @@ export function agentRoutes(
     const declared: AdapterModel[] = (routing.models ?? []).map((model) => ({
       id: model.id, label: model.label ?? model.id, provider: routing.kind,
     }));
-    const merge = (catalog: AdapterModel[]): AdapterModel[] => {
-      const seen = new Set(declared.map((model) => model.id));
-      return [...declared, ...catalog.filter((model) => !seen.has(model.id))];
-    };
     if (routing.kind === "openrouter") {
       const harness = aiRoutingHarness(adapterType, config.provider, config.acpxAgent);
       const prefixKept = harness === "opencode_local" || harness === "pi_local";
       const catalog = (await listOpenRouterModels(refresh)).map((model) => prefixKept
         ? model
         : { ...model, id: model.id.replace(/^openrouter\//, "") });
-      return merge(catalog);
+      return mergeModelsWithCatalogFacts(declared, catalog);
     }
     if (routing.kind !== "gateway" && routing.kind !== "local") return null;
     const credential = await service.credential(selection).catch(() => "");
@@ -3233,7 +3231,7 @@ export function agentRoutes(
     const catalog = await listGatewayModels({
       baseUrl: routing.baseUrl ?? "", auth: routing.auth, apiKey: credential,
     });
-    return catalog && catalog.length > 0 ? merge(catalog) : null;
+    return catalog && catalog.length > 0 ? mergeModelsWithCatalogFacts(declared, catalog) : null;
   }
 
   router.get("/companies/:companyId/adapters/:type/models", async (req, res) => {

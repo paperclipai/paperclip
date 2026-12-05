@@ -1,3 +1,5 @@
+import type { AdapterModel } from "@paperclipai/adapter-utils";
+
 export function formatPerMillionTokens(usdPerToken: number | null | undefined): string | null {
   if (typeof usdPerToken !== "number" || !Number.isFinite(usdPerToken) || usdPerToken < 0) return null;
   if (usdPerToken === 0) return "free";
@@ -37,4 +39,24 @@ export function describePricing(input: {
     ? `${inputPrice} in · ${outputPrice} out`
     : inputPrice ? `${inputPrice} in` : outputPrice ? `${outputPrice} out` : null;
   return describeModelFacts([price, formatContextWindow(input.contextWindow)]);
+}
+
+export function mergeModelsWithCatalogFacts(
+  declared: AdapterModel[],
+  catalog: AdapterModel[],
+): AdapterModel[] {
+  const byId = new Map(catalog.map((model) => [model.id, model]));
+  const declaredIds = new Set(declared.map((model) => model.id));
+  const merged = declared.map((model) => {
+    const match = byId.get(model.id);
+    if (!match) return model;
+    const filled: AdapterModel = {
+      ...model,
+      label: model.label === model.id && match.label !== match.id ? match.label : model.label,
+    };
+    if (!filled.detail && match.detail) filled.detail = match.detail;
+    if (!filled.provider && match.provider) filled.provider = match.provider;
+    return filled;
+  });
+  return [...merged, ...catalog.filter((model) => !declaredIds.has(model.id))];
 }
