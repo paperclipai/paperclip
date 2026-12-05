@@ -965,7 +965,7 @@ function StandardConnectionSetupFlow({
   }, [onPhaseChange]);
 
   useEffect(() => {
-    if (oauthPhase !== "redirecting") return;
+    if (oauthPhase !== "redirecting" || dialogOAuthConnectionId) return;
     const timer = window.setInterval(() => {
       if (!oauthPopupRef.current?.closed) return;
       setOAuthPhase("error");
@@ -974,7 +974,7 @@ function StandardConnectionSetupFlow({
       onPhaseChange?.("needs_retry");
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [host, oauthPhase, onPhaseChange]);
+  }, [dialogOAuthConnectionId, host, oauthPhase, onPhaseChange]);
 
   const prepareAndOpenOAuth = useCallback(async (
     start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
@@ -1114,10 +1114,13 @@ function StandardConnectionSetupFlow({
         return;
       }
       if (popup.closed) {
-        setDialogOAuthConnectionId(null);
-        setAuthorizationFallbackUrl(null);
-        setOAuthPhase("error");
-        setOAuthError("The sign-in window closed. Try again to finish connecting.");
+        // OAuth providers that send Cross-Origin-Opener-Policy: same-origin
+        // (such as Okara) sever window.opener on navigation and make
+        // popup.closed report true while the consent window is still open.
+        // Detach the handle and keep polling durable server state instead of
+        // aborting sign-in prematurely.
+        oauthPopupRef.current = null;
+        await finishIfActivated(null);
         return;
       }
       const outcome = readOAuthWindowOutcome(popup, dialogOAuthConnectionId);
