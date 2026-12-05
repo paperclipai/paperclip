@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   evaluateAgentInvokability,
+  evaluateErroredAgentRecoveryInvokability,
   listInvalidOrgChainDescendantIds,
+  DIRECT_NON_INVOKABLE_STATUSES,
   type AgentOrgRow,
 } from "../services/agent-invokability.ts";
 
@@ -53,6 +55,70 @@ describe("agent invokability", () => {
       reason: "reporting_cycle",
       invalidOrgChain: true,
     });
+  });
+
+  it("blocks error-status agents from invocation", () => {
+    const target = agent({ id: "errored", status: "error" });
+
+    expect(evaluateAgentInvokability(target, [target])).toMatchObject({
+      invokable: false,
+      reason: "error",
+      invalidOrgChain: false,
+      details: { agentId: "errored", agentStatus: "error" },
+    });
+  });
+
+  it("waives only the agent's own error on the person-requested recovery path", () => {
+    // An errored agent under a healthy chain stays reachable for the wake a
+    // person sends to clear the error.
+    const healthy = [
+      agent({ id: "ceo" }),
+      agent({ id: "coder", status: "error", reportsTo: "ceo" }),
+    ];
+    expect(evaluateErroredAgentRecoveryInvokability(healthy[1], healthy)).toEqual({ invokable: true });
+
+    // Every other block still applies: the waiver does not run work under a
+    // missing or terminated manager, or through a reporting cycle.
+    const terminated = [
+      agent({ id: "ceo", status: "terminated" }),
+      agent({ id: "coder", status: "error", reportsTo: "ceo" }),
+    ];
+    expect(evaluateErroredAgentRecoveryInvokability(terminated[1], terminated)).toMatchObject({
+      invokable: false,
+      reason: "manager_terminated",
+      invalidOrgChain: true,
+    });
+
+    const missing = [agent({ id: "coder", status: "error", reportsTo: "missing" })];
+    expect(evaluateErroredAgentRecoveryInvokability(missing[0], missing)).toMatchObject({
+      invokable: false,
+      reason: "manager_missing",
+      invalidOrgChain: true,
+    });
+
+    const cycle = [
+      agent({ id: "a", status: "error", reportsTo: "b" }),
+      agent({ id: "b", reportsTo: "a" }),
+    ];
+    expect(evaluateErroredAgentRecoveryInvokability(cycle[0], cycle)).toMatchObject({
+      invokable: false,
+      reason: "reporting_cycle",
+      invalidOrgChain: true,
+    });
+
+    // Non-errored agents get the ordinary evaluation unchanged.
+    const paused = [agent({ id: "coder", status: "paused" })];
+    expect(evaluateErroredAgentRecoveryInvokability(paused[0], paused)).toMatchObject({
+      invokable: false,
+      reason: "paused",
+    });
+  });
+
+  it("keeps error invokable at the direct execution-start gate", () => {
+    // The advisory evaluation blocks an errored agent from new automatic work,
+    // but the atomic execution-start gate must still let a person-requested
+    // recovery run promote it to running.
+    expect(DIRECT_NON_INVOKABLE_STATUSES.has("error")).toBe(false);
   });
 
   it("lists non-terminated descendants made invalid by a terminated root", () => {
