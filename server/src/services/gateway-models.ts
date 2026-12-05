@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 import { describePricing, parseUnitPrice } from "./model-catalog-format.js";
 
 const CATALOG_TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 60_000;
+const FAILURE_TTL_MS = 30_000;
 
 type CatalogEntry = {
   id?: unknown;
@@ -16,7 +18,7 @@ type CatalogEntry = {
   };
 };
 
-const cache = new Map<string, { until: number; models: AdapterModel[] }>();
+const cache = new Map<string, { until: number; models: AdapterModel[] | null }>();
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, "");
@@ -54,9 +56,14 @@ export async function listGatewayModels(input: {
   if (!baseUrl) return null;
   const auth = input.auth ?? "bearer";
   const apiKey = input.apiKey ?? null;
-  const key = `${baseUrl}\u0000${auth}\u0000${apiKey ? apiKey.slice(-6) : ""}`;
+  const credential = apiKey ? createHash("sha256").update(apiKey).digest("hex") : "";
+  const key = `${baseUrl}\u0000${auth}\u0000${credential}`;
   const hit = cache.get(key);
   if (hit && hit.until > Date.now()) return hit.models;
+  const remember = (models: AdapterModel[] | null) => {
+    cache.set(key, { until: Date.now() + (models ? CACHE_TTL_MS : FAILURE_TTL_MS), models });
+    return models;
+  };
 
   const provider = providerLabel(baseUrl);
   let body: unknown;
@@ -67,15 +74,15 @@ export async function listGatewayModels(input: {
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      return null;
+      return remember(null);
     }
     body = await response.json();
   } catch {
-    return null;
+    return remember(null);
   }
 
   const entries = catalogEntries(body);
-  if (!entries) return null;
+  if (!entries) return remember(null);
   const models = entries.flatMap(entry => {
     if (typeof entry?.id !== "string" || entry.id.trim() === "") return [];
     const info = entry.model_info ?? {};
@@ -92,8 +99,7 @@ export async function listGatewayModels(input: {
   })
     .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true, sensitivity: "base" }));
 
-  cache.set(key, { until: Date.now() + CACHE_TTL_MS, models });
-  return models;
+  return remember(models);
 }
 
 export function clearGatewayModelsCache(baseUrl: string): void {

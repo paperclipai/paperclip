@@ -38,7 +38,7 @@ import { pipeline } from "node:stream/promises";
 import { resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
 import { clearGatewayModelsCache, listGatewayModels } from "../services/gateway-models.js";
-import { mergeModelsWithCatalogFacts } from "../services/model-catalog-format.js";
+import { mergeModelsWithCatalogFacts, normalizeOpenRouterModelId } from "../services/model-catalog-format.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
@@ -3169,15 +3169,17 @@ export function agentRoutes(
     const routing = aiConnectionMetadataSchema
       .safeParse(selection.connection.config.ai).data?.routing;
     if (!routing) return null;
+    const harness = aiRoutingHarness(adapterType, config.provider, config.acpxAgent);
     const declared: AdapterModel[] = (routing.models ?? []).map((model) => ({
-      id: model.id, label: model.label ?? model.id, provider: routing.kind,
+      id: routing.kind === "openrouter" ? normalizeOpenRouterModelId(harness, model.id) : model.id,
+      label: model.label ?? model.id,
+      provider: routing.kind,
     }));
     if (routing.kind === "openrouter") {
-      const harness = aiRoutingHarness(adapterType, config.provider, config.acpxAgent);
-      const prefixKept = harness === "opencode_local" || harness === "pi_local";
-      const catalog = (await listOpenRouterModels(refresh)).map((model) => prefixKept
-        ? model
-        : { ...model, id: model.id.replace(/^openrouter\//, "") });
+      const catalog = (await listOpenRouterModels(refresh)).map((model) => ({
+        ...model,
+        id: normalizeOpenRouterModelId(harness, model.id),
+      }));
       return mergeModelsWithCatalogFacts(declared, catalog);
     }
     if (routing.kind !== "gateway" && routing.kind !== "local") return null;
@@ -3186,7 +3188,8 @@ export function agentRoutes(
     const catalog = await listGatewayModels({
       baseUrl: routing.baseUrl ?? "", auth: routing.auth, apiKey: credential,
     });
-    return catalog && catalog.length > 0 ? mergeModelsWithCatalogFacts(declared, catalog) : null;
+    if (catalog && catalog.length > 0) return mergeModelsWithCatalogFacts(declared, catalog);
+    return declared.length > 0 ? declared : null;
   }
 
   router.get("/companies/:companyId/adapters/:type/models", async (req, res) => {
@@ -3288,8 +3291,12 @@ export function agentRoutes(
       res.json(await listOpenRouterModels(refresh));
       return;
     }
+    // A draft binding in the request is the caller's unsaved choice: it wins over
+    // the saved connection, so the settings form shows the models of what it is
+    // about to save rather than the models it currently has.
     const catalogAgentId = asNonEmptyString(req.query.agentId);
-    if (catalogAgentId) {
+    const draftBinding = asNonEmptyString(req.query.aiConnection);
+    if (catalogAgentId && !draftBinding) {
       const routed = await managedConnectionModels(req, companyId, type, catalogAgentId, refresh);
       if (routed) {
         res.setHeader("Cache-Control", "no-store");

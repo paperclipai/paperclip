@@ -4,9 +4,10 @@ import {
   formatContextWindow,
   formatPerMillionTokens,
   mergeModelsWithCatalogFacts,
+  normalizeOpenRouterModelId,
   parseUnitPrice,
 } from "../services/model-catalog-format.js";
-import { listGatewayModels } from "../services/gateway-models.js";
+import { clearGatewayModelsCache, listGatewayModels } from "../services/gateway-models.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -114,4 +115,42 @@ it("keeps a declared model the catalog does not list", () => {
   );
 
   expect(merged.map((model) => model.id)).toEqual(["only-declared", "catalog-only"]);
+});
+
+it("normalizes an OpenRouter id for the harness that will send it", () => {
+  expect(normalizeOpenRouterModelId("pi_local", "anthropic/claude-sonnet-4"))
+    .toBe("openrouter/anthropic/claude-sonnet-4");
+  expect(normalizeOpenRouterModelId("opencode_local", "openrouter/anthropic/claude-sonnet-4"))
+    .toBe("openrouter/anthropic/claude-sonnet-4");
+  expect(normalizeOpenRouterModelId("codex_local", "openrouter/anthropic/claude-sonnet-4"))
+    .toBe("anthropic/claude-sonnet-4");
+  expect(normalizeOpenRouterModelId("claude_local", "qwen/qwen4-35b-a3b"))
+    .toBe("qwen/qwen4-35b-a3b");
+});
+
+it("does not serve one credential the models cached for another", async () => {
+  const catalog = (ids: string[]) =>
+    new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), { status: 200 });
+  const fetchSpy = vi.fn()
+    .mockResolvedValueOnce(catalog(["first-key-model"]))
+    .mockResolvedValueOnce(catalog(["second-key-model"]));
+  vi.stubGlobal("fetch", fetchSpy);
+  clearGatewayModelsCache("http://127.0.0.1:4006");
+
+  const first = await listGatewayModels({ baseUrl: "http://127.0.0.1:4006", apiKey: "sk-one-ABCDEF" });
+  const second = await listGatewayModels({ baseUrl: "http://127.0.0.1:4006", apiKey: "sk-two-ABCDEF" });
+
+  expect(first?.map((model) => model.id)).toEqual(["first-key-model"]);
+  expect(second?.map((model) => model.id)).toEqual(["second-key-model"]);
+  expect(fetchSpy).toHaveBeenCalledTimes(2);
+});
+
+it("caches a gateway failure, so a repeat request does not wait again", async () => {
+  const fetchSpy = vi.fn(async () => new Response("nope", { status: 404 }));
+  vi.stubGlobal("fetch", fetchSpy);
+  clearGatewayModelsCache("http://127.0.0.1:4007");
+
+  await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4007" })).resolves.toBeNull();
+  await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4007" })).resolves.toBeNull();
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
 });
