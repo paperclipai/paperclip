@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { assertLocalWorkspaceCapacityIfMissing } from "./local-workspace-capacity.js";
 
 export function hasExplicitWorkspaceStrategy(workspaceStrategies: unknown[]): boolean {
   return workspaceStrategies.some((value) => Object.keys(parseObject(value)).length > 0);
@@ -48,7 +49,10 @@ export async function materializeIsolatedTaskDirectory(input: {
     throw new Error("Invalid isolated task workspace identity");
   }
   const root = resolvePaperclipInstanceRoot();
-  if (!input.reuseCwd) await mkdir(root, { recursive: true });
+  if (!input.reuseCwd) {
+    if (input.attemptId) await assertLocalWorkspaceCapacityIfMissing(root);
+    await mkdir(root, { recursive: true });
+  }
   let cwd = await realpath(root);
   let namespace = input.attemptId ? "isolated-workspace-attempts" : "isolated-workspaces";
   if (input.reuseCwd) {
@@ -66,9 +70,12 @@ export async function materializeIsolatedTaskDirectory(input: {
   // An old copyback operation must not be able to overwrite its replacement.
   for (const segment of [namespace, ...identities]) {
     cwd = path.join(cwd, segment);
-    if (!input.reuseCwd) await mkdir(cwd, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
+    if (!input.reuseCwd) {
+      if (input.attemptId) await assertLocalWorkspaceCapacityIfMissing(cwd);
+      await mkdir(cwd, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+    }
     const stat = await lstat(cwd);
     if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(cwd) !== cwd) {
       throw new Error("Isolated task workspace path is not a private directory");

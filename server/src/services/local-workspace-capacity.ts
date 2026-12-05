@@ -1,4 +1,4 @@
-import { statfs } from "node:fs/promises";
+import { lstat, statfs } from "node:fs/promises";
 import path from "node:path";
 
 export async function assertLocalWorkspaceCapacity(directory: string) {
@@ -23,4 +23,14 @@ export async function assertLocalWorkspaceCapacity(directory: string) {
     return;
   }
   throw Object.assign(new Error(`Insufficient ${resource} on the workspace filesystem at ${directory}`), { code: "ENOSPC" });
+}
+
+
+export async function assertLocalWorkspaceCapacityIfMissing(directory: string) {
+  try {
+    await lstat(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await assertLocalWorkspaceCapacity(directory);
+  }
 }

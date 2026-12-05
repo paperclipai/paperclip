@@ -3572,8 +3572,6 @@ export async function realizeExecutionWorkspace(input: {
   ];
   const currentBaseRefSha = await resolveBaseRefSha(repoRoot, baseRef);
 
-  await fs.mkdir(worktreeParentDir, { recursive: true });
-
   async function reuseExistingWorktree(reusablePath: string, effectiveBranchName = branchName, extraWarnings: string[] = []) {
     if (reusablePath !== worktreePath) await input.beforeSourceCopy?.(repoRoot, reusablePath);
     // An exact-branch attach must never move the requested branch, so skip
@@ -3747,6 +3745,7 @@ export async function realizeExecutionWorkspace(input: {
   }
 
   await assertLocalWorkspaceCapacity(path.dirname(worktreePath));
+  await fs.mkdir(worktreeParentDir, { recursive: true });
 
   if (requestedExistingBranch) {
     try {
@@ -4169,8 +4168,8 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   }
 
   await persistContentsRestoredAt(null);
-  await fs.mkdir(path.dirname(worktreePath), { recursive: true });
   await assertLocalWorkspaceCapacity(path.dirname(worktreePath));
+  await fs.mkdir(path.dirname(worktreePath), { recursive: true });
   await runGit(["worktree", "prune"], repoRoot).catch(() => {});
   if (savedCommit) {
     if (restoration?.restorePoint && input.workspace.id) {
