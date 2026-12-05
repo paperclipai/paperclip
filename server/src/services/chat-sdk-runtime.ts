@@ -15,6 +15,7 @@ import {
   type DiscordAdapter,
   type DiscordAdapterConfig,
 } from "@chat-adapter/discord";
+import { applyDiscordCardContentFallback } from "./chat-channels/discord/messages.js";
 import type { SlackAdapterConfig } from "@chat-adapter/slack";
 import { PaperclipSlackAdapter } from "./chat-channels/slack/adapter.js";
 import { verifySlackSignature } from "@chat-adapter/slack/webhook";
@@ -1476,7 +1477,7 @@ function createProviderAdapter(
         },
         userName: config.userName,
       };
-      return createDiscordAdapter(adapterConfig);
+      return applyDiscordCardContentFallback(createDiscordAdapter(adapterConfig));
     }
     case "microsoft-teams": {
       const adapterConfig: TeamsAdapterConfig = {
