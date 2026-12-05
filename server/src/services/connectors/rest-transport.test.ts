@@ -141,4 +141,54 @@ describe("governed REST transport", () => {
     });
     expect(cancel).toHaveBeenCalledTimes(1);
   });
+
+  it("maps oversized or stalled 2xx write bodies to outcome_unknown instead of retryable errors", async () => {
+    const cancelOversized = vi.fn(async () => {});
+    const transportOversized = makeTransport(
+      async () =>
+        ({
+          ok: true,
+          status: 201,
+          headers: new Headers(),
+          body: {
+            getReader: () => ({
+              read: async () => ({ done: false, value: new Uint8Array(2048) }),
+              cancel: cancelOversized,
+            }),
+          } as unknown as ReadableStream<Uint8Array>,
+        }) as unknown as Response,
+      { maxBytes: 1024 },
+    );
+    await expect(
+      transportOversized.send({ path: "/posts", method: "POST", jsonBody: { text: "hello" } }),
+    ).rejects.toMatchObject({
+      status: 502,
+      message: "Response interrupted.",
+      details: { code: "test_outcome_unknown" },
+    });
+    expect(cancelOversized).toHaveBeenCalledTimes(1);
+
+    const cancelStalled = vi.fn(async () => {});
+    const transportStalled = makeTransport(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          body: {
+            getReader: () => ({
+              read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
+              cancel: cancelStalled,
+            }),
+          } as unknown as ReadableStream<Uint8Array>,
+        }) as unknown as Response,
+      { deadlineAt: Date.now() + 25 },
+    );
+    await expect(transportStalled.send({ path: "/posts/1", method: "DELETE" })).rejects.toMatchObject({
+      status: 502,
+      message: "Response interrupted.",
+      details: { code: "test_outcome_unknown" },
+    });
+    expect(cancelStalled).toHaveBeenCalledTimes(1);
+  });
 });

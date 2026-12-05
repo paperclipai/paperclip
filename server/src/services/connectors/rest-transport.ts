@@ -230,7 +230,7 @@ export function createGovernedRestTransport(options: GovernedRestTransportOption
         chunks.push(part.value);
       }
     } catch (error) {
-      if (error === deadlineError || error === outputLimitError) throw error;
+      if (!isWrite && (error === deadlineError || error === outputLimitError)) throw error;
       throw new HttpError(502, errors.outcomeUnknown.interruptedMessage, {
         code: errors.outcomeUnknown.code,
       });
