@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import {
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -113,6 +114,26 @@ describe("confined native attachment staging", () => {
         body: Buffer.alloc(0),
       }),
     ).rejects.toThrow(/path_denied|residue_denied/);
+  });
+
+  it("rejects a hard link directly under the staging root", async () => {
+    const workspaceRoot = await mkdtemp(
+      path.join(tmpdir(), "native-stage-root-hardlink-"),
+    );
+    const stagingRoot = path.join(workspaceRoot, ".paperclip-inbound");
+    await mkdir(stagingRoot, { mode: 0o700 });
+    const target = path.join(workspaceRoot, "canonical.txt");
+    const payload = "keep these bytes";
+    await writeFile(target, payload);
+    await link(target, path.join(stagingRoot, "root-hardlink"));
+
+    await expect(
+      stageNativeRunnerAttachmentBytes({
+        workspaceRoot,
+        body: Buffer.alloc(0),
+      }),
+    ).rejects.toThrow("paperclip_runner_attachment_staging_path_denied");
+    expect(await readFile(target, "utf8")).toBe(payload);
   });
 
   it("rejects a non-file entry inside a process staging directory", async () => {
