@@ -310,6 +310,15 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
           const publications: ActivityPublication[] = [];
           await db.transaction(async (tx) => {
             await credentialLease.assertOwned(tx);
+            // Lock chat_endpoints BEFORE taking the chat-identity advisory lock
+            // inside lockCurrentPrincipalAuthorization so setup completion follows
+            // the same endpoint -> advisory -> membership -> trigger(agents) order
+            // as Slack connect, task-start, and external action authorization.
+            await tx
+              .select({ id: chatEndpoints.id })
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              .for("no key update");
             if (optionalSlackTest && endpoint.provider !== "speko") {
               const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
                 eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
