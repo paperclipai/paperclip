@@ -103,6 +103,22 @@ describe("detectClaudeLoginRequired", () => {
     ).toBe(false);
   });
 
+  it("does not classify a successful run when tool output contains Unauthorized", () => {
+    const parsed = {
+      is_error: false,
+      subtype: "success",
+      result: "Release is running",
+    };
+    expect(
+      detectClaudeLoginRequired({
+        parsed,
+        stdout:
+          '{"type":"user","message":{"content":[{"type":"tool_result","content":"401 Unauthorized"}]}}',
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(false);
+  });
+
   it("does not classify a success whose result text repeats a token phrase", () => {
     // The model's own answer repeats a token phrase, so the phrase lands in the
     // parsed result. The run is a success, so the failure gate keeps it healthy.
