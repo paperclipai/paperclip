@@ -52,7 +52,10 @@ function makeRecord() {
   };
 }
 
-function makeFakeDb(onEndpointUpdate: (attempt: number) => Promise<Array<{ id: string }>>) {
+function makeFakeDb(
+  onEndpointUpdate: (attempt: number) => Promise<Array<{ id: string }>>,
+  onCommit?: (attempt: number) => Promise<void>,
+) {
   let attempt = 0;
   return {
     transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => {
@@ -82,7 +85,9 @@ function makeFakeDb(onEndpointUpdate: (attempt: number) => Promise<Array<{ id: s
           };
         },
       };
-      return callback(tx);
+      const result = await callback(tx);
+      await onCommit?.(currentAttempt);
+      return result;
     }),
   } as unknown as Db;
 }
@@ -91,14 +96,27 @@ describe("createSetupProbes.test (finishSlackSetup)", () => {
   it("retries a transient PostgreSQL 40P01 deadlock during activation and publishes activity once after commit", async () => {
     vi.clearAllMocks();
     const record = makeRecord();
-    const db = makeFakeDb(async (attempt) => {
-      if (attempt < 3) {
-        throw Object.assign(new Error("Failed query: update chat_endpoints"), {
-          cause: Object.assign(new Error("deadlock detected"), { code: "40P01" }),
-        });
-      }
-      return [{ id: "endpoint-1" }];
-    });
+    const publishedDuringCommit: number[] = [];
+    const db = makeFakeDb(
+      async (attempt) => {
+        if (attempt === 1) {
+          throw Object.assign(new Error("Failed query: update chat_endpoints"), {
+            cause: Object.assign(new Error("deadlock detected"), { code: "40P01" }),
+          });
+        }
+        return [{ id: "endpoint-1" }];
+      },
+      async (attempt) => {
+        // Record whether publishActivity was prematurely invoked before commit settles.
+        publishedDuringCommit.push(activityMocks.publishActivity.mock.calls.length);
+        if (attempt === 2) {
+          // Simulate a serialization/deadlock failure at COMMIT after logActivity already ran.
+          throw Object.assign(new Error("could not serialize access"), {
+            cause: Object.assign(new Error("serialization failure"), { code: "40001" }),
+          });
+        }
+      },
+    );
     const assertOwned = vi.fn(async () => {});
     const probes = createSetupProbes(db, {
       endpointRecord: vi.fn(async () => record as never),
@@ -114,7 +132,10 @@ describe("createSetupProbes.test (finishSlackSetup)", () => {
 
     expect(result).toMatchObject({ id: "endpoint-1", status: "active" });
     expect((db.transaction as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(3);
-    expect(activityMocks.logActivity).toHaveBeenCalledTimes(1);
+    // Attempt 1 failed before logActivity; attempts 2 and 3 ran logActivity,
+    // but attempt 2 rolled back at commit and must not have published anything.
+    expect(activityMocks.logActivity).toHaveBeenCalledTimes(2);
+    expect(publishedDuringCommit).toEqual([0, 0]);
     expect(activityMocks.publishActivity).toHaveBeenCalledTimes(1);
   });
 
