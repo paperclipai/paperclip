@@ -1716,7 +1716,7 @@ export function createToolGatewayService(
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; repeatAfter?: string },
   ) {
     try {
       return await policyService.recordInvocation(input, decision, recordOptions);
@@ -7644,6 +7644,7 @@ export function createToolGatewayService(
   }) => Promise<void>;
   /** A call that ended with one of these may attach to its task on a retry with the same key. */
   const MCP_TASK_RETRY_CODES = new Set(["provider_task_pending", "provider_interaction_required", "provider_input_required", "elicitation_required"]);
+  const REPEATABLE_KEYLESS_STATUSES = new Set(["succeeded", "failed", "denied", "rate_limited", "cancelled"]);
   /** How long a settled task waits for the agent's run to end before a wake is reconsidered. */
   const MCP_TASK_WAKE_RECHECK_MS = 2 * 60_000;
   /** How long a settled, undelivered task can still be collected by the same call. */
@@ -14080,13 +14081,10 @@ export function createToolGatewayService(
             explanation: unreachableGitHubTarget.message,
           };
         }
-        const recorded = await recordToolInvocation(
-          decisionInput,
-          accessDecision,
-          accessDecision.reasonCode === "github_repo_outside_app_installations"
-            ? { claimIdempotencyKey: false }
-            : undefined,
-        );
+        const recordOptions = accessDecision.reasonCode === "github_repo_outside_app_installations"
+          ? { claimIdempotencyKey: false }
+          : undefined;
+        let recorded = await recordToolInvocation(decisionInput, accessDecision, recordOptions);
         await policyService.writeAudit(decisionInput, accessDecision);
         invocationId = recorded.invocation.id;
         const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
@@ -14149,6 +14147,13 @@ export function createToolGatewayService(
             if (!canRepeatPreflight || !exactRequest)
               throw new ToolGatewayHttpError(409, "The saved GitHub publication is not available yet", "github_publication_unavailable");
           }
+        }
+        if (recorded.replayed && input.idempotencyKey == null
+          && !retryingSlackRateLimit && !gitHubPublicationReplay && !retryingMcpTask
+          && REPEATABLE_KEYLESS_STATUSES.has(recorded.invocation.status)
+          && !MCP_TASK_RETRY_CODES.has(recorded.invocation.errorCode ?? "")) {
+          recorded = await recordToolInvocation(decisionInput, accessDecision, { ...recordOptions, repeatAfter: recorded.invocation.id });
+          invocationId = recorded.invocation.id;
         }
         if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)

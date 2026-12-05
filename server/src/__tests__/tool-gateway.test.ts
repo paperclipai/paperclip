@@ -2585,13 +2585,18 @@ rl.on("line", (line) => {
     expect(lastAuthorization()).toBe("Bearer alice-personal-token");
 
     const sameWrite = { key: "same", value: randomUUID() };
-    expect((await callWith(bobToken, personal.connection.id, sameWrite)).body.status).toBe("completed");
+    const bobSameWrite = await callWith(bobToken, personal.connection.id, sameWrite);
+    expect(bobSameWrite.body.status).toBe("completed");
     expect(lastAuthorization()).toBe("Bearer bob-personal-token");
     const aliceSameWrite = await callWith(aliceToken, personal.connection.id, sameWrite);
     expect(aliceSameWrite.body.status).toBe("completed");
     expect(lastAuthorization()).toBe("Bearer alice-personal-token");
     const bobRetry = await callWith(bobToken, personal.connection.id, sameWrite);
-    expect(bobRetry.body.status).toBe("replayed");
+    expect(bobRetry.body.status).toBe("completed");
+    expect(lastAuthorization()).toBe("Bearer bob-personal-token");
+    const [bobFirst] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, bobSameWrite.body.invocationId));
+    const [bobAgain] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, bobRetry.body.invocationId));
+    expect(bobAgain.idempotencyKey).toBe(`${bobFirst.idempotencyKey}:after:1`);
 
     const savedBeforeUpgrade = async (parameters: Record<string, unknown>, recordedActor: { actorType: string; actorId: string } | null) => {
       expect((await callWith(bobToken, personal.connection.id, parameters)).body.status).toBe("completed");
@@ -2608,8 +2613,10 @@ rl.on("line", (line) => {
     };
     const attributedWrite = { key: "upgrade-attributed", value: randomUUID() };
     let providerCalls = await savedBeforeUpgrade(attributedWrite, { actorType: "user", actorId: "bob" });
-    expect((await callWith(bobToken, personal.connection.id, attributedWrite)).body.status).toBe("replayed");
-    expect(authorizations).toHaveLength(providerCalls);
+    // A finished keyless write saved before the upgrade runs again, like one saved after it.
+    expect((await callWith(bobToken, personal.connection.id, attributedWrite)).body.status).toBe("completed");
+    expect(authorizations).toHaveLength(providerCalls + 1);
+    expect(lastAuthorization()).toBe("Bearer bob-personal-token");
     expect((await callWith(aliceToken, personal.connection.id, attributedWrite)).body.status).toBe("completed");
     expect(lastAuthorization()).toBe("Bearer alice-personal-token");
 
