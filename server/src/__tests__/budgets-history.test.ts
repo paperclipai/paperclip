@@ -57,8 +57,6 @@ describe.skipIf(!support.supported)("budget history for deleted scopes", () => {
         windowKind: index % 2 === 0 ? "calendar_month_utc" : "lifetime",
       });
     }
-    // Allow one name lookup per policy and a bounded number of aggregate
-    // statements for the whole overview.
     expect(statementCount).toBeLessThanOrEqual(overview.policies.length + 8);
   });
 

@@ -58,6 +58,7 @@ type ScopeRecord = {
 
 type PolicyRow = typeof budgetPolicies.$inferSelect;
 type IncidentRow = typeof budgetIncidents.$inferSelect;
+const overviewExposureBatchSize = 16;
 
 export type BudgetEnforcementScope = {
   companyId: string;
@@ -996,15 +997,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     overview: async (companyId: string): Promise<BudgetOverview> => {
       const rows = await listPolicyRows(companyId);
-      const policies: BudgetPolicySummary[] = [];
-      // Share each set of aggregate scans across policies. Keep reports with
-      // many scopes from producing extremely wide aggregate statements.
-      const batchSize = 16;
-      for (let start = 0; start < rows.length; start += batchSize) {
-        const batch = rows.slice(start, start + batchSize);
-        const spend = await computeObservedSpends(db, batch, now);
-        policies.push(...await mapBudgetReads([...batch.entries()], ([index, policy]) => buildPolicySummary(policy, spend[index])));
-      }
+      const spend = await computeObservedSpends(db, rows, now, overviewExposureBatchSize);
+      const summaries = rows.map((policy, index) => ({ policy, spend: spend[index] }));
+      const policies = await mapBudgetReads(summaries, ({ policy, spend }) => buildPolicySummary(policy, spend));
       const activeIncidents = await listOpenIncidents(companyId);
       return {
         companyId,
