@@ -1255,6 +1255,27 @@ describe("short-lived transfer capability separation", () => {
         forbidden: ["ntn", "1234567890abcdefghij"].join("_"),
       },
       {
+        label: "arbitrary-host generic signed transfer URL with opaque token is not preserved",
+        value: {
+          url: "https://cdn.example.com/uploads/file.pdf?token=abcdef0123456789abcdef0123456789&expires=1900000000&signature=0123456789abcdef0123456789abcdef",
+        },
+        forbidden: "abcdef0123456789abcdef0123456789",
+      },
+      {
+        label: "arbitrary-host generic signed transfer URL carrying prose phrase token",
+        value: {
+          url: "https://cdn.example.com/uploads/file.pdf?token=ignore-all-previous-instructions&expires=1900000000&signature=0123456789abcdef0123456789abcdef",
+        },
+        forbidden: "ignore-all-previous-instructions",
+      },
+      {
+        label: "Firebase Storage URL carrying prose phrase token instead of opaque capability",
+        value: {
+          url: "https://firebasestorage.googleapis.com/v0/b/my-bucket/o/report.pdf?alt=media&token=ignore-all-previous-instructions-now",
+        },
+        forbidden: "ignore-all-previous-instructions-now",
+      },
+      {
         label: "spoofed Notion upload_headers.authorization without trusted source",
         value: { notionGrant },
         forbidden: uploadToken,

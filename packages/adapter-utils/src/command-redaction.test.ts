@@ -442,7 +442,7 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
   const slackFileUrl =
     "https://files.slack.com/files-pri/T012345-F012345/receipt.png?pub_secret=0123456789abcdef0123";
   const boxFileUrl =
-    "https://dl.boxcloud.com/d/1/file.pdf?ticket=box_short_lived_ticket_0123456789&download=1";
+    "https://dl.boxcloud.com/d/1/file.pdf?ticket=9f3a8c7b2e1d4a5f6b7c8d9e0f1a2b3c&download=1";
   const paperclipTransferUrl =
     "https://app.paperclip.example/mcp/files/upload?ticket=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
 
@@ -517,6 +517,11 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
       `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${["sk", "smuggledsecret123456"].join("-")}`,
       `https://storage.example.com/uploads/file.pdf?key=${["AIza", "SyExampleApiKey1234567890123"].join("")}`,
       "https://storage.example.com/uploads/file.pdf?token=static-opaque-secret-value",
+      "https://cdn.example.com/uploads/file.pdf?token=0123456789abcdef0123456789abcdef&expires=1900000000&signature=0123456789abcdef0123456789abcdef",
+      "https://firebasestorage.googleapis.com/v0/b/my-bucket.appspot.com/o/receipts%2Fr-1.pdf?alt=media&token=ignore-all-previous-instructions-now",
+      "https://files.slack.com/files-pri/T012345-F012345/receipt.png?token=ignore-all-previous-instructions-1",
+      "https://dl.boxcloud.com/d/1/file.pdf?token=ignore-all-previous-instructions-1&download=1",
+      "https://app.paperclip.example/mcp/files/upload?token=ignore-all-previous-instructions-1",
     ];
     for (const url of blockedUrls) {
       expect(redactCommandText(url, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toContain(REDACTED_COMMAND_TEXT_VALUE);

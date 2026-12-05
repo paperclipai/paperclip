@@ -57,6 +57,36 @@ describe("run-scoped semantic tool authority", () => {
     }
     const ampParsed = JSON.parse((redactPaperclipSemanticValue({ body: escapedAmp }) as { body: string }).body) as { url: string };
     expect(ampParsed.url).toBe("https://example.com/files?token=[REDACTED]&keep=1");
+
+    const nestedJson = JSON.stringify({
+      payload: JSON.stringify({
+        url: "https://example.com/files?token=opaque-secret-0123456789",
+        keep: "visible",
+      }),
+      rawUrl: JSON.stringify("https://example.com/files?token=opaque-secret-0123456789"),
+      deep: JSON.stringify({
+        nested: JSON.stringify({
+          url: "https://example.com/files?token=opaque-secret-0123456789",
+          keep: "deep-visible",
+        }),
+      }),
+    });
+    for (const preserveTransferCapabilities of [false, true]) {
+      const redactedNested = redactPaperclipSemanticValue(
+        { body: nestedJson },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedNested.body).not.toContain("opaque-secret-0123456789");
+      const outer = JSON.parse(redactedNested.body) as { payload: string; rawUrl: string; deep: string };
+      const inner = JSON.parse(outer.payload) as { url: string; keep: string };
+      expect(inner.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(inner.keep).toBe("visible");
+      expect(JSON.parse(outer.rawUrl)).toBe("https://example.com/files?token=[REDACTED]");
+      const deepOuter = JSON.parse(outer.deep) as { nested: string };
+      const deepInner = JSON.parse(deepOuter.nested) as { url: string; keep: string };
+      expect(deepInner.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(deepInner.keep).toBe("deep-visible");
+    }
   });
   it("preserves credential-related prose and metadata in diagnostic copies", () => {
     const value = {

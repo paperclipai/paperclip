@@ -41,10 +41,80 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-function scanPromptInjection(value: unknown): string[] {
+function normalizePreservedSpanForPromptScan(span: string): string {
+  return span
+    .replace(/%20|%09|%0[ad]/gi, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[._~+\/=-]+/g, " ");
+}
+
+function extractPreservedStringSpans(auditText: string, liveText: string): string[] {
+  if (auditText === liveText) return [];
+  if (auditText === REDACTED_EVENT_VALUE) return [liveText];
+  const anchors = auditText.split(REDACTED_EVENT_VALUE);
+  if (anchors.length <= 1) return [liveText];
+  const spans: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < anchors.length; i += 1) {
+    const anchor = anchors[i]!;
+    if (i === 0) {
+      if (!liveText.startsWith(anchor)) return [liveText];
+      cursor = anchor.length;
+      continue;
+    }
+    const isLast = i === anchors.length - 1;
+    let nextIndex: number;
+    if (anchor === "") {
+      nextIndex = isLast ? liveText.length : cursor;
+    } else if (isLast) {
+      if (!liveText.endsWith(anchor)) return [liveText];
+      nextIndex = liveText.length - anchor.length;
+    } else {
+      nextIndex = liveText.indexOf(anchor, cursor);
+    }
+    if (nextIndex < cursor) return [liveText];
+    if (nextIndex > cursor) {
+      spans.push(liveText.slice(cursor, nextIndex));
+    }
+    cursor = nextIndex + anchor.length;
+  }
+  return spans.length > 0 ? spans : [liveText];
+}
+
+function collectPreservedSpans(auditNode: unknown, liveNode: unknown, out: string[] = []): string[] {
+  if (Object.is(auditNode, liveNode)) return out;
+  if (typeof liveNode === "string") {
+    if (typeof auditNode === "string") {
+      for (const span of extractPreservedStringSpans(auditNode, liveNode)) {
+        if (span !== REDACTED_EVENT_VALUE) out.push(span);
+      }
+    } else {
+      out.push(liveNode);
+    }
+    return out;
+  }
+  if (Array.isArray(liveNode)) {
+    const auditArr = Array.isArray(auditNode) ? auditNode : [];
+    for (let i = 0; i < liveNode.length; i += 1) {
+      collectPreservedSpans(auditArr[i], liveNode[i], out);
+    }
+    return out;
+  }
+  if (isPlainObject(liveNode)) {
+    const auditObj = isPlainObject(auditNode) ? auditNode : {};
+    for (const [key, value] of Object.entries(liveNode)) {
+      collectPreservedSpans(auditObj[key], value, out);
+    }
+    return out;
+  }
+  return out;
+}
+
+function scanPromptInjection(value: unknown, options?: { normalizeSeparators?: boolean }): string[] {
   const text = typeof value === "string" ? value : stableSerialize(value);
+  const normalized = options?.normalizeSeparators ? normalizePreservedSpanForPromptScan(text) : null;
   return PROMPT_INJECTION_PATTERNS
-    .filter((pattern) => pattern.re.test(text))
+    .filter((pattern) => pattern.re.test(text) || (normalized !== null && pattern.re.test(normalized)))
     .map((pattern) => pattern.code);
 }
 
@@ -390,11 +460,33 @@ export async function validateToolContent(input: {
         ? { status: "unavailable", reason: "input_redaction_mismatch" }
         : await input.classifier(outbound)
       : undefined;
+    const liveSerialized = stableSerialize(liveValue);
+    const preservedSpans =
+      preserveLiveCapabilities && liveSerialized !== outbound
+        ? collectPreservedSpans(auditValue, liveValue)
+        : [];
+    const preservedSpanFindings =
+      preservedSpans.length > 0
+        ? scanPromptInjection(preservedSpans.join("\n"), { normalizeSeparators: true })
+        : [];
     if (outcome?.status === "classified") {
-      promptFindings = outcome.findings;
-      detectorMetadata = { detector: "model", model: outcome.model, invocationId: outcome.invocationId, policyVersion: outcome.policyVersion };
+      // Never send preserved live transfer credentials to an external classifier,
+      // but always locally screen the exact live return value and every preserved
+      // span whenever `liveValue` differs from the redacted outbound copy so
+      // hidden phrases inside preserved tokens cannot evade blocking.
+      const localLiveFindings =
+        liveSerialized !== outbound
+          ? Array.from(new Set([...scanPromptInjection(liveValue), ...preservedSpanFindings]))
+          : [];
+      promptFindings = Array.from(new Set([...outcome.findings, ...localLiveFindings]));
+      detectorMetadata = {
+        detector: localLiveFindings.length > 0 && outcome.findings.length === 0 ? "regex" : "model",
+        model: outcome.model,
+        invocationId: outcome.invocationId,
+        policyVersion: outcome.policyVersion,
+      };
     } else {
-      promptFindings = scanPromptInjection(input.value);
+      promptFindings = Array.from(new Set([...scanPromptInjection(input.value), ...preservedSpanFindings]));
       detectorMetadata = { detector: "regex", ...(outcome ? { fallbackReason: outcome.reason, model: outcome.model, invocationId: outcome.invocationId } : {}) };
     }
   }

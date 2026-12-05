@@ -23,10 +23,6 @@ const SUPABASE_SIGNED_STORAGE_PATH_RE =
   /^\/storage\/v1\/(?:object\/(?:upload\/)?sign|render\/image\/sign)\/[^?#\s]+$/i;
 const FIREBASE_STORAGE_PATH_RE = /^\/v0\/b\/[^/?#\s]+\/o\/[^?#\s]+$/;
 const PAPERCLIP_FILE_TRANSFER_PATH_RE = /^\/(?:api\/)?mcp\/files\/(?:upload|download)$/i;
-const GENERIC_TRANSFER_PATH_RE =
-  /(?:^|\/)(?:upload|uploads|download|downloads|file_uploads|files|transfer|transfers|presigned|signed|storage|attachments|artifacts)(?:\/|$)/i;
-const AUTH_OR_ADMIN_PATH_RE =
-  /(?:^|\/)(?:auth|oauth|oauth2|login|signin|sign-in|sso|callback|authorize|session|magic|reset-password|verify-email|invite|admin)(?:\/|$)/i;
 
 const LONG_LIVED_PROVIDER_SECRET_RE =
   /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
@@ -37,6 +33,23 @@ const STANDALONE_SECRET_TOKEN_RE =
 const COMMAND_JWT_RE =
   /\b(?<![A-Za-z0-9_]-*)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2}(?:\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})?\b/g;
 const COMPACT_JWS_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const OPAQUE_TRANSFER_TOKEN_RE =
+  /^(?:[0-9a-f]{16,128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[A-Za-z0-9._~+\/=-]*\d)(?=[A-Za-z0-9._~+\/=-]*[A-Za-z])[A-Za-z0-9._~+\/=-]{16,512})$/i;
+const SHORT_HEX_TRANSFER_TOKEN_RE = /^[0-9a-f]{8,128}$/i;
+
+function isOpaqueTransferToken(
+  value: string,
+  options?: { allowBase64?: boolean; allowShortHex?: boolean; minLength?: number; maxLength?: number },
+): boolean {
+  const minLength = options?.minLength ?? 16;
+  const maxLength = options?.maxLength ?? 512;
+  if (value.length < minLength || value.length > maxLength) return false;
+  if (options?.allowShortHex && SHORT_HEX_TRANSFER_TOKEN_RE.test(value)) return true;
+  if (!options?.allowBase64 && /[+\/=]/.test(value)) return false;
+  if (!OPAQUE_TRANSFER_TOKEN_RE.test(value)) return false;
+  const wordSegments = value.split(/[._~+\/=-]+/).filter((segment) => /^[A-Za-z]{3,}$/.test(segment));
+  return wordSegments.length < 3;
+}
 const MAX_TRANSFER_JWT_TTL_SECONDS = 24 * 60 * 60;
 const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
   "sub",
@@ -321,7 +334,10 @@ function isKeptScopedQueryParam(parsedUrl: URL, parameters: string[], part: stri
     FIREBASE_STORAGE_PATH_RE.test(path) &&
     parameters.some((param) => /^alt=media$/i.test(param))
   ) {
-    return /^[A-Za-z0-9._~-]{16,256}$/.test(decoded) && !variants.some(containsStandaloneSecretToken);
+    return (
+      isOpaqueTransferToken(decoded, { minLength: 16, maxLength: 256 }) &&
+      !variants.some(containsStandaloneSecretToken)
+    );
   }
   if (
     (key === "pub_secret" || key === "token" || key === "ticket") &&
@@ -331,34 +347,31 @@ function isKeptScopedQueryParam(parsedUrl: URL, parameters: string[], part: stri
       host.endsWith(".slack-edge.com")) &&
     path.startsWith("/files-")
   ) {
-    return /^[A-Za-z0-9._~-]{8,256}$/.test(decoded) && !variants.some(containsStandaloneSecretToken);
+    return (
+      isOpaqueTransferToken(decoded, { allowShortHex: true, minLength: 8, maxLength: 256 }) &&
+      !variants.some(containsStandaloneSecretToken)
+    );
   }
   if (
     (key === "token" || key === "ticket" || key === "key") &&
     (host === "dl.boxcloud.com" || host === "upload.box.com" || host.endsWith(".boxcloud.com"))
   ) {
     if (isShortLivedExpiringJwt(decoded)) return true;
-    return /^[A-Za-z0-9._~+\/=-]{16,512}$/.test(decoded) && !variants.some(containsStandaloneSecretToken);
+    return (
+      isOpaqueTransferToken(decoded, { allowBase64: true, minLength: 16, maxLength: 512 }) &&
+      !variants.some(containsStandaloneSecretToken)
+    );
   }
   if (PAPERCLIP_FILE_TRANSFER_PATH_RE.test(path)) {
     if (key === "ticket") {
-      return /^[A-Za-z0-9_-]{32,128}$/.test(decoded) && !variants.some(containsStandaloneSecretToken);
+      return (
+        /^[A-Za-z0-9_-]{32,128}$/.test(decoded) &&
+        isOpaqueTransferToken(decoded, { minLength: 32, maxLength: 128 }) &&
+        !variants.some(containsStandaloneSecretToken)
+      );
     }
     if (key === "token") {
       return isShortLivedExpiringJwt(decoded);
-    }
-  }
-  if (
-    (key === "token" || key === "ticket" || key === "key") &&
-    GENERIC_TRANSFER_PATH_RE.test(path) &&
-    !AUTH_OR_ADMIN_PATH_RE.test(path)
-  ) {
-    const hasExpiry = parameters.some((param) => /^(?:expires|exp|expiry)=\d+$/i.test(param));
-    const hasSignature = parameters.some((param) =>
-      /^(?:sig|signature|hmac)=[A-Za-z0-9._~+\/-]{16,512}=*$/i.test(param),
-    );
-    if (hasExpiry && hasSignature) {
-      return /^[A-Za-z0-9._~-]{16,512}$/.test(decoded) && !variants.some(containsStandaloneSecretToken);
     }
   }
   return false;
