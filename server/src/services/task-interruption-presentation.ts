@@ -904,13 +904,22 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   if (offered.length) {
     const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
       await import("./execution-blocker.js");
-    const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
+    const workspaceHold = and(not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate());
+    const legacyHold = and(eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+      sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`);
+    const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId,
+      workspaceHold: sql<boolean>`coalesce(${workspaceHold}, false)` }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
-      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate()));
-    for (const { issueId } of held) {
+      executionBlockerPredicate(), or(workspaceHold, legacyHold)));
+    const heldByIssue = new Map<string, boolean>();
+    for (const row of held) heldByIssue.set(row.issueId, row.workspaceHold || heldByIssue.get(row.issueId) === true);
+    for (const [issueId, hasWorkspaceHold] of heldByIssue) {
       const blocker = await getExecutionBlocker(db, companyId, issueId);
       const presentation = result.get(issueId);
       if (!presentation || !blocker || blocker.canRetry) continue;
+      if (!hasWorkspaceHold && (blocker.canRetry !== false || !blocker.runId
+          || blocker.runId !== presentation.observedRunId)) continue;
       presentation.canRetry = false;
       delete presentation.retryAction;
       if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
