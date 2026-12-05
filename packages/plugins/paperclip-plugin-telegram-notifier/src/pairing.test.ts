@@ -10,7 +10,10 @@ import {
   isHandshakeExpired,
   isPairingOperator,
   newHandshakeExpiry,
+  readPairing,
+  removePairedChat,
   saveMessageContext,
+  setPairedChat,
 } from "./pairing.js";
 import type { ApprovalConfig, MessageContext, PairedChat } from "./types.js";
 
@@ -28,9 +31,9 @@ function makeCtx(): PluginContext {
   } as unknown as PluginContext;
 }
 
-const sampleContext = (issueId: string): MessageContext => ({
+const sampleContext = (issueId: string, companyId = "company-1"): MessageContext => ({
   kind: "comment_thread",
-  companyId: "company-1",
+  companyId,
   issueId,
   identifier: "PAP-1",
   createdAt: "2026-01-01T00:00:00.000Z",
@@ -151,9 +154,11 @@ describe("chatLabel", () => {
 describe("message context store (chat-scoped keys)", () => {
   it("isolates contexts across chats that share a message id", async () => {
     const ctx = makeCtx();
+    await setPairedChat(ctx, "company-1", pairedChat({ chatId: "100" }));
+    await setPairedChat(ctx, "company-2", pairedChat({ chatId: "200" }));
     // Same numeric message id (5) in two different chats.
     await saveMessageContext(ctx, "100", 5, sampleContext("issue-a"));
-    await saveMessageContext(ctx, "200", 5, sampleContext("issue-b"));
+    await saveMessageContext(ctx, "200", 5, sampleContext("issue-b", "company-2"));
 
     const a = await getMessageContext(ctx, "100", 5);
     const b = await getMessageContext(ctx, "200", 5);
@@ -163,8 +168,24 @@ describe("message context store (chat-scoped keys)", () => {
 
   it("does not resolve a context for the wrong chat", async () => {
     const ctx = makeCtx();
+    await setPairedChat(ctx, "company-1", pairedChat({ chatId: "100" }));
     await saveMessageContext(ctx, "100", 5, sampleContext("issue-a"));
     expect(await getMessageContext(ctx, "999", 5)).toBeUndefined();
+  });
+
+  it("drops a chat's contexts on unpair and ignores contexts of another pairing", async () => {
+    const ctx = makeCtx();
+    await setPairedChat(ctx, "company-1", pairedChat({ chatId: "100" }));
+    await saveMessageContext(ctx, "100", 5, sampleContext("issue-a"));
+    await saveMessageContext(ctx, "1000", 5, sampleContext("issue-x", "company-3"));
+
+    await removePairedChat(ctx, "company-1");
+    expect(Object.keys((await readPairing(ctx)).messageContexts ?? {})).toEqual(["1000:5"]);
+
+    // A context kept from company 1 does not resolve once the chat is paired elsewhere.
+    await setPairedChat(ctx, "company-2", pairedChat({ chatId: "100" }));
+    await saveMessageContext(ctx, "100", 6, sampleContext("issue-a"));
+    expect(await getMessageContext(ctx, "100", 6)).toBeUndefined();
   });
 });
 

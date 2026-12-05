@@ -3,7 +3,13 @@ import type { Agent, Issue, PluginAccessMember } from "@paperclipai/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CALLBACK_KIND, JOB_KEYS, STATE_KEY, TOOL_NAMES } from "./constants.js";
 import manifest from "./manifest.js";
-import { readPairing, saveMessageContext, setApprovalConfig, setPairedChat } from "./pairing.js";
+import {
+  readPairing,
+  removePairedChat,
+  saveMessageContext,
+  setApprovalConfig,
+  setPairedChat,
+} from "./pairing.js";
 import { pair, REF_A, REF_B, seedCompany, setup, state, TOKEN_A } from "./test-helpers.js";
 import type { PairingState, TelegramUpdate } from "./types.js";
 import { applyConfigPatch, saveThenRefresh } from "./ui/index.js";
@@ -393,9 +399,12 @@ describe("Telegram replies", () => {
 });
 
 describe("writes from a paired group", () => {
-  async function groupSetup() {
+  async function groupSetup(otherConfigs: Record<string, Record<string, unknown>> = {}) {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const { harness, calls, pendingUpdates } = await setup({ "company-a": { botToken: REF_A } });
+    const { harness, calls, pendingUpdates } = await setup({
+      "company-a": { botToken: REF_A },
+      ...otherConfigs,
+    });
     seedCompany(harness, "company-a");
     harness.seed({
       agents: [
@@ -472,6 +481,57 @@ describe("writes from a paired group", () => {
 
     expect(sentTexts()).toEqual([
       "*📄 Full comment on ALP\\-1*\n\nSee /bots/handler\\.ts and /bot123/readme",
+    ]);
+  });
+
+  it("ignores buttons saved under the chat's previous company", async () => {
+    // Company B uses the same bot, so the chat's updates route to it once paired.
+    const { harness, calls, pendingUpdates, sentTexts } = await groupSetup({
+      "company-b": { botToken: REF_A },
+    });
+    const tapMessage = (updateId: number, messageId: number, data: string) =>
+      ({
+        update_id: updateId,
+        callback_query: {
+          id: `cb${updateId}`,
+          from: { id: 42 },
+          message: { message_id: messageId, chat: { id: -500, type: "group" }, date: 0 },
+          data,
+        },
+      }) as unknown as TelegramUpdate;
+    const fullComment = (companyId: string, issueId: string, fullBody: string) => ({
+      kind: "comment_thread" as const,
+      companyId,
+      issueId,
+      identifier: "ALP-1",
+      fullBody,
+      createdAt: new Date().toISOString(),
+    });
+    await saveMessageContext(harness.ctx, "-500", 7, fullComment("company-a", "issue-1", "Company A secret"));
+    await removePairedChat(harness.ctx, "company-a");
+    harness.seed({
+      issues: [{ id: "issue-b", companyId: "company-b", identifier: "BET-1", title: "B" } as unknown as Issue],
+    });
+    await pair(harness, "company-b", "-500");
+    // A context left from company A must not resolve even if it survived unpair.
+    await saveMessageContext(harness.ctx, "-500", 8, fullComment("company-a", "issue-1", "Company A secret"));
+    await saveMessageContext(harness.ctx, "-500", 9, fullComment("company-b", "issue-b", "Company B body"));
+    pendingUpdates.set("111111", [
+      tapMessage(1, 7, CALLBACK_KIND.showFullComment),
+      tapMessage(2, 8, CALLBACK_KIND.showFullComment),
+      tapMessage(3, 8, "ras"),
+      tapMessage(4, 9, CALLBACK_KIND.showFullComment),
+    ]);
+
+    await harness.runJob(JOB_KEYS.pollUpdates);
+
+    expect(sentTexts().join("\n")).not.toContain("Company A secret");
+    expect(sentTexts()).toEqual(["*📄 Full comment on ALP\\-1*\n\nCompany B body"]);
+    const answers = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => c.body.text);
+    expect(answers.slice(0, 3)).toEqual([
+      "Full body is no longer available.",
+      "Full body is no longer available.",
+      "Reassign menu has expired. Open the issue in Paperclip.",
     ]);
   });
 
@@ -587,6 +647,81 @@ describe("notifications", () => {
     expect(markup).toContain("/agents/agent-1");
     expect(markup).not.toContain("/agents/run-9");
     expect(String(sent?.body.text)).toContain("Builder");
+  });
+
+  it("builds budget alerts from the scope and amounts the host emits", async () => {
+    const { harness, calls } = await setup({ "company-a": { botToken: REF_A } });
+    await pair(harness, "company-a", "100");
+    const incident = (details: Record<string, unknown>) =>
+      harness.emit(
+        "budget.incident.opened",
+        { ...details, agentId: null, runId: null, responsibleUserId: null },
+        { companyId: "company-a", entityId: "incident-1", entityType: "budget_incident" },
+      );
+
+    await incident({ scopeType: "agent", scopeId: "3f2a9c1e-0000-4000-8000-000000000001", amountObserved: 8050, amountLimit: 10000 });
+    await incident({ scopeType: "project", scopeId: "7b1d0e44-0000-4000-8000-000000000002", amountObserved: 12345, amountLimit: 10000, approvalId: null });
+
+    const [soft, hard] = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(soft).toContain("*agent 3f2a9c1e* — severity: warning");
+    expect(soft).toContain("Spent $80\\.50 of $100\\.00");
+    expect(soft).not.toContain("paused");
+    expect(hard).toContain("*project 7b1d0e44* — severity: hard stop");
+    expect(hard).toContain("Spent $123\\.45 of $100\\.00; work in this scope is paused");
+  });
+});
+
+describe("issue privacy", () => {
+  const event = (eventType: string, payload: Record<string, unknown>, base: Record<string, unknown> = {}) =>
+    (harness: TestHarness) =>
+      harness.emit(eventType as "issue.updated", payload, {
+        companyId: "company-a",
+        entityId: "issue-1",
+        entityType: "issue",
+        ...base,
+      });
+  const issueEvents = [
+    ["issue.comment.created", event("issue.comment.created", {
+      commentId: "comment-1",
+      identifier: "ALP-1",
+      issueTitle: "Private title",
+      bodySnippet: "private snippet",
+    }, { actorType: "user", actorId: "user-1" })],
+    ["issue.updated", event("issue.updated", { assigneeAgentId: "agent-1", identifier: "ALP-1" })],
+    ["issue.assignment_wakeup_requested", event("issue.assignment_wakeup_requested", {
+      identifier: "ALP-1",
+      reason: "private reason",
+    })],
+    ["agent.run.failed", event("agent.run.failed", {
+      runId: "run-1",
+      agentId: "agent-1",
+      issueId: "issue-1",
+      error: "private error",
+    }, { entityId: "run-1", entityType: "heartbeat_run" })],
+  ] as const;
+
+  it.each(issueEvents)("%s sends nothing for an unreadable issue", async (_type, emit) => {
+    const { harness, calls } = await setup({ "company-a": { botToken: REF_A } });
+    harness.seed({
+      issues: [
+        { id: "issue-1", companyId: "company-a", identifier: "ALP-1", title: "Private title" } as unknown as Issue,
+      ],
+      agents: [{ id: "agent-1", companyId: "company-a", name: "Builder" } as unknown as Agent],
+    });
+    await pair(harness, "company-a", "100");
+    const sends = () => calls.filter((c) => c.method === "sendMessage");
+    const get = harness.ctx.issues.get.bind(harness.ctx.issues);
+    // The host's issues.get returns null for an issue the plugin may not read.
+    harness.ctx.issues.get = async () => null;
+
+    await emit(harness);
+    expect(sends()).toHaveLength(0);
+    expect(JSON.stringify(harness.logs)).not.toMatch(/private|Private/);
+
+    // The same event for a readable issue still notifies.
+    harness.ctx.issues.get = get;
+    await emit(harness);
+    expect(sends()).toHaveLength(1);
   });
 });
 

@@ -84,7 +84,6 @@ import {
   getMessageContext,
   getPaired,
   isAuthorizedApprover,
-  isChatPairedToCompany,
   isPairingOperator,
   isHandshakeExpired,
   isPairedFor,
@@ -392,6 +391,26 @@ async function sendConfirmationToCompanyChat(
 // Event handlers (Paperclip → Telegram)
 // ---------------------------------------------------------------------------
 
+/**
+ * The issue, or null when the plugin may not read it in this company. Events
+ * reach the plugin for private issues too; the host's `issues.get` applies
+ * issue privacy, so every handler that sends issue content checks it first.
+ * A failed lookup counts as unreadable, and the log line carries no content.
+ */
+async function readableIssue(
+  ctx: PluginContext,
+  event: PluginEvent,
+  issueId: string,
+): Promise<Issue | null> {
+  const issue = await ctx.issues.get(issueId, event.companyId).catch(() => null);
+  if (!issue) {
+    ctx.logger.info("telegram-notifier: skipped event for an unreadable issue", {
+      eventType: event.eventType,
+    });
+  }
+  return issue;
+}
+
 async function onApprovalCreated(
   ctx: PluginContext,
   config: PluginConfig,
@@ -415,11 +434,8 @@ async function onApprovalCreated(
     if (interactionKind !== "request_confirmation") return;
     const issueId = asString(event.entityId);
     if (!issueId || !interactionId) return;
-    // Thread-interaction events reach this lane for every issue, private
-    // ones included. Send only when the plugin may read the issue in this
-    // company (the host's `issues.get` applies issue privacy), and send only
-    // the title and link: the prompt body stays in Paperclip.
-    const issue = await ctx.issues.get(issueId, event.companyId).catch(() => null);
+    // Send only the title and link: the prompt body stays in Paperclip.
+    const issue = await readableIssue(ctx, event, issueId);
     if (!issue) return;
     const title = issue.title ?? "Confirmation requested";
     const identifier = issue.identifier ?? issueId.slice(0, 8);
@@ -480,23 +496,14 @@ async function onIssueUpdated(
   if (!newAssigneeAgentId) return;
   // entityId is the issue UUID (for deep-links); identifier is human-readable (e.g. PROJ-12).
   const issueId = asString(event.entityId);
-  // Title/status/identifier aren't all in an assignment-only payload — fetch
-  // the issue to render a complete notification (best-effort).
-  let title = "(no title)";
-  let identifier = asString(payload.identifier) ?? issueId?.slice(0, 8) ?? "?";
-  let status = asString(payload.status);
-  if (issueId) {
-    try {
-      const issue = await ctx.issues.get(issueId, event.companyId);
-      if (issue) {
-        title = issue.title ?? title;
-        identifier = issue.identifier ?? identifier;
-        status = issue.status ?? status;
-      }
-    } catch {
-      /* best-effort — fall through with payload values */
-    }
-  }
+  if (!issueId) return;
+  // Title/status/identifier aren't all in an assignment-only payload, and the
+  // lookup doubles as the readability check.
+  const issue = await readableIssue(ctx, event, issueId);
+  if (!issue) return;
+  const title = issue.title ?? "(no title)";
+  const identifier = issue.identifier ?? asString(payload.identifier) ?? issueId.slice(0, 8);
+  const status = issue.status ?? asString(payload.status);
   // "Handed off by" = the actor who performed the assignment.
   let handedOffBy: string | undefined;
   if (event.actorType === "agent" && event.actorId) {
@@ -547,9 +554,17 @@ async function onCommentCreated(
     asString(event.entityId) ??
     asString(payload.issueId) ??
     asString(payload.entityId);
+  if (!issueId) return;
+  // The payload's title and snippet are issue content: send nothing unless
+  // the plugin may read the issue.
+  const issue = await readableIssue(ctx, event, issueId);
+  if (!issue) return;
   const commentId = asString(payload.commentId);
   const identifier =
-    asString(payload.identifier) ?? asString(payload.issueIdentifier) ?? "?";
+    issue.identifier ??
+    asString(payload.identifier) ??
+    asString(payload.issueIdentifier) ??
+    "?";
   let fullBody =
     asString(payload.body) ??
     asString(payload.text) ??
@@ -560,10 +575,9 @@ async function onCommentCreated(
   let authorAgentId: string | undefined;
   let authorIsUser = false;
 
-  // Hydrate full body + author from the comment record itself when we have
-  // an issueId. The activity-log payload truncates body and omits author
-  // identity.
-  if (issueId && commentId) {
+  // Hydrate full body + author from the comment record itself. The
+  // activity-log payload truncates body and omits author identity.
+  if (commentId) {
     try {
       const comments = await ctx.issues.listComments(issueId, event.companyId);
       const comment = comments.find((c) => c.id === commentId);
@@ -583,7 +597,7 @@ async function onCommentCreated(
   }
   // A reply relayed from this chat comes back as a comment event; the chat
   // already got "✅ Comment posted", so echoing it would be noise.
-  if (issueId && (await consumeRelayedComment(issueId, commentId))) return;
+  if (await consumeRelayedComment(issueId, commentId)) return;
 
   if (!authorName) {
     // The comment record is authoritative; the event actor covers a failed
@@ -607,14 +621,8 @@ async function onCommentCreated(
   if (!authorName) authorName = "Someone";
 
   // Comments the plugin posts itself carry no `issueTitle` in the payload.
-  let issueTitle = asString(payload.issueTitle) ?? asString(payload.title);
-  if (!issueTitle && issueId) {
-    try {
-      issueTitle = (await ctx.issues.get(issueId, event.companyId))?.title ?? undefined;
-    } catch {
-      /* best-effort */
-    }
-  }
+  const issueTitle =
+    issue.title ?? asString(payload.issueTitle) ?? asString(payload.title);
 
   const inlineLimit = COMMENT_INLINE_LIMIT;
   const hasFullBody = fullBody.length > inlineLimit;
@@ -654,16 +662,14 @@ async function onCommentCreated(
     });
     return;
   }
-  if (issueId) {
-    await saveMessageContext(ctx, chat.chatId, sent.message_id, {
-      kind: "comment_thread",
-      companyId: event.companyId,
-      issueId,
-      identifier,
-      fullBody: hasFullBody ? fullBody : undefined,
-      createdAt: new Date().toISOString(),
-    });
-  }
+  await saveMessageContext(ctx, chat.chatId, sent.message_id, {
+    kind: "comment_thread",
+    companyId: event.companyId,
+    issueId,
+    identifier,
+    fullBody: hasFullBody ? fullBody : undefined,
+    createdAt: new Date().toISOString(),
+  });
 }
 
 async function onAgentRunFailed(
@@ -676,6 +682,11 @@ async function onAgentRunFailed(
   // `agent.run.failed` is a heartbeat-run event: `entityId` is the run id,
   // the agent is in `payload.agentId`.
   const agentId = asString(payload.agentId);
+  // A run bound to an issue is as private as the issue, and its error text
+  // may quote it: send nothing for an issue the plugin cannot read.
+  const issueId = asString(payload.issueId);
+  const issue = issueId ? await readableIssue(ctx, event, issueId) : undefined;
+  if (issue === null) return;
   let agentName = asString(payload.agentName);
   if (!agentName && agentId) {
     agentName = await ctx.agents
@@ -691,8 +702,8 @@ async function onAgentRunFailed(
       baseUrl: config.paperclipBaseUrl ?? "http://localhost:3100",
       agentId,
       agentName: agentName ?? "Agent",
-      identifier: asString(payload.issueIdentifier),
-      issueId: asString(payload.issueId),
+      identifier: asString(payload.issueIdentifier) ?? issue?.identifier ?? undefined,
+      issueId,
       reason:
         asString(payload.reason) ?? asString(payload.error) ?? "Run failed",
     }),
@@ -706,16 +717,35 @@ async function onBudgetIncident(
 ): Promise<void> {
   if (!notifyEnabled(config, "budgetIncidents")) return;
   const payload = asRecord(event.payload) ?? {};
+  // The host emits this for both budget thresholds with the activity details
+  // `scopeType`, `scopeId`, `amountObserved` and `amountLimit` (cents); only
+  // the hard threshold, which pauses the scope, adds `approvalId`.
+  const scopeType = asString(payload.scopeType);
+  const scopeId = asString(payload.scopeId);
+  const observed = cents(payload.amountObserved);
+  const limit = cents(payload.amountLimit);
+  const hardStop = "approvalId" in payload;
   await sendToCompanyChat(
     ctx,
     config,
     event.companyId,
     buildBudgetMessage({
-      subjectName: asString(payload.subjectName) ?? "subject",
-      severity: asString(payload.severity) ?? "medium",
-      reason: asString(payload.reason) ?? "Budget threshold crossed",
+      subjectName: scopeType
+        ? [scopeType, scopeId?.slice(0, 8)].filter(Boolean).join(" ")
+        : "subject",
+      severity: scopeType ? (hardStop ? "hard stop" : "warning") : "medium",
+      reason:
+        observed && limit
+          ? `Spent ${observed} of ${limit}${hardStop ? "; work in this scope is paused" : ""}`
+          : "Budget threshold crossed",
     }),
   );
+}
+
+function cents(value: unknown): string | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `$${(value / 100).toFixed(2)}`
+    : undefined;
 }
 
 async function onWakeupRequested(
@@ -725,15 +755,19 @@ async function onWakeupRequested(
 ): Promise<void> {
   if (!notifyEnabled(config, "wakeRequests")) return;
   const payload = asRecord(event.payload) ?? {};
+  const issueId = asString(event.entityId) ?? asString(payload.issueId);
+  if (!issueId) return;
+  const issue = await readableIssue(ctx, event, issueId);
+  if (!issue) return;
   await sendToCompanyChat(
     ctx,
     config,
     event.companyId,
     buildWakeRequestedMessage({
       baseUrl: config.paperclipBaseUrl ?? "http://localhost:3100",
-      identifier: asString(payload.identifier) ?? "?",
-      issueId: asString(event.entityId) ?? asString(payload.issueId),
-      title: asString(payload.title) ?? "(no title)",
+      identifier: issue.identifier ?? asString(payload.identifier) ?? "?",
+      issueId,
+      title: issue.title ?? asString(payload.title) ?? "(no title)",
       reason: asString(payload.reason) ?? "Manual wake requested",
     }),
   );
@@ -1532,16 +1566,6 @@ async function handleCallbackQuery(
         });
         return;
       }
-      // Guard stale buttons: only act if this chat is still paired to the
-      // context's company (it may have been unpaired or re-paired since).
-      if (!isChatPairedToCompany(await readPairing(ctx), chatId, context.companyId)) {
-        await client.answerCallbackQuery({
-          callbackQueryId: query.id,
-          text: "This chat is no longer paired to that company.",
-          showAlert: true,
-        });
-        return;
-      }
       const target = context.agents[idx]!;
       try {
         await ctx.issues.update(
@@ -1610,11 +1634,15 @@ async function handleCallbackQuery(
       return;
     }
     if (data === CALLBACK_KIND.showFullComment) {
+      // The saved body is sent only while the chat is paired to the company
+      // that saved it (getMessageContext) and the plugin may still read the
+      // issue, which may have turned private since the notification.
       const context = await getMessageContext(ctx, chatId, query.message.message_id);
       if (
         !context ||
         context.kind !== "comment_thread" ||
-        !context.fullBody
+        !context.fullBody ||
+        !(await ctx.issues.get(context.issueId, context.companyId).catch(() => null))
       ) {
         await client.answerCallbackQuery({
           callbackQueryId: query.id,

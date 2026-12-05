@@ -221,8 +221,16 @@ export async function removePairedChat(
     if (!existing) return { next: null, result: undefined };
     const nextMap = { ...(current.pairedByCompany ?? {}) };
     delete nextMap[companyId];
+    // Saved message contexts (full comment bodies, reply and button targets)
+    // belong to this pairing; drop them so the chat's old buttons are dead.
+    const chatPrefix = messageContextKey(existing.chatId, "");
+    const messageContexts = Object.fromEntries(
+      Object.entries(current.messageContexts ?? {}).filter(
+        ([key]) => !key.startsWith(chatPrefix),
+      ),
+    );
     return {
-      next: { ...current, pairedByCompany: nextMap },
+      next: { ...current, pairedByCompany: nextMap, messageContexts },
       result: existing,
     };
   });
@@ -326,13 +334,22 @@ export async function saveMessageContext(
   });
 }
 
+/**
+ * The saved context of a bot message, only while the chat is still paired to
+ * the company that saved it, so a stale button never acts on or shows data
+ * from a company the chat no longer belongs to.
+ */
 export async function getMessageContext(
   ctx: PluginContext,
   chatId: number | string,
   messageId: number | string,
 ): Promise<import("./types.js").MessageContext | undefined> {
   const current = await readPairing(ctx);
-  return current.messageContexts?.[messageContextKey(chatId, messageId)];
+  const context = current.messageContexts?.[messageContextKey(chatId, messageId)];
+  if (!context || !isChatPairedToCompany(current, String(chatId), context.companyId)) {
+    return undefined;
+  }
+  return context;
 }
 
 // ---------------------------------------------------------------------------
