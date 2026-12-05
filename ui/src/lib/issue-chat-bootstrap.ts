@@ -368,6 +368,23 @@ function collectCoordinatedBackgroundTargets(
   return combined;
 }
 
+function runSerializedBackgroundBootstrap(
+  queryClient: QueryClient,
+  companyId: string,
+  resolveWanted: () => readonly Wanted[],
+  signal?: AbortSignal,
+): Promise<void> {
+  return runInBackgroundQueue(queryClient, async () => {
+    if (signal?.aborted) return;
+    const ordered = resolveWanted();
+    if (ordered.length === 0) return;
+    await executeWantedChunks(queryClient, companyId, ordered, {
+      signal,
+      background: true,
+    });
+  });
+}
+
 /**
  * Coordinate background chat-bootstrap warmups across mounted sources (such as
  * a page task list and the sidebar's Recents) for the same company. Sources
@@ -396,15 +413,12 @@ export function scheduleBackgroundIssueChatBootstrap(
       if (currentState.sources.size === 0) return;
       const controller = new AbortController();
       currentState.controllers.add(controller);
-      void runInBackgroundQueue(queryClient, async () => {
-        if (controller.signal.aborted || currentState.sources.size === 0) return;
-        const combined = collectCoordinatedBackgroundTargets(queryClient, currentState.sources);
-        if (combined.length === 0) return;
-        await executeWantedChunks(queryClient, companyId, combined, {
-          signal: controller.signal,
-          background: true,
-        });
-      }).finally(() => {
+      void runSerializedBackgroundBootstrap(
+        queryClient,
+        companyId,
+        () => (currentState.sources.size === 0 ? [] : collectCoordinatedBackgroundTargets(queryClient, currentState.sources)),
+        controller.signal,
+      ).finally(() => {
         currentState.controllers.delete(controller);
       });
     });
@@ -440,12 +454,12 @@ export async function loadIssueChatBootstraps(
   options: { signal?: AbortSignal; background?: boolean } = {},
 ) {
   if (options.background) {
-    return runInBackgroundQueue(queryClient, async () => {
-      if (options.signal?.aborted) return;
-      const ordered = filterWantedTargets(queryClient, targets, options);
-      if (ordered.length === 0) return;
-      await executeWantedChunks(queryClient, companyId, ordered, options);
-    });
+    return runSerializedBackgroundBootstrap(
+      queryClient,
+      companyId,
+      () => filterWantedTargets(queryClient, targets, { background: true }),
+      options.signal,
+    );
   }
   const ordered = filterWantedTargets(queryClient, targets, options);
   if (ordered.length === 0) return;

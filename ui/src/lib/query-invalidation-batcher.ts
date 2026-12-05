@@ -1,3 +1,4 @@
+import { startsWithQueryKey } from "./live-reconcile";
 import { getPageVisibility } from "./page-visibility";
 import type { InvalidateOptions, InvalidateQueryFilters, QueryClient } from "@tanstack/react-query";
 
@@ -83,6 +84,8 @@ export function createInvalidationBatcher(
   const minSpacingMs = options.minSpacingMs ?? 0;
   // End of the last flush that sent invalidations; spacing counts from it.
   let lastFlushAt = Number.NEGATIVE_INFINITY;
+  let inFlightFlushes = 0;
+  let disposed = false;
   // Keyed by a stable serialization of the filters so repeated invalidations of
   // the same key (the common case) collapse to one entry.
   const pending = new Map<string, PendingInvalidation>();
@@ -90,6 +93,29 @@ export function createInvalidationBatcher(
   // Resolves when the currently-buffered window has been flushed. `schedule`
   // hands this back so callers that await it observe the real invalidation.
   let windowDeferred: Deferred | null = null;
+
+  const armTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (disposed || pending.size === 0) return;
+    if (minSpacingMs > 0 && inFlightFlushes > 0) return;
+    // Leading edge: a quiet lane flushes after the normal batch interval.
+    // Trailing edge: a busy lane waits until its spacing has elapsed since
+    // the previous flush completed.
+    const delay = Math.max(intervalMs, lastFlushAt + minSpacingMs - Date.now());
+    timer = setTimeout(() => {
+      timer = null;
+      if (disposed || pending.size === 0) return;
+      if (minSpacingMs > 0 && inFlightFlushes > 0) return;
+      if (minSpacingMs > 0 && lastFlushAt + minSpacingMs - Date.now() > 0) {
+        armTimer();
+        return;
+      }
+      void flush();
+    }, delay);
+  };
 
   const flush = async (): Promise<void> => {
     if (timer !== null) {
@@ -105,6 +131,7 @@ export function createInvalidationBatcher(
     const entries = removeCoveredFilters([...pending.values()]);
     pending.clear();
     lastFlushAt = Date.now();
+    inFlightFlushes += 1;
     try {
       await Promise.all(entries.map(({ filters, options: invalidateOptions }) => {
         const effective = getPageVisibility().visible ? filters : { ...filters, refetchType: "none" as const };
@@ -113,8 +140,14 @@ export function createInvalidationBatcher(
           : queryClient.invalidateQueries(effective);
       }));
     } finally {
+      inFlightFlushes -= 1;
       lastFlushAt = Math.max(lastFlushAt, Date.now());
       deferred?.resolve();
+      // Re-arm from completion time if invalidations arrived while this spaced
+      // flush was in flight so slow reads never overlap or cancel each other.
+      if (minSpacingMs > 0 && inFlightFlushes === 0 && pending.size > 0 && !disposed) {
+        armTimer();
+      }
     }
   };
 
@@ -129,16 +162,14 @@ export function createInvalidationBatcher(
     if (windowDeferred === null) {
       windowDeferred = createDeferred();
     }
-    if (timer === null) {
-      // Leading edge: a quiet lane flushes after the normal batch interval.
-      // Trailing edge: a busy lane waits until its spacing has elapsed.
-      const delay = Math.max(intervalMs, lastFlushAt + minSpacingMs - Date.now());
-      timer = setTimeout(() => void flush(), delay);
+    if (timer === null && (minSpacingMs === 0 || inFlightFlushes === 0)) {
+      armTimer();
     }
     return windowDeferred.promise;
   };
 
   const dispose = () => {
+    disposed = true;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
@@ -160,11 +191,6 @@ type ExclusionPredicate = ((query: { queryKey: readonly unknown[] }) => boolean)
   [EXCLUDED_QUERY_KEYS]: readonly QueryKeyPrefix[];
 };
 
-function startsWithKey(key: readonly unknown[], prefix: QueryKeyPrefix): boolean {
-  if (prefix.length > key.length) return false;
-  return prefix.every((part, index) => JSON.stringify(part) === JSON.stringify(key[index]));
-}
-
 /**
  * A `predicate` that skips queries under the given key prefixes. Unlike an
  * arbitrary predicate, the batcher can read its exclusions, so repeated
@@ -173,7 +199,7 @@ function startsWithKey(key: readonly unknown[], prefix: QueryKeyPrefix): boolean
  */
 export function excludingQueryKeys(...excluded: QueryKeyPrefix[]): ExclusionPredicate {
   const predicate = ((query: { queryKey: readonly unknown[] }) =>
-    !excluded.some((prefix) => startsWithKey(query.queryKey, prefix))) as ExclusionPredicate;
+    !excluded.some((prefix) => startsWithQueryKey(query.queryKey, prefix))) as ExclusionPredicate;
   predicate[EXCLUDED_QUERY_KEYS] = excluded;
   return predicate;
 }
@@ -219,7 +245,7 @@ function removeCoveredFilters(entries: PendingInvalidation[]): PendingInvalidati
     // An excluded subtree overlapping this filter's subtree is not refreshed by
     // the covering prefix, so that prefix does not cover this filter.
     const coveredBy = (exclusions: readonly QueryKeyPrefix[]) =>
-      !exclusions.some((excluded) => startsWithKey(key, excluded) || (!filter.exact && startsWithKey(excluded, key)));
+      !exclusions.some((excluded) => startsWithQueryKey(key, excluded) || (!filter.exact && startsWithQueryKey(excluded, key)));
     // A non-exact filter covers itself, so only check its shorter prefixes.
     // A filter with exclusions is also covered by a plain filter on its own key.
     const hasExclusions = ownExclusions.length > 0;

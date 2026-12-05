@@ -31,13 +31,15 @@ export const LIVE_EVENT_FREE_QUERY_KEYS: readonly QueryKey[] = [
 /** How long the reads above stay fresh. A window-focus refetch runs at most this often. */
 export const LIVE_EVENT_FREE_STALE_TIME_MS = 5 * 60_000;
 
-function startsWith(key: QueryKey, prefix: QueryKey) {
-  return prefix.length <= key.length && prefix.every((part, index) => part === key[index]);
+export function startsWithQueryKey(key: QueryKey, prefix: QueryKey) {
+  return prefix.length <= key.length && prefix.every((part, index) =>
+    Object.is(part, key[index]) || JSON.stringify(part) === JSON.stringify(key[index]),
+  );
 }
 
 /** Whether a socket reconcile should refresh this query. */
 export function isLiveReconciledQuery(query: Pick<Query, "queryKey">) {
-  return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWith(query.queryKey, prefix));
+  return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWithQueryKey(query.queryKey, prefix));
 }
 
 /** Gives the event-free reads a longer stale time, so tab focus does not refetch them each time. */

@@ -18,7 +18,6 @@ export function useCloudSidebarLinks(cloud: CloudInstanceHealthStatus | null) {
     queryFn: () => cloudApi.listStacks(),
     enabled: isCloud,
     staleTime: LIVE_EVENT_FREE_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
   });
   if (!cloud) return { inviteUrl: null, slackFeedback: undefined };
   // Read from data, not `isError`: a cached stack list stays answerable while

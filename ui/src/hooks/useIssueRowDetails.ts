@@ -46,6 +46,23 @@ export function selectStaleIssueRowDetailIds(
   return stale;
 }
 
+function mergeRowsIntoStore(
+  rows: ReadonlyMap<string, Issue>,
+  incoming: readonly Issue[],
+  forceReplace: boolean,
+): Map<string, Issue> {
+  let next: Map<string, Issue> | null = null;
+  for (const issue of incoming) {
+    const previous = (next ?? rows).get(issue.id);
+    if (previous === issue) continue;
+    if (!previous || forceReplace || new Date(issue.updatedAt).getTime() >= new Date(previous.updatedAt).getTime()) {
+      next ??= new Map(rows);
+      next.set(issue.id, issue);
+    }
+  }
+  return next ?? (rows as Map<string, Issue>);
+}
+
 export function useIssueRowDetails(
   companyId: string | null | undefined,
   root: RefObject<HTMLElement | null>,
@@ -55,11 +72,11 @@ export function useIssueRowDetails(
 ) {
   const queryClient = useQueryClient();
   const [visibleIds, setVisibleIds] = useState<string[]>([]);
-  const [saved, setSaved] = useState<{ companyId: string; rows: Map<string, Issue> } | null>(null);
-  const savedRef = useRef<{ companyId: string; rows: Map<string, Issue> } | null>(null);
-  const attemptedRef = useRef<{ companyId: string; versions: Map<string, number> }>({
+  const [storeRevision, setStoreRevision] = useState(0);
+  const storeRef = useRef<{ companyId: string; rows: Map<string, Issue>; attempted: Map<string, number> }>({
     companyId: "",
-    versions: new Map(),
+    rows: new Map(),
+    attempted: new Map(),
   });
   const activeCompanyIdRef = useRef<string | null | undefined>(companyId);
   activeCompanyIdRef.current = companyId;
@@ -67,8 +84,8 @@ export function useIssueRowDetails(
   const lastTriggeredStaleKeyRef = useRef("");
   const syncRowsRef = useRef<(() => void) | null>(null);
 
-  if (companyId && attemptedRef.current.companyId !== companyId) {
-    attemptedRef.current = { companyId, versions: new Map() };
+  if (companyId && storeRef.current.companyId !== companyId) {
+    storeRef.current = { companyId, rows: new Map(), attempted: new Map() };
     lastTriggeredStaleKeyRef.current = "";
   }
 
@@ -180,18 +197,17 @@ export function useIssueRowDetails(
       const targetCompanyId = companyId!;
       const targetVisibleIds = activeKey[3] as readonly string[];
       const currentVersions = versionsRef.current;
-      const currentSaved = savedRef.current?.companyId === targetCompanyId ? savedRef.current.rows : undefined;
-      const currentAttempted = attemptedRef.current.companyId === targetCompanyId ? attemptedRef.current.versions : undefined;
+      const store = storeRef.current.companyId === targetCompanyId ? storeRef.current : undefined;
       const forceFull = forceFullRef.current || queryClient.getQueryState(activeKey)?.isInvalidated === true;
       forceFullRef.current = false;
 
       const idsToFetch = forceFull
         ? [...targetVisibleIds]
-        : selectStaleIssueRowDetailIds(targetVisibleIds, currentVersions, currentSaved, currentAttempted);
+        : selectStaleIssueRowDetailIds(targetVisibleIds, currentVersions, store?.rows, store?.attempted);
 
       if (idsToFetch.length === 0) {
         return targetVisibleIds
-          .map((id) => currentSaved?.get(id))
+          .map((id) => store?.rows.get(id))
           .filter((row): row is Issue => row !== undefined);
       }
 
@@ -205,77 +221,57 @@ export function useIssueRowDetails(
       }, { signal });
 
       if (activeCompanyIdRef.current === targetCompanyId) {
-        if (attemptedRef.current.companyId !== targetCompanyId) {
-          attemptedRef.current = { companyId: targetCompanyId, versions: new Map() };
+        if (storeRef.current.companyId !== targetCompanyId) {
+          storeRef.current = { companyId: targetCompanyId, rows: new Map(), attempted: new Map() };
         }
         for (const [id, version] of requestedVersions) {
-          const previousAttempt = attemptedRef.current.versions.get(id);
-          attemptedRef.current.versions.set(id, Math.max(previousAttempt ?? -Infinity, version));
+          const previousAttempt = storeRef.current.attempted.get(id);
+          storeRef.current.attempted.set(id, Math.max(previousAttempt ?? -Infinity, version));
         }
+        storeRef.current.rows = mergeRowsIntoStore(storeRef.current.rows, fetched as Issue[], forceFull);
       }
 
-      const nextRows = new Map(currentSaved ?? []);
-      for (const issue of fetched as Issue[]) {
-        const previousRow = nextRows.get(issue.id);
-        if (!previousRow || forceFull || new Date(issue.updatedAt).getTime() >= new Date(previousRow.updatedAt).getTime()) {
-          nextRows.set(issue.id, issue);
-        }
-      }
-      if (activeCompanyIdRef.current === targetCompanyId) {
-        savedRef.current = { companyId: targetCompanyId, rows: nextRows };
-      }
-
-      const visibleRows: Issue[] = [];
-      for (const id of targetVisibleIds) {
-        const row = nextRows.get(id);
-        if (row) visibleRows.push(row);
-      }
-      return visibleRows;
+      const merged = activeCompanyIdRef.current === targetCompanyId
+        ? storeRef.current.rows
+        : new Map((fetched as Issue[]).map((issue) => [issue.id, issue]));
+      return targetVisibleIds
+        .map((id) => merged.get(id))
+        .filter((row): row is Issue => row !== undefined);
     },
     enabled: enabled && !!companyId && visibleIds.length > 0,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
 
+  // Hydrate the single row store from cached query data (e.g. remount within staleTime).
   useEffect(() => {
-    if (!companyId || !data) return;
-    const rows = new Map(savedRef.current?.companyId === companyId ? savedRef.current.rows : []);
-    for (const issue of data) {
-      const previousRow = rows.get(issue.id);
-      if (!previousRow || new Date(issue.updatedAt).getTime() >= new Date(previousRow.updatedAt).getTime()) {
-        rows.set(issue.id, issue as Issue);
-      }
+    if (!companyId || !data?.length) return;
+    if (storeRef.current.companyId !== companyId) {
+      storeRef.current = { companyId, rows: new Map(), attempted: new Map() };
     }
-    const next = { companyId, rows };
-    savedRef.current = next;
-    setSaved(next);
+    const nextRows = mergeRowsIntoStore(storeRef.current.rows, data as Issue[], false);
+    if (nextRows !== storeRef.current.rows) {
+      storeRef.current.rows = nextRows;
+      setStoreRevision((revision) => revision + 1);
+    }
   }, [companyId, data]);
 
-  const effectiveSavedRows = useMemo(() => {
-    const base = saved && saved.companyId === companyId ? saved.rows : undefined;
-    if (!companyId || !data?.length) return base;
-    if (base && data.every((issue) => {
-      const existing = base.get(issue.id);
-      return existing && new Date(existing.updatedAt).getTime() >= new Date(issue.updatedAt).getTime();
-    })) {
-      return base;
+  const currentRows = useMemo(() => {
+    void storeRevision;
+    const rows = storeRef.current.companyId === companyId ? storeRef.current.rows : undefined;
+    if (rows?.size) return rows;
+    if (companyId && data?.length) {
+      return new Map((data as Issue[]).map((issue) => [issue.id, issue]));
     }
-    const merged = new Map(base ?? []);
-    for (const issue of data) {
-      const existing = merged.get(issue.id);
-      if (!existing || new Date(issue.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
-        merged.set(issue.id, issue as Issue);
-      }
-    }
-    return merged;
-  }, [companyId, data, saved]);
+    return rows;
+  }, [companyId, data, storeRevision]);
 
-  const attemptedVersionsForCompany = attemptedRef.current.companyId === companyId
-    ? attemptedRef.current.versions
+  const attemptedVersionsForCompany = storeRef.current.companyId === companyId
+    ? storeRef.current.attempted
     : undefined;
   const staleIds = useMemo(
-    () => selectStaleIssueRowDetailIds(visibleIds, versions, effectiveSavedRows, attemptedVersionsForCompany),
-    [visibleIds, versions, effectiveSavedRows, attemptedVersionsForCompany],
+    () => selectStaleIssueRowDetailIds(visibleIds, versions, currentRows, attemptedVersionsForCompany),
+    [visibleIds, versions, currentRows, attemptedVersionsForCompany],
   );
   const staleKey = useMemo(
     () => staleIds.map((id) => `${id}:${versions.get(id) ?? 0}`).join(","),
@@ -298,14 +294,14 @@ export function useIssueRowDetails(
   const retry = useCallback(() => {
     forceFullRef.current = true;
     lastTriggeredStaleKeyRef.current = "";
-    if (companyId && attemptedRef.current.companyId === companyId) {
-      attemptedRef.current.versions.clear();
+    if (companyId && storeRef.current.companyId === companyId) {
+      storeRef.current.attempted.clear();
     }
     return refetch();
   }, [companyId, refetch]);
 
   const enrichIssueRow = useMemo(() => (issue: Issue) => mergeIssueRowDetails(
-    issue, effectiveSavedRows?.get(issue.id),
-  ), [effectiveSavedRows]);
+    issue, currentRows?.get(issue.id),
+  ), [currentRows]);
   return { enrichIssueRow, error, retry };
 }

@@ -2679,15 +2679,31 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     );
     expect(client.getQueryState(rowDetailsKey)?.isInvalidated).toBe(true);
 
-    // Reset and verify recovery action on visible task invalidates it too.
-    client.setQueryData(rowDetailsKey, []);
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      client,
-      companyId,
-      { entityType: "issue", entityId: "task-1", action: "issue.recovery_action_resolved", actorType: "user", actorId: "viewer" },
-      actor,
-    );
-    expect(client.getQueryState(rowDetailsKey)?.isInvalidated).toBe(true);
+    // Reset and verify recovery, handoff, reviewer, and blocker/relation server actions invalidate visible rows.
+    for (const action of [
+      "issue.recovery_action_resolved",
+      "issue.execution_recovery_settled",
+      "issue.successful_run_handoff_resolved",
+      "issue.reviewers_updated",
+      "issue.approval_linked",
+      "issue.monitor_scheduled",
+      "issue.review_path_recovery_started",
+      "issue.workspace_recovery_started",
+      "issue.monitor_recovery_started",
+      "issue.blockers_updated",
+      "issue.blockers.updated",
+      "issue.blockers_resolved_wake_emitted",
+      "issue.relations.updated",
+    ]) {
+      client.setQueryData(rowDetailsKey, []);
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        client,
+        companyId,
+        { entityType: "issue", entityId: "task-1", action, actorType: "user", actorId: "viewer" },
+        actor,
+      );
+      expect(client.getQueryState(rowDetailsKey)?.isInvalidated, action).toBe(true);
+    }
     client.clear();
   });
 
