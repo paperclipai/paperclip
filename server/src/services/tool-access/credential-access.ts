@@ -129,6 +129,12 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         },
       );
     }
+    return defaultOrganizationGrant(connection);
+  }
+
+  async function defaultOrganizationGrant(
+    connection: typeof toolConnections.$inferSelect,
+  ): Promise<typeof connectionGrants.$inferSelect | null> {
     const [organization] = await db
       .select()
       .from(connectionGrants)
@@ -154,13 +160,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     // The same grant the gateway uses, so both share one cached token and a shared connection never reads
     // a personal key: a shared connection uses only its active default organization grant.
     const grant = connection.credentialPolicy === "shared"
-      ? (await db.select().from(connectionGrants).where(and(
-          eq(connectionGrants.companyId, connection.companyId),
-          eq(connectionGrants.connectionId, connection.id),
-          eq(connectionGrants.kind, "organization"),
-          eq(connectionGrants.isDefault, true),
-          eq(connectionGrants.status, "active"),
-        )).limit(1))[0] ?? null
+      ? await defaultOrganizationGrant(connection)
       : await vaultGrantForConnection(connection, actor);
     try {
       return await resolveAwsMcpAuthorization({
@@ -191,12 +191,15 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     if (isAwsMcpConnection(connection)) return resolveAwsMcpHeaders(connection, actor, options);
     let grant: typeof connectionGrants.$inferSelect | null = null;
     try {
-      if (
-        connection.authKind === "oauth" ||
-        connection.credentialPolicy !== "shared"
-      ) {
-        grant = await vaultGrantForConnection(connection, actor);
-      }
+      const usesConnectionCredentialRefs =
+        ["arcade", "executor"].includes(String(asRecord(connection.config)?.sourceTemplateKey)) &&
+        connection.authKind !== "oauth" &&
+        connection.credentialPolicy === "shared";
+      grant = usesConnectionCredentialRefs
+        ? null
+        : connection.credentialPolicy === "shared"
+          ? await defaultOrganizationGrant(connection)
+          : await vaultGrantForConnection(connection, actor);
       if (connection.authKind === "oauth" && grant) {
         grant = await refreshOAuthGrantCredentials({
           companyId: connection.companyId,

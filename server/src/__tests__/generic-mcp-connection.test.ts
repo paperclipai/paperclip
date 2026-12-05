@@ -924,6 +924,27 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     expect(profiles).toEqual([]);
   });
 
+  it("mirrors a shared reconnect credential onto the default organization grant", async () => {
+    installMcpOAuthFixture({
+      auth: "header",
+      requiredHeader: { name: "Authorization", value: "Bearer fixture-key" },
+      tools: [{ name: "list_rows", annotations: { readOnlyHint: true } }],
+    });
+    const company = await createCompany(db);
+    const service = toolAccessService(db);
+    const connected = await service.connectGalleryApp(company.id, { link: MCP_URL, name: "Sheets Fixture" });
+    const { grants: before } = await service.listConnectionGrants(connected.connectionId, company.id);
+    expect(before.find((grant) => grant.kind === "organization" && grant.isDefault)?.credentialSecretRefs).toEqual([]);
+    await service.reconnectGalleryApp(connected.connectionId, company.id, {
+      credentialValues: { "credentials.authorization": "fixture-key" },
+    });
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+    const { grants } = await service.listConnectionGrants(connected.connectionId, company.id);
+    const organization = grants.find((grant) => grant.kind === "organization" && grant.isDefault)!;
+    expect(organization.credentialSecretRefs).toEqual(connection!.credentialSecretRefs);
+    expect(organization.credentialSecretRefs.map((ref) => ref.configPath)).toContain("credentials.authorization");
+  });
+
   describe("another Paperclip instance", () => {
     const PEER_MCP_URL = `${MCP_ORIGIN}/mcp/paperclip`;
 
