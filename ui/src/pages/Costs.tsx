@@ -52,6 +52,24 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 const NO_COMPANY = "__none__";
 export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
 
+export function resolveCostsMainTab(input: {
+  tab: string | null;
+  initialTab: CostsMainTab;
+  lockTab: boolean;
+  hideFastResponsesTab: boolean;
+}): CostsMainTab {
+  const allowedTabs: CostsMainTab[] = input.hideFastResponsesTab
+    ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
+    : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
+  const fallbackTab: CostsMainTab =
+    input.hideFastResponsesTab && input.initialTab === "fast-responses"
+      ? "overview"
+      : input.initialTab;
+  return !input.lockTab && input.tab && allowedTabs.includes(input.tab as CostsMainTab)
+    ? (input.tab as CostsMainTab)
+    : fallbackTab;
+}
+
 export interface CostsProps {
   /** Render inside Audit without a second page-level title or breadcrumb. */
   embedded?: boolean;
@@ -196,7 +214,14 @@ export function Costs({
     enabled: Boolean(selectedCompanyId && scopedAgentId),
   });
   const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && scopedAgent.adapterConfig.provider === "muse";
-  const [mainTab, setMainTab] = useState<CostsMainTab>(initialTab);
+  const [mainTab, setMainTab] = useState<CostsMainTab>(() =>
+    resolveCostsMainTab({
+      tab: searchParams.get("tab"),
+      initialTab,
+      lockTab,
+      hideFastResponsesTab,
+    }),
+  );
   const [activeProvider, setActiveProvider] = useState("all");
   const [activeBiller, setActiveBiller] = useState("all");
   const showSummaryChrome = !(embedded && lockTab && initialTab === "budgets");
@@ -218,16 +243,13 @@ export function Costs({
   }, [embedded, setBreadcrumbs]);
 
   useEffect(() => {
-    const tab = searchParams.get("tab");
-    const allowedTabs: CostsMainTab[] = hideFastResponsesTab
-      ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
-      : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
-    const fallbackTab: CostsMainTab =
-      hideFastResponsesTab && initialTab === "fast-responses" ? "overview" : initialTab;
     setMainTab(
-      !lockTab && tab && allowedTabs.includes(tab as CostsMainTab)
-        ? (tab as CostsMainTab)
-        : fallbackTab,
+      resolveCostsMainTab({
+        tab: searchParams.get("tab"),
+        initialTab,
+        lockTab,
+        hideFastResponsesTab,
+      }),
     );
   }, [hideFastResponsesTab, initialTab, lockTab, searchParams]);
 

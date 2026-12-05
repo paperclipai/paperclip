@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HealthStatus } from "@/api/health";
 import { queryKeys } from "@/lib/queryKeys";
 import { CompanyConnections } from "./CompanyConnections";
+import { resolveCostsMainTab } from "./Costs";
 
 const fastResponseSettingsMock = vi.hoisted(() => vi.fn());
 const experimentalSettingsMock = vi.hoisted(() => vi.fn());
@@ -192,5 +193,45 @@ describe("CompanyConnections fast-response visibility", () => {
     } finally {
       await unmount();
     }
+  });
+});
+
+describe("Costs fast-response tab visibility", () => {
+  it("falls back to overview when fast-responses tab is hidden via cloud management or hiddenSettings", () => {
+    expect(
+      resolveCostsMainTab({
+        tab: "fast-responses",
+        initialTab: "overview",
+        lockTab: false,
+        hideFastResponsesTab: true,
+      }),
+    ).toBe("overview");
+    expect(
+      resolveCostsMainTab({
+        tab: null,
+        initialTab: "fast-responses",
+        lockTab: false,
+        hideFastResponsesTab: true,
+      }),
+    ).toBe("overview");
+    expect(
+      resolveCostsMainTab({
+        tab: "decisions",
+        initialTab: "overview",
+        lockTab: false,
+        hideFastResponsesTab: true,
+      }),
+    ).toBe("decisions");
+  });
+
+  it("allows fast-responses tab on self-hosted instances when not hidden", () => {
+    expect(
+      resolveCostsMainTab({
+        tab: "fast-responses",
+        initialTab: "overview",
+        lockTab: false,
+        hideFastResponsesTab: false,
+      }),
+    ).toBe("fast-responses");
   });
 });

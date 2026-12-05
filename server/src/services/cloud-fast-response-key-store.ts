@@ -1,4 +1,3 @@
-import { createPrivateKey, sign } from "node:crypto";
 import { FAST_RESPONSE_DEFAULT_MODEL, type AiConnectionMetadata } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import {
@@ -7,6 +6,11 @@ import {
   type CloudInstanceEnv,
 } from "./cloud-instance.js";
 import { onCloudRuntimeIdentityChange } from "./cloud-runtime-identity.js";
+import {
+  buildCloudStackEd25519Headers,
+  readJsonRecord,
+  stripOpenRouterPrefix,
+} from "./cloud-stack-auth.js";
 
 const DEFAULT_OPENROUTER_UPSTREAM_BASE = "https://openrouter.ai/api/v1";
 const CLOUD_FAST_RESPONSE_KEY_PATH = "/v1/tenant/fast-response-key";
@@ -19,11 +23,6 @@ export const CLOUD_FAST_RESPONSE_FETCH_TIMEOUT_MS = 10_000;
 interface CachedCloudFastResponseKey {
   apiKey: string;
   model: string;
-  limitUsdCents: number;
-  limitReset: "monthly";
-  spentUsdCents: number;
-  remainingUsdCents: number;
-  fetchedAtMs: number;
 }
 
 export interface PreparedCloudSponsoredFastResponse {
@@ -42,48 +41,9 @@ export interface CloudFastResponseKeyStoreOptions {
   fetchTimeoutMs?: number;
 }
 
-function readJsonRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
 export function normalizeCloudFastResponseModel(model: unknown): string {
   if (typeof model !== "string") return FAST_RESPONSE_DEFAULT_MODEL;
-  const trimmed = model.trim();
-  if (!trimmed) return FAST_RESPONSE_DEFAULT_MODEL;
-  const stripped = trimmed.startsWith("openrouter/")
-    ? trimmed.slice("openrouter/".length).trim()
-    : trimmed;
-  return stripped || FAST_RESPONSE_DEFAULT_MODEL;
-}
-
-function buildCloudStackEd25519Headers(
-  env: CloudInstanceEnv,
-  method: string,
-  pathname: string,
-  stackId: string,
-  nowMs: number,
-): Record<string, string> | null {
-  try {
-    const signPrivateKey = env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim();
-    if (!signPrivateKey) return null;
-    const raw = Buffer.from(signPrivateKey, "base64url");
-    if (raw.length !== 32) return null;
-    const timestamp = String(Math.floor(nowMs / 1000));
-    const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), raw]);
-    const key = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
-    const payload = Buffer.from(`${method}\n${pathname}\n${stackId}\n${timestamp}`, "utf8");
-    return {
-      accept: "application/json",
-      "content-type": "application/json",
-      "x-paperclip-cloud-stack-id": stackId,
-      "x-paperclip-cloud-stack-timestamp": timestamp,
-      "x-paperclip-cloud-stack-signature": sign(null, payload, key).toString("base64url"),
-    };
-  } catch {
-    return null;
-  }
+  return stripOpenRouterPrefix(model) || FAST_RESPONSE_DEFAULT_MODEL;
 }
 
 function safeErrorMessage(error: unknown): string {
@@ -179,14 +139,14 @@ export function createCloudFastResponseKeyStore(
       return null;
     }
 
-    const headers = buildCloudStackEd25519Headers(
+    const authHeaders = buildCloudStackEd25519Headers(
       env,
       "POST",
       CLOUD_FAST_RESPONSE_KEY_PATH,
       context.stackId,
       now(),
     );
-    if (!headers) {
+    if (!authHeaders) {
       logger.debug(
         { stackId: context.stackId },
         "Cloud fast-response key fetch skipped: stack signing key unavailable; backing off",
@@ -194,6 +154,10 @@ export function createCloudFastResponseKeyStore(
       enterCooldown(shortBackoffMs, true);
       return null;
     }
+    const headers = {
+      ...authHeaders,
+      "content-type": "application/json",
+    };
 
     if (inflightFetch) return inflightFetch;
 
@@ -273,28 +237,9 @@ export function createCloudFastResponseKeyStore(
       }
 
       pendingUsageRefresh = false;
-
-      const limitUsdCents =
-        typeof payload.limitUsdCents === "number" && Number.isFinite(payload.limitUsdCents)
-          ? Math.max(0, Math.round(payload.limitUsdCents))
-          : 0;
-      const spentUsdCents =
-        typeof payload.spentUsdCents === "number" && Number.isFinite(payload.spentUsdCents)
-          ? Math.max(0, Math.round(payload.spentUsdCents))
-          : 0;
-      const remainingUsdCents =
-        typeof payload.remainingUsdCents === "number" && Number.isFinite(payload.remainingUsdCents)
-          ? Math.max(0, Math.round(payload.remainingUsdCents))
-          : Math.max(0, limitUsdCents - spentUsdCents);
-
       cached = {
         apiKey,
         model: normalizeCloudFastResponseModel(payload.defaultModel),
-        limitUsdCents,
-        limitReset: "monthly",
-        spentUsdCents,
-        remainingUsdCents,
-        fetchedAtMs: now(),
       };
       cooldownUntilMs = 0;
       return cached;
