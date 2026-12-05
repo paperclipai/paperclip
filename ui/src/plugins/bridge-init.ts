@@ -27,6 +27,11 @@ import * as ReactJsxRuntimeModule from "react/jsx-runtime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { User } from "lucide-react";
 import {
+  PluginSdkActionBar,
+  PluginSdkLogView,
+  PluginSdkTimeseriesChart,
+} from "./sdk-ui-components.js";
+import {
   FileTree,
   type FileTreeProps as HostFileTreeProps,
 } from "@/components/FileTree";
@@ -709,7 +714,10 @@ export function initPluginBridge(
       MetricCard: PluginSdkMetricCard,
       StatusBadge: PluginSdkStatusBadge,
       DataTable: PluginSdkDataTable,
+      TimeseriesChart: PluginSdkTimeseriesChart,
       KeyValueList: PluginSdkKeyValueList,
+      ActionBar: PluginSdkActionBar,
+      LogView: PluginSdkLogView,
       JsonTree: PluginSdkJsonTree,
       Spinner: PluginSdkSpinner,
       ErrorBoundary: PluginSdkErrorBoundary,
