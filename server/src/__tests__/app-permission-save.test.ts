@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, companies, createDb, toolApplications, toolCatalogEntries,
-  toolConnections, toolConnectionInstalls, toolPolicies, toolProfileBindings, toolProfileEntries,
+  toolConnections, toolConnectionInstalls, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
@@ -157,6 +157,83 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(empty.profileBindings).toEqual([]);
     expect(empty.profileEntries).toEqual([]);
     expect(await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.connection.id))).toEqual([]);
+  });
+
+  it("cleans up orphaned connection_intent approval policies on save while preserving active grants and operator policies", async () => {
+    const f = await fixture();
+    const [, writeTool] = f.catalog;
+    const orphanedAgent = f.roster[0]!;
+    const activeAgent = f.roster[1]!;
+
+    // Orphaned connection_intent policy (no backing connection-intent profile).
+    const [orphanedPolicy] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: `connection-intent:${orphanedAgent.id}:${writeTool.id}`,
+      policyType: "require_approval",
+      priority: 0,
+      enabled: true,
+      selectors: { connectionId: f.connection.id, catalogEntryId: writeTool.id },
+      conditions: { actor: { agentId: orphanedAgent.id } },
+      config: { source: "connection_intent", connectionId: f.connection.id, agentId: orphanedAgent.id },
+    }).returning();
+
+    // Active connection_intent grant (profile + binding + entry + policy).
+    const activeKey = `connection-intent:${f.connection.id}:${activeAgent.id}`;
+    const [activeProfile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: activeKey,
+      name: activeKey,
+      status: "active",
+      defaultAction: "deny",
+      metadata: { source: "connection_intent", connectionId: f.connection.id, agentId: activeAgent.id },
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: activeProfile!.id,
+      selectorType: "catalog_entry",
+      effect: "include",
+      catalogEntryId: writeTool.id,
+      connectionId: f.connection.id,
+      applicationId: f.connection.applicationId,
+    });
+    await db.insert(toolProfileBindings).values({
+      companyId: f.company.id,
+      profileId: activeProfile!.id,
+      targetType: "agent",
+      targetId: activeAgent.id,
+      priority: 100,
+      metadata: { source: "connection_intent", connectionId: f.connection.id },
+    });
+    const [activePolicy] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: `connection-intent:${activeAgent.id}:${writeTool.id}`,
+      policyType: "require_approval",
+      priority: 0,
+      enabled: true,
+      selectors: { connectionId: f.connection.id, catalogEntryId: writeTool.id },
+      conditions: { actor: { agentId: activeAgent.id } },
+      config: { source: "connection_intent", connectionId: f.connection.id, agentId: activeAgent.id },
+    }).returning();
+
+    // Separate operator-authored require_approval policy.
+    const [operatorPolicy] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Operator approval rule",
+      policyType: "require_approval",
+      priority: 10,
+      enabled: true,
+      selectors: { catalogEntryId: writeTool.id },
+      config: { source: "operator" },
+    }).returning();
+
+    await f.save([orphanedAgent.id, activeAgent.id], f.catalog.map(entry => entry.id), []);
+
+    const remaining = await db.select().from(toolPolicies).where(and(
+      eq(toolPolicies.companyId, f.company.id),
+      eq(toolPolicies.enabled, true),
+    ));
+    expect(remaining.map(row => row.id).sort()).toEqual([activePolicy!.id, operatorPolicy!.id].sort());
+    expect(remaining.some(row => row.id === orphanedPolicy!.id)).toBe(false);
   });
 
 });

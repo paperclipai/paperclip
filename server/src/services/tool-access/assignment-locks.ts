@@ -6,7 +6,7 @@ import type { ToolAccessMutationDb } from "./types.js";
 export async function lockManagedAppPolicies(client: ToolAccessMutationDb, companyId: string, connectionId: string) {
   await client.select({ id: toolPolicies.id }).from(toolPolicies).where(and(
     eq(toolPolicies.companyId, companyId), eq(toolPolicies.policyType, "require_approval"),
-    sql`${toolPolicies.config}->>'source' = 'app_gallery_finish'`,
+    sql`${toolPolicies.config}->>'source' in ('app_gallery_finish', 'connection_intent')`,
     sql`${toolPolicies.config}->>'connectionId' = ${connectionId}`,
   )).orderBy(toolPolicies.id).for("no key update");
 }
