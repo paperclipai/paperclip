@@ -2038,7 +2038,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnMergeMetaById.set(turnId, {
             agentKey: meta?.agentId ?? "",
             agentName: meta?.agentName,
-            sourceRunId: source.id,
             anchorCommentId: null,
             parts: [{ entries, durationMs, failed }],
           });
@@ -2263,7 +2262,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         turnMergeMetaById.set(turnId, {
           agentKey: meta?.agentId ?? "",
           agentName: meta?.agentName,
-          sourceRunId: source.id,
           anchorCommentId,
           parts: [
             { entries: segment.entries, durationMs: segmentDurationMs, failed },
@@ -2351,7 +2349,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnMergeMetaById.set(turnId, {
             agentKey: liveRun.agentId ?? "",
             agentName: liveRun.agentName,
-            sourceRunId: liveRun.id,
             anchorCommentId: null,
             parts: [
               {

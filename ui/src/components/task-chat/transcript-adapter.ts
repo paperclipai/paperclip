@@ -2498,14 +2498,12 @@ export interface SettledTurnMergeMeta {
   agentKey: string;
   /** Display name, used to keep another agent's bubble from bridging a merge. */
   agentName?: string;
-  /** Source run id for ownership checks when attaching a standaloneHeader turn. */
-  sourceRunId?: string;
   /**
    * Explicit reply comment id this turn anchored to (`null` = unanchored).
-   * Keeps unanchored standaloneHeader turns from attaching above an earlier
-   * agent bubble and inverting chronology.
+   * Keeps unanchored or mismatched standaloneHeader turns from attaching above
+   * an earlier agent bubble and inverting chronology.
    */
-  anchorCommentId?: string | null;
+  anchorCommentId: string | null;
   parts: TurnSummaryPart[];
 }
 
@@ -2564,7 +2562,6 @@ export function coalesceSettledTurns(
       const heldMeta = held ? metaFor(held.id) : undefined;
       if (
         held &&
-        !held.standaloneHeader &&
         meta &&
         heldMeta &&
         Boolean(item.historical) === Boolean(held.historical) &&
@@ -2641,11 +2638,7 @@ export function attachSettledTurns(
       prev.attachedTurn == null
     ) {
       const meta = metaById.get(item.id);
-      const standaloneOwnershipMatches =
-        !item.standaloneHeader ||
-        (meta?.anchorCommentId !== undefined
-          ? meta.anchorCommentId === prev.id
-          : !meta?.sourceRunId || !prev.sourceRunId || meta.sourceRunId === prev.sourceRunId);
+      const standaloneOwnershipMatches = !item.standaloneHeader || meta?.anchorCommentId === prev.id;
       if (meta != null && sameTurnAgent(meta, prev) && standaloneOwnershipMatches) {
         out[out.length - 1] = { ...prev, attachedTurn: item };
         continue;
