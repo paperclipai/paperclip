@@ -2150,6 +2150,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(wakeup.mock.calls.map(([agentId]) => agentId).sort()).toEqual([...f.agentIds].sort());
     });
 
+    it("still gives the earlier task the shared card when the latching task's own card cannot be created", async () => {
+      const f = await fleet("earlier-task-conflict", 2);
+      const identity = await f.attribution(f.agentIds[0]!);
+      const [first, second] = f.tasks as [typeof f.tasks[number], typeof f.tasks[number]];
+      first.runId = await f.failedRun(first.agentId, first.issueId, identity);
+      expect(await connectionIntentService(db).requestForRunAuthFailure(first.runId)).toBeNull();
+      second.runId = await f.failedRun(second.agentId, second.issueId, identity);
+      await db.insert(issueThreadInteractions).values({ companyId, issueId: second.issueId, kind: "request_confirmation", status: "pending",
+        title: "Unrelated", createdByAgentId: second.agentId, payload: { version: 1, prompt: "Unrelated" },
+        idempotencyKey: `connection-intent:${second.runId}:${f.userId}:anthropic:ai` });
+      await expect(connectionIntentService(db).requestForRunAuthFailure(second.runId)).rejects.toThrow(/idempotency key/);
+      const cards = await f.cardsFor([first.issueId, second.issueId]);
+      expect(cards).toHaveLength(1);
+      expect(cards[0]).toMatchObject({ status: "pending", issueId: first.issueId });
+    });
+
     it("raises exactly one card for concurrent failures across agents and links every affected task", async () => {
       const f = await latchedFleet("dedup", 3);
       const results = await Promise.all(f.tasks.map(task => connectionIntentService(db).requestForRunAuthFailure(task.runId!)));
