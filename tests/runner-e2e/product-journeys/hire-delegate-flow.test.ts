@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -121,6 +121,27 @@ it.each([new JourneyError("failed", "api_status_503"), new ConnectionFailure("ap
 it("never retries ownership callbacks, whose mutations may already have committed", async () => {
   const ownError = new ConnectionFailure("api_request_failed"), f = await fixture({ ownError });
   await expect(f.run()).rejects.toBe(ownError); expect(f.runReads()).toBe(1); expect(sendChatMessage).toHaveBeenCalledTimes(1);
+});
+it("saves redacted private evidence for a provider transport error after the hire", async () => {
+  class ConnectionFailure extends Error {
+    constructor(readonly requestDiagnostic: unknown) { super("api_request_failed"); }
+  }
+  const diagnostic = { method: "PATCH", operation: "/api/agents/:id/permissions", cause: "connection_reset", attempt: 1 };
+  const ownError = new ConnectionFailure({ ...diagnostic, headers: "secret" });
+  const f = await fixture({ ownError });
+  await expect(f.run()).rejects.toBe(ownError);
+  const file = path.join(f.directory, "api-request-failure.json");
+  expect(JSON.parse(await readFile(file, "utf8"))).toEqual(diagnostic);
+  if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+});
+
+it("skips private diagnostic evidence when the transport fields cannot be validated", async () => {
+  const ownError = new ConnectionFailure("api_request_failed", {
+    method: "PATCH", operation: "/api/agents/private-id", cause: "connection_reset", attempt: 1,
+  });
+  const f = await fixture({ ownError });
+  await expect(f.run()).rejects.toBe(ownError);
+  await expect(stat(path.join(f.directory, "api-request-failure.json"))).rejects.toMatchObject({ code: "ENOENT" });
 });
 it.each(["manager", "project", "foreign-company"])("owns proven same-company children before rejecting a %s scope mismatch", async mismatch => {
   const f = await fixture({ mutate(agents, tasks) {

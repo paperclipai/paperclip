@@ -30,7 +30,6 @@ import { inboxTriage } from "./inbox-triage-flow.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type JourneyOutcome, type TargetLifecycleInput, type TargetProvider, type TargetSession } from "./types.js";
 import type { RunnerE2EResult } from "../types.js";
 import { isConnectionFailure } from "../connection-config.js";
-import { connectionRequestDiagnostic } from "../connection-target.js";
 import { regenerateRunnerDashboard } from "../dashboard-regenerate.js";
 import { resolveRunnerE2ESource } from "../source.js";
 import { validateRetainedRunnerResult } from "../result-validation.js";
@@ -362,16 +361,6 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
         result.status = "failed";
         result.error = failure.code;
         result.failureClass = failure.outcome === "failed" ? "candidate_failure" : "permanent_infrastructure";
-        const diagnostic = id === "hire-delegate-reuse" && phase === "journey" ? connectionRequestDiagnostic(error) : undefined;
-        if (diagnostic) {
-          const privateDir = path.join(outputDir, "private-stories", id);
-          try {
-            await mkdir(privateDir, { recursive: true, mode: 0o700 });
-            await writeFile(path.join(privateDir, "api-request-failure.json"), JSON.stringify(diagnostic), { mode: 0o600 });
-          } catch {
-            console.warn("hire_delegate_api_diagnostic_write_failed");
-          }
-        }
         // Retain failed product screens only after tenant setup, never login screens.
         if (ready && phase === "journey") {
           try {

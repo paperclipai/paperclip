@@ -596,6 +596,9 @@ writes `private-stories/hire-delegate-reuse/api-request-failure.json`. It contai
 the HTTP method, a fixed route template, the failure category, and the attempt
 number. Unknown routes and categories are recorded as `unknown`. The diagnostic
 excludes request URLs, identifiers, headers, payloads, and raw exception text.
+To identify a new route in this evidence, add its fixed template to
+`diagnosticOperations` in `connection-target.ts`. Use `:id` for UUID segments
+and leave other dynamic path segments out of the allowlist.
 
 `ConnectionApi` repeats a JSON read up to three times after a dropped connection
 or a 408, 429, 502, 503 or 504 response, inside the caller's original timeout. It

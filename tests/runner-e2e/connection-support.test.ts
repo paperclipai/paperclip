@@ -158,6 +158,15 @@ describe("target and selected credential boundaries", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("records an unknown operation for routes outside the diagnostic allowlist", async () => {
+    const fetch = vi.fn().mockRejectedValue(new Error("unclassified transport failure"));
+    const api = new ConnectionApi({ fetch } as any, "https://qa.test.paperclip.app");
+    await expect(api.post("/api/unlisted/private-id?token=secret", {})).rejects.toMatchObject({
+      message: "api_request_failed",
+      requestDiagnostic: { method: "POST", operation: "unknown", cause: "unknown", attempt: 1 },
+    });
+  });
+
   it("passes a bounded GET timeout and preserves the default for other readers", async () => {
     const fetch = vi.fn(async () => ({ ok: () => true, json: async () => ({ passed: true }) }));
     const api = new ConnectionApi({ fetch } as any, "https://qa.test.paperclip.app");
