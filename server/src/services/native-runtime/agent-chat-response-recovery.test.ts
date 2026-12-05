@@ -42,6 +42,24 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
+  it("reuses one named statement for run-scoped response recovery", async () => {
+    const prepared = createDb(external ?? database!.connectionString, { prepare: true, maxConnections: 1 });
+    try {
+      const worker = nativeResponsePresentationWork(prepared);
+      const scope = { companyId: randomUUID(), issueId: randomUUID() };
+      await worker.load({ ...scope, runId: randomUUID() });
+      await worker.load({ ...scope, runId: randomUUID() });
+
+      const statements = await prepared.$client.unsafe(
+        "select (generic_plans + custom_plans)::int as executions from pg_prepared_statements where position($1 in statement) > 0",
+        ["pending_native_response"], { prepare: false },
+      );
+      expect(statements).toEqual([{ executions: 2 }]);
+    } finally {
+      await prepared.$client.end();
+    }
+  });
+
   async function fixture(conversation = true, options: { succeed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
     reply?: string; logRef?: string } = {}) {
