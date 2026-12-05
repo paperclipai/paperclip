@@ -597,6 +597,17 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Reply Suggestions"
+          description="Offer explicitly marked follow-ups from completed agent replies in the desktop task composer."
+          checked={experimentalQuery.data?.enableReplySuggestions === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableReplySuggestions: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableReplySuggestions"
+          managed={managedKeys.enableReplySuggestions}
+          ariaLabel="Toggle reply suggestions"
+        />
+
+        <ExperimentalToggleCard
           title="Simplified English Interactions"
           description="Instruct agents to write user interactions (plan confirmations, questions, suggested tasks, checkbox prompts) in ASD-STE100 Simplified Technical English, with brief context on what information the decision needs and what happens for each choice."
           checked={enableSimplifiedEnglishInteractions}

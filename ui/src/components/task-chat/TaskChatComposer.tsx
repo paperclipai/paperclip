@@ -17,6 +17,8 @@ import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
+import type { InputSuggestionReads } from "./input-suggestion-source";
+import { useReplySuggestion } from "./useReplySuggestion";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 import { isSelectionInsideList } from "@/lib/list-editing";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -24,6 +26,7 @@ import {
   DRAFT_DEBOUNCE_MS,
   clearDraft,
   loadDraft,
+  loadDraftIfAvailable,
   loadDraftAttachments,
   saveDraft,
   saveDraftAttachments,
@@ -115,6 +118,7 @@ export interface TaskChatComposerTakeover {
 }
 
 interface TaskChatComposerProps {
+  replySuggestionReads?: InputSuggestionReads;
   onAdd?: (
     body: string,
     reopen?: boolean,
@@ -369,6 +373,7 @@ export function TaskChatComposer({
   mobile = false,
   draftKey,
   queuedEdit = null,
+  replySuggestionReads,
   onSaveQueuedEdit,
   onCancelQueuedEdit,
   pause = null,
@@ -468,6 +473,16 @@ export function TaskChatComposer({
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
+  const replySuggestion = useReplySuggestion(
+    replySuggestionReads,
+    Boolean(!mobile && !creation && !disabled && !pause && !queuedEdit && !submitting &&
+      !uncertainSubmission && !takeover && !pendingTakeover),
+    draftOwner,
+    () => Boolean(bodyRef.current || attachmentsRef.current.length || submittingRef.current ||
+      draftKey && (loadDraftIfAvailable(draftKey) !== "" || loadDraftAttachments(draftKey).length || loadDraftSubmission(draftKey))),
+    changeBody,
+  );
+  const refreshReplySuggestionDraft = replySuggestionReads ? replySuggestion.refreshDraft : undefined;
   function changeBody(value: string) {
     bodyRef.current = value;
     if (creation) {
@@ -597,8 +612,9 @@ export function TaskChatComposer({
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(() => {
       saveDraft(draftKey, body);
+      if (!body) refreshReplySuggestionDraft?.();
     }, DRAFT_DEBOUNCE_MS);
-  }, [body, draftKey, queuedEdit, submitting]);
+  }, [body, draftKey, queuedEdit, submitting, refreshReplySuggestionDraft]);
 
   useEffect(() => {
     return () => {
@@ -1476,9 +1492,16 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
-          <div data-testid="task-chat-composer-input">
+          <div
+            data-testid="task-chat-composer-input"
+            onFocusCapture={event => replySuggestion.focus(event.target)}
+            onBlurCapture={event => replySuggestion.blur(event.target)}
+            onCompositionStartCapture={() => replySuggestion.compose(true)}
+            onCompositionEndCapture={() => replySuggestion.compose(false)}
+          >
             <MarkdownEditor
               ref={editorRef}
+              onReplySuggestion={replySuggestionReads ? replySuggestion.apply : undefined}
               value={body}
               onChange={changeBody}
               placeholder={
@@ -1507,6 +1530,21 @@ export function TaskChatComposer({
               }
             />
           </div>
+          {replySuggestion.suggestion ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-keyshortcuts="Tab"
+              className="flex w-full items-baseline justify-between gap-2 rounded px-1 text-left text-xs text-muted-foreground hover:text-foreground"
+              onPointerDown={event => { if (event.button === 0) event.preventDefault(); }}
+              onClick={() => replySuggestion.apply("fill")}
+              data-testid="task-chat-reply-suggestion"
+            >
+              <span className="min-w-0 break-words">{replySuggestion.suggestion.text}</span>
+              <kbd className="shrink-0">Tab</kbd>
+            </button>
+          ) : null}
+
 
           {actionError ? (
             <div className="flex items-start gap-1 px-1">
