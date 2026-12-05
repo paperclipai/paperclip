@@ -166,4 +166,42 @@ describe("ManagedSlackSetup popup handling", () => {
     expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
     expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
   });
+
+  it("does not auto-authorize after Continue fails with manager reauthorization and workspaces refresh to empty", async () => {
+    let refreshFailed = false;
+    apiMock.slackSetupOptions.mockImplementation(async () => ({
+      defaultMethod: "managed",
+      managedAvailable: true,
+      workspaces: refreshFailed
+        ? []
+        : [{ grantId: GRANT_ID, workspaceId: "T0AJCURFA5D", workspaceName: "Dotta", userId: "U0AKNLJ4BNU" }],
+    }));
+    apiMock.provisionManagedSlack.mockImplementationOnce(async () => {
+      refreshFailed = true;
+      throw Object.assign(new Error("Reconnect your Slack workspace."), {
+        status: 422,
+        body: { error: "Reconnect your Slack workspace.", details: { code: "slack_manager_reauthorize" } },
+      });
+    });
+
+    await renderSetup(makeEndpoint(), { autoStart: true });
+    expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
+
+    const continueButton = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Continue"));
+    expect(continueButton).toBeTruthy();
+    await act(async () => { continueButton!.click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    // Failed provision + empty refreshed workspaces must wait for explicit Reconnect click.
+    expect(apiMock.provisionManagedSlack).toHaveBeenCalledTimes(1);
+    expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Reconnect your Slack workspace.");
+
+    const reconnectButton = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Reconnect Slack workspace"));
+    expect(reconnectButton).toBeTruthy();
+    await act(async () => { reconnectButton!.click(); });
+
+    expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+    expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
+  });
 });
