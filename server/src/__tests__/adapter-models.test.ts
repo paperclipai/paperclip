@@ -292,6 +292,27 @@ describe("adapter model listing", () => {
       expect(headers.authorization).toBe("Bearer tok-123");
     });
 
+    it("keeps Bearer auth for an ANTHROPIC_AUTH_TOKEN in the Anthropic dialect fallback", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({}) } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }] }),
+        } as Response);
+
+      const models = await listAdapterModels(
+        "claude_local",
+        agentCtx({ ANTHROPIC_BASE_URL: "http://gateway.local:8317", ANTHROPIC_AUTH_TOKEN: "tok-123" }),
+      );
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const headers = fetchSpy.mock.calls[1]?.[1]?.headers as Record<string, string>;
+      expect(headers.authorization).toBe("Bearer tok-123");
+      expect(headers["anthropic-version"]).toBeDefined();
+      expect(headers["x-api-key"]).toBeUndefined();
+      expect(models).toEqual([{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+    });
+
     it("caches per base URL so two agents on different gateways do not collide", async () => {
       const fetchSpy = vi.spyOn(globalThis, "fetch")
         .mockResolvedValueOnce({

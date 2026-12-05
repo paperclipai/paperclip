@@ -93,15 +93,17 @@ function mergedWithFallback(models: AdapterModel[]): AdapterModel[] {
   ]));
 }
 
-function resolveAnthropicApiKey(env: DiscoveryEnv): string | null {
+type AnthropicCredential = { value: string; scheme: "api-key" | "bearer" };
+
+function resolveAnthropicCredential(env: DiscoveryEnv): AnthropicCredential | null {
   const apiKey = env.ANTHROPIC_API_KEY?.trim();
-  if (apiKey && apiKey.length > 0) return apiKey;
+  if (apiKey && apiKey.length > 0) return { value: apiKey, scheme: "api-key" };
   const authToken = env.ANTHROPIC_AUTH_TOKEN?.trim();
-  return authToken && authToken.length > 0 ? authToken : null;
+  return authToken && authToken.length > 0 ? { value: authToken, scheme: "bearer" } : null;
 }
 
 export function canDiscoverClaudeModels(): boolean {
-  return !isBedrockEnv(process.env) && resolveAnthropicApiKey(process.env) !== null;
+  return !isBedrockEnv(process.env) && resolveAnthropicCredential(process.env) !== null;
 }
 
 function resolveAnthropicBaseUrl(env: DiscoveryEnv): string {
@@ -175,17 +177,22 @@ async function fetchModelList(
   }
 }
 
+function anthropicDialectHeaders(credential: AnthropicCredential): Record<string, string> {
+  return credential.scheme === "bearer"
+    ? { "anthropic-version": ANTHROPIC_API_VERSION, authorization: `Bearer ${credential.value}` }
+    : { "anthropic-version": ANTHROPIC_API_VERSION, "x-api-key": credential.value };
+}
+
 async function fetchGatewayModels(
-  apiKey: string,
+  credential: AnthropicCredential,
   baseUrl: string,
   httpFetch: typeof fetch,
 ): Promise<AdapterModel[]> {
   const url = `${baseUrl}${ANTHROPIC_MODELS_ENDPOINT}`;
-  const fetchAnthropicDialect = () =>
-    fetchModelList(url, { "anthropic-version": ANTHROPIC_API_VERSION, "x-api-key": apiKey }, httpFetch);
+  const fetchAnthropicDialect = () => fetchModelList(url, anthropicDialectHeaders(credential), httpFetch);
   if (!isCustomGateway(baseUrl)) return fetchAnthropicDialect();
 
-  const openaiDialect = await fetchModelList(url, { authorization: `Bearer ${apiKey}` }, httpFetch);
+  const openaiDialect = await fetchModelList(url, { authorization: `Bearer ${credential.value}` }, httpFetch);
   return openaiDialect.length > 0 ? openaiDialect : await fetchAnthropicDialect();
 }
 
@@ -197,8 +204,8 @@ async function loadClaudeModels(
   if (isBedrockEnv(env)) return sortClaudeModels(dedupeModels(BEDROCK_MODELS));
 
   const fallback = sortClaudeModels(dedupeModels(DIRECT_MODELS));
-  const apiKey = resolveAnthropicApiKey(env);
-  if (!apiKey) return fallback;
+  const credential = resolveAnthropicCredential(env);
+  if (!credential) return fallback;
 
   const now = Date.now();
   const baseUrl = resolveAnthropicBaseUrl(env);
@@ -215,13 +222,13 @@ async function loadClaudeModels(
     return fallback;
   }
 
-  const cacheKey = `${baseUrl}|${fingerprint(apiKey)}`;
+  const cacheKey = `${baseUrl}|${credential.scheme}|${fingerprint(credential.value)}`;
   const cached = cache.get(cacheKey);
   if (options?.forceRefresh !== true && cached && cached.expiresAt > now) {
     return cached.models;
   }
 
-  const fetched = await fetchGatewayModels(apiKey, baseUrl, ctx?.fetch ?? fetch);
+  const fetched = await fetchGatewayModels(credential, baseUrl, ctx?.fetch ?? fetch);
   if (fetched.length > 0) {
     const models = isCustomGateway(baseUrl) ? fetched : mergedWithFallback(fetched);
     cacheModels(cacheKey, now + ANTHROPIC_MODELS_CACHE_TTL_MS, models, now);
