@@ -20,6 +20,7 @@ import type { RefreshConnectionCatalog } from "../catalog/contracts.js";
 
 import { toApplication } from "../applications/projection.js";
 import { groupedActions } from "../catalog/action-summary.js";
+import { oauthConfig } from "./metadata.js";
 
 type Dependencies = {
   now: () => Date;
@@ -192,14 +193,24 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
             connectionActorUserId(input.actor),
         });
       }
+      const connectedAt = now();
+      const nextConfig = {
+        ...activating.config,
+        oauth: {
+          ...oauthConfig(activating),
+          connectedAt: connectedAt.toISOString(),
+        },
+      };
       return tx
         .update(toolConnections)
         .set({
           status: "active",
           enabled: true,
+          config: nextConfig,
+          transportConfig: nextConfig,
           credentialRefs: [],
           credentialSecretRefs: [],
-          updatedAt: now(),
+          updatedAt: connectedAt,
         })
         .where(
           and(
