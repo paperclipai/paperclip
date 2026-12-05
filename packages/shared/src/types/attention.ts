@@ -4,6 +4,7 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
 } from "../constants.js";
 import type { InboxDismissalKind } from "./inbox-dismissal.js";
+import type { IssueThreadInteraction } from "./issue.js";
 
 export const ATTENTION_SOURCE_KINDS = [
   "approval",
@@ -673,6 +674,11 @@ export interface AttentionItem {
    * kind, whose decisions are not governed by a resolver policy.
    */
   resolverAudience?: AttentionResolverAudience | null;
+  /**
+   * Optional hydrated interaction record attached by task-question projections
+   * so inline cards can render immediately without per-task interaction fetches.
+   */
+  interaction?: IssueThreadInteraction | null;
 }
 
 export interface AttentionFeed {

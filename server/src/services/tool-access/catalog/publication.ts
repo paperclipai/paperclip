@@ -369,7 +369,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       (entry) => entry.status === "active",
     );
     const preserveMcpAccess = connection.config.mcpPreserveAccess === true
-      && isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey);
+      && (
+        isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
+        || (connection.transport === "mcp_remote" && !connection.config.sourceTemplateKey)
+      );
     if (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess) {
       await publish(tx => enableCatalogEntriesByDefault({
         connection: updatedConnection,

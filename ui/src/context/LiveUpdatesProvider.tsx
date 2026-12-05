@@ -3,6 +3,19 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
+import {
+  applyAgentStatusToList,
+  invalidateVisibleRowDetails,
+  issueListBroadcastExclusions,
+  isVisibleRowDetailDirectAction,
+  isVisibleRowDetailRelationAction,
+  readRecord,
+  readString,
+  shouldReconcileOnInitialHealthyOpen,
+  shouldRefreshOnboardingFirstTask,
+  shouldRefreshStarPromptDone,
+  TERMINAL_OR_RETRY_RUN_STATUSES,
+} from "../lib/live-invalidation-policy";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -217,16 +230,6 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     epoch: state.epoch,
   } : DISCONNECTED_TRANSCRIPT_STREAM;
-}
-
-function readString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function readRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return null;
-  return value as Record<string, unknown>;
 }
 
 function shortId(value: string) {
@@ -1206,7 +1209,6 @@ function describeIssueUpdate(
   } else if (details.assignment === "unassigned" || details.assigneeAgentId === null || details.assigneeUserId === null) {
     changes.push("unassigned the task");
   }
-  if (details.titleChanged === true || typeof details.title === "string") changes.push("changed the title");
   if (details.descriptionChanged === true || typeof details.description === "string") changes.push("changed the description");
   return changes.length > 0 ? changes.join(", ") : null;
 }
@@ -1652,6 +1654,16 @@ function invalidateActivityQueries(
   const details = readRecord(payload.details);
   const subtaskParents = Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string") : undefined;
+  if (action?.startsWith("recent_tasks.")) {
+    // Recents are personal and kept on the server. The live socket delivers
+    // these events only to the owner's connections and strips details; a
+    // payload that still names another person is not for this client.
+    const ownerId = readString(details?.userId);
+    if (!ownerId || ownerId === (currentActor.userId ?? "local-board")) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.all(companyId) });
+    }
+    return;
+  }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
     // Audit views show read receipts, while unread state belongs to one person.
@@ -1766,9 +1778,19 @@ function invalidateActivityQueries(
     }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.list(companyId),
-      predicate: excludingQueryKeys(queryKeys.issues.mentionPool(companyId), queryKeys.issues.listIndex(companyId),
-        queryKeys.issues.summaries(companyId)),
+      predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
     });
+    if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
+    }
+    if (shouldRefreshStarPromptDone(queryClient, companyId, action)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.starPromptDone(companyId) });
+    }
+    if (isVisibleRowDetailRelationAction(action)) {
+      invalidateVisibleRowDetails(queryClient, companyId);
+    } else if (isVisibleRowDetailDirectAction(action)) {
+      invalidateVisibleRowDetails(queryClient, companyId, entityId);
+    }
     refreshTaskIndexForActivity(queryClient, companyId, ownActorActivity);
     refreshMentionPoolForActivity(
       queryClient,
@@ -1956,6 +1978,13 @@ function invalidateActivityQueries(
         }
       }
     }
+    return;
+  }
+
+  if (entityType === "label") {
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.issues.labels(companyId),
+    });
     return;
   }
 
@@ -2303,8 +2332,13 @@ function handleLiveEvent(
     }
     invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
     if (event.type === "heartbeat.run.status") {
-      if (["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(String(payload.status))) {
+      const runStatus = String(payload.status);
+      if (["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.attention(expectedCompanyId) }, { cancelRefetch: false });
+      }
+      if (TERMINAL_OR_RETRY_RUN_STATUSES.has(runStatus)) {
+        const issueId = readString(payload.issueId);
+        if (issueId) invalidateVisibleRowDetails(queryClient, expectedCompanyId, issueId);
       }
       const toast = buildRunStatusToast(payload, nameOf);
       if (toast && event.toastEligible === true && !suppressRunToast) {
@@ -2349,9 +2383,11 @@ function handleLiveEvent(
   }
 
   if (event.type === "agent.status") {
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.agents.list(expectedCompanyId),
-    });
+    if (!applyAgentStatusToList(queryClient, expectedCompanyId, payload)) {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.agents.list(expectedCompanyId),
+      });
+    }
     queryClient.invalidateQueries({
       queryKey: queryKeys.dashboard(expectedCompanyId),
     });
@@ -2482,6 +2518,8 @@ function closeSocketQuietly(
 export const __liveUpdatesTestUtils = {
   createLiveInvalidationBatcher,
   isAmbientCompanyQueryKey,
+  applyAgentStatusToList,
+  shouldReconcileOnInitialHealthyOpen,
   MENTION_POOL_REFRESH_WINDOW_MS,
   TASK_INDEX_REFRESH_WINDOW_MS,
   buildActivityToast,
@@ -2702,11 +2740,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         refreshPendingTaskBrowserReads(queryClient);
         void queryClient.invalidateQueries({
           type: "active",
-          predicate: initialHealthyOpen ? (query) => {
-            const key = JSON.stringify(query.queryKey);
-            return isLiveReconciledQuery(query)
-              && key !== JSON.stringify(queryKeys.auth.session) && key !== JSON.stringify(queryKeys.health);
-          } : isLiveReconciledQuery,
+          predicate: initialHealthyOpen
+            ? (query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query)
+            : isLiveReconciledQuery,
         }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };

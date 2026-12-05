@@ -376,6 +376,55 @@ describe("MarkdownEditor", () => {
     await act(() => root.unmount());
   });
 
+  it("supports bullet and numbered list editing in the raw fallback textarea", async () => {
+    mdxEditorMockState.emitMountParseError = true;
+    let currentValue = "1. first";
+    const root = createRoot(container);
+    const renderEditor = () => {
+      root.render(
+        <MarkdownEditor
+          value={currentValue}
+          onChange={(next) => {
+            currentValue = next;
+            renderEditor();
+          }}
+          onSubmit={vi.fn()}
+          submitKey="enter"
+        />,
+      );
+    };
+    await act(async () => { renderEditor(); });
+    await flush();
+    await vi.waitFor(() => expect(container.querySelector("textarea")).not.toBeNull());
+
+    const textarea = container.querySelector("textarea")!;
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n2. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n   1. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n2. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n");
+
+    await act(() => root.unmount());
+  });
+
   it("keeps ordinary document editors on Command/Ctrl+Enter", async () => {
     const onSubmit = vi.fn();
     const root = createRoot(container);

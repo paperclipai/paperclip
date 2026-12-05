@@ -37,6 +37,7 @@ import { readNativeContinuationSource } from "./native-runtime/native-continuati
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition, selectParticipationCandidateIds } from "./issue-participation-candidates.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
@@ -58,6 +59,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -1896,6 +1898,12 @@ export interface IssueListOptions {
   timePhase?: <T>(phase: IssueListPhase, read: () => Promise<T>) => Promise<T>;
   /** Internal to `listBlockerAttentionRoots`: return `IssueBlockerAttentionRoot` rows. */
   rows?: "blocker_attention_roots";
+  /**
+   * Skip the correlated `displayStatus` subqueries when the caller drops `displayStatus`
+   * from its output (such as `toCompactIssue`). Callers that read `displayStatus` must
+   * leave this unset, because rows return `issues.status` as a placeholder.
+   */
+  omitDisplayStatus?: boolean;
 }
 
 const untimedIssueListPhase = <T>(_phase: IssueListPhase, read: () => Promise<T>) => read();
@@ -3033,13 +3041,6 @@ function myLastTouchAtExpr(companyId: string, userId: string, facts?: UnreadComm
   `;
 }
 
-const ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS = [
-  "issue.read_marked",
-  "issue.read_unmarked",
-  "issue.inbox_archived",
-  "issue.inbox_unarchived",
-] as const;
-
 function issueLatestCommentAtExpr(companyId: string) {
   return sql<Date | null>`
     (
@@ -3083,9 +3084,18 @@ function issueCanonicalLastActivityAtExpr(companyId: string) {
 type UnreadCommentFacts = { lastCommentAt: SQL; lastReadAt: SQL; lastExternalCommentAt: SQL };
 
 /** Batch callers can supply the same facts once; the unread rules stay here. */
-export function unreadForUserCondition(companyId: string, userId: string, facts?: UnreadCommentFacts) {
-  const touchedCondition = touchedByUserCondition(companyId, userId,
-    facts ? sql<boolean>`${facts.lastCommentAt} is not null` : undefined);
+export function unreadForUserCondition(
+  companyId: string,
+  userId: string,
+  facts?: UnreadCommentFacts,
+  options?: { scopedIssueIds?: readonly string[] },
+) {
+  const touchedCondition = touchedByUserCondition(
+    companyId,
+    userId,
+    facts ? sql<boolean>`${facts.lastCommentAt} is not null` : undefined,
+    options,
+  );
   const myLastTouchAt = myLastTouchAtExpr(companyId, userId, facts);
   const myLastRequestReadAt = sql`GREATEST(
     COALESCE(${facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId)}, to_timestamp(0)),
@@ -3126,11 +3136,9 @@ export function mineParticipationIssueIds(db: Db, companyId: string, userId: str
       eq(issues.companyId, companyId),
       directlyParticipated,
     )),
-    db.select({ id: sql<string | null>`case when length(${activityLog.entityId}) = 36 and ${activityLog.entityId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then ${activityLog.entityId}::uuid end`.as("id") }).from(activityLog).where(and(
+    db.select({ id: sql<string | null>`case when length(${activityLog.entityId}) = 36 and ${activityLog.entityId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then ${activityLog.entityId}::uuid end`.as("id") }).from(activityLog).where(
       userParticipationActivityCondition(companyId, userId),
-      notInArray(activityLog.entityId, db.select({ id: sql<string>`${issues.id}::text` }).from(issues)
-        .where(and(eq(issues.companyId, companyId), directlyParticipated))),
-    )),
+    ),
     db.select({ id: sql<string | null>`${issueComments.issueId}`.as("id") }).from(issueComments).where(and(
       eq(issueComments.companyId, companyId), eq(issueComments.authorUserId, userId), directHumanCommentCondition(),
     )),
@@ -3166,55 +3174,12 @@ export function inboxVisibleForUserCondition(companyId: string, userId: string) 
       WHERE ${issueInboxArchives.issueId} = ${issues.id}
         AND ${issueInboxArchives.companyId} = ${companyId}
         AND ${issueInboxArchives.userId} = ${userId}
-        AND NOT (
-          EXISTS (
-            SELECT 1
-            FROM ${issueThreadInteractions}
-            WHERE ${issueThreadInteractions.issueId} = ${issues.id}
-              AND ${issueThreadInteractions.companyId} = ${companyId}
-              AND ${issueThreadInteractions.kind} IN (
-                'suggest_tasks',
-                'ask_user_questions',
-                'request_confirmation'
-              )
-              AND ${issueThreadInteractions.createdAt} > ${issueInboxArchives.archivedAt}
-          )
-          OR ${pendingUserRequestCondition(companyId, userId, sql`${issueInboxArchives.archivedAt}`)}
-          OR EXISTS (
-            SELECT 1
-            FROM ${activityLog}
-            WHERE ${activityLog.companyId} = ${companyId}
-              AND ${activityLog.entityType} = 'issue'
-              AND ${activityLog.entityId} = ${issues.id}::text
-              AND ${activityLog.action} = 'issue.updated'
-              AND ${activityLog.createdAt} > ${issueInboxArchives.archivedAt}
-              AND ${activityLog.details}->>'status' IN ('in_review', 'blocked', 'done')
-              AND ${activityLog.details}->'_previous'->>'status'
-                IS DISTINCT FROM ${activityLog.details}->>'status'
-              AND NOT (
-                ${activityLog.details}->>'status' = 'done'
-                AND ${issues.completedAt} IS NOT NULL
-                AND ${issueInboxArchives.archivedAt} >= ${issues.completedAt}
-              )
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM ${issueComments}
-            WHERE ${issueComments.issueId} = ${issues.id}
-              AND ${issueComments.companyId} = ${companyId}
-              AND ${issueComments.createdAt} > ${issueInboxArchives.archivedAt}
-              AND ${issueComments.deletedAt} IS NULL
-              AND (
-                (
-                  ${issueComments.authorUserId} IS NOT NULL
-                  AND ${issueComments.authorUserId} <> ${userId}
-                  AND ${issueComments.authorAgentId} IS NULL
-                  AND ${issueComments.derivedAuthorAgentId} IS NULL
-                )
-                OR POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0
-              )
-          )
-        )
+        AND NOT ${inboxArchiveReactivatedCondition(companyId, userId, {
+          issueId: sql`${issues.id}`,
+          status: sql`${issues.status}`,
+          completedAt: sql`${issues.completedAt}`,
+          archivedAt: sql`${issueInboxArchives.archivedAt}`,
+        })}
     )
   `;
 }
@@ -3606,7 +3571,7 @@ type IssueBlockerAttentionAgentRow = {
 
 async function activeRunMapForIssues(
   dbOrTx: any,
-  issueRows: IssueWithLabels[],
+  issueRows: Array<Pick<IssueRow, "companyId" | "executionRunId">>,
 ): Promise<Map<string, IssueActiveRunRow>> {
   const map = new Map<string, IssueActiveRunRow>();
   const runIds = issueRows
@@ -3681,32 +3646,48 @@ async function liveDescendantCountMapForIssues(
         target_issues(issue_id) AS (
           VALUES ${sql.join(targetRows, sql`, `)}
         ),
-        live_issues(live_issue_id, parent_id, started) AS (
-          SELECT DISTINCT live_issue.id, live_issue.parent_id, (live_run.status = 'running' OR live_run.started_at IS NOT NULL)
-          FROM issues live_issue
-          JOIN heartbeat_runs live_run ON live_run.id = live_issue.execution_run_id
-          WHERE live_issue.company_id = ${companyId}
+        live_runs AS MATERIALIZED (
+          SELECT
+            id,
+            (status = 'running' OR started_at IS NOT NULL) AS started,
+            CASE
+              WHEN length(context_snapshot ->> 'issueId') = 36
+                AND (context_snapshot ->> 'issueId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              THEN (context_snapshot ->> 'issueId')::uuid
+            END AS ctx_issue_id
+          FROM heartbeat_runs
+          WHERE company_id = ${companyId}
+            AND status IN ('queued', 'running')
+        ),
+        live_issues(live_issue_id, parent_id, started) AS MATERIALIZED (
+          SELECT DISTINCT live_issue.id, live_issue.parent_id, live_run.started
+          FROM live_runs live_run
+          JOIN issues live_issue ON live_issue.execution_run_id = live_run.id
+          WHERE EXISTS (SELECT 1 FROM live_runs)
+            AND live_issue.company_id = ${companyId}
             AND live_issue.hidden_at IS NULL
             AND live_issue.harness_kind IS NULL
-            AND live_run.company_id = ${companyId}
-            AND live_run.status IN ('queued', 'running')
           UNION
-          SELECT DISTINCT live_issue.id, live_issue.parent_id, (live_run.status = 'running' OR live_run.started_at IS NOT NULL)
-          FROM heartbeat_runs live_run
-          JOIN issues live_issue ON live_issue.id::text = (live_run.context_snapshot ->> 'issueId')
-          WHERE live_issue.company_id = ${companyId}
+          SELECT DISTINCT live_issue.id, live_issue.parent_id, live_run.started
+          FROM live_runs live_run
+          JOIN issues live_issue ON live_issue.id = live_run.ctx_issue_id
+          WHERE live_run.ctx_issue_id IS NOT NULL
+            AND live_issue.company_id = ${companyId}
             AND live_issue.hidden_at IS NULL
             AND live_issue.harness_kind IS NULL
-            AND live_run.company_id = ${companyId}
-            AND live_run.status IN ('queued', 'running')
         ),
         live_ancestors(live_issue_id, started, ancestor_id, next_parent_id, visited_issue_ids) AS (
           SELECT live_issues.live_issue_id, live_issues.started, parent.id, parent.parent_id, ARRAY[live_issues.live_issue_id, parent.id]
           FROM live_issues
-          JOIN issues parent ON parent.id = live_issues.parent_id
-          WHERE parent.company_id = ${companyId}
-            AND parent.hidden_at IS NULL
-            AND parent.harness_kind IS NULL
+          CROSS JOIN LATERAL (
+            SELECT p.id, p.parent_id
+            FROM issues p
+            WHERE p.id = live_issues.parent_id
+              AND p.company_id = ${companyId}
+              AND p.hidden_at IS NULL
+              AND p.harness_kind IS NULL
+            LIMIT 1
+          ) parent
           UNION ALL
           SELECT
             live_ancestors.live_issue_id,
@@ -3715,11 +3696,16 @@ async function liveDescendantCountMapForIssues(
             parent.parent_id,
             live_ancestors.visited_issue_ids || parent.id
           FROM live_ancestors
-          JOIN issues parent ON parent.id = live_ancestors.next_parent_id
-          WHERE parent.company_id = ${companyId}
-            AND parent.hidden_at IS NULL
-            AND parent.harness_kind IS NULL
-            AND NOT parent.id = ANY(live_ancestors.visited_issue_ids)
+          CROSS JOIN LATERAL (
+            SELECT p.id, p.parent_id
+            FROM issues p
+            WHERE p.id = live_ancestors.next_parent_id
+              AND p.company_id = ${companyId}
+              AND p.hidden_at IS NULL
+              AND p.harness_kind IS NULL
+            LIMIT 1
+          ) parent
+          WHERE NOT parent.id = ANY(live_ancestors.visited_issue_ids)
         )
       SELECT
         live_ancestors.ancestor_id::text AS "issueId",
@@ -3822,7 +3808,8 @@ async function attachOwnedDraftImages(tx: DbTransaction, issue: typeof issues.$i
     actor.userId ? eq(assets.createdByUserId, actor.userId) : eq(assets.createdByAgentId, actor.agentId!)));
   for (const asset of owned) {
     if (!asset.objectKey.startsWith(`${issue.companyId}/assets/issues/drafts/`)) continue;
-    await tx.insert(issueAttachments).values({ companyId: issue.companyId, issueId: issue.id, assetId: asset.id }).onConflictDoNothing();
+    await tx.insert(issueAttachments).values({ companyId: issue.companyId, issueId: issue.id, assetId: asset.id, issueLevel: true })
+      .onConflictDoNothing();
   }
 }
 
@@ -4206,163 +4193,231 @@ async function readIssueBlockerAttentionBatch(
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
 
-  for (const chunk of chunkList(
-    [...issueIdByExecutionRunId.keys()],
-    ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-  )) {
-    const runRows: Array<{ id: string }> = await dbOrTx
-      .select({
-        id: heartbeatRuns.id,
-      })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
-          inArray(heartbeatRuns.id, chunk),
-        ),
-      );
-
-    for (const row of runRows) {
-      const issueId = issueIdByExecutionRunId.get(row.id);
-      if (issueId) activeIssueIds.add(issueId);
-    }
-  }
-
-  for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-    const wakeRowsPromise: Promise<IssueBlockerAttentionActivePathRow[]> =
-      dbOrTx
-        .select({
-          issueId: sql<
-            string | null
-          >`${agentWakeupRequests.payload} ->> 'issueId'`,
-        })
-        .from(agentWakeupRequests)
-        .leftJoin(
-          heartbeatRuns,
-          and(
-            eq(heartbeatRuns.id, agentWakeupRequests.runId),
-            eq(heartbeatRuns.companyId, companyId),
-          ),
-        )
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            inArray(
-              agentWakeupRequests.status,
-              BLOCKER_ATTENTION_ACTIVE_WAKE_STATUSES,
-            ),
-            or(
-              sql`${agentWakeupRequests.runId} is null`,
-              inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
-            ),
-            inArray(
-              sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
-              chunk,
-            ),
-          ),
-        );
-    const wakeRows = await wakeRowsPromise;
-    for (const row of wakeRows) {
-      if (row.issueId) activeIssueIds.add(row.issueId);
-    }
-  }
-
   const explicitWaitCandidateIds = [...evidenceNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
-  if (explicitWaitCandidateIds.length > 0) {
-    for (const chunk of chunkList(
-      explicitWaitCandidateIds,
-      ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-    )) {
-      const interactionRows: Array<{ issueId: string }> = await dbOrTx
-        .select({ issueId: issueThreadInteractions.issueId })
-        .from(issueThreadInteractions)
-        .where(
-          and(
-            eq(issueThreadInteractions.companyId, companyId),
-            inArray(
-              issueThreadInteractions.status,
-              BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES,
-            ),
-            inArray(issueThreadInteractions.issueId, chunk),
-          ),
-        );
-      for (const row of interactionRows)
-        explicitWaitingIssueIds.add(row.issueId);
 
-      const approvalRows: Array<{ issueId: string }> = await dbOrTx
-        .select({ issueId: issueApprovals.issueId })
-        .from(issueApprovals)
-        .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-        .where(
-          and(
-            eq(issueApprovals.companyId, companyId),
-            inArray(
-              approvals.status,
-              BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES,
-            ),
-            inArray(issueApprovals.issueId, chunk),
-          ),
+  const [
+    activeRunRows,
+    activeWakeRows,
+    explicitInteractionRows,
+    explicitApprovalRows,
+    recoveryRows,
+    recoveryActionRows,
+    agentRows,
+  ] = await Promise.all([
+    (async () => {
+      const out: Array<{ id: string }> = [];
+      for (const chunk of chunkList(
+        [...issueIdByExecutionRunId.keys()],
+        ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+      )) {
+        out.push(
+          ...(await dbOrTx
+            .select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
+                inArray(heartbeatRuns.id, chunk),
+              ),
+            )),
         );
-      for (const row of approvalRows) explicitWaitingIssueIds.add(row.issueId);
-    }
-
+      }
+      return out;
+    })(),
+    (async () => {
+      const out: IssueBlockerAttentionActivePathRow[] = [];
+      for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+        out.push(
+          ...(await dbOrTx
+            .select({
+              issueId: sql<
+                string | null
+              >`${agentWakeupRequests.payload} ->> 'issueId'`,
+            })
+            .from(agentWakeupRequests)
+            .leftJoin(
+              heartbeatRuns,
+              and(
+                eq(heartbeatRuns.id, agentWakeupRequests.runId),
+                eq(heartbeatRuns.companyId, companyId),
+              ),
+            )
+            .where(
+              and(
+                eq(agentWakeupRequests.companyId, companyId),
+                inArray(
+                  agentWakeupRequests.status,
+                  BLOCKER_ATTENTION_ACTIVE_WAKE_STATUSES,
+                ),
+                or(
+                  sql`${agentWakeupRequests.runId} is null`,
+                  inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
+                ),
+                inArray(
+                  sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
+                  chunk,
+                ),
+              ),
+            )),
+        );
+      }
+      return out;
+    })(),
+    (async () => {
+      const out: Array<{ issueId: string; continuationPolicy: string }> = [];
+      for (const chunk of chunkList(
+        explicitWaitCandidateIds,
+        ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+      )) {
+        out.push(
+          ...(await dbOrTx
+            .select({
+              issueId: issueThreadInteractions.issueId,
+              continuationPolicy: issueThreadInteractions.continuationPolicy,
+            })
+            .from(issueThreadInteractions)
+            .where(
+              and(
+                eq(issueThreadInteractions.companyId, companyId),
+                inArray(
+                  issueThreadInteractions.status,
+                  BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES,
+                ),
+                inArray(issueThreadInteractions.issueId, chunk),
+              ),
+            )),
+        );
+      }
+      return out;
+    })(),
+    (async () => {
+      const out: Array<{ issueId: string }> = [];
+      for (const chunk of chunkList(
+        explicitWaitCandidateIds,
+        ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+      )) {
+        out.push(
+          ...(await dbOrTx
+            .select({ issueId: issueApprovals.issueId })
+            .from(issueApprovals)
+            .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+            .where(
+              and(
+                eq(issueApprovals.companyId, companyId),
+                inArray(
+                  approvals.status,
+                  BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES,
+                ),
+                inArray(issueApprovals.issueId, chunk),
+              ),
+            )),
+        );
+      }
+      return out;
+    })(),
     // Recovery rows are intentionally company-wide: a liveness escalation for
     // the same leaf blocker represents an active waiting path even when that
     // blocker is reached through another blocked graph.
-    const recoveryRows: Array<{ id: string; originId: string | null }> =
-      await dbOrTx
-        .select({ id: issues.id, originId: issues.originId })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            eq(issues.originKind, BLOCKER_ATTENTION_OPEN_RECOVERY_ORIGIN_KIND),
-            visibleIssueCondition(),
-            notInArray(
-              issues.status,
-              BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES,
+    explicitWaitCandidateIds.length > 0
+      ? (dbOrTx
+          .select({ id: issues.id, originId: issues.originId })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              eq(issues.originKind, BLOCKER_ATTENTION_OPEN_RECOVERY_ORIGIN_KIND),
+              visibleIssueCondition(),
+              notInArray(
+                issues.status,
+                BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES,
+              ),
             ),
-          ),
+          ) as Promise<Array<{ id: string; originId: string | null }>>)
+      : Promise.resolve([] as Array<{ id: string; originId: string | null }>),
+    (async () => {
+      const out: Array<{
+        id: string;
+        sourceIssueId: string;
+        status: string;
+        ownerType: string;
+        ownerAgentId: string | null;
+        ownerUserId: string | null;
+      }> = [];
+      for (const chunk of chunkList(
+        explicitWaitCandidateIds,
+        ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+      )) {
+        out.push(
+          ...(await dbOrTx
+            .select({
+              id: issueRecoveryActions.id,
+              sourceIssueId: issueRecoveryActions.sourceIssueId,
+              status: issueRecoveryActions.status,
+              ownerType: issueRecoveryActions.ownerType,
+              ownerAgentId: issueRecoveryActions.ownerAgentId,
+              ownerUserId: issueRecoveryActions.ownerUserId,
+            })
+            .from(issueRecoveryActions)
+            .where(
+              and(
+                eq(issueRecoveryActions.companyId, companyId),
+                inArray(issueRecoveryActions.status, ["active", "escalated"]),
+                inArray(issueRecoveryActions.sourceIssueId, chunk),
+              ),
+            )),
         );
-    for (const row of recoveryRows) {
-      const parsed = parseIssueGraphLivenessIncidentKey(row.originId);
-      if (!parsed || parsed.companyId !== companyId) continue;
-      explicitWaitingIssueIds.add(row.id);
-      explicitWaitingIssueIds.add(parsed.issueId);
-      explicitWaitingIssueIds.add(parsed.leafIssueId);
-    }
+      }
+      return out;
+    })(),
+    (async () => {
+      const out: IssueBlockerAttentionAgentRow[] = [];
+      for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+        out.push(
+          ...(await dbOrTx
+            .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+            .from(agents)
+            .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
+        );
+      }
+      return out;
+    })(),
+  ]);
 
-    const recoveryActionRows: Array<{
-      id: string;
-      sourceIssueId: string;
-      status: string;
-      ownerType: string;
-      ownerAgentId: string | null;
-      ownerUserId: string | null;
-    }> = [];
-    for (const chunk of chunkList(explicitWaitCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-      recoveryActionRows.push(...await dbOrTx
-        .select({
-          id: issueRecoveryActions.id,
-          sourceIssueId: issueRecoveryActions.sourceIssueId,
-          status: issueRecoveryActions.status,
-          ownerType: issueRecoveryActions.ownerType,
-          ownerAgentId: issueRecoveryActions.ownerAgentId,
-          ownerUserId: issueRecoveryActions.ownerUserId,
-        })
-        .from(issueRecoveryActions)
-        .where(
-          and(
-            eq(issueRecoveryActions.companyId, companyId),
-            inArray(issueRecoveryActions.status, ["active", "escalated"]),
-            inArray(issueRecoveryActions.sourceIssueId, chunk),
-          ),
-        ));
+  for (const row of activeRunRows) {
+    const issueId = issueIdByExecutionRunId.get(row.id);
+    if (issueId) activeIssueIds.add(issueId);
+  }
+  for (const row of activeWakeRows) {
+    if (row.issueId) activeIssueIds.add(row.issueId);
+  }
+  for (const row of explicitInteractionRows) {
+    const interactionHost = evidenceNodes.get(row.issueId);
+    const policyCanWake =
+      row.continuationPolicy === "wake_assignee" ||
+      row.continuationPolicy === "wake_assignee_on_accept";
+    if (
+      policyCanWake &&
+      interactionHost?.assigneeAgentId &&
+      interactionHost.status !== "done" &&
+      interactionHost.status !== "cancelled"
+    ) {
+      explicitWaitingIssueIds.add(row.issueId);
     }
+  }
+  for (const row of explicitApprovalRows) explicitWaitingIssueIds.add(row.issueId);
+  for (const row of recoveryRows) {
+    const parsed = parseIssueGraphLivenessIncidentKey(row.originId);
+    if (!parsed || parsed.companyId !== companyId) continue;
+    explicitWaitingIssueIds.add(row.id);
+    explicitWaitingIssueIds.add(parsed.issueId);
+    explicitWaitingIssueIds.add(parsed.leafIssueId);
+  }
+
+  if (recoveryActionRows.length > 0) {
     const recoveryActionIds = recoveryActionRows.map((row) => row.id);
     const liveRecoveryActionIds = new Set<string>();
     for (const chunk of chunkList(
@@ -4425,11 +4480,6 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  const agentRows: IssueBlockerAttentionAgentRow[] = [];
-  for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-    agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-      .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
-  }
   const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
 
   type PathClassification = {
@@ -4889,6 +4939,19 @@ async function listIssueReviewAttentionMap(
       )
     limit 1
   ) active_tool_review_continuation`;
+  const userIds = new Set<string>();
+  for (const issue of reviewIssues) {
+    if (issue.assigneeUserId) userIds.add(issue.assigneeUserId);
+    const participant = parseObject(issue.executionState).currentParticipant;
+    if (
+      participant &&
+      typeof participant === "object" &&
+      !Array.isArray(participant)
+    ) {
+      const userId = (participant as Record<string, unknown>).userId;
+      if (typeof userId === "string") userIds.add(userId);
+    }
+  }
   const [
     agentRows,
     activeRunRows,
@@ -4898,6 +4961,8 @@ async function listIssueReviewAttentionMap(
     recoveryActionRows,
     recoveryIssueRows,
     toolReviewContinuationRows,
+    externalResponseWaits,
+    userRows,
   ] = await Promise.all([
     dbOrTx
       .select({
@@ -5104,6 +5169,13 @@ async function listIssueReviewAttentionMap(
           ),
         ),
       ),
+    readExternalReviewWaits(reviewIds),
+    userIds.size > 0
+      ? dbOrTx
+          .select({ id: authUsers.id, name: authUsers.name })
+          .from(authUsers)
+          .where(inArray(authUsers.id, [...userIds]))
+      : Promise.resolve([]),
   ]);
 
   const listedExecutionIds = new Set([
@@ -5178,7 +5250,7 @@ async function listIssueReviewAttentionMap(
     queuedWakeRequests: [...wakeRows, ...toolReviewContinuationPaths],
     pendingInteractions: interactionRows,
     pendingApprovals: approvalRows,
-    externalResponseWaits: await readExternalReviewWaits(reviewIds),
+    externalResponseWaits,
     openRecoveryIssues: recoveryPaths,
     now: new Date(),
   };
@@ -5194,26 +5266,6 @@ async function listIssueReviewAttentionMap(
       agent.name,
     ]),
   );
-  const userIds = new Set<string>();
-  for (const issue of reviewIssues) {
-    if (issue.assigneeUserId) userIds.add(issue.assigneeUserId);
-    const participant = parseObject(issue.executionState).currentParticipant;
-    if (
-      participant &&
-      typeof participant === "object" &&
-      !Array.isArray(participant)
-    ) {
-      const userId = (participant as Record<string, unknown>).userId;
-      if (typeof userId === "string") userIds.add(userId);
-    }
-  }
-  const userRows =
-    userIds.size > 0
-      ? await dbOrTx
-          .select({ id: authUsers.id, name: authUsers.name })
-          .from(authUsers)
-          .where(inArray(authUsers.id, [...userIds]))
-      : [];
   const userNameById = new Map(
     (userRows as Array<{ id: string; name: string }>).map((user) => [
       user.id,
@@ -5448,36 +5500,38 @@ async function userCommentStatsForIssues(
     issueIds,
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
   )) {
-    const rows = await dbOrTx
-      .select({
-        issueId: issueComments.issueId,
-        myLastCommentAt: sql<Date | null>`
-          MAX(CASE WHEN ${issueComments.authorUserId} = ${userId} AND ${directHumanCommentCondition()}
-            THEN ${issueComments.createdAt} END)
-        `,
-        lastExternalCommentAt: sql<Date | null>`
-          MAX(
-            CASE
-              WHEN ${issueComments.deletedAt} IS NULL
-                AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
-              THEN ${issueComments.createdAt}
-            END
-          )
-        `,
-      })
-      .from(issueComments)
-      .where(
-        and(
-          eq(issueComments.companyId, companyId),
-          inArray(issueComments.issueId, issueIdChunk),
-        ),
-      )
-      .groupBy(issueComments.issueId);
-    const unreadRows = await dbOrTx.select({ id: issues.id }).from(issues).where(and(
-      eq(issues.companyId, companyId),
-      inArray(issues.id, issueIdChunk),
-      unreadForUserCondition(companyId, userId),
-    ));
+    const [rows, unreadRows] = await Promise.all([
+      dbOrTx
+        .select({
+          issueId: issueComments.issueId,
+          myLastCommentAt: sql<Date | null>`
+            MAX(CASE WHEN ${issueComments.authorUserId} = ${userId} AND ${directHumanCommentCondition()}
+              THEN ${issueComments.createdAt} END)
+          `,
+          lastExternalCommentAt: sql<Date | null>`
+            MAX(
+              CASE
+                WHEN ${issueComments.deletedAt} IS NULL
+                  AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
+                THEN ${issueComments.createdAt}
+              END
+            )
+          `,
+        })
+        .from(issueComments)
+        .where(
+          and(
+            eq(issueComments.companyId, companyId),
+            inArray(issueComments.issueId, issueIdChunk),
+          ),
+        )
+        .groupBy(issueComments.issueId),
+      dbOrTx.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, issueIdChunk),
+        unreadForUserCondition(companyId, userId, undefined, { scopedIssueIds: issueIdChunk }),
+      )),
+    ]);
     const unreadIds = new Set(unreadRows.map((row: { id: string }) => row.id));
     const commentsByIssueId = new Map<string, { myLastCommentAt: Date | null; lastExternalCommentAt: Date | null }>(
       rows.map((row: { issueId: string; myLastCommentAt: Date | null; lastExternalCommentAt: Date | null }) => [row.issueId, row]),
@@ -8720,7 +8774,8 @@ export function issueService(db: Db) {
       // Rank page ids from the user's participation set, then load full rows
       // only for that page (see IssueFilters.touchedCandidates).
       const participationCandidates = filters?.touchedCandidates === "participation"
-        && touchedByUserId !== undefined && !hasSearch && !filters?.oneChildPerParent;
+        && touchedByUserId !== undefined && !hasSearch && !filters?.oneChildPerParent
+        && options?.rows !== "blocker_attention_roots";
       if (filters?.createdFromIssueId) {
         conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
       }
@@ -8768,12 +8823,10 @@ export function issueService(db: Db) {
       if (filters?.assigneeUserId) {
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
       }
-      if (touchedByUserId) {
-        conditions.push(participationCandidates
-          ? sql<boolean>`${issues.id} IN (SELECT "mine_participants"."id" FROM ${mineParticipationIssueIds(db, companyId, touchedByUserId)})`
-          : touchedByUserCondition(companyId, touchedByUserId));
+      if (touchedByUserId && !participationCandidates) {
+        conditions.push(touchedByUserCondition(companyId, touchedByUserId));
       }
-      if (inboxArchivedByUserId) {
+      if (inboxArchivedByUserId && !participationCandidates) {
         conditions.push(
           inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
         );
@@ -8851,11 +8904,14 @@ export function issueService(db: Db) {
       }
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`-task_search.score`;
-      const selectedFields = filters?.listProjection ? {
+      const selectedFields = {
         ...issueListSelect,
-        description: sql<string | null>`NULL`,
-        descriptionTruncated: sql<boolean>`false`,
-      } : issueListSelect;
+        description: filters?.listProjection ? sql<string | null>`NULL` : issueListSelect.description,
+        descriptionTruncated: filters?.listProjection ? sql<boolean>`false` : issueListSelect.descriptionTruncated,
+        displayStatus: options?.omitDisplayStatus
+          ? sql<IssueDisplayStatus>`${issues.status}`
+          : issueListSelect.displayStatus,
+      };
       const orderBy = [
         ...(filters?.oneChildPerParent ? [asc(issues.parentId)] : []),
         ...issueListOrderBy(companyId, {
@@ -8880,9 +8936,17 @@ export function issueService(db: Db) {
       // Phase 1 of the participation path: the page's ids in final order. The
       // select-list subqueries below then run only for these rows.
       const pageIds = participationCandidates
-        ? (await timePhase("candidates", async () => paginate(
-          db.select({ id: issues.id }).from(issues).where(and(...conditions)).orderBy(...orderBy).$dynamic(),
-        ))).map((row) => row.id)
+        ? await timePhase("candidates", () => selectParticipationCandidateIds(db, {
+            companyId,
+            touchedByUserId,
+            inboxArchivedByUserId,
+            baseConditions: conditions,
+            priorityOrder,
+            sortField: filters?.sortField,
+            sortDir: filters?.sortDir,
+            limit,
+            offset,
+          }))
         : null;
       if (pageIds?.length === 0) return [];
       const issueSource = (filters?.oneChildPerParent
@@ -8916,15 +8980,16 @@ export function issueService(db: Db) {
           ISSUE_LIST_DESCRIPTION_MAX_CHARS,
         ),
       }));
-      const withLabels = await timePhase("labels", () => withIssueLabels(db, rows));
-      const runMap = filters?.listProjection === "index" ? new Map() : await timePhase("active_runs", () => activeRunMapForIssues(db, withLabels));
-      const withRuns = withActiveRuns(withLabels, runMap);
-      if (withRuns.length === 0) {
-        return withRuns;
+      if (rows.length === 0) {
+        return [] as IssueWithLabelsAndRun[];
       }
 
-      const issueIds = withRuns.map((row) => row.id);
+      const issueIds = rows.map((row) => row.id);
+      // Both attention maps read external review waits for overlapping issues.
+      const readExternalReviewWaits = createExternalReviewWaitReader(db, companyId);
       const [
+        withLabels,
+        runMap,
         statsRows,
         readRows,
         lastActivityRows,
@@ -8932,7 +8997,16 @@ export function issueService(db: Db) {
         activeArchiveIds,
         blockedByMap,
         liveDescendantCountByIssueId,
+        [
+          blockerAttentionByIssueId,
+          reviewAttentionByIssueId,
+          blockedInboxAttentionByIssueId,
+        ],
       ] = await Promise.all([
+        timePhase("labels", () => withIssueLabels(db, rows)),
+        filters?.listProjection === "index"
+          ? Promise.resolve(new Map<string, IssueActiveRunRow>())
+          : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
         contextUserId
           ? timePhase("user_stats", () => userCommentStatsForIssues(db, companyId, contextUserId, issueIds))
           : Promise.resolve([]),
@@ -8956,7 +9030,21 @@ export function issueService(db: Db) {
         includeLiveDescendantSummary
           ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, issueIds))
           : Promise.resolve(new Map<string, LiveDescendantCounts>()),
+        filters?.listProjection === "index" && !includeBlockedInboxAttention
+          ? Promise.resolve([
+              new Map<string, IssueBlockerAttention>(),
+              new Map<string, IssueReviewAttention>(),
+              new Map<string, IssueBlockedInboxAttention>(),
+            ] as const)
+          : timePhase("attention", () => Promise.all([
+              filters?.listProjection === "index" ? Promise.resolve(new Map<string, IssueBlockerAttention>()) : listIssueBlockerAttentionMap(db, companyId, rows),
+              filters?.listProjection === "index" ? Promise.resolve(new Map<string, IssueReviewAttention>()) : listIssueReviewAttentionMap(db, companyId, rows, readExternalReviewWaits),
+              includeBlockedInboxAttention
+                ? listIssueBlockedInboxAttentionMap(db, companyId, rows, readExternalReviewWaits)
+                : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
+            ] as const)),
       ]);
+      const withRuns = withActiveRuns(withLabels, runMap);
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
       );
@@ -8966,21 +9054,6 @@ export function issueService(db: Db) {
       const archiveByIssueId = new Map(
         archiveRows.map((row) => [row.issueId, row]),
       );
-      // Both attention maps read external review waits for overlapping issues.
-      const readExternalReviewWaits = createExternalReviewWaitReader(db, companyId);
-      const [
-        blockerAttentionByIssueId,
-        reviewAttentionByIssueId,
-        blockedInboxAttentionByIssueId,
-      ] = filters?.listProjection === "index" && !includeBlockedInboxAttention
-        ? [new Map<string, IssueBlockerAttention>(), new Map<string, IssueReviewAttention>(), new Map<string, IssueBlockedInboxAttention>()]
-        : await timePhase("attention", () => Promise.all([
-          filters?.listProjection === "index" ? Promise.resolve(new Map<string, IssueBlockerAttention>()) : listIssueBlockerAttentionMap(db, companyId, withRuns),
-          filters?.listProjection === "index" ? Promise.resolve(new Map<string, IssueReviewAttention>()) : listIssueReviewAttentionMap(db, companyId, withRuns, readExternalReviewWaits),
-          includeBlockedInboxAttention
-            ? listIssueBlockedInboxAttentionMap(db, companyId, withRuns, readExternalReviewWaits)
-            : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
-        ]));
 
       const archiveFields = (id: string) => inboxArchive
         ? { isArchivedForMe: inboxArchive.mode === "archived" || activeArchiveIds?.has(id) === true }
@@ -13997,13 +14070,23 @@ export function issueService(db: Db) {
       // The query below locks human comments on caller-owned transactions too,
       // sharing the fence with both question creation and Slack settlement.
       const issueQuery = dbOrTx
-        .select({ companyId: issues.companyId, conversationAgentId: issues.conversationAgentId })
+        .select({
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
+          conversationAgentId: issues.conversationAgentId,
+        })
         .from(issues)
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
       const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
-        .then((rows: Array<{ companyId: string; conversationAgentId: string | null }>) => rows[0] ?? null);
+        .then((rows: Array<{
+          companyId: string;
+          projectId: string | null;
+          executionPolicy: unknown;
+          conversationAgentId: string | null;
+        }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
 
@@ -14297,6 +14380,26 @@ export function issueService(db: Db) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
+        const resolvedSourceTrust =
+          options?.sourceTrust !== undefined
+            ? options.sourceTrust
+            : actor.agentId
+              ? await resolveActorSourceTrustForIssue({
+                  db: dbOrTx,
+                  issue: {
+                    id: issueId,
+                    companyId: issue.companyId,
+                    projectId: issue.projectId,
+                    executionPolicy: issue.executionPolicy,
+                  },
+                  actor: {
+                    actorType: "agent",
+                    actorId: actor.agentId,
+                    agentId: actor.agentId,
+                    runId: createdByRunId,
+                  },
+                })
+              : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
           companyId: issue.companyId,
           issueId,
@@ -14311,7 +14414,7 @@ export function issueService(db: Db) {
           metadata,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
-          sourceTrust: options?.sourceTrust ?? null,
+          sourceTrust: resolvedSourceTrust ?? null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
           ...(currentInsertTimestamp
             ? { updatedAt: currentInsertTimestamp }
@@ -14667,6 +14770,7 @@ export function issueService(db: Db) {
     createAttachment: async (input: {
       issueId: string;
       issueCommentId?: string | null;
+      issueLevel?: boolean;
       provider: string;
       objectKey: string;
       contentType: string;
@@ -14821,6 +14925,7 @@ export function issueService(db: Db) {
             issueId: issue.id,
             assetId: asset.id,
             issueCommentId: input.issueCommentId ?? null,
+            issueLevel: input.issueLevel === true && !input.issueCommentId,
             originatingRunId: registeredRunId,
           })
           .returning();

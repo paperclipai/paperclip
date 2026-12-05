@@ -4,7 +4,7 @@ import { useCoordinatorPresentation } from "@/components/coordinator/Coordinator
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
-import { topTaskRefs, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
+import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
@@ -2151,25 +2151,8 @@ function StreamlinedInbox({
         if (presence !== "unknown") confirmLocalInboxArchive(context.companyId, id);
       }
     },
-    onSuccess: (_data, id, context) => {
+    onSuccess: (_data, id) => {
       setUndoableArchiveIssueIds((prev) => [...prev.filter((issueId) => issueId !== id), id]);
-      if (surfaceLabel === "Tasks" && context?.account) {
-        const { account } = context;
-        pushToast({
-          id: `archive:${context.companyId}:${id}`,
-          dedupe: false,
-          title: "Task archived",
-          body: issueById.get(id)?.identifier ?? id,
-          tone: "success",
-          ttlMs: 8000,
-          action: {
-            label: "Undo",
-            onClick: () => {
-              if (account.isCurrentAccount()) unarchiveIssueMutation.mutate(id);
-            },
-          },
-        });
-      }
     },
   });
 
@@ -2693,8 +2676,8 @@ function StreamlinedInbox({
   // Preload the chat of the top visible tasks, in display order, so opening
   // one renders its latest messages and composer from cache.
   // The walk stops at the preload limit, whatever the size of the Inbox.
-  const preloadTaskRefs = useMemo(() => topTaskRefs(flatNavItems, inboxNavEntryTask), [flatNavItems]);
-  usePreloadTaskChats(selectedCompanyId, preloadTaskRefs, allLoaded && !listError && showWorkItemsSection);
+  const preloadTaskTargets = useMemo(() => topTaskTargets(flatNavItems, inboxNavEntryTask), [flatNavItems]);
+  usePreloadTaskChats(selectedCompanyId, preloadTaskTargets, allLoaded && !listError && showWorkItemsSection);
 
   const showSeparatorBefore = (key: SectionKey) => visibleSections.indexOf(key) > 0;
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
