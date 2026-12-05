@@ -499,9 +499,7 @@ describe("detached dialog OAuth completion proof", () => {
       config: { oauth: { connectedAt: "2026-01-01T00:00:00.000Z" } },
     };
     const baseline = dialogOAuthBaselineFor(existing);
-    // Detached/COOP poll before consent completes must stay waiting.
     expect(hasDialogOAuthCompleted(existing, baseline, false)).toBe(false);
-    // Once a new callback records a newer connectedAt, detached poll completes.
     expect(
       hasDialogOAuthCompleted(
         {
@@ -512,7 +510,6 @@ describe("detached dialog OAuth completion proof", () => {
         false,
       ),
     ).toBe(true);
-    // Explicit same-origin popup return proof still completes immediately.
     expect(hasDialogOAuthCompleted(existing, baseline, true)).toBe(true);
   });
 });

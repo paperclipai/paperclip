@@ -414,10 +414,16 @@ function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAg
   return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
 }
 
-function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+function oauthConfigRecord(
+  connection: Pick<ToolConnection, "config">,
+): Record<string, unknown> | null {
   const oauth = connection.config?.oauth;
-  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return undefined;
-  const value = (oauth as Record<string, unknown>).connectorSubjectAgentId;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return null;
+  return oauth as Record<string, unknown>;
+}
+
+function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+  const value = oauthConfigRecord(connection)?.connectorSubjectAgentId;
   return typeof value === "string" ? value : undefined;
 }
 
@@ -616,12 +622,6 @@ export interface ConnectionSetupFlowProps {
   onCancel?: () => void;
 }
 
-/**
- * The single connection setup implementation used by both the Apps store and
- * task-hosted connection intents. Hosts supply presentation and completion
- * callbacks; provider fields, validation, OAuth, access, and finishing remain
- * here so a provider can never drift between entry points.
- */
 export interface DialogOAuthBaseline {
   connectionId: string;
   wasActive: boolean;
@@ -631,9 +631,7 @@ export interface DialogOAuthBaseline {
 export function connectionOAuthConnectedAt(
   connection: Pick<ToolConnection, "config">,
 ): string | null {
-  const oauth = connection.config?.oauth;
-  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return null;
-  const connectedAt = (oauth as Record<string, unknown>).connectedAt;
+  const connectedAt = oauthConfigRecord(connection)?.connectedAt;
   return typeof connectedAt === "string" && connectedAt.trim() ? connectedAt : null;
 }
 
@@ -660,6 +658,12 @@ export function hasDialogOAuthCompleted(
   return Boolean(nextConnectedAt && nextConnectedAt !== baseline.connectedAt);
 }
 
+/**
+ * The single connection setup implementation used by both the Apps store and
+ * task-hosted connection intents. Hosts supply presentation and completion
+ * callbacks; provider fields, validation, OAuth, access, and finishing remain
+ * here so a provider can never drift between entry points.
+ */
 export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const [searchParams] = useSearchParams();
   const params = useParams<{ appKey?: string }>();
@@ -1161,11 +1165,6 @@ function StandardConnectionSetupFlow({
         return;
       }
       if (popup.closed) {
-        // OAuth providers that send Cross-Origin-Opener-Policy: same-origin
-        // (such as Okara) sever window.opener on navigation and make
-        // popup.closed report true while the consent window is still open.
-        // Detach the handle and keep polling durable server state instead of
-        // aborting sign-in prematurely.
         oauthPopupRef.current = null;
         await finishIfActivated(null);
         return;
