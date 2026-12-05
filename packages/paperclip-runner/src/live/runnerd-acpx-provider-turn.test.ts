@@ -50,7 +50,7 @@ function storeSourceEvent(committed: PrpEvent[], value: PrpEvent) {
   return { cursor: value.sourceSeq, highestContiguousSourceSeq, disposition: existing ? "duplicate" as const : "committed" as const };
 }
 
-async function runProviderTurnScenario(tokens: string, options: { agent?: "claude" | "codex"; capMs?: number; providerStartedTurns?: boolean } = {}) {
+async function runProviderTurnScenario(tokens: string, options: { agent?: "claude" | "codex"; capMs?: number; providerStartedTurns?: boolean; stopWhileWaiting?: boolean } = {}) {
   const agent = options.agent ?? "claude";
   const providerStartedTurns = options.providerStartedTurns ?? agent === "claude";
   const turnStarts: Array<Record<string, unknown>> = [];
@@ -118,6 +118,8 @@ async function runProviderTurnScenario(tokens: string, options: { agent?: "claud
   const appended: PrpEvent[] = [], committed: PrpEvent[] = [];
   const completeRun = vi.fn(async () => undefined);
   const resolveMissingResult = vi.fn(async () => null);
+  const checkpoints: PersistedNativeSession[] = [];
+  let session: NativeSession | null = null;
   try {
     const backend = createNativeSessionBackend(execution, { codexTransportFactory: () => bundle.transport,
       environment: { PAPERCLIP_WORKSPACE_CWD: root }, dynamicTools: [] });
@@ -125,25 +127,32 @@ async function runProviderTurnScenario(tokens: string, options: { agent?: "claud
     const outcome = await executeNativeSession({
       input: execution, backend, runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: "control-provider-turn",
       controlPlane: {
-        async openRun() {}, async checkpointSession() {},
+        async openRun() {},
+        async checkpointSession(saved: PersistedNativeSession) { checkpoints.push(structuredClone(saved)); },
         async appendEvent(value: PrpEvent) {
           appended.push(structuredClone(value));
+          if (options.stopWhileWaiting && value.eventType === "turn.completed" && value.payload.awaitingProviderTurn === true) {
+            setTimeout(() => void session?.cancel?.({ reason: "Operator stop", signal: new AbortController().signal })?.cleanup, 250);
+          }
           return storeSourceEvent(committed, value);
         },
         async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
         completeRun,
       },
+      onSession: published => { if (published) session = published; },
       timeoutMs: 30_000, resolveMissingResult,
       providerTurnWait: options.capMs === undefined ? undefined : { capMs: options.capMs },
     }).then(() => "finalized", (error: unknown) => String(error instanceof Error ? error.message : error));
     const elapsedMs = Date.now() - started;
     const closeOutcome = await bundle.transport.close().then(() => "closed", (error: unknown) => String(error instanceof Error ? error.message : error));
     const durable = await durableState(root);
+    const controlJournal = JSON.parse(await readFile(join(root, "control-plane/control-plane-state.json"), "utf8")) as {
+      commands: Array<{ type: string; status: string }>; committedEvents: Array<{ eventType: string }> };
     const journalled = await calls();
     const providerPids = journalled.flatMap(entry => [entry.processStart, entry.childPid]).filter((pid): pid is number => typeof pid === "number");
     await vi.waitFor(() => { for (const pid of providerPids) expect(alive(pid)).toBe(false); }, { timeout: 5_000, interval: 50 }).catch(() => undefined);
     const providerProcesses = providerPids.map(pid => ({ pid, exited: !alive(pid) }));
-    return { outcome, appended, completeRun, resolveMissingResult, journalled, providerProcesses, root, elapsedMs, turnStarts, notificationMethods, closeOutcome, diagnostics, durable };
+    return { outcome, appended, completeRun, resolveMissingResult, journalled, providerProcesses, root, elapsedMs, turnStarts, notificationMethods, closeOutcome, diagnostics, durable, journal: controlJournal, checkpoints };
   } catch (error) {
     const diagnostics = (await readFile(join(root, "native.stderr"), "utf8").catch(() => ""))
       + (await readFile(join(root, "diagnostics", "runnerd.stderr.log"), "utf8").catch(() => ""));
@@ -163,6 +172,12 @@ const expectCleanClose = (run: Awaited<ReturnType<typeof runProviderTurnScenario
   expect(run.closeOutcome).toBe("closed");
   expect(unsettled(run.diagnostics)).toEqual([]);
   expect(run.durable).not.toContain("conflicting duplicate");
+};
+const expectReleasedRunTerminal = (run: Awaited<ReturnType<typeof runProviderTurnScenario>>) => {
+  const types = run.journal.committedEvents.map(event => event.eventType);
+  expect(types.filter(type => type === "run.terminal")).toHaveLength(1);
+  expect(types.indexOf("run.terminal")).toBeGreaterThan(types.lastIndexOf("turn.completed"));
+  expect(run.journal.commands.filter(command => command.status !== "completed")).toEqual([]);
 };
 
 it.skipIf(process.platform === "win32")("continues a run in the provider's own turn after background work and settles its result", async () => {
@@ -209,6 +224,22 @@ it.skipIf(process.platform === "win32")("ends the wait at the cap and takes toda
   expect(run.appended.some(event => event.payload.origin === "provider")).toBe(false);
   expect(run.providerProcesses.length).toBeGreaterThan(1);
   expect(run.providerProcesses.filter(entry => !entry.exited)).toEqual([]);
+  expectReleasedRunTerminal(run);
+  expect(run.journal.commands.map(command => command.type)).toContain("turn.stop");
+  expectCleanClose(run);
+}, 60_000);
+
+it.skipIf(process.platform === "win32")("stops a run that waits for the provider's own turn and records its run terminal", async () => {
+  const run = await runProviderTurnScenario("live provider-turn provider-turn-hold", { capMs: 30_000, stopWhileWaiting: true });
+  expect(run.completeRun).not.toHaveBeenCalled();
+  expect(run.elapsedMs).toBeLessThan(15_000);
+  expect(run.appended.some(event => event.payload.origin === "provider")).toBe(false);
+  expect(run.providerProcesses.filter(entry => !entry.exited)).toEqual([]);
+  expectReleasedRunTerminal(run);
+  expect(run.journal.commands.map(command => command.type)).toContain("turn.stop");
+  expect(run.checkpoints.at(-1)).toMatchObject({ activeTurnId: null, semanticResult: null,
+    terminal: { turnTerminalState: "cancelled", runTerminalState: "cancelled" } });
+  expect(run.checkpoints.at(-1)).not.toHaveProperty("awaitingProviderTurn");
   expectCleanClose(run);
 }, 60_000);
 
@@ -237,6 +268,8 @@ it.skipIf(process.platform === "win32")("leaves a Claude turn without background
   expect(run.appended.some(event => event.payload.awaitingProviderTurn === true)).toBe(false);
   expect(run.appended.some(event => event.payload.status === "provider_turn_wait_ended")).toBe(false);
   expect(sidecarCommands(run.journalled)).not.toContain("session.provider_turn");
+  expect(run.journal.commands.map(command => command.type)).not.toContain("turn.stop");
+  expectReleasedRunTerminal(run);
   expectCleanClose(run);
 }, 60_000);
 

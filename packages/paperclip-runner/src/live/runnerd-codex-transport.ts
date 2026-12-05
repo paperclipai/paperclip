@@ -904,6 +904,22 @@ function providerTurnIsActiveFromCommittedEvents(
   return active;
 }
 
+function runnerHoldsRunTerminal(
+  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
+  runId: string,
+): boolean {
+  let held = false;
+  for (const event of events) {
+    if (event.envelope.runId !== runId) continue;
+    if (event.eventType === "turn.completed") {
+      held = record(record(event.envelope.payload).payload).awaitingProviderTurn === true;
+    } else if (["run.terminal", "turn.started", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) {
+      held = false;
+    }
+  }
+  return held;
+}
+
 function turnStartResponseReady(input: {
   responseEpoch: number;
   observedEpoch: number;
@@ -5565,9 +5581,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       && this.options.acpxAgent === "pi"
       && state !== "unreadable"
       && (state === null || (state.activeProviderTurnId === null && state.providerSettled));
+    const releaseRunTerminal = activeProviderTurnId === null && core !== null
+      && runnerHoldsRunTerminal(core.store.state.committedEvents, core.store.state.identity.runId);
     if (
       state === "unreadable" ||
-      (activeProviderTurnId === null && !stopIdlePi && this.options.recoveryPurpose !== "stop_cleanup") ||
+      (activeProviderTurnId === null && !stopIdlePi && !releaseRunTerminal && this.options.recoveryPurpose !== "stop_cleanup") ||
       core === null
     ) {
       return false;
@@ -5586,7 +5604,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       );
       if (command?.status === "completed") {
         this.#diagnostic(
-          activeProviderTurnId === null
+          releaseRunTerminal
+            ? "ended the provider turn wait before runner suspension"
+            : activeProviderTurnId === null
             ? "stopped idle Pi provider before runner suspension"
             : `stopped active provider turn ${activeProviderTurnId} before runner suspension`,
         );
@@ -9978,6 +9998,7 @@ export const runnerdRecoveryInternals = Object.freeze({
   RunnerSuspensionProofRefutedError,
   providerDrainStateFromSnapshot,
   providerTurnIsActiveFromCommittedEvents,
+  runnerHoldsRunTerminal,
   recoveredRunAttachment,
   cutOffRunAttachmentPayload,
   releaseRunnerProcessOwnership,
