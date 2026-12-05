@@ -5,8 +5,8 @@
     "github-actions:45592683902@57638686dc"
   ],
   "coverage": {
-    "measured": 23,
-    "inventory": 23
+    "measured": 24,
+    "inventory": 24
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
@@ -22,6 +22,7 @@
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 62020,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 52606,
+    "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
     "server/src/__tests__/chat-channels/slack-ingress-and-threads.integration.test.ts": 45584,
     "server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts": 94522,
     "server/src/__tests__/chat-channels/slack-protocol.integration.test.ts": 17846,
