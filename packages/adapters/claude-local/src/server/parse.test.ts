@@ -14,6 +14,43 @@ import {
 } from "./parse.js";
 
 describe("detectClaudeLoginRequired", () => {
+  it("ignores injected instructions in unstructured stdout on a failed run", () => {
+    expect(detectClaudeLoginRequired({
+      parsed: { type: "result", subtype: "error_during_execution", is_error: true },
+      stdout: "The server rejects unknown or unauthorized recipients.",
+      stderr: "",
+    }).requiresLogin).toBe(false);
+  });
+
+  it("does not classify a successful result quoting a login prompt", () => {
+    const stdout = JSON.stringify({
+      type: "result", subtype: "success", is_error: false,
+      result: "The instructions say: Please run /login",
+    });
+    expect(detectClaudeLoginRequired({
+      parsed: parseClaudeStreamJson(stdout).resultJson, stdout, stderr: "",
+    }).requiresLogin).toBe(false);
+  });
+
+  it.each([true, false])("classifies an assistant login prompt only with an error flag (%s)", (hasError) => {
+    const stdout = JSON.stringify({
+      type: "assistant",
+      ...(hasError ? { error: "authentication_failed" } : {}),
+      message: { content: [{ type: "text", text: "Please run /login" }] },
+    });
+    expect(detectClaudeLoginRequired({
+      parsed: parseClaudeStreamJson(stdout).resultJson, stdout, stderr: "",
+    }).requiresLogin).toBe(hasError);
+  });
+
+  it.each([
+    { is_error: true, result: "Please run /login" },
+    { subtype: "error_during_execution", error: "Please run /login" },
+    { errors: [{ message: "Please run /login" }] },
+  ])("recognizes login prompts in terminal failure fields (%j)", (parsed) => {
+    expect(detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin).toBe(true);
+  });
+
   it("classifies Claude's invalid API key login prompt as auth required", () => {
     expect(
       detectClaudeLoginRequired({
@@ -141,6 +178,21 @@ describe("detectClaudeLoginRequired", () => {
       detectClaudeLoginRequired({
         parsed: null,
         stdout: "authentication_failed while the assistant called a tool",
+        stderr: "",
+      }).requiresLogin,
+    ).toBe(false);
+  });
+
+  it("does not classify a failed run whose stdout carries the word unauthorized from prompt text", () => {
+    const stdout = [
+      '{"type":"system","subtype":"init","session_id":"s1","model":"claude-sonnet"}',
+      '{"type":"user","message":{"content":[{"type":"tool_result","content":"The server rejects unknown or unauthorized recipients. Do not guess IDs."}]}}',
+      '{"type":"result","subtype":"success","is_error":false,"result":"Done."}',
+    ].join("\n");
+    expect(
+      detectClaudeLoginRequired({
+        parsed: parseClaudeStreamJson(stdout).resultJson,
+        stdout,
         stderr: "",
       }).requiresLogin,
     ).toBe(false);

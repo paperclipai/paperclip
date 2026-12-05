@@ -86,6 +86,26 @@ afterEach(() => {
 });
 
 describe("claude sandbox hello probe diagnostics", () => {
+  it("keeps unrelated failures with injected auth words off the login gate", async () => {
+    probeResult.value = {
+      exitCode: 255,
+      stdout: [initLine, "The server rejects unknown or unauthorized recipients."].join("\n"),
+      stderr: "",
+    };
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: { model: "claude-opus-5", engine: "cli", command: "claude" },
+      executionTarget: sandboxTarget,
+      environmentName: "Daytona",
+    });
+
+    expect(result.status).toBe("fail");
+    expect(result.checks.some((check) => check.code === "claude_hello_probe_failed")).toBe(true);
+    expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
+    expect(result.checks.some((check) => check.code === "adapter_auth_missing")).toBe(false);
+  });
+
   it("keeps the raw failure result out of every check and out of the log", async () => {
     // The non-zero result event carries a marker. The check must not repeat the
     // marker, and the log must carry only the allowlisted classification.

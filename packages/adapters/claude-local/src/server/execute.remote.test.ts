@@ -121,6 +121,42 @@ describe("claude remote execution", () => {
     };
   }
 
+  it("does not label an SSH failure as auth required because of injected instructions", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-auth-classification-"));
+    cleanupDirs.push(workspaceDir);
+    runChildProcess.mockResolvedValueOnce({
+      exitCode: 255,
+      signal: null,
+      timedOut: false,
+      stdout: [
+        JSON.stringify({ type: "system", subtype: "init", session_id: "s1" }),
+        "The server rejects unknown or unauthorized recipients.",
+      ].join("\n"),
+      stderr: "",
+      pid: 123,
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = await execute({
+      runId: "run-ssh-auth-classification",
+      agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude", model: "claude-opus-5" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1", port: 2222, username: "fixture",
+          remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY", knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+    expect(result.exitCode).toBe(255);
+    expect(result.errorCode).toBeNull();
+  });
+
   it.each([undefined, "acp"].flatMap(engine => (["copy", "in_place"] as const).map(mode => ({ engine, mode }))))(
     "admits managed SSH ACP through the public execution entry (engine=$engine, workspace=$mode)", async ({ engine, mode }) => {
     const ctx = managedSshAcpContext(engine);

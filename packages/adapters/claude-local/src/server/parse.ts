@@ -7,9 +7,6 @@ import {
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
 
-// The legacy login-prompt markers. The Claude CLI prints these words when it
-// asks the user to log in. The detector matches them against any probe output
-// line, which includes the raw stdout and stderr. This scope is pre-existing.
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
@@ -236,6 +233,21 @@ function collectClaudeTerminalText(parsed: Record<string, unknown>): string {
     .join("\n");
 }
 
+function collectClaudeAssistantErrorText(stdout: string): string {
+  const texts: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const event = parseJson(rawLine.trim());
+    if (!event || asString(event.type, "") !== "assistant") continue;
+    if (!asString(event.error, "").trim()) continue;
+    const content = parseObject(event.message).content;
+    for (const entry of Array.isArray(content) ? content : []) {
+      const block = parseObject(entry);
+      if (asString(block.type, "") === "text") texts.push(asString(block.text, ""));
+    }
+  }
+  return texts.join("\n");
+}
+
 // Report whether the parsed terminal result marks the run as an auth failure.
 // The token-failure markers apply only to a failed run. A successful probe
 // whose answer text repeats an auth phrase does not classify as login required.
@@ -256,12 +268,14 @@ export function detectClaudeLoginRequired(input: {
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
-  const resultText = asString(parsed?.result, "").trim();
 
-  // The legacy login-prompt markers keep their broad scope. They match against
-  // every output line, which includes the parsed result, the parsed errors, and
-  // the raw stdout and stderr.
-  const promptLines = [resultText, ...extractClaudeErrorMessages(parsed ?? {}), input.stdout, input.stderr]
+  const claudeFailureText =
+    parsed === null
+      ? collectClaudeAssistantErrorText(input.stdout)
+      : claudeResultIndicatesAuthFailure(parsed)
+        ? collectClaudeTerminalText(parsed)
+        : "";
+  const promptLines = [claudeFailureText, input.stderr]
     .join("\n")
     .split(/\r?\n/)
     .map((line) => line.trim())
