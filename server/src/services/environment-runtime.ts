@@ -1,3 +1,6 @@
+import { assertSshRunStopOwner, sshRunStopIdentity, verifySshRunStopProof } from "./ssh-run-termination.js";
+import { SSH_RUN_STOP } from "@paperclipai/adapter-utils/ssh-run-stop";
+import { runSshCommand, shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
@@ -39,7 +42,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1267,7 +1270,45 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
     },
 
     async releaseRunLease(input) {
-      return await environmentsSvc.releaseLease(input.lease.id, input.status);
+      if (!input.cancelActiveWork) return await environmentsSvc.releaseLease(input.lease.id, input.status);
+      if (hasRemoteTerminationReceipt(input.lease)) return input.lease;
+      try {
+        const lease = input.lease;
+        const [run] = await db.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, lease.heartbeatRunId ?? ""), eq(heartbeatRuns.companyId, lease.companyId),
+        ));
+        assertSshRunStopOwner(lease, run, input.environment);
+        const parsed = await resolveEnvironmentDriverConfigForRuntime(db, lease.companyId, input.environment, {
+          issueId: run.issueId, heartbeatRunId: run.id,
+        });
+        if (parsed.driver !== "ssh") throw new Error("SSH stop target changed");
+        const identity = sshRunStopIdentity(lease, run, input.environment, parsed.config);
+        const result = await runSshCommand(parsed.config,
+          `python3 -c ${shellQuote(SSH_RUN_STOP)} ${shellQuote(JSON.stringify(identity))}`,
+          { timeoutMs: 15_000, maxBuffer: 4096 });
+        const proof = verifySshRunStopProof(JSON.parse(result.stdout), identity);
+        const receipt = remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" });
+        if (!receipt) throw new Error("SSH stop receipt missing");
+        return await environmentsSvc.releaseLease(lease.id, input.status, {
+          cleanupStatus: "success", failureReason: "", remoteExecutionTermination: {
+            ...receipt, sshStopProof: { host: parsed.config.host, port: parsed.config.port,
+              username: parsed.config.username, uid: proof.uid, method: proof.method, processes: proof.processes },
+          },
+        });
+      } catch (error) {
+        // exec errors can embed the full command and credentials. Emit only an
+        // enumerated stage from the containment helper, never the error itself.
+        const stderr = error && typeof error === "object" && "stderr" in error &&
+          typeof error.stderr === "string" ? error.stderr : "";
+        const diagnostic = stderr.match(/^SSH run stop could not be verified; phase=(preflight|initial-scan|freeze|descendant-scan|account-quiescence|terminate|final-scan); probe=(preflight|process-status|effective-uid|process-stat|process-environment)\r?$/m);
+        const phase = diagnostic?.[1] ?? "transport-or-proof";
+        const probe = diagnostic?.[2] ?? "unknown";
+        logger.warn({ leaseId: input.lease.id, phase, probe }, "SSH run stop verification failed");
+        await environmentsSvc.releaseLease(input.lease.id, input.status, {
+          cleanupStatus: "failed", failureReason: "SSH run stop could not be verified",
+        });
+        throw new Error("SSH run stop could not be verified");
+      }
     },
 
     async realizeWorkspace(input) {
