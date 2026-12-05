@@ -536,4 +536,44 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
       vi.useRealTimers();
     }
   });
+
+  it("keeps Check link enabled in auto mode when reconnecting an archived api_key connection without editAuth=1", async () => {
+    fixture.search = "byo=1&applicationId=app-1&reconnect=conn-archived-1";
+    const archivedConnection = {
+      ...draftConnection("conn-archived-1", "shared"),
+      applicationId: "app-1",
+      status: "archived",
+      authKind: "api_key",
+      name: "Bla",
+      config: { url: "https://api.example.com/mcp", unverifiedServer: true },
+      transportConfig: { url: "https://api.example.com/mcp", unverifiedServer: true },
+    };
+    fixture.listApplications.mockResolvedValue({
+      applications: [{ id: "app-1", applicationKey: "app-gallery:link:app-1", name: "Bla" }],
+    });
+    fixture.listConnections.mockResolvedValue({ connections: [archivedConnection] });
+    fixture.getConnection.mockResolvedValue(archivedConnection);
+    fixture.probeGenericMcp.mockResolvedValue({
+      endpointUrl: "https://api.example.com/mcp",
+      detectedAuth: "none",
+      registrationMethod: null,
+      authorizationHost: null,
+      issuer: null,
+      suggestedName: "Bla",
+      toolCount: 1,
+      oauthCallbackUrl: CALLBACK_URL,
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectionSetupFlow host="page" byoOnly />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    const checkButton = findButton("Check link") as HTMLButtonElement;
+    expect(checkButton.disabled).toBe(false);
+  });
 });

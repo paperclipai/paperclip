@@ -35,15 +35,19 @@ vi.mock("@/context/ToastContext", () => ({
   useToast: () => ({ pushToast: pushToastMock }),
 }));
 
+const authReserveMock = vi.fn();
+const authOpenMock = vi.fn().mockResolvedValue({ kind: "authorization", url: "https://api.spreadjam.com/oauth/authorize" });
+const authCancelMock = vi.fn();
+const authWindowMock = {
+  reserve: authReserveMock,
+  open: authOpenMock,
+  cancel: authCancelMock,
+  fallback: null,
+  fallbackUrl: null,
+  windowRef: { current: null },
+};
 vi.mock("@/hooks/useAuthorizationWindow", () => ({
-  useAuthorizationWindow: () => ({
-    reserve: vi.fn(),
-    open: vi.fn().mockResolvedValue({ kind: "authorization", url: "https://api.spreadjam.com/oauth/authorize" }),
-    cancel: vi.fn(),
-    fallback: null,
-    fallbackUrl: null,
-    windowRef: { current: null },
-  }),
+  useAuthorizationWindow: () => authWindowMock,
 }));
 
 vi.mock("@/features/connections/GoogleWorkspaceServices", () => ({
@@ -359,5 +363,191 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
     );
     expect(changeAuthLink).toBeTruthy();
     expect(changeAuthLink?.getAttribute("href")).toContain(`/apps/byo?reconnect=${connection.id}`);
+  });
+
+  it("requires choosing an agent before starting OAuth on a first-time per_agent draft", async () => {
+    const connection = makeCustomMcpConnection({
+      credentialPolicy: "per_agent",
+    });
+    setupDefaultMocks(connection);
+    vi.spyOn(agentsApi, "list").mockResolvedValue([
+      {
+        id: "agent-1",
+        name: "Growth Agent",
+        title: "SEO",
+        icon: null,
+      } as unknown as Awaited<ReturnType<typeof agentsApi.list>>[number],
+    ]);
+    const startOAuthSpy = vi.spyOn(toolsApi, "startOAuth").mockResolvedValue({
+      connectionId: connection.id,
+      provider: "api_spreadjam_com",
+      authorizationUrl: "https://api.spreadjam.com/oauth/authorize",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+
+    const el = await renderAppDetail(`/apps/${connection.id}/permissions`);
+
+    expect(el.textContent).toContain("Agent for this connection");
+    const signInButton = Array.from(el.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Sign in to SpreadJam"),
+    ) as HTMLButtonElement | undefined;
+    expect(signInButton).toBeTruthy();
+    expect(signInButton?.disabled).toBe(true);
+    expect(startOAuthSpy).not.toHaveBeenCalled();
+
+    // Open the AgentSelect popover and choose Growth Agent.
+    const pickerTrigger = el.querySelector<HTMLButtonElement>("#draft-dedicated-agent");
+    expect(pickerTrigger).toBeTruthy();
+    await act(async () => {
+      pickerTrigger!.click();
+    });
+    const agentOption = Array.from(document.body.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Growth Agent"),
+    );
+    expect(agentOption).toBeTruthy();
+    await act(async () => {
+      agentOption!.click();
+    });
+
+    expect(signInButton?.disabled).toBe(false);
+    await act(async () => {
+      signInButton!.click();
+    });
+
+    expect(startOAuthSpy).toHaveBeenCalledWith(connection.id, { asAgentId: "agent-1" });
+  });
+
+  it("does not prematurely cancel consent when adding a personal identity to an already-active connection", async () => {
+    authCancelMock.mockClear();
+    const connection = makeCustomMcpConnection({
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      healthStatus: "ok",
+      credentialPolicy: "per_user",
+    });
+    setupDefaultMocks(connection, {
+      grants: makeGrantsResponse({ grants: [] }),
+    });
+    vi.spyOn(toolsApi, "startPersonalAuthorization").mockResolvedValue({
+      url: "https://api.spreadjam.com/oauth/authorize",
+    });
+    const listGrantsSpy = vi.spyOn(toolsApi, "listConnectionGrants")
+      .mockResolvedValueOnce(makeGrantsResponse({ grants: [] }))
+      .mockResolvedValueOnce(makeGrantsResponse({ grants: [] }))
+      .mockResolvedValue(
+        makeGrantsResponse({
+          grants: [
+            {
+              id: "grant-user-1",
+              companyId: "company-1",
+              connectionId: connection.id,
+              kind: "user",
+              status: "active",
+              subjectUserId: "user-1",
+              subjectAgentId: null,
+              isDefault: false,
+              providerTenant: null,
+              updatedAt: new Date("2026-12-04T20:05:00.000Z"),
+              createdAt: new Date("2026-12-04T20:05:00.000Z"),
+            } as unknown as ConnectionGrantsResponse["grants"][number],
+          ],
+        }),
+      );
+
+    const el = await renderAppDetail(`/apps/${connection.id}/permissions`);
+    const connectAsMe = Array.from(el.querySelectorAll("button")).find((button) =>
+      /Connect (your account|as me)/i.test(button.textContent ?? ""),
+    );
+    expect(connectAsMe).toBeTruthy();
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        connectAsMe!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // After first poll tick (grant still missing), consent MUST stay open.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_600);
+      });
+      expect(authCancelMock).not.toHaveBeenCalled();
+      expect(el.textContent).toContain("Waiting for sign-in to finish");
+
+      // Once the user's new active grant appears on a later poll, sign-in completes cleanly.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_600);
+      });
+      expect(listGrantsSpy).toHaveBeenCalled();
+      expect(authCancelMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops waiting when a callback failure arrives over BroadcastChannel or when cancelled", async () => {
+    const channels: Array<{ name: string; onmessage: ((event: MessageEvent) => void) | null; postMessage: (data: unknown) => void; close: () => void }> = [];
+    class MockBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor(public name: string) {
+        channels.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) {
+            ch.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", MockBroadcastChannel);
+    try {
+      authCancelMock.mockClear();
+      const connection = makeCustomMcpConnection();
+      setupDefaultMocks(connection);
+      vi.spyOn(toolsApi, "startOAuth").mockResolvedValue({
+        connectionId: connection.id,
+        provider: "api_spreadjam_com",
+        authorizationUrl: "https://api.spreadjam.com/oauth/authorize",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+
+      const el = await renderAppDetail(`/apps/${connection.id}/permissions`);
+      const signInButton = Array.from(el.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Sign in to SpreadJam"),
+      );
+      expect(signInButton).toBeTruthy();
+
+      await act(async () => {
+        signInButton!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(el.textContent).toContain("Waiting for sign-in to finish");
+
+      // Simulate the callback tab announcing a denied OAuth return.
+      await act(async () => {
+        const sender = new MockBroadcastChannel("paperclip.app-oauth-outcome");
+        sender.postMessage({
+          connectionId: connection.id,
+          outcome: "denied",
+          code: null,
+          providerError: "access_denied",
+        });
+        sender.close();
+      });
+
+      expect(el.textContent).not.toContain("Waiting for sign-in to finish");
+      expect(authCancelMock).toHaveBeenCalledTimes(1);
+      expect(el.querySelector('[role="alert"]')?.textContent).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

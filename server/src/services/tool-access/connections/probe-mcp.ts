@@ -1,4 +1,5 @@
 import type { GenericMcpProbeResult } from "@paperclipai/shared";
+import { unprocessable } from "../../../errors.js";
 import {
   MCP_PROTOCOL_VERSION,
   mcpHttpRequestInit,
@@ -26,7 +27,10 @@ function asRecord(value: unknown): Record<string, unknown> {
  */
 function sanitizeSuggestedServerName(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const normalized = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  const normalized = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (normalized.length < 2 || normalized.length > 60) return null;
   if (/https?:\/\//i.test(normalized)) return null;
   if (/[<>`[\]{}]/.test(normalized)) return null;
@@ -138,20 +142,48 @@ export function createGenericMcpProbe({
       };
     };
 
-    const readToolCountFromResponse = async (
+    const parseMcpJsonRpcResult = async (
       response: Response,
       requestId: string,
-    ): Promise<number | null> => {
+    ): Promise<
+      | { ok: true; result: Record<string, unknown> }
+      | { ok: false; errorMessage: string | null }
+    > => {
       try {
         const payload = asRecord(
           await readMcpHttpResponse(response, requestId, { maxBytes: 256 * 1024 }),
         );
-        const result = asRecord(payload.result);
-        return Array.isArray(result.tools) ? result.tools.length : null;
-      } catch {
-        return null;
+        if (payload.error !== undefined) {
+          const errObj = asRecord(payload.error);
+          const msg = typeof errObj.message === "string" && errObj.message.trim()
+            ? errObj.message.trim()
+            : null;
+          return { ok: false, errorMessage: msg };
+        }
+        if (
+          payload.result === undefined
+          || payload.result === null
+          || typeof payload.result !== "object"
+          || Array.isArray(payload.result)
+        ) {
+          return { ok: false, errorMessage: null };
+        }
+        return { ok: true, result: payload.result as Record<string, unknown> };
+      } catch (error) {
+        return {
+          ok: false,
+          errorMessage: error instanceof Error && error.message.trim() ? error.message.trim() : null,
+        };
       }
     };
+
+    const invalidMcpEndpointError = (detail?: string | null) =>
+      unprocessable(
+        detail
+          ? `This URL did not return a valid MCP response (${detail}). Check the endpoint URL and try again.`
+          : "This URL did not return a valid MCP response. Check the endpoint URL and try again.",
+        { code: "mcp_endpoint_invalid" },
+      );
 
     const initId = "paperclip-mcp-probe-init";
     const initResponse = await sendProbe(initId, "initialize", {
@@ -168,20 +200,24 @@ export function createGenericMcpProbe({
       const sessionId = initResponse.headers.get("mcp-session-id");
       let suggestedName: string | null = null;
       let toolCount: number | null = null;
-      try {
-        const payload = asRecord(
-          await readMcpHttpResponse(initResponse, initId, { maxBytes: 256 * 1024 }),
-        );
-        const result = asRecord(payload.result);
-        const serverInfo = asRecord(result.serverInfo);
+      let initConfirmed = false;
+      let initError: string | null = null;
+
+      const initParsed = await parseMcpJsonRpcResult(initResponse, initId);
+      if (initParsed.ok) {
+        initConfirmed = true;
+        const serverInfo = asRecord(initParsed.result.serverInfo);
         suggestedName = sanitizeSuggestedServerName(serverInfo.name);
-        if (Array.isArray(result.tools)) {
-          toolCount = result.tools.length;
+        if (Array.isArray(initParsed.result.tools)) {
+          toolCount = initParsed.result.tools.length;
         }
-      } catch {
-        // A stateless server may reply with a different JSON-RPC id or stream format;
-        // follow up with tools/list below to confirm openness and count tools.
+      } else {
+        initError = initParsed.errorMessage;
       }
+
+      let listConfirmed = false;
+      let listError: string | null = null;
+      let listFailureResponse: Response | null = null;
 
       if (toolCount === null) {
         const listId = "paperclip-catalog-refresh";
@@ -196,11 +232,28 @@ export function createGenericMcpProbe({
             return classifyAuthChallenge(listResponse);
           }
           if (listResponse.ok) {
-            toolCount = await readToolCountFromResponse(listResponse, listId);
+            const listParsed = await parseMcpJsonRpcResult(listResponse, listId);
+            if (listParsed.ok && Array.isArray(listParsed.result.tools)) {
+              listConfirmed = true;
+              toolCount = listParsed.result.tools.length;
+            } else {
+              listError = listParsed.ok ? null : listParsed.errorMessage;
+            }
           } else {
+            listFailureResponse = listResponse;
             await listResponse.body?.cancel().catch(() => undefined);
           }
         }
+      }
+
+      if (!initConfirmed && !listConfirmed) {
+        if (listFailureResponse) {
+          throw mcpDiscoveryHttpFailure(
+            listFailureResponse,
+            `Remote app returned HTTP ${listFailureResponse.status}`,
+          );
+        }
+        throw invalidMcpEndpointError(listError ?? initError);
       }
 
       return {
@@ -225,7 +278,10 @@ export function createGenericMcpProbe({
         return classifyAuthChallenge(listResponse);
       }
       if (listResponse.ok) {
-        const toolCount = await readToolCountFromResponse(listResponse, listId);
+        const listParsed = await parseMcpJsonRpcResult(listResponse, listId);
+        if (!listParsed.ok || !Array.isArray(listParsed.result.tools)) {
+          throw invalidMcpEndpointError(listParsed.ok ? null : listParsed.errorMessage);
+        }
         return {
           endpointUrl,
           detectedAuth: "none",
@@ -233,22 +289,22 @@ export function createGenericMcpProbe({
           authorizationHost: null,
           issuer: null,
           suggestedName: null,
-          toolCount,
+          toolCount: listParsed.result.tools.length,
           oauthCallbackUrl,
         };
       }
       if (listResponse.status === 400) {
         await listResponse.body?.cancel().catch(() => undefined);
-        const discoverResponse = await sendProbe(
-          "paperclip-mcp-probe-discover",
-          "server/discover",
-          {},
-        );
+        const discoverId = "paperclip-mcp-probe-discover";
+        const discoverResponse = await sendProbe(discoverId, "server/discover", {});
         if (discoverResponse.status === 401 || discoverResponse.status === 403) {
           return classifyAuthChallenge(discoverResponse);
         }
         if (discoverResponse.ok) {
-          await discoverResponse.body?.cancel().catch(() => undefined);
+          const discoverParsed = await parseMcpJsonRpcResult(discoverResponse, discoverId);
+          if (!discoverParsed.ok) {
+            throw invalidMcpEndpointError(discoverParsed.errorMessage);
+          }
           return {
             endpointUrl,
             detectedAuth: "none",

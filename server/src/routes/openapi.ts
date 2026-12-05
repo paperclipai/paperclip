@@ -313,6 +313,7 @@ import {
   workspaceFileResourceQuerySchema,
   // Tool access
   connectToolAppSchema,
+  probeGenericMcpSchema,
   createMachineSignInSchema,
   testMachineSignInSchema,
   rotateMachineSignInSchema,
@@ -12674,6 +12675,23 @@ registerCurrentRoute({
   responses: {
     200: r.ok(),
     201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/tools/apps/probe-mcp",
+  tags: ["tool-access"],
+  summary: "Probe a custom remote MCP endpoint for authentication and server metadata",
+  body: probeGenericMcpSchema,
+  responses: {
+    200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,

@@ -7,6 +7,7 @@ import { oauthConfig, normalizeOauthScopes, resolveGrantedOauthScopes } from "./
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
+import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, companySecrets, toolConnections } from "@paperclipai/db";
@@ -325,19 +326,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           (ref) => ref.configPath === "oauth.refresh_token",
         );
         if (!machineSignIn && !refreshRef) {
-          const hasPriorAuthorization = Boolean(
-            grant.credentialSecretRefs.some(
-              (ref) => ref.configPath === "oauth.access_token",
-            ) ||
-              oauthGrantConfig(grant).consentedAt ||
-              oauth.connectedAt ||
-              oauth.reauthorizationRequiredAt ||
-              oauthSecretRef(connection, "oauth.access_token") ||
-              connection.credentialRefs.some(
-                (ref) => ref.name === "oauth.access_token",
-              ),
-          );
-          if (!hasPriorAuthorization) {
+          if (!connectionHasOAuthCredential(connection, [grant])) {
             throw unprocessable("This app needs you to sign in.", {
               code: "oauth_challenge",
               setupUrl: connectionSetupUrl(connection),

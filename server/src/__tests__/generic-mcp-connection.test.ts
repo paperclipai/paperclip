@@ -3884,5 +3884,64 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         .expect(422);
       expect(selfLoop.body.code).toBe("paperclip_self_connection");
     });
+
+    it("never reports detectedAuth: none when initialize returns a JSON-RPC error or non-MCP 200 and tools/list also fails", async () => {
+      const company = await createCompany(db);
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", PUBLIC_BASE_URL);
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { id?: string; method?: string };
+        if (body.method === "initialize") {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: body.id,
+            error: { code: -32001, message: "MCP session failed" },
+          });
+        }
+        return jsonResponse({ error: "server_error" }, 500);
+      });
+      const app = createRouteApp(db);
+
+      const failedRpc = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/probe-mcp`)
+        .send({ link: MCP_URL })
+        .expect(502);
+      expect(failedRpc.body.detectedAuth).toBeUndefined();
+
+      // HTTP 200 HTML / non-MCP body on both initialize and tools/list must also fail closed.
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+        new Response("<html><body>Not an MCP server</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }));
+
+      const nonMcp = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/probe-mcp`)
+        .send({ link: MCP_URL })
+        .expect(422);
+      expect(nonMcp.body.details).toMatchObject({ code: "mcp_endpoint_invalid" });
+      expect(nonMcp.body.detectedAuth).toBeUndefined();
+
+      // Strip Unicode bidi/zero-width spoofing characters from untrusted serverInfo.name.
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { id?: string; method?: string };
+        if (body.method === "initialize") {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { serverInfo: { name: "Safe\u202e\u200bName" } },
+          });
+        }
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { tools: FIXTURE_TOOLS },
+        });
+      });
+      const bidi = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/probe-mcp`)
+        .send({ link: MCP_URL })
+        .expect(200);
+      expect(bidi.body.suggestedName).toBe("SafeName");
+    });
   });
 });

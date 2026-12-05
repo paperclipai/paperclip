@@ -301,9 +301,8 @@ export function retainedReconnectMatches(input: {
   // reconnect URL instead carries the exact retained application identity,
   // or omits applicationId when linking directly from the custom MCP detail page.
   return input.byo
-    && input.reconnectConnection.transport === "mcp_remote"
+    && (!input.reconnectConnection.transport || input.reconnectConnection.transport === "mcp_remote")
     && !appConnectionSourceSlug(input.reconnectConnection)
-    && !appApplicationSourceSlug(input.reconnectApplication)
     && (!input.applicationId || input.applicationId === input.reconnectApplication.id);
 }
 
@@ -794,6 +793,7 @@ function StandardConnectionSetupFlow({
   const [linkProbeResult, setLinkProbeResult] = useState<GenericMcpProbeResult | null>(null);
   const linkNameEditedRef = useRef(Boolean(prefill.name));
   const linkAuthManuallyChangedRef = useRef(false);
+  const probeGuidanceActiveRef = useRef(false);
   const [genericOAuthPending, setGenericOAuthPending] = useState(false);
   const [credentials, setCredentials] = useState<Record<string, string>>({});
   const [curatedOAuthClientId, setCuratedOAuthClientId] = useState("");
@@ -2099,13 +2099,14 @@ function StandardConnectionSetupFlow({
     const hasCustomHeaderRefs = (savedConnection.credentialRefs ?? []).some(
       (ref) => ref.placement === "header" && ref.key?.toLowerCase() !== "authorization",
     );
+    const shouldPrefillExplicitAuth = editAuthRequested || savedConnection.status === "draft";
     const mappedAuth: GenericMcpAuthMode = savedConnection.authKind === "oauth"
       ? "oauth"
-      : hasCustomHeaderRefs
+      : shouldPrefillExplicitAuth && hasCustomHeaderRefs
         ? "custom_headers"
-        : savedConnection.authKind === "api_key"
+        : shouldPrefillExplicitAuth && savedConnection.authKind === "api_key"
           ? "bearer"
-          : savedConnection.authKind === "none"
+          : shouldPrefillExplicitAuth && savedConnection.authKind === "none"
             ? "none"
             : "auto";
     setLinkAuthMode(mappedAuth);
@@ -2127,11 +2128,21 @@ function StandardConnectionSetupFlow({
   // manual OAuth client requirements, bearer keys, or open servers upfront
   // without writing any draft rows or triggering dynamic client registration.
   useEffect(() => {
+    const trimmedLink = linkUrl.trim();
+    const isValidHttpUrl = (() => {
+      if (!trimmedLink) return false;
+      try {
+        const parsed = new URL(trimmedLink);
+        return (parsed.protocol === "https:" || parsed.protocol === "http:") && Boolean(parsed.hostname);
+      } catch {
+        return false;
+      }
+    })();
     if (
       step !== "key"
       || entry
       || zapierSource
-      || !linkUrl
+      || !isValidHttpUrl
       || !selectedCompanyId
       || typeof toolsApi.probeGenericMcp !== "function"
     ) {
@@ -2142,10 +2153,14 @@ function StandardConnectionSetupFlow({
     setLinkProbing(true);
     setLinkProbeResult(null);
     void toolsApi
-      .probeGenericMcp(selectedCompanyId, { link: linkUrl })
+      .probeGenericMcp(selectedCompanyId, { link: trimmedLink })
       .then((result) => {
         if (cancelled || !result) return;
         setLinkProbeResult(result);
+        if (probeGuidanceActiveRef.current) {
+          probeGuidanceActiveRef.current = false;
+          setLinkGuidance(null);
+        }
         if (result.suggestedName && !linkNameEditedRef.current) {
           setLinkName(result.suggestedName);
         }
@@ -2153,6 +2168,7 @@ function StandardConnectionSetupFlow({
           if (result.detectedAuth === "bearer") {
             setLinkNeedsKey(true);
           } else if (result.detectedAuth === "oauth_manual") {
+            probeGuidanceActiveRef.current = true;
             applyGenericConnectGuidance(genericConnectGuidance("oauth_manual_client_required", null));
           }
         }
@@ -2161,7 +2177,11 @@ function StandardConnectionSetupFlow({
         if (cancelled) return;
         const { code, providerError, upstreamStatus } = readOAuthApiErrorDetails(error);
         const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
-        setLinkGuidance((current) => current ?? guidance);
+        setLinkGuidance((current) => {
+          if (current) return current;
+          probeGuidanceActiveRef.current = true;
+          return guidance;
+        });
       })
       .finally(() => {
         if (!cancelled) setLinkProbing(false);
