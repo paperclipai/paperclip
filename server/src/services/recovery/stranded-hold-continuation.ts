@@ -1,3 +1,4 @@
+import { isTerminalProviderRefusal } from "../terminal-provider-refusal.js";
 import { continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
 import { STALE_BLOCK_MS } from "./assigned-work-invariant.js";
 
@@ -17,6 +18,7 @@ export type StrandedHoldRun = {
   errorCode: string | null;
   error: string | null;
   finishedAt: Date | null;
+  resultJson?: unknown;
   executionRecovery: { kind?: unknown; providerWorkStarted?: unknown } | null;
   retryOfRunId?: string | null;
   scheduledRetryReason?: string | null;
@@ -40,8 +42,9 @@ export function strandedHoldContinuesAutomatically(
 
 export function strandedRunCauseIsTemporary(
   run: Pick<StrandedHoldRun, "status" | "errorCode" | "error" | "executionRecovery" | "retryOfRunId" | "scheduledRetryReason"
-    | "contextSnapshot" | "runnerProfileJson">,
+    | "contextSnapshot" | "runnerProfileJson" | "resultJson">,
 ): boolean {
+  if (isTerminalProviderRefusal(run)) return false;
   return continuesAutomatically({ status: run.status, errorCode: run.errorCode, error: run.error,
     retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: run.contextSnapshot ?? null, runnerProfileJson: run.runnerProfileJson,
