@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
+import { inUuidArray } from "../../database-id-filter.js";
 import { parseObject } from "../../adapters/utils.js";
 import {
   OLDEST_DISPATCH_SHARE,
@@ -238,10 +239,10 @@ export async function agentQueueLinesForRuns(
   const agentIds = [...new Set(queuedRuns.map(run => run.agentId))];
   if (!agentIds.length) return result;
   const [agentRows, runningRows] = await Promise.all([
-    db.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))),
+    db.select().from(agents).where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentIds))),
     db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
       .from(heartbeatRuns)
-      .where(and(inArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
+      .where(and(inUuidArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
       .groupBy(heartbeatRuns.agentId),
   ]);
   const runningByAgent = new Map(runningRows.map(row => [row.agentId, Number(row.count)]));

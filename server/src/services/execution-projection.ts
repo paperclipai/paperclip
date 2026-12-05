@@ -16,6 +16,7 @@ import type { ExecutionProjection } from "@paperclipai/shared";
 import { EXECUTION_CONTROL_DEADLINE_MS } from "./execution-control-deadline.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { readTaskDrain } from "./task-admission.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
@@ -88,7 +89,7 @@ export async function executionProjectionsForRuns(
     .where(
       and(
         eq(heartbeatRuns.companyId, companyId),
-        inArray(heartbeatRuns.id, runIds),
+        inUuidArray(heartbeatRuns.id, runIds),
       ),
     ));
   const coordinators = await read(async () => db
@@ -97,7 +98,7 @@ export async function executionProjectionsForRuns(
     .where(
       and(
         eq(nativeRunFinalizations.companyId, companyId),
-        inArray(nativeRunFinalizations.runId, runIds),
+        inUuidArray(nativeRunFinalizations.runId, runIds),
       ),
     ));
   const issueIds = [
@@ -117,7 +118,7 @@ export async function executionProjectionsForRuns(
         .where(
           and(
             eq(issueThreadInteractions.companyId, companyId),
-            inArray(issueThreadInteractions.issueId, issueIds),
+            inUuidArray(issueThreadInteractions.issueId, issueIds),
             eq(issueThreadInteractions.status, "pending"),
           ),
         ))
@@ -135,7 +136,7 @@ export async function executionProjectionsForRuns(
         .where(
           and(
             eq(issueRecoveryActions.companyId, companyId),
-            inArray(issueRecoveryActions.sourceIssueId, issueIds),
+            inUuidArray(issueRecoveryActions.sourceIssueId, issueIds),
             inArray(issueRecoveryActions.status, [
               "active",
               "escalated",
@@ -165,7 +166,7 @@ export async function executionProjectionsForRuns(
       ))
       .where(and(
         eq(museRunnerAssignments.companyId, companyId),
-        inArray(museRunnerAssignments.runId, museRunIds),
+        inUuidArray(museRunnerAssignments.runId, museRunIds),
         inArray(museRunnerAssignments.status, ["offered", "claimed"]),
         isNull(museRunnerAssignments.nativeAcceptedAt),
       )));
@@ -185,7 +186,7 @@ export async function executionProjectionsForRuns(
       ))
       .where(and(
         eq(dotRunnerAssignments.companyId, companyId),
-        inArray(dotRunnerAssignments.runId, dotRunIds),
+        inUuidArray(dotRunnerAssignments.runId, dotRunIds),
         eq(dotRunnerAssignments.status, "offered"),
         isNull(dotRunnerAssignments.acceptedAt),
       )));
@@ -204,7 +205,7 @@ export async function executionProjectionsForRuns(
     .select({ id: agents.id, lifecycleState: agents.lifecycleState,
       lifecycleHolds: agents.lifecycleHolds,
       retryRequired: sql<boolean>`coalesce(${agents.lifecycleOperation}->>'retryRequired', 'false') = 'true'` })
-    .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, setupAgentIds)))) : [];
+    .from(agents).where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, setupAgentIds)))) : [];
   const setupByAgent = new Map(setupAgents.map(agent => [agent.id, agent]));
   // Only never-started runs wait on the agent's limit; their place in line is
   // read once per full agent, not once per run.
@@ -234,7 +235,7 @@ export async function executionProjectionsForRuns(
       where waiting.company_id = ${companyId}
         and waiting.origin_kind = 'routine_execution'
         and waiting.origin_id is not null
-        and waiting.id in (${sql.join(unstartedIssueIds.map(id => sql`${id}::uuid`), sql`, `)})`));
+        and ${inUuidArray(sql`waiting.id`, unstartedIssueIds)}`));
     for (const row of [...holders]) {
       if (!routineHolderByIssue.has(row.issueId)) routineHolderByIssue.set(row.issueId, row.holderIdentifier ?? ANOTHER_ROUTINE_TASK);
     }
@@ -247,14 +248,14 @@ export async function executionProjectionsForRuns(
       read(async () => db
         .select({ id: issues.id, executionRunId: issues.executionRunId })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, queuedIssueIds)))),
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, queuedIssueIds)))),
       read(async () => db
         .selectDistinctOn([heartbeatRuns.agentId, issueKey], { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, issueId: issueKey })
         .from(heartbeatRuns)
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.agentId, [...new Set(queuedRuns.map(run => run.agentId))]),
-          inArray(issueKey, queuedIssueIds),
+          inUuidArray(heartbeatRuns.agentId, [...new Set(queuedRuns.map(run => run.agentId))]),
+          sql`${issueKey} = any(${sql.param(queuedIssueIds)}::text[])`,
           inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
         ))
         .orderBy(heartbeatRuns.agentId, issueKey, desc(heartbeatRuns.createdAt))),
@@ -283,7 +284,7 @@ export async function executionProjectionsForRuns(
   const responseWaitIssues = responseWaitRuns.length ? await read(async () => db
     .select({ id: issues.id, status: issues.status, lastStatusDecisionId: issues.lastStatusDecisionId })
     .from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, [...new Set(responseWaitRuns.map(run => issueIdOf(run)!))])))) : [];
+    .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, [...new Set(responseWaitRuns.map(run => issueIdOf(run)!))])))) : [];
   const responseWaitIssueById = new Map(responseWaitIssues.map(row => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
