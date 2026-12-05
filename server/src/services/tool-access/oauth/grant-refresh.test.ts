@@ -95,7 +95,7 @@ describe("createOAuthGrantRefresh managed grant rotation", () => {
       accessTokenExpiresAt: new Date(fixedNow.getTime() + 30 * 60_000).toISOString(),
       includeRefreshToken: false,
     });
-    const clearOAuthGrantRefreshLease = vi.fn(async () => {});
+    const clearOAuthGrantRefreshLease = vi.fn(async () => grant);
     const refresh = createOAuthGrantRefresh({} as Db, {
       now: () => fixedNow,
       getConnectionRow: vi.fn(async () => makeManagedLinkedInConnection()),
