@@ -549,6 +549,11 @@ export const connectToolAppSchema = z.object({
 
 export type ConnectToolApp = z.infer<typeof connectToolAppSchema>;
 
+export const probeGenericMcpSchema = z.object({
+  link: z.string().trim().url().max(2000),
+});
+export type ProbeGenericMcp = z.infer<typeof probeGenericMcpSchema>;
+
 export const reconnectToolAppSchema = z.object({
   credentialValues: z.record(z.string().trim().min(1).max(200), z.string().min(1)),
 });

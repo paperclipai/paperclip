@@ -38,6 +38,7 @@ import {
   asBoolean,
   asNumber,
   asString,
+  commandPathCandidates,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 import { resolveEnvBillingIdentity, resolveManagedApiKeyBilling } from "./acp-billing.js";
@@ -181,12 +182,13 @@ export function resolveClaudeAcpBillingIdentity(
 ): { provider: string; biller: string; billingType: AdapterBillingType; preferRequestedModel?: true } {
   const connection = resolveManagedApiKeyBilling(ctx.config);
   if (connection) return connection;
-  const envConfig = parseObject(parseObject(ctx.config).env);
+  const config = parseObject(ctx.config);
+  const envConfig = parseObject(config.env);
   const target = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
     legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
   });
-  const considerHostEnv = target?.kind !== "remote";
+  const considerHostEnv = target?.kind !== "remote" && !config.managedAiConnection;
   const readEnvValue = (key: string): string => {
     const fromConfig = envConfig[key];
     if (typeof fromConfig === "string" && fromConfig.trim()) return fromConfig.trim();
@@ -523,8 +525,9 @@ async function findCommandOnPath(binName: string): Promise<string | null> {
   const pathValue = process.env.PATH ?? "";
   for (const segment of pathValue.split(path.delimiter)) {
     if (!segment) continue;
-    const candidate = path.join(segment, binName);
-    if (await pathExists(candidate)) return candidate;
+    for (const candidate of commandPathCandidates(segment, binName, { includeBareName: true })) {
+      if (await pathExists(candidate)) return candidate;
+    }
   }
   return null;
 }

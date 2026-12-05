@@ -536,7 +536,7 @@ export function AgentProviderConnection({
                   ? "Use your saved Claude subscription for this agent."
                   : canLogin
                     ? "Use the existing provider connection for this environment."
-                    : "This environment does not support browser sign-in. Choose a sign-in environment or connect with an API key."}
+                    : "This environment does not support browser sign-in. Connect with an API key instead."}
               </p>
             )}
           </div>

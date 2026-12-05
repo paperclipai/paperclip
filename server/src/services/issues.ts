@@ -58,6 +58,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -3822,7 +3823,8 @@ async function attachOwnedDraftImages(tx: DbTransaction, issue: typeof issues.$i
     actor.userId ? eq(assets.createdByUserId, actor.userId) : eq(assets.createdByAgentId, actor.agentId!)));
   for (const asset of owned) {
     if (!asset.objectKey.startsWith(`${issue.companyId}/assets/issues/drafts/`)) continue;
-    await tx.insert(issueAttachments).values({ companyId: issue.companyId, issueId: issue.id, assetId: asset.id }).onConflictDoNothing();
+    await tx.insert(issueAttachments).values({ companyId: issue.companyId, issueId: issue.id, assetId: asset.id, issueLevel: true })
+      .onConflictDoNothing();
   }
 }
 
@@ -4277,8 +4279,14 @@ async function readIssueBlockerAttentionBatch(
       explicitWaitCandidateIds,
       ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
     )) {
-      const interactionRows: Array<{ issueId: string }> = await dbOrTx
-        .select({ issueId: issueThreadInteractions.issueId })
+      const interactionRows: Array<{
+        issueId: string;
+        continuationPolicy: string;
+      }> = await dbOrTx
+        .select({
+          issueId: issueThreadInteractions.issueId,
+          continuationPolicy: issueThreadInteractions.continuationPolicy,
+        })
         .from(issueThreadInteractions)
         .where(
           and(
@@ -4290,8 +4298,20 @@ async function readIssueBlockerAttentionBatch(
             inArray(issueThreadInteractions.issueId, chunk),
           ),
         );
-      for (const row of interactionRows)
-        explicitWaitingIssueIds.add(row.issueId);
+      for (const row of interactionRows) {
+        const interactionHost = evidenceNodes.get(row.issueId);
+        const policyCanWake =
+          row.continuationPolicy === "wake_assignee" ||
+          row.continuationPolicy === "wake_assignee_on_accept";
+        if (
+          policyCanWake &&
+          interactionHost?.assigneeAgentId &&
+          interactionHost.status !== "done" &&
+          interactionHost.status !== "cancelled"
+        ) {
+          explicitWaitingIssueIds.add(row.issueId);
+        }
+      }
 
       const approvalRows: Array<{ issueId: string }> = await dbOrTx
         .select({ issueId: issueApprovals.issueId })
@@ -13997,13 +14017,23 @@ export function issueService(db: Db) {
       // The query below locks human comments on caller-owned transactions too,
       // sharing the fence with both question creation and Slack settlement.
       const issueQuery = dbOrTx
-        .select({ companyId: issues.companyId, conversationAgentId: issues.conversationAgentId })
+        .select({
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
+          conversationAgentId: issues.conversationAgentId,
+        })
         .from(issues)
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
       const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
-        .then((rows: Array<{ companyId: string; conversationAgentId: string | null }>) => rows[0] ?? null);
+        .then((rows: Array<{
+          companyId: string;
+          projectId: string | null;
+          executionPolicy: unknown;
+          conversationAgentId: string | null;
+        }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
 
@@ -14297,6 +14327,26 @@ export function issueService(db: Db) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
+        const resolvedSourceTrust =
+          options?.sourceTrust !== undefined
+            ? options.sourceTrust
+            : actor.agentId
+              ? await resolveActorSourceTrustForIssue({
+                  db: dbOrTx,
+                  issue: {
+                    id: issueId,
+                    companyId: issue.companyId,
+                    projectId: issue.projectId,
+                    executionPolicy: issue.executionPolicy,
+                  },
+                  actor: {
+                    actorType: "agent",
+                    actorId: actor.agentId,
+                    agentId: actor.agentId,
+                    runId: createdByRunId,
+                  },
+                })
+              : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
           companyId: issue.companyId,
           issueId,
@@ -14311,7 +14361,7 @@ export function issueService(db: Db) {
           metadata,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
-          sourceTrust: options?.sourceTrust ?? null,
+          sourceTrust: resolvedSourceTrust ?? null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
           ...(currentInsertTimestamp
             ? { updatedAt: currentInsertTimestamp }
@@ -14667,6 +14717,7 @@ export function issueService(db: Db) {
     createAttachment: async (input: {
       issueId: string;
       issueCommentId?: string | null;
+      issueLevel?: boolean;
       provider: string;
       objectKey: string;
       contentType: string;
@@ -14821,6 +14872,7 @@ export function issueService(db: Db) {
             issueId: issue.id,
             assetId: asset.id,
             issueCommentId: input.issueCommentId ?? null,
+            issueLevel: input.issueLevel === true && !input.issueCommentId,
             originatingRunId: registeredRunId,
           })
           .returning();

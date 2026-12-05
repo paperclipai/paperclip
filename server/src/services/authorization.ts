@@ -1,5 +1,5 @@
 import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
-import { readOncePerRequest } from "./authorization-read-scope.js";
+import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
@@ -1061,7 +1061,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
-    return db
+    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () => db
       .select()
       .from(principalPermissionGrants)
       .where(
@@ -1072,7 +1072,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           eq(principalPermissionGrants.permissionKey, permissionKey),
         ),
       )
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows[0] ?? null));
   }
 
   async function decidePrincipalGrant(input: {
