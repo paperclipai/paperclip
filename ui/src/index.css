@@ -481,7 +481,8 @@
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
   --motion-pane-width-reset: 200ms;
-  --motion-ease-pane-width-reset: ease-in-out;
+  --motion-ease-in-out: ease-in-out;
+  --motion-ease-pane-width-reset: var(--motion-ease-in-out);
   --motion-side-panel-tab: var(--motion-duration-fast);
 
   /* Portable side-panel geometry and hierarchy. These stay centralized so
@@ -5783,6 +5784,31 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+
+.agent-pause-status {
+  --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
+  width: calc(var(--pause-label-width, 0px) + var(--spacing) * 4);
+}
+.agent-pause-status[data-visible="false"] {
+  width: calc(var(--spacing) * 6);
+  opacity: 0;
+}
+.agent-pause-label { opacity: 0; }
+.agent-pause-label[data-active="true"] { opacity: 1; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-pause-status {
+    transition: width var(--pause-travel-duration) var(--motion-ease-in-out),
+      opacity var(--pause-travel-duration) linear;
+  }
+  .agent-pause-label {
+    transition: opacity calc(var(--motion-duration-instant) / 2) linear;
+  }
+  .agent-pause-label[data-active="true"] {
+    transition-duration: var(--motion-duration-instant);
+    transition-delay: var(--motion-duration-fast);
+  }
+}
 
 /* Tighten the header’s surrounding vertical space by one spacing step per edge. */
 .agent-character-header {

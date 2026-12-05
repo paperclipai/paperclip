@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { resolveAgentAppearance, type CharacterState } from "@paperclipai/shared";
+import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { cn } from "@/lib/utils";
 import { characterSlot, orgChartCharacterSlots } from "@/lib/agent-character-slot";
 import { AgentAvatar, avatarSizeClasses, type AgentAvatarProps } from "./AgentAvatar";
@@ -16,6 +17,7 @@ function loadCharacterModules() {
 export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   state?: CharacterState;
   motion?: "auto" | "still";
+  transitionStates?: boolean;
   trackingRegion?: RefObject<HTMLElement | null>;
   trackingScope?: "region" | "page";
   followCursor?: boolean;
@@ -23,7 +25,7 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   /** Org leadership cards may animate together, within a bounded canvas budget. */
   animationGroup?: "hero" | "org-chart";
 }
-export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
+export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
   const identity = useMemo(() => resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id), [appearance, agent?.appearance, agent?.id]);
   const root = useRef<HTMLSpanElement>(null), host = useRef<HTMLSpanElement>(null), player = useRef<Player | null>(null);
   const slotId = useRef(Symbol("agent-character"));
@@ -63,9 +65,12 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
     if (!player.current) return;
     void loadCharacterModules().then(([, library]) => {
       player.current?.setDefinition(library.characterDefinition(identity, muted));
-      player.current?.setAnimation(library.animationId(state));
+      const duration = transitionStates && root.current
+        ? parseCssTimeMs(getComputedStyle(root.current).getPropertyValue("--motion-duration-fast")) / 1000
+        : 0;
+      player.current?.setAnimation(library.animationId(state), duration);
     });
-  }, [identity, muted, state, ready]);
+  }, [identity, muted, state, ready, transitionStates]);
   return <span ref={root} role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : true}
     className={cn("relative inline-block shrink-0", avatarSizeClasses[size], className)}>
     <AgentAvatar agent={agent} appearance={identity} size={size < 256 ? 256 : size} name={name} pose={state} muted={muted} className={cn("size-full", ready && !identity.customAvatarAssetId && "invisible")} />
