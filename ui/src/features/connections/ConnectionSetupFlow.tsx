@@ -414,10 +414,16 @@ function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAg
   return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
 }
 
-function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+function oauthConfigRecord(
+  connection: Pick<ToolConnection, "config">,
+): Record<string, unknown> | null {
   const oauth = connection.config?.oauth;
-  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return undefined;
-  const value = (oauth as Record<string, unknown>).connectorSubjectAgentId;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return null;
+  return oauth as Record<string, unknown>;
+}
+
+function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+  const value = oauthConfigRecord(connection)?.connectorSubjectAgentId;
   return typeof value === "string" ? value : undefined;
 }
 
@@ -614,6 +620,42 @@ export interface ConnectionSetupFlowProps {
   onOAuthDeclined?: () => void;
   onPhaseChange?: (phase: "requested" | "authorizing" | "needs_retry") => void;
   onCancel?: () => void;
+}
+
+export interface DialogOAuthBaseline {
+  connectionId: string;
+  wasActive: boolean;
+  connectedAt: string | null;
+}
+
+export function connectionOAuthConnectedAt(
+  connection: Pick<ToolConnection, "config">,
+): string | null {
+  const connectedAt = oauthConfigRecord(connection)?.connectedAt;
+  return typeof connectedAt === "string" && connectedAt.trim() ? connectedAt : null;
+}
+
+export function dialogOAuthBaselineFor(
+  connection: Pick<ToolConnection, "id" | "status" | "firstSignInPending" | "config">,
+): DialogOAuthBaseline {
+  return {
+    connectionId: connection.id,
+    wasActive: connection.status === "active" && connection.firstSignInPending !== true,
+    connectedAt: connectionOAuthConnectedAt(connection),
+  };
+}
+
+export function hasDialogOAuthCompleted(
+  connection: Pick<ToolConnection, "id" | "status" | "firstSignInPending" | "config">,
+  baseline: DialogOAuthBaseline | null,
+  hasPopupReturnProof: boolean,
+): boolean {
+  if (connection.status !== "active" || connection.firstSignInPending === true) return false;
+  if (hasPopupReturnProof) return true;
+  if (!baseline || baseline.connectionId !== connection.id) return false;
+  if (!baseline.wasActive) return true;
+  const nextConnectedAt = connectionOAuthConnectedAt(connection);
+  return Boolean(nextConnectedAt && nextConnectedAt !== baseline.connectedAt);
 }
 
 /**
@@ -851,6 +893,11 @@ function StandardConnectionSetupFlow({
   const [completedResumeConnectionId, setCompletedResumeConnectionId] = useState<string | null>(null);
   const oauthPopupRef = useRef<Window | null>(null);
   const [dialogOAuthConnectionId, setDialogOAuthConnectionId] = useState<string | null>(null);
+  const dialogOAuthBaselineRef = useRef<DialogOAuthBaseline | null>(null);
+  const beginDialogOAuthTracking = useCallback((connection: ToolConnection) => {
+    dialogOAuthBaselineRef.current = dialogOAuthBaselineFor(connection);
+    setDialogOAuthConnectionId(connection.id);
+  }, []);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
   const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
@@ -965,7 +1012,7 @@ function StandardConnectionSetupFlow({
   }, [onPhaseChange]);
 
   useEffect(() => {
-    if (oauthPhase !== "redirecting") return;
+    if (oauthPhase !== "redirecting" || dialogOAuthConnectionId) return;
     const timer = window.setInterval(() => {
       if (!oauthPopupRef.current?.closed) return;
       setOAuthPhase("error");
@@ -974,7 +1021,7 @@ function StandardConnectionSetupFlow({
       onPhaseChange?.("needs_retry");
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [host, oauthPhase, onPhaseChange]);
+  }, [dialogOAuthConnectionId, host, oauthPhase, onPhaseChange]);
 
   const prepareAndOpenOAuth = useCallback(async (
     start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
@@ -1078,7 +1125,11 @@ function StandardConnectionSetupFlow({
       checking = true;
       try {
         const connection = await toolsApi.getConnection(dialogOAuthConnectionId, { fresh: true });
-        if (!cancelled && connection.status === "active" && connection.firstSignInPending !== true) {
+        if (
+          !cancelled &&
+          hasDialogOAuthCompleted(connection, dialogOAuthBaselineRef.current, Boolean(popupToClose))
+        ) {
+          dialogOAuthBaselineRef.current = null;
           setDialogOAuthConnectionId(null);
           setAuthorizationFallbackUrl(null);
           popupToClose?.close();
@@ -1114,10 +1165,8 @@ function StandardConnectionSetupFlow({
         return;
       }
       if (popup.closed) {
-        setDialogOAuthConnectionId(null);
-        setAuthorizationFallbackUrl(null);
-        setOAuthPhase("error");
-        setOAuthError("The sign-in window closed. Try again to finish connecting.");
+        oauthPopupRef.current = null;
+        await finishIfActivated(null);
         return;
       }
       const outcome = readOAuthWindowOutcome(popup, dialogOAuthConnectionId);
@@ -1616,16 +1665,16 @@ function StandardConnectionSetupFlow({
       setWorkspaceConsent(() => () => {
         onPhaseChange?.("authorizing");
         reserveOAuthPopup();
-        if (!connectionIntentId) setDialogOAuthConnectionId(connection.id);
+        if (!connectionIntentId) beginDialogOAuthTracking(connection);
         mutateOAuthStart(connection);
       });
       return;
     }
     onPhaseChange?.("authorizing");
     reserveOAuthPopup();
-    if (!connectionIntentId) setDialogOAuthConnectionId(connection.id);
+    if (!connectionIntentId) beginDialogOAuthTracking(connection);
     mutateOAuthStart(connection);
-  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, trackFirstSignInDraft]);
+  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, trackFirstSignInDraft, beginDialogOAuthTracking]);
 
   /**
    * Commit the Access step's agent reach for a connection. Shared by the
@@ -1809,7 +1858,7 @@ function StandardConnectionSetupFlow({
         const startUrl = result.auth.startUrl?.trim();
         if (startUrl && !connectionIntentId) {
           trackFirstSignInDraft(result.connection);
-          setDialogOAuthConnectionId(result.connectionId);
+          beginDialogOAuthTracking(result.connection);
           void prepareAndOpenOAuth({ authorizationUrl: startUrl, handoff: result.auth.handoff });
         } else startOAuth(result.connection);
         return;
