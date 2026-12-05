@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { OpenCodeServerDriver } from "./opencode-server-driver.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 
-it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "idle-stall", "tool-idle-stall", "empty-again", "request-fails", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing", "tool-work-text", "tool-work-empty", "tool-work-text-finish-markup", "tool-work-text-work-markup", "finish-markup-first-reply", "stale-tool-work"] as const)("handles an empty OpenCode response: %s", async mode => {
+it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "idle-stall", "tool-idle-stall", "empty-again", "request-fails", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing", "tool-work-text", "tool-work-empty", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-text-work-markup", "tool-work-text-mixed-markup", "finish-markup-first-reply", "stale-tool-work"] as const)("handles an empty OpenCode response: %s", async mode => {
   const root = await mkdtemp(join(tmpdir(), "opencode-empty-response-"));
   const command = join(root, "fake-opencode.mjs");
   await copyFile(resolve("test/fixtures/fake-opencode-server.mjs"), command);
@@ -27,6 +27,10 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
   // correction returned the requested answer, a blank line, then the
   // completion call written as DSML text.
   const recordedWorkMarkup = recordedMarkup.replace("paperclip_paperclip_finish", "paperclip_call_assigned_tool");
+  // A work call in DeepSeek's call-token form names no tool the runner can
+  // read, so a readable completion call after it cannot vouch for the reply.
+  const unreadableWorkThenFinish = `\n\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>bash\n${recordedMarkup.trimStart()}`;
+  const textFirstMarkup = mode === "tool-work-text-work-markup" ? recordedWorkMarkup : mode === "tool-work-text-mixed-markup" ? unreadableWorkThenFinish : recordedMarkup;
   const leakedText = mode === "closing-markup" ? recordedClosingMarkup : mode === "control-token-reply" ? recordedControlTokenReply : recordedMarkup;
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -107,8 +111,9 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
             emit({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
             return;
           }
-          if (mode === "finish-markup-first-reply" && number === 1 || ["tool-work-text-finish-markup", "tool-work-text-work-markup"].includes(mode) && number === 3) {
-            const text = `${number === 1 ? "Premature prose before a textual call." : "Here is the actual final answer."}${mode === "tool-work-text-work-markup" ? recordedWorkMarkup : recordedMarkup}`;
+          if (mode === "finish-markup-first-reply" && number === 1 || mode.startsWith("tool-work-text-") && number === 3) {
+            const prose = number === 1 ? "Premature prose before a textual call." : `Here is the actual final answer.${mode === "tool-work-text-finish-markup-control" ? "<｜end▁of▁sentence｜>" : ""}`;
+            const text = `${prose}${textFirstMarkup}`;
             emit({ type: "message.part.updated", properties: { sessionID, part: { id: `part-${number}-text`, messageID, sessionID, type: "text", text, time: { start: 1, end: 2 } } } });
             emit({ type: "session.idle", properties: { sessionID } });
             emit({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
@@ -164,7 +169,7 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
     }
     await vi.advanceTimersByTimeAsync(mode.endsWith("idle-stall") ? 20_001 : mode === "slow-native-tool" ? 1_999 : 5_001);
     const events = await completed;
-    const succeeds = ["stale-tool-work", "tool-work-text", "tool-work-text-finish-markup", "finish-markup-first-reply", "reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing"].includes(mode);
+    const succeeds = ["stale-tool-work", "tool-work-text", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "finish-markup-first-reply", "reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing"].includes(mode);
     expect(events.at(-1)?.eventType).toBe(succeeds ? "turn.completed" : "turn.failed");
     expect(events.filter(event => event.eventType === "turn.started")).toHaveLength(1);
     expect(events.every(event => !event.turnId || event.turnId === turnId)).toBe(true);
@@ -180,19 +185,21 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
       expect(JSON.stringify(prompts[2]!.parts)).toContain("Start this response with a short plain-text final answer");
       expect(JSON.stringify(prompts[2]!.parts)).toContain("After that text, submit paperclip_finish");
     }
-    if (mode.endsWith("-markup") || mode === "finish-markup-first-reply") {
+    if (mode.startsWith("tool-work-text-") || mode === "finish-markup-first-reply") {
       // The textual call never reaches the person. Only an answer the
       // text-first correction requested, followed by nothing but the
       // completion call, is kept; prose beside a textual work call, or in an
       // ordinary reply, stays discarded.
       const assistantText = events.filter(event => event.payload.kind === "agentMessage").map(event => String(event.payload.text ?? ""));
       expect(assistantText.join("")).not.toContain("DSML");
+      expect(assistantText.join("")).not.toContain("<｜");
       expect(final.map(event => event.payload.text).join("")).not.toContain("Premature prose");
+      const keepsAnswer = ["tool-work-text-finish-markup", "tool-work-text-finish-markup-control"].includes(mode);
       const kept = events.some(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_textual_completion_call_discarded");
-      expect(kept).toBe(mode === "tool-work-text-finish-markup");
-      expect(events.some(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_tool_call_markup_discarded")).toBe(mode !== "tool-work-text-finish-markup");
+      expect(kept).toBe(keepsAnswer);
+      expect(events.some(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_tool_call_markup_discarded")).toBe(!keepsAnswer);
     }
-    if (mode === "tool-work-empty" || mode === "tool-work-text-work-markup") expect(events.at(-1)?.payload).toMatchObject({ error: { code: "opencode_empty_response",
+    if (["tool-work-empty", "tool-work-text-work-markup", "tool-work-text-mixed-markup"].includes(mode)) expect(events.at(-1)?.payload).toMatchObject({ error: { code: "opencode_empty_response",
       message: "OpenCode ended without a final answer or accepted completion report after two corrections." } });
     if (prompts.length >= 2) {
       expect(prompts[0]!.variant).toBe(mode === "empty-again" || mode === "reply" || mode.startsWith("reasoning-echo") ? "paperclip-default" : "paperclip-no-reasoning");

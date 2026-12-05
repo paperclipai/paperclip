@@ -917,18 +917,19 @@ class OpenCodeHarnessSession implements HarnessSession {
 
   /**
    * The answer from a text-first correction reply whose only tool-call markup
-   * is the completion call written as text, or "". Any other textual call
-   * keeps the whole reply discarded: prose beside it may describe work that
-   * never ran.
+   * is the completion call written as text, or "". Any other textual call,
+   * or one whose name cannot be read, keeps the whole reply discarded: prose
+   * beside it may describe work that never ran. The answer ends at the first
+   * model control token or markup, whichever comes first.
    */
-  #textFirstAnswerBeforeTextualCompletion(turnId: string, content: string, markupStart: number): string {
+  #textFirstAnswerBeforeTextualCompletion(turnId: string, content: string, markupStart: number, controlStart: number): string {
     const recovery = this.#emptyResponseRecovery;
     if (recovery?.turnId !== turnId || recovery.attempt !== 2) return "";
-    const answer = content.slice(0, markupStart).trim();
+    const answer = content.slice(0, controlStart >= 0 ? Math.min(controlStart, markupStart) : markupStart).trim();
     if (!answer) return "";
     const names = toolCallMarkupNames(content.slice(markupStart));
     const terminal = (name: string) => [PRP_COMPLETION_TOOL_NAME, PRP_BLOCK_TOOL_NAME].includes(canonicalOpenCodeMcpToolName(name) as typeof PRP_COMPLETION_TOOL_NAME);
-    return names.length > 0 && names.every(terminal) ? answer : "";
+    return names !== null && names.length > 0 && names.every(terminal) ? answer : "";
   }
 
   #recoverEmptyResponse(turnId: string): boolean {
@@ -2395,7 +2396,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         );
         return;
       }
-      const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart) : "";
+      const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
       if (textFirstAnswer) {
         // The text-first correction asked for exactly this shape: an answer,
         // then the completion call. Only the completion call was written as
