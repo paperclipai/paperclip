@@ -948,7 +948,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(92);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1706,4 +1706,72 @@ it("uses Slack MCP user OAuth endpoints and includes user-scope and MCP prerequi
   expect(mcpOAuth.defaults?.scopesHint).toContain("search:read.public");
   expect(mcpOAuth.guidanceMd).toContain("User Token Scopes");
   expect(mcpOAuth.guidanceMd).toContain("Model Context Protocol");
+});
+
+describe("SpreadJam and Okara first-class remote MCP connectors", () => {
+  it("registers SpreadJam with OAuth + API key methods, X-Jam-Project pinning, and URL matching", () => {
+    const spreadjam = getConnectableAppDefinition("spreadjam");
+    expect(spreadjam).toBeDefined();
+    expect(spreadjam!.name).toBe("SpreadJam");
+    expect(spreadjam!.branding).toEqual({ logoUrl: "/brands/apps/spreadjam.svg" });
+    expect(spreadjam!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(spreadjam!.agentInstructions?.id).toBe("spreadjam-default-v1");
+    expect(getAppDefinitionForUrl("https://api.spreadjam.com/mcp")?.slug).toBe("spreadjam");
+
+    const oauth = spreadjam!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr", "customer"],
+      defaults: { serverUrl: "https://api.spreadjam.com/mcp" },
+      riskTier: "S4",
+    });
+    expect(oauth!.defaults?.scopesHint).toBeUndefined();
+    expect(oauth!.tenantFields).toEqual([
+      expect.objectContaining({
+        key: "projectId",
+        advanced: true,
+        transport: { location: "header", name: "X-Jam-Project" },
+      }),
+    ]);
+
+    const apiKey = spreadjam!.methods.find((method) => method.key === "mcp-api-key");
+    expect(apiKey).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      ownershipModes: ["customer"],
+      defaults: { serverUrl: "https://api.spreadjam.com/mcp" },
+      keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+      riskTier: "S4",
+    });
+    expect(apiKey!.credentialFields).toEqual([
+      expect.objectContaining({ key: "authorization", placeholder: "sk_...", secret: true }),
+    ]);
+  });
+
+  it("registers Okara with light/dark branding, URL matching, and least-privilege read/write OAuth scopes", () => {
+    const okara = getConnectableAppDefinition("okara");
+    expect(okara).toBeDefined();
+    expect(okara!.name).toBe("Okara");
+    expect(okara!.branding).toEqual({
+      logoUrl: "/brands/apps/okara.svg",
+      darkLogoUrl: "/brands/apps/okara-dark.svg",
+    });
+    expect(okara!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(getAppDefinitionForUrl("https://okara.ai/api/mcp")?.slug).toBe("okara");
+
+    const oauth = okara!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr", "customer"],
+      defaults: {
+        serverUrl: "https://okara.ai/api/mcp",
+        scopesHint: ["mcp:read", "mcp:write"],
+      },
+      riskTier: "S3",
+    });
+    expect(oauth!.defaults?.scopesHint).not.toContain("mcp:publish");
+    expect(oauth!.defaults?.scopesHint).not.toContain("mcp:spend");
+  });
 });
