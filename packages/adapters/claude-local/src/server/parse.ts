@@ -7,10 +7,6 @@ import {
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
 
-// The legacy login-prompt markers. The Claude CLI prints these words when it
-// asks the user to log in. The detector matches them only against Claude's own
-// output, never against the stream-json events that carry the prompt, the
-// assistant prose, or the tool output. See detectClaudeLoginRequired.
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
@@ -237,9 +233,6 @@ function collectClaudeTerminalText(parsed: Record<string, unknown>): string {
     .join("\n");
 }
 
-// Collect the text of the assistant events that the CLI flags with an error
-// field. The CLI writes its own failures, such as a login prompt, this way, so
-// the text is Claude's output and not the model's prose.
 function collectClaudeAssistantErrorText(stdout: string): string {
   const texts: string[] = [];
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -276,20 +269,13 @@ export function detectClaudeLoginRequired(input: {
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
 
-  // The login-prompt markers match the plain-text stdout lines, stderr, and
-  // Claude's own failure text. With a result event, that is the terminal text
-  // of a failed run, so a success summary that repeats a marker stays healthy.
-  // Without one, it is the text of the CLI's error-flagged assistant events.
-  const plainStdoutLines = input.stdout
-    .split(/\r?\n/)
-    .filter((line) => parseJson(line.trim()) === null);
   const claudeFailureText =
     parsed === null
       ? collectClaudeAssistantErrorText(input.stdout)
       : claudeResultIndicatesAuthFailure(parsed)
         ? collectClaudeTerminalText(parsed)
         : "";
-  const promptLines = [claudeFailureText, ...plainStdoutLines, input.stderr]
+  const promptLines = [claudeFailureText, input.stderr]
     .join("\n")
     .split(/\r?\n/)
     .map((line) => line.trim())
