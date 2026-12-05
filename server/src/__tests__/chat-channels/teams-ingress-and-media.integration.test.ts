@@ -1640,6 +1640,7 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
         const { callbacks, endpoint, runtime, service } =
           await configuredTeamsEndpoint(fixture, { storage: storage.storage });
         let pinned: ReturnType<typeof createChatSdkEndpointRuntime> | undefined;
+        let httpPost: { mockRestore(): void } | undefined;
         try {
           if (surface === "group") {
             await service.update(
@@ -1713,26 +1714,18 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
             await pinned.initialize();
             const app = (
               pinned.getProviderAdapter() as unknown as {
-                app: {
-                  activitySender: {
-                    client: {
-                      post(
-                        url: string,
-                        body: unknown,
-                      ): Promise<{ data: unknown }>;
-                    };
-                  };
-                };
+                app: { api: { http: object } };
               }
             ).app;
-            vi.spyOn(app.activitySender.client, "post").mockImplementation(
-              async (url, body) => {
-                httpBodies.push({ url, body });
-                return {
-                  data: { id: `teams-http-receipt-${httpBodies.length}` },
-                };
-              },
-            );
+            const http = Object.getPrototypeOf(app.api.http) as {
+              post(url: string, body: unknown): Promise<{ data: unknown }>;
+            };
+            httpPost = vi.spyOn(http, "post").mockImplementation(async (url, body) => {
+              httpBodies.push({ url, body });
+              return {
+                data: { id: `teams-http-receipt-${httpBodies.length}` },
+              };
+            });
           }
           const originalThread = providerRuntime.thread.bind(providerRuntime);
           let pictureAttempts = 0;
@@ -1891,13 +1884,17 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
           expect(providerRuntime.posts).toHaveLength(sentCount);
           expect(pictureAttempts).toBe(denied || fallback ? 0 : 1);
         } finally {
-          await service.configure(
-            endpoint.id,
-            { action: "remove" },
-            "owner-user",
-          );
-          await service.shutdown();
-          await pinned?.shutdown();
+          try {
+            await service.configure(
+              endpoint.id,
+              { action: "remove" },
+              "owner-user",
+            );
+            await service.shutdown();
+            await pinned?.shutdown();
+          } finally {
+            httpPost?.mockRestore();
+          }
         }
       },
     );
