@@ -1353,7 +1353,7 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
     const otherCause = await dispatchedRun(await committerIntent("native_provider_overloaded"));
     expect(await isFailedTurnContinuationRun(db, otherCause, issueId)).toBe(false);
 
-    const copiedIntent = { ...firstAttempt, contextSnapshot: { issueId, nativeStatusWakeIntentId: intentId } };
+    const copiedIntent = { ...otherCause, contextSnapshot: { issueId, nativeStatusWakeIntentId: intentId } };
     expect(await isFailedTurnContinuationRun(db, copiedIntent, issueId)).toBe(false);
   });
 });
