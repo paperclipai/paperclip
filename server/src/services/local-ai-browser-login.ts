@@ -88,6 +88,12 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
         CLAUDE_CONFIG_DIR: provider === "anthropic" ? home : process.env.CLAUDE_CONFIG_DIR,
         CODEX_HOME: provider === "openai" ? home : process.env.CODEX_HOME,
         BROWSER: "true",
+        // The local parser validates the complete OAuth request, including PKCE
+        // and the pinned callback. New Claude versions default to opaque links.
+        ...(provider === "anthropic" ? {
+          CLAUDE_CODE_FULL_SIGN_IN_LINK: "1",
+          CLAUDE_CODE_DISABLE_MOUSE: "1",
+        } : {}),
       };
       return new Promise((resolve, reject) => {
         child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
