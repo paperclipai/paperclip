@@ -7,6 +7,7 @@ import {
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { isValidOpenCodeModelId } from "../index.js";
+import { applyOpenCodeProviderEnvAliases } from "./runtime-config.js";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 const MODELS_DISCOVERY_TIMEOUT_MS = 20_000;
@@ -159,10 +160,16 @@ export async function discoverOpenCodeModels(
     // image). Fall back to process.env.HOME.
   }
   // Prevent OpenCode from writing an opencode.json into the working directory.
+  // Apply Google alias independently to host and explicit envs before merging so
+  // an explicit blank GOOGLE_GENERATIVE_AI_API_KEY cannot be repopulated by an
+  // ambient host GEMINI_API_KEY, while an explicit GEMINI_API_KEY still overrides
+  // an ambient host GOOGLE_GENERATIVE_AI_API_KEY.
+  const aliasedHostEnv = applyOpenCodeProviderEnvAliases(normalizeEnv(process.env));
+  const aliasedExplicitEnv = applyOpenCodeProviderEnvAliases(env);
   const runtimeEnv = normalizeEnv(
     ensurePathInEnv({
-      ...process.env,
-      ...env,
+      ...aliasedHostEnv,
+      ...aliasedExplicitEnv,
       ...(resolvedHome ? { HOME: resolvedHome } : {}),
       OPENCODE_DISABLE_PROJECT_CONFIG: "true",
     }),

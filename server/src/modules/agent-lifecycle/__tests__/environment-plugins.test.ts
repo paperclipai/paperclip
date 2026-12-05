@@ -289,6 +289,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const users = { environmentId: boundEnvironmentId, inheritsDefault: false };
     const id = await agent(boundEnvironmentId, { lifecycleRequiredPluginIds: [boundPluginId] });
     await expect(assertAgentsReadyForEnvironmentChange(db, bound, sibling, users)).rejects.toThrow("need setup first");
+    await db.update(agents).set({ lifecycleState: "preparing", status: "paused" }).where(eq(agents.id, id));
+    await expect(assertAgentsReadyForEnvironmentChange(db, bound, sibling, users)).rejects.toThrow("need setup first");
     await expect(assertAgentsReadyForEnvironmentChange(db, bound, bound, users)).resolves.toBeUndefined();
     await db.update(agents).set({ lifecycleState: "paused", status: "paused" }).where(eq(agents.id, id));
     await expect(assertAgentsReadyForEnvironmentChange(db, bound, sibling, users)).resolves.toBeUndefined();

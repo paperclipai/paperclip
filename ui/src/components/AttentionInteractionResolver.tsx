@@ -40,6 +40,8 @@ interface AttentionInteractionResolverProps {
   audienceStated?: boolean;
   /** Successful updates include partial item reviews; inspect status before settling the whole card. */
   onResolved?: (interaction?: IssueThreadInteraction) => void;
+  /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
+  initialInteraction?: IssueThreadInteraction | null;
 }
 
 export function replaceResolvedInteraction(
@@ -77,21 +79,29 @@ export function AttentionInteractionResolver({
   artifactRow,
   shareReviseDraft,
   onResolved,
+  initialInteraction,
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
   const confirmAction = useAttentionActionConfirmation();
 
-  const { data: interactions, isLoading, error } = useQuery({
+  const hydratedInitialInteraction = useMemo<IssueThreadInteraction | null>(() => {
+    return initialInteraction && initialInteraction.id === interactionId && isIssueThreadInteraction(initialInteraction)
+      ? initialInteraction
+      : null;
+  }, [initialInteraction, interactionId]);
+
+  const { data: interactions, isLoading } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
-    enabled: !!issueId,
+    enabled: !!issueId && !hydratedInitialInteraction,
     refetchInterval: (query) => interactionReadinessRefetchInterval(query.state.data),
   });
 
   const interaction = useMemo<IssueThreadInteraction | null>(() => {
     const match = (interactions ?? []).find((entry) => entry.id === interactionId);
-    return match && isIssueThreadInteraction(match) ? match : null;
-  }, [interactions, interactionId]);
+    if (match && isIssueThreadInteraction(match)) return match;
+    return hydratedInitialInteraction;
+  }, [interactions, interactionId, hydratedInitialInteraction]);
 
   const invalidate = (resolvedInteraction?: IssueThreadInteraction) => {
     // Cancel old reads before publishing the write's canonical response.
@@ -144,7 +154,7 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
-  if (isLoading) {
+  if (!interaction && isLoading) {
     return (
       <div className="space-y-3 py-3">
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -155,7 +165,7 @@ export function AttentionInteractionResolver({
     );
   }
 
-  if (error || !interaction) {
+  if (!interaction) {
     return (
       <div className="space-y-3 py-3">
         <p className="text-xs text-muted-foreground">

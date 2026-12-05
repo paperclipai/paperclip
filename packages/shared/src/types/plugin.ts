@@ -517,6 +517,7 @@ export interface PluginUiSlotDeclaration {
    */
   taskSidePanel?: {
     availabilityPath: string;
+    closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
   };

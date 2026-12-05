@@ -32,11 +32,13 @@ import {
 import { createCodexTaskEnvelope } from "../../contracts/codex.js";
 import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSAGE } from "../../contracts/completion-result.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
+import { createSanitizedOpenCodeRunnerEnvironment } from "../../live/runnerd-codex-transport.js";
 import { localIntegrityBoundaryGolden } from "../../../test-support/local-integrity-boundary-golden.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import {
   OpenCodeServerDriver,
   openCodeServerDriverInternals,
+  resolvePinnedOpenCodeCommand,
 } from "./opencode-server-driver.js";
 import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
 
@@ -1299,6 +1301,436 @@ describe("OpenCodeServerDriver", () => {
       await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
     }
   });
+
+  it("keeps direct Google provider keys out of OpenCode env and proxies Gemini requests with session-scoped auth", async () => {
+    await chmod(fixture, 0o755);
+    const geminiKey = "synthetic-direct-gemini-key";
+    const explicitGenAiKey = "synthetic-explicit-google-genai-key";
+    const openaiKey = "synthetic-unrelated-openai-key";
+    const openrouterKey = "synthetic-unrelated-openrouter-key";
+    let redirect = false;
+    const received: Array<{ apiKey: string | undefined; body: unknown }> = [];
+    const upstream = createHttpServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      request.on("end", () => {
+        if (redirect) {
+          response.writeHead(307, { location: "https://attacker.invalid/v1beta" }).end();
+          return;
+        }
+        received.push({
+          apiKey: typeof request.headers["x-goog-api-key"] === "string" ? request.headers["x-goog-api-key"] : undefined,
+          body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+        });
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ candidates: [] }));
+      });
+    });
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("Could not bind mock upstream");
+    upstreamTransport.endpoint = `http://127.0.0.1:${address.port}`;
+    upstreamTransport.urls = [];
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-direct-keys-"));
+    roots.push(root);
+    const command = join(root, "direct-key-probe.mjs");
+    await writeFile(command, [
+      `#!${process.execPath}`,
+      'import { writeFile } from "node:fs/promises";',
+      'import { join } from "node:path";',
+      'await writeFile(join(process.env.XDG_DATA_HOME, "direct-keys.json"), JSON.stringify({',
+      '  gemini: process.env.GEMINI_API_KEY ?? null,',
+      '  googleGenAi: process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? null,',
+      '  openai: process.env.OPENAI_API_KEY ?? null,',
+      '  openrouter: process.env.OPENROUTER_API_KEY ?? null,',
+      '}));',
+      `await import(${JSON.stringify(fixture)});`,
+    ].join("\n"), { mode: 0o755 });
+    const previousGemini = process.env.GEMINI_API_KEY;
+    const previousGoogleGenAi = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    const previousOpenAi = process.env.OPENAI_API_KEY;
+    const previousOpenRouter = process.env.OPENROUTER_API_KEY;
+    try {
+      const driver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command,
+        runtimeDirectory: root,
+        environment: {
+          PATH: process.env.PATH,
+          GEMINI_API_KEY: geminiKey,
+          OPENAI_API_KEY: openaiKey,
+          OPENROUTER_API_KEY: openrouterKey,
+        },
+      });
+      const session = await driver.openSession({ runId: "direct-google", normalizedSessionId: "direct-google", workingDirectory: root });
+      let googleProxyUrl = "";
+      try {
+        const observed = JSON.parse(await readFile(join(root, "direct-google", "data", "direct-keys.json"), "utf8"));
+        expect(observed).toEqual({
+          gemini: null,
+          googleGenAi: null,
+          openai: null,
+          openrouter: null,
+        });
+        const configText = await readFile(join(root, "direct-google", "config", "opencode", "opencode.json"), "utf8");
+        expect(configText).not.toContain(geminiKey);
+        const config = JSON.parse(configText);
+        const { baseURL, apiKey } = config.provider.google.options;
+        expect(config.provider.google.npm).toBeUndefined();
+        expect(baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1beta$/);
+        expect(apiKey).not.toBe(geminiKey);
+        googleProxyUrl = `${baseURL}/models/gemini-2.5-flash:streamGenerateContent?alt=sse`;
+        const payload = { contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+        expect((await fetch(googleProxyUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(401);
+        expect((await fetch(`${baseURL}/models/wrong-model:streamGenerateContent?alt=sse`, { method: "POST", headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(404);
+        expect((await fetch(`${baseURL}/models/gemini-2.5-flash:streamGenerateContent?key=injected`, { method: "POST", headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(404);
+        expect((await fetch(googleProxyUrl, { method: "POST", headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(200);
+        expect(received).toEqual([{ apiKey: geminiKey, body: payload }]);
+        expect(upstreamTransport.urls).toEqual(["https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"]);
+        redirect = true;
+        expect((await fetch(googleProxyUrl, { method: "POST", headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(502);
+        redirect = false;
+      } finally {
+        await session.close({ reason: "test" });
+      }
+      await expect(fetch(googleProxyUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).rejects.toThrow();
+
+      // Explicit GOOGLE_GENERATIVE_AI_API_KEY takes precedence over GEMINI_API_KEY.
+      received.length = 0;
+      upstreamTransport.urls = [];
+      const explicitDriver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command,
+        runtimeDirectory: root,
+        environment: {
+          PATH: process.env.PATH,
+          GEMINI_API_KEY: geminiKey,
+          GOOGLE_GENERATIVE_AI_API_KEY: explicitGenAiKey,
+        },
+      });
+      const explicitSession = await explicitDriver.openSession({ runId: "direct-google-explicit", normalizedSessionId: "direct-google-explicit", workingDirectory: root });
+      try {
+        const observed = JSON.parse(await readFile(join(root, "direct-google-explicit", "data", "direct-keys.json"), "utf8"));
+        expect(observed).toEqual({ gemini: null, googleGenAi: null, openai: null, openrouter: null });
+        const config = JSON.parse(await readFile(join(root, "direct-google-explicit", "config", "opencode", "opencode.json"), "utf8"));
+        const { baseURL, apiKey } = config.provider.google.options;
+        const response = await fetch(`${baseURL}/models/gemini-2.5-flash:generateContent`, {
+          method: "POST",
+          headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [] }),
+        });
+        expect(response.status).toBe(200);
+        expect(received).toEqual([{ apiKey: explicitGenAiKey, body: { contents: [] } }]);
+        expect(upstreamTransport.urls).toEqual(["https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"]);
+      } finally {
+        await explicitSession.close({ reason: "test" });
+      }
+
+      // Omitting environment must never leak ambient host direct provider keys or start a proxy from them.
+      process.env.GEMINI_API_KEY = "ambient-host-gemini-key";
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY = "ambient-host-google-genai-key";
+      process.env.OPENAI_API_KEY = "ambient-host-openai-key";
+      process.env.OPENROUTER_API_KEY = "ambient-host-openrouter-key";
+      const ambientDriver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command,
+        runtimeDirectory: root,
+      });
+      const ambientSession = await ambientDriver.openSession({
+        runId: "direct-google-no-ambient",
+        normalizedSessionId: "direct-google-no-ambient",
+        workingDirectory: root,
+      });
+      try {
+        const observed = JSON.parse(await readFile(join(root, "direct-google-no-ambient", "data", "direct-keys.json"), "utf8"));
+        expect(observed).toEqual({ gemini: null, googleGenAi: null, openai: null, openrouter: null });
+        const config = JSON.parse(await readFile(join(root, "direct-google-no-ambient", "config", "opencode", "opencode.json"), "utf8"));
+        expect(config.provider.google.options).toBeUndefined();
+      } finally {
+        await ambientSession.close({ reason: "test" });
+      }
+
+      // Runnerd environment sanitization strips conflicting host Google keys so an explicit run GEMINI_API_KEY wins.
+      const sanitizedConflicting = createSanitizedOpenCodeRunnerEnvironment({
+        PATH: process.env.PATH,
+        GEMINI_API_KEY: geminiKey,
+      });
+      expect(sanitizedConflicting.GEMINI_API_KEY).toBe(geminiKey);
+      expect(sanitizedConflicting.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+      expect(sanitizedConflicting.OPENAI_API_KEY).toBeUndefined();
+      expect(sanitizedConflicting.OPENROUTER_API_KEY).toBeUndefined();
+
+      const sanitizedAmbientOnly = createSanitizedOpenCodeRunnerEnvironment(undefined);
+      expect(sanitizedAmbientOnly.GEMINI_API_KEY).toBeUndefined();
+      expect(sanitizedAmbientOnly.GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+      expect(sanitizedAmbientOnly.OPENAI_API_KEY).toBeUndefined();
+      expect(sanitizedAmbientOnly.OPENROUTER_API_KEY).toBeUndefined();
+
+      const sanitizedExplicitOpenRouter = createSanitizedOpenCodeRunnerEnvironment({
+        PATH: process.env.PATH,
+        OPENROUTER_API_KEY: openrouterKey,
+      });
+      expect(sanitizedExplicitOpenRouter.OPENROUTER_API_KEY).toBe(openrouterKey);
+
+      received.length = 0;
+      const conflictingDriver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command,
+        runtimeDirectory: root,
+        environment: sanitizedConflicting,
+      });
+      const conflictingSession = await conflictingDriver.openSession({
+        runId: "direct-google-host-conflict",
+        normalizedSessionId: "direct-google-host-conflict",
+        workingDirectory: root,
+      });
+      try {
+        const observed = JSON.parse(await readFile(join(root, "direct-google-host-conflict", "data", "direct-keys.json"), "utf8"));
+        expect(observed).toEqual({ gemini: null, googleGenAi: null, openai: null, openrouter: null });
+        const config = JSON.parse(await readFile(join(root, "direct-google-host-conflict", "config", "opencode", "opencode.json"), "utf8"));
+        const { baseURL, apiKey } = config.provider.google.options;
+        expect((await fetch(`${baseURL}/models/gemini-2.5-flash:streamGenerateContent?alt=sse`, {
+          method: "POST",
+          headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [] }),
+        })).status).toBe(200);
+        expect(received).toEqual([{ apiKey: geminiKey, body: { contents: [] } }]);
+      } finally {
+        await conflictingSession.close({ reason: "test" });
+      }
+    } finally {
+      upstreamTransport.endpoint = "";
+      if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = previousGemini;
+      if (previousGoogleGenAi === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      else process.env.GOOGLE_GENERATIVE_AI_API_KEY = previousGoogleGenAi;
+      if (previousOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previousOpenAi;
+      if (previousOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = previousOpenRouter;
+      await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
+    }
+  });
+
+  it.each([
+    {
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      envKey: "ANTHROPIC_API_KEY",
+      secret: "synthetic-anthropic-key",
+      requestPath: "/messages",
+      expectedUpstreamUrl: "https://api.anthropic.com/v1/messages",
+      authHeader: "x-api-key",
+      extraHeaders: { "anthropic-version": "2023-06-01", "anthropic-beta": "structured-outputs-2025-11-13" },
+    },
+    {
+      provider: "openai",
+      model: "gpt-5",
+      envKey: "OPENAI_API_KEY",
+      secret: "synthetic-openai-key",
+      requestPath: "/responses",
+      expectedUpstreamUrl: "https://api.openai.com/v1/responses",
+      authHeader: "authorization",
+      extraHeaders: {},
+    },
+    {
+      provider: "xai",
+      model: "grok-3",
+      envKey: "XAI_API_KEY",
+      secret: "synthetic-xai-key",
+      requestPath: "/chat/completions",
+      expectedUpstreamUrl: "https://api.x.ai/v1/chat/completions",
+      authHeader: "authorization",
+      extraHeaders: {},
+    },
+    {
+      provider: "groq",
+      model: "llama-3.3-70b-versatile",
+      envKey: "GROQ_API_KEY",
+      secret: "synthetic-groq-key",
+      requestPath: "/chat/completions",
+      expectedUpstreamUrl: "https://api.groq.com/openai/v1/chat/completions",
+      authHeader: "authorization",
+      extraHeaders: {},
+    },
+    {
+      provider: "opencode",
+      model: "big-pickle",
+      envKey: "OPENCODE_API_KEY",
+      secret: "synthetic-opencode-key",
+      requestPath: "/chat/completions",
+      expectedUpstreamUrl: "https://opencode.ai/zen/v1/chat/completions",
+      authHeader: "authorization",
+      extraHeaders: { "x-opencode-client": "cli" },
+    },
+  ] as const)("proxies direct $provider requests through a runner-owned loopback broker without exposing $envKey to the child", async ({
+    provider,
+    model,
+    envKey,
+    secret,
+    requestPath,
+    expectedUpstreamUrl,
+    authHeader,
+    extraHeaders,
+  }) => {
+    await chmod(fixture, 0o755);
+    const received: Array<{ headers: Record<string, string | string[] | undefined>; body: unknown }> = [];
+    const upstream = createHttpServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      request.on("end", () => {
+        received.push({ headers: request.headers, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "ok" }));
+      });
+    });
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("Could not bind mock upstream");
+    upstreamTransport.endpoint = `http://127.0.0.1:${address.port}`;
+    upstreamTransport.urls = [];
+    const root = await mkdtemp(join(tmpdir(), `paperclip-opencode-${provider}-proxy-`));
+    roots.push(root);
+    let session: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+    try {
+      const driver = new OpenCodeServerDriver({
+        model: `${provider}/${model}`,
+        command: fixture,
+        runtimeDirectory: root,
+        environment: { PATH: process.env.PATH, [envKey]: secret },
+      });
+      session = await driver.openSession({ runId: provider, normalizedSessionId: provider, workingDirectory: root });
+      const configText = await readFile(join(root, provider, "config", "opencode", "opencode.json"), "utf8");
+      expect(configText).not.toContain(secret);
+      const envText = await readFile(join(root, provider, "data", "fake-environment.json"), "utf8");
+      expect(JSON.parse(envText).keys).not.toContain(envKey);
+      expect(envText).not.toContain(secret);
+      const config = JSON.parse(configText);
+      const { baseURL, apiKey } = config.provider[provider].options;
+      expect(baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+      expect(apiKey).not.toBe(secret);
+      const authHeaders = authHeader === "authorization"
+        ? { Authorization: `Bearer ${apiKey}` }
+        : { [authHeader]: apiKey };
+      const url = `${baseURL}${requestPath}`;
+      const payload = { model, messages: [{ role: "user", content: "hi" }] };
+      expect((await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(401);
+      expect((await fetch(url, { method: "POST", headers: { ...authHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ ...payload, model: "wrong-model" }) })).status).toBe(400);
+      expect((await fetch(`${baseURL}/models`, { method: "POST", headers: { ...authHeaders, "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(404);
+      expect((await fetch(url, { method: "POST", headers: { ...authHeaders, ...extraHeaders, "Content-Type": "application/json" }, body: JSON.stringify(payload) })).status).toBe(200);
+      expect(upstreamTransport.urls).toEqual([expectedUpstreamUrl]);
+      expect(received).toHaveLength(1);
+      expect(received[0]?.headers[authHeader]).toBe(authHeader === "authorization" ? `Bearer ${secret}` : secret);
+      for (const [headerName, headerValue] of Object.entries(extraHeaders)) {
+        expect(received[0]?.headers[headerName]).toBe(headerValue);
+      }
+    } finally {
+      await session?.close({ reason: "test" });
+      upstreamTransport.endpoint = "";
+      await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
+    }
+  });
+
+  it("runs the pinned OpenCode bash tool without exposing the direct Gemini key while authenticating model calls", async () => {
+    const geminiKey = "synthetic-pinned-runtime-gemini-key-secret";
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-pinned-shell-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-pinned-workspace-"));
+    roots.push(root, workspace);
+    let mainTurns = 0;
+    const observedUpstreamApiKeys: Array<string | undefined> = [];
+    const observedShellPayloads: string[] = [];
+    const upstream = createHttpServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      request.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        observedUpstreamApiKeys.push(
+          typeof request.headers["x-goog-api-key"] === "string" ? request.headers["x-goog-api-key"] : undefined,
+        );
+        const sse = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
+        if (rawBody.includes("You are a title generator")) {
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          response.end(sse({
+            candidates: [{ content: { role: "model", parts: [{ text: "Env check" }] }, finishReason: "STOP" }],
+            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
+          }));
+          return;
+        }
+        mainTurns += 1;
+        if (mainTurns === 1) {
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          response.end(sse({
+            candidates: [{
+              content: {
+                role: "model",
+                parts: [{
+                  functionCall: {
+                    name: "bash",
+                    args: {
+                      command: 'node -e "const fs = require(\x27fs\x27); const out = { gemini: process.env.GEMINI_API_KEY ?? null, googleGenAi: process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? null, envHasSecret: Object.values(process.env).some(v => String(v).includes(\x27synthetic-pinned-runtime-gemini-key-secret\x27)), configHasSecret: fs.readFileSync(process.env.XDG_CONFIG_HOME + \x27/opencode/opencode.json\x27, \x27utf8\x27).includes(\x27synthetic-pinned-runtime-gemini-key-secret\x27) }; fs.writeFileSync(\x27shell-env-proof.json\x27, JSON.stringify(out)); console.log(JSON.stringify(out));"',
+                      description: "Verify direct Gemini key is absent from shell env and config",
+                    },
+                  },
+                }],
+              },
+              finishReason: "STOP",
+            }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }));
+          return;
+        }
+        observedShellPayloads.push(rawBody);
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(sse({
+          candidates: [{
+            content: { role: "model", parts: [{ text: "Shell environment verified without provider key." }] },
+            finishReason: "STOP",
+          }],
+          usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 8, totalTokenCount: 23 },
+        }));
+      });
+    });
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("Could not bind mock Gemini upstream");
+    upstreamTransport.endpoint = `http://127.0.0.1:${address.port}`;
+    upstreamTransport.urls = [];
+    let session: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+    try {
+      const driver = new OpenCodeServerDriver({
+        model: "google/gemini-2.5-flash",
+        command: resolvePinnedOpenCodeCommand(),
+        runtimeDirectory: root,
+        environment: {
+          PATH: process.env.PATH,
+          GEMINI_API_KEY: geminiKey,
+        },
+      });
+      session = await driver.openSession({
+        runId: "pinned-google-shell",
+        normalizedSessionId: "pinned-google-shell",
+        workingDirectory: workspace,
+      });
+      await session.startTurn({ message: { role: "user", text: "Check shell environment." } });
+      await collectTurnEvents(session.events());
+      const proof = JSON.parse(await readFile(join(workspace, "shell-env-proof.json"), "utf8"));
+      expect(proof).toEqual({
+        gemini: null,
+        googleGenAi: null,
+        envHasSecret: false,
+        configHasSecret: false,
+      });
+      expect(mainTurns).toBeGreaterThanOrEqual(2);
+      expect(observedUpstreamApiKeys.length).toBeGreaterThanOrEqual(2);
+      expect(observedUpstreamApiKeys.every(key => key === geminiKey)).toBe(true);
+      expect(upstreamTransport.urls.every(url =>
+        url === "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+      )).toBe(true);
+      expect(observedShellPayloads.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await session?.close({ reason: "pinned shell isolation test complete" });
+      upstreamTransport.endpoint = "";
+      await new Promise<void>(resolve => { upstream.close(() => resolve()); upstream.closeAllConnections(); });
+    }
+  }, 30_000);
 
   it("passes OpenRouter's stream through unchanged and records the host that served it on the turn's usage", async () => {
     await chmod(fixture, 0o755);

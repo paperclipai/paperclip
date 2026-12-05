@@ -3585,6 +3585,13 @@
       "when": 1796171923647,
       "tag": "0513_closed_wither",
       "breakpoints": true
+    },
+    {
+      "idx": 514,
+      "version": "7",
+      "when": 1796346310107,
+      "tag": "0514_lame_ricochet",
+      "breakpoints": true
     }
   ]
 }
