@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   assets,
+  closeRegisteredClients,
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
   issueAttachments,
   issueComments,
   issues,
@@ -35,18 +37,19 @@ vi.mock("../services/heartbeat.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
   return {
     ...actual,
-    heartbeatService: () => new Proxy({}, {
-      get(_target, prop) {
-        if (prop === "then") return undefined;
-        if (prop === "getRun" || prop === "getRunIssueControl") return async () => runningRun;
-        if (prop === "cancelRun") return async () => runningRun;
-        return async () => null;
-      },
+    heartbeatService: () => ({
+      getRun: async () => runningRun,
+      getRunIssueControl: async () => runningRun,
+      getActiveRunForAgent: async () => null,
+      getActiveRunIssueControlForAgent: async () => null,
+      getQueuedAssignmentRunForIssue: async () => null,
+      cancelRun: async () => runningRun,
+      wakeup: async () => ({ id: "wake-1" }),
     }),
   };
 });
 
-const externalTestDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
+const externalTestDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL?.trim();
 const embeddedPostgresSupport = externalTestDatabaseUrl
   ? { supported: true as const }
   : await getEmbeddedPostgresTestSupport();
@@ -62,9 +65,10 @@ describeEmbeddedPostgres("rejected reassignment handoff persistence", () => {
       tempDb = await startEmbeddedPostgresTestDatabase("paperclip-handoff-rollback-");
       db = createDb(tempDb.connectionString);
     }
-  }, 30_000);
+  }, 90_000);
 
   afterAll(async () => {
+    if (externalTestDatabaseUrl) await closeRegisteredClients(externalTestDatabaseUrl);
     await tempDb?.cleanup();
   });
 
@@ -88,70 +92,34 @@ describeEmbeddedPostgres("rejected reassignment handoff persistence", () => {
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(agents).values([
-      {
-        id: ownerAgentId,
-        companyId,
-        name: "Owner",
-        role: "engineer",
-        status: "active",
-        adapterType: "codex_local",
-        adapterConfig: {},
-        runtimeConfig: {},
-        permissions: {},
-      },
-      {
-        id: peerAgentId,
-        companyId,
-        name: "Peer",
-        role: "engineer",
-        status: "active",
-        adapterType: "codex_local",
-        adapterConfig: {},
-        runtimeConfig: {},
-        permissions: {},
-      },
+      { id: ownerAgentId, companyId, name: "Owner", role: "engineer", status: "active",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
+      { id: peerAgentId, companyId, name: "Peer", role: "engineer", status: "active",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
     ]);
     await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Handoff",
-      status: "in_progress",
-      priority: "medium",
+      id: issueId, companyId, title: "Handoff", status: "in_progress", priority: "medium",
       assigneeAgentId: ownerAgentId,
-      executionRunId: runId,
-      checkoutRunId: runId,
     });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId: ownerAgentId, status: "running",
+      contextSnapshot: { issueId },
+    });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     await db.insert(companyMemberships).values({
-      companyId,
-      principalType: "user",
-      principalId: "board-user-1",
-      status: "active",
-      membershipRole: "owner",
-      updatedAt: new Date(),
+      companyId, principalType: "user", principalId: "board-user-1",
+      status: "active", membershipRole: "owner", updatedAt: new Date(),
     });
     await ensureHumanRoleDefaultGrants(db, {
-      companyId,
-      principalId: "board-user-1",
-      membershipRole: "owner",
-      grantedByUserId: null,
+      companyId, principalId: "board-user-1", membershipRole: "owner", grantedByUserId: null,
     });
     await db.insert(assets).values({
-      id: assetId,
-      companyId,
-      provider: "local_disk",
-      objectKey: `${companyId}/note.txt`,
-      contentType: "text/plain",
-      byteSize: 4,
-      sha256: "a".repeat(64),
-      originalFilename: "note.txt",
-      createdByUserId: "board-user-1",
+      id: assetId, companyId, provider: "local_disk", objectKey: `${companyId}/note.txt`,
+      contentType: "text/plain", byteSize: 4, sha256: "a".repeat(64),
+      originalFilename: "note.txt", createdByUserId: "board-user-1",
     });
     await db.insert(issueAttachments).values({
-      id: attachmentId,
-      companyId,
-      issueId,
-      assetId,
-      issueLevel: false,
+      id: attachmentId, companyId, issueId, assetId, issueLevel: false,
     });
 
     const app = express();
