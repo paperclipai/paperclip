@@ -136,7 +136,7 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
       : !choices.data?.managedAvailable ? <p className="text-sm">Managed Slack setup is unavailable. Try again later.</p>
       : reconnectWorkspace || workspaces.length === 0 ? null : <Card className="mx-auto flex w-full max-w-md flex-col items-center gap-6 px-8 py-10 text-center">
         <div className="flex items-center justify-center gap-4">
-          <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40">
+          <div className={cn("flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40", ANALYTICS_MASK_CLASS)}>
             <AgentAvatar agent={agent ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName }} size={48} />
           </div>
           <ArrowRight aria-hidden="true" className="size-5 shrink-0 text-muted-foreground" />
@@ -144,12 +144,12 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
             <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-9" />
           </div>
         </div>
-        {workspaces.length === 1 && <div className="space-y-2">
-          <h2 className={cn("text-xl font-semibold tracking-tight", ANALYTICS_MASK_CLASS)}>Add {endpoint.assignedAgentName} to {workspaces[0]!.workspaceName}</h2>
+        {workspaces.length === 1 && <div className="w-full min-w-0 space-y-2">
+          <h2 className={cn("break-words text-xl font-semibold tracking-tight", ANALYTICS_MASK_CLASS)}>Add {endpoint.assignedAgentName} to {workspaces[0]!.workspaceName}</h2>
           {!started && <p className="text-sm text-muted-foreground">Not what you want?{" "}<Button variant="link" className="h-auto p-0 align-baseline font-medium" disabled={busy} onClick={() => void run(authorize)}>Pick another workspace</Button></p>}
         </div>}
-        {workspaces.length > 1 && <div className="w-full space-y-3">
-          <h2 className={cn("text-xl font-semibold tracking-tight", ANALYTICS_MASK_CLASS)}>Add {endpoint.assignedAgentName} to Slack</h2>
+        {workspaces.length > 1 && <div className="w-full min-w-0 space-y-3">
+          <h2 className={cn("break-words text-xl font-semibold tracking-tight", ANALYTICS_MASK_CLASS)}>Add {endpoint.assignedAgentName} to Slack</h2>
           <Select value={grantId ?? ""} onValueChange={setSelectedGrant} disabled={busy || started}>
             <SelectTrigger className={cn("w-full", ANALYTICS_MASK_CLASS)} aria-label="Slack workspace"><SelectValue placeholder="Choose a Slack workspace" /></SelectTrigger>
             <SelectContent className={ANALYTICS_MASK_CLASS}>{workspaces.map(workspace => <SelectItem key={workspace.grantId} value={workspace.grantId}>{workspace.workspaceName}</SelectItem>)}</SelectContent>

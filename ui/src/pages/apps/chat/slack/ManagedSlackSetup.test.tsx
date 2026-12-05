@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { ManagedSlackSetup } from "./ManagedSlackSetup";
 
 const authWindowMock = {
@@ -154,7 +155,15 @@ describe("ManagedSlackSetup popup handling", () => {
     expect(container.textContent).toContain("Add Codie to Dotta");
     expect(container.textContent).toContain("Not what you want?");
     expect(container.textContent).toContain("Pick another workspace");
-    expect(container.querySelector('[data-slot="agent-avatar"]')).toBeTruthy();
+    const maskSelector = ANALYTICS_MASK_CLASS.split(/\s+/).map(token => `.${token}`).join("");
+    const avatar = container.querySelector('[data-slot="agent-avatar"]');
+    expect(avatar).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    const avatarImg = avatar?.querySelector("img");
+    expect(avatarImg).toBeTruthy();
+    await act(async () => { avatarImg!.dispatchEvent(new Event("error")); });
+    expect(avatar?.textContent?.trim()).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
     expect(container.querySelector('img[src="/brands/apps/slack.svg"]')).toBeTruthy();
   });
 
