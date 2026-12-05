@@ -138,35 +138,78 @@ function matchesRiskCondition(risk: Record<string, unknown> | null, riskLevel: T
 
 type CatalogEntryLike = Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">;
 
-function intentProfileEntryMatchesCatalog(
-  entry: ToolProfileConfiguration["entries"][number],
+interface IndexedIntentProfile {
+  defaultAction: string;
+  includeConnection: boolean;
+  excludeConnection: boolean;
+  includeAppIds: Set<string>;
+  excludeAppIds: Set<string>;
+  includeCatalogIds: Set<string>;
+  excludeCatalogIds: Set<string>;
+  includeToolNames: Set<string>;
+  excludeToolNames: Set<string>;
+  includeRiskLevels: Set<string>;
+  excludeRiskLevels: Set<string>;
+}
+
+function indexIntentProfile(profile: ToolProfileConfiguration, connectionId: string): IndexedIntentProfile {
+  const indexed: IndexedIntentProfile = {
+    defaultAction: profile.defaultAction,
+    includeConnection: false,
+    excludeConnection: false,
+    includeAppIds: new Set(),
+    excludeAppIds: new Set(),
+    includeCatalogIds: new Set(),
+    excludeCatalogIds: new Set(),
+    includeToolNames: new Set(),
+    excludeToolNames: new Set(),
+    includeRiskLevels: new Set(),
+    excludeRiskLevels: new Set(),
+  };
+  for (const entry of profile.entries) {
+    const isUnconditionalExclude = entry.effect === "exclude"
+      && (!entry.conditions || Object.keys(entry.conditions).length === 0);
+    const isInclude = entry.effect === "include";
+    if (!isInclude && !isUnconditionalExclude) continue;
+    if (entry.selectorType === "connection") {
+      if (entry.connectionId === connectionId) {
+        if (isInclude) indexed.includeConnection = true;
+        else indexed.excludeConnection = true;
+      }
+    } else if (entry.selectorType === "application" && entry.applicationId) {
+      (isInclude ? indexed.includeAppIds : indexed.excludeAppIds).add(entry.applicationId);
+    } else if (entry.selectorType === "catalog_entry" && entry.catalogEntryId) {
+      (isInclude ? indexed.includeCatalogIds : indexed.excludeCatalogIds).add(entry.catalogEntryId);
+    } else if (entry.selectorType === "tool_name" && entry.toolName) {
+      (isInclude ? indexed.includeToolNames : indexed.excludeToolNames).add(entry.toolName);
+    } else if (entry.selectorType === "risk_level" && entry.riskLevel) {
+      (isInclude ? indexed.includeRiskLevels : indexed.excludeRiskLevels).add(entry.riskLevel);
+    }
+  }
+  return indexed;
+}
+
+function indexedIntentProfileMayPermit(
+  indexed: IndexedIntentProfile,
   catalogEntry: CatalogEntryLike,
-  connectionId: string,
   fallbackApplicationId: string | null | undefined,
 ): boolean {
   const applicationId = catalogEntry.applicationId ?? fallbackApplicationId ?? null;
-  if (entry.selectorType === "application") return entry.applicationId === applicationId;
-  if (entry.selectorType === "connection") return entry.connectionId === connectionId;
-  if (entry.selectorType === "catalog_entry") return entry.catalogEntryId === catalogEntry.id;
-  if (entry.selectorType === "tool_name") return entry.toolName === catalogEntry.toolName;
-  if (entry.selectorType === "risk_level") return entry.riskLevel === catalogEntry.riskLevel;
-  return false;
-}
-
-function intentProfileMayPermitCatalogEntry(
-  profile: ToolProfileConfiguration,
-  catalogEntry: CatalogEntryLike,
-  connectionId: string,
-  fallbackApplicationId: string | null | undefined,
-): boolean {
-  const matching = profile.entries.filter((entry) =>
-    intentProfileEntryMatchesCatalog(entry, catalogEntry, connectionId, fallbackApplicationId),
-  );
-  const hasUnconditionalExclude = matching.some(
-    (entry) => entry.effect === "exclude" && (!entry.conditions || Object.keys(entry.conditions).length === 0),
-  );
-  if (hasUnconditionalExclude) return false;
-  return profile.defaultAction === "allow" || matching.some((entry) => entry.effect === "include");
+  if (
+    indexed.excludeConnection
+    || (applicationId !== null && indexed.excludeAppIds.has(applicationId))
+    || indexed.excludeCatalogIds.has(catalogEntry.id)
+    || indexed.excludeToolNames.has(catalogEntry.toolName)
+    || (catalogEntry.riskLevel != null && indexed.excludeRiskLevels.has(catalogEntry.riskLevel))
+  ) {
+    return false;
+  }
+  return indexed.defaultAction === "allow"
+    || indexed.includeConnection
+    || (applicationId !== null && indexed.includeAppIds.has(applicationId))
+    || indexed.includeCatalogIds.has(catalogEntry.id)
+    || indexed.includeToolNames.has(catalogEntry.toolName)
+    || (catalogEntry.riskLevel != null && indexed.includeRiskLevels.has(catalogEntry.riskLevel));
 }
 
 function matchPolicyCatalogEntries(
@@ -293,9 +336,12 @@ export function extraApprovalRulesByCatalogId(input: {
     catalogByToolName.set(entry.toolName, group);
   }
 
-  const activeIntentProfileByAgentId = new Map<string, ToolProfileConfiguration>();
+  const activeIntentProfileByAgentId = new Map<string, IndexedIntentProfile>();
   for (const profile of activeConnectionIntentProfiles(input.profiles, input.connectionId)) {
-    activeIntentProfileByAgentId.set(profile.metadata!.agentId as string, profile);
+    activeIntentProfileByAgentId.set(
+      profile.metadata!.agentId as string,
+      indexIntentProfile(profile, input.connectionId),
+    );
   }
 
   const orderedEnabledPolicies = input.policies
@@ -428,7 +474,7 @@ export function extraApprovalRulesByCatalogId(input: {
       }
       const intentProfile = activeIntentProfileByAgentId.get(config.agentId);
       if (!intentProfile) continue;
-      if (!intentProfileMayPermitCatalogEntry(intentProfile, catalogEntry, input.connectionId, input.applicationId)) {
+      if (!indexedIntentProfileMayPermit(intentProfile, catalogEntry, input.applicationId)) {
         continue;
       }
       record(catalogEntryId, { grantAgentId: config.agentId, conditional: false });

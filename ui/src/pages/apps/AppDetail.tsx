@@ -768,7 +768,6 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 onRemove={async (profileId) => {
                   await toolsApi.deleteProfile(profileId);
                   await Promise.all([profilesQuery.refetch(), policiesQuery.refetch()]);
-                  queryClient.invalidateQueries({ queryKey: queryKeys.tools.policies(selectedCompanyId) });
                   queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
                 }}
               />

@@ -5,6 +5,7 @@ import {
   askFirstCatalogIds,
   extraApprovalRulesByCatalogId,
   formatActionExtraApproval,
+  formattedExtraApprovalsByCatalogId,
 } from "./saved-permissions";
 
 function makeCatalogEntry(overrides: Partial<ToolCatalogEntry> & { id: string; toolName: string }): ToolCatalogEntry {
@@ -365,5 +366,63 @@ describe("formatActionExtraApproval", () => {
       label: "Ask first (conditional)",
       detail: 'Policy "Confirm force deletes" requires approval before running this action when its conditions match.',
     });
+  });
+
+  it("keeps formattedExtraApprovalsByCatalogId linear in catalog and grant size", () => {
+    function measure(size: number) {
+      let entryReads = 0;
+      const largeCatalog = Array.from({ length: size }, (_, index) =>
+        makeCatalogEntry({ id: `tool-${index}`, toolName: `action_${index}` }),
+      );
+      const entries = largeCatalog.map((tool, index) => ({
+        id: `entry-${index}`,
+        companyId: "company-1",
+        profileId: "profile-storie",
+        selectorType: "catalog_entry" as const,
+        effect: "include" as const,
+        applicationId: "app-1",
+        connectionId: "conn-1",
+        get catalogEntryId() {
+          if (++entryReads > size * 10) {
+            throw new Error("Extra approval matching rescans the full intent profile entry list per policy");
+          }
+          return tool.id;
+        },
+        toolName: null,
+        riskLevel: null,
+        conditions: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      }));
+      const profile = {
+        ...makeIntentProfile("conn-1", "storie", []),
+        entries,
+      } as unknown as ToolProfileConfiguration;
+      const policies = largeCatalog.map((tool, index) =>
+        makePolicy({
+          id: `policy-${index}`,
+          name: `connection-intent:storie:${tool.id}`,
+          selectors: { connectionId: "conn-1", catalogEntryId: tool.id },
+          conditions: { actor: { agentId: "storie" } },
+          config: { source: "connection_intent", connectionId: "conn-1", agentId: "storie" },
+        }),
+      );
+      const formatted = formattedExtraApprovalsByCatalogId({
+        connectionId: "conn-1",
+        applicationId: "app-1",
+        catalog: largeCatalog,
+        profiles: [profile],
+        policies,
+        agents: [{ id: "storie", name: "Storie" }],
+      });
+      expect(formatted.size).toBe(size);
+      expect(formatted.get(`tool-${size - 1}`)?.label).toBe("Ask first: Storie");
+      return entryReads;
+    }
+
+    const smallReads = measure(100);
+    const largeReads = measure(500);
+    expect(smallReads).toBeGreaterThan(0);
+    expect(largeReads).toBeLessThan(smallReads * 10);
   });
 });

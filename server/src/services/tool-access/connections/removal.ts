@@ -371,6 +371,39 @@ async function removeConnection(
     let appProfileBindingsRemoved = 0;
     let gatewayTokensRevoked = 0;
     let gatewaySessionsRevoked = 0;
+    const revokeGatewayCredentials = async (gatewayIds: string[]) => {
+      if (gatewayIds.length === 0) return;
+      const revokedTokens = await db
+        .update(toolMcpGatewayTokens)
+        .set({ revokedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(toolMcpGatewayTokens.companyId, connection.companyId),
+            inArray(toolMcpGatewayTokens.gatewayId, gatewayIds),
+            isNull(toolMcpGatewayTokens.revokedAt),
+          ),
+        )
+        .returning({ id: toolMcpGatewayTokens.id });
+      gatewayTokensRevoked += revokedTokens.length;
+      if (revokedTokens.length > 0) {
+        gatewaySessionsRevoked += (
+          await db
+            .update(toolGatewaySessions)
+            .set({ revokedAt: now, updatedAt: now })
+            .where(
+              and(
+                eq(toolGatewaySessions.companyId, connection.companyId),
+                inArray(
+                  toolGatewaySessions.gatewayTokenId,
+                  revokedTokens.map((row) => row.id),
+                ),
+                isNull(toolGatewaySessions.revokedAt),
+              ),
+            )
+            .returning({ id: toolGatewaySessions.id })
+        ).length;
+      }
+    };
     if (appProfile) {
       appProfileEntriesRemoved = await db.transaction(async tx => {
         await tx.select({ id: toolProfiles.id }).from(toolProfiles)
@@ -415,39 +448,7 @@ async function removeConnection(
           .set({ status: "archived", defaultAction: "deny", updatedAt: now })
           .where(eq(toolProfiles.id, appProfile.id));
         appProfileOutcome = "archived";
-        const revokedTokens = await db
-          .update(toolMcpGatewayTokens)
-          .set({ revokedAt: now, updatedAt: now })
-          .where(
-            and(
-              eq(toolMcpGatewayTokens.companyId, connection.companyId),
-              inArray(
-                toolMcpGatewayTokens.gatewayId,
-                gatewayRows.map((row) => row.id),
-              ),
-              isNull(toolMcpGatewayTokens.revokedAt),
-            ),
-          )
-          .returning({ id: toolMcpGatewayTokens.id });
-        gatewayTokensRevoked = revokedTokens.length;
-        if (revokedTokens.length > 0) {
-          gatewaySessionsRevoked = (
-            await db
-              .update(toolGatewaySessions)
-              .set({ revokedAt: now, updatedAt: now })
-              .where(
-                and(
-                  eq(toolGatewaySessions.companyId, connection.companyId),
-                  inArray(
-                    toolGatewaySessions.gatewayTokenId,
-                    revokedTokens.map((row) => row.id),
-                  ),
-                  isNull(toolGatewaySessions.revokedAt),
-                ),
-              )
-              .returning({ id: toolGatewaySessions.id })
-          ).length;
-        }
+        await revokeGatewayCredentials(gatewayRows.map((row) => row.id));
       }
     }
 
@@ -465,16 +466,14 @@ async function removeConnection(
       );
     if (intentProfiles.length > 0) {
       const intentProfileIds = intentProfiles.map((row) => row.id);
-      const gatewayProfileIds = new Set(
-        (await db
-          .select({ profileId: toolMcpGateways.profileId })
-          .from(toolMcpGateways)
-          .where(and(
-            eq(toolMcpGateways.companyId, connection.companyId),
-            inArray(toolMcpGateways.profileId, intentProfileIds),
-          ))
-        ).map((row) => row.profileId),
-      );
+      const intentGateways = await db
+        .select({ id: toolMcpGateways.id, profileId: toolMcpGateways.profileId })
+        .from(toolMcpGateways)
+        .where(and(
+          eq(toolMcpGateways.companyId, connection.companyId),
+          inArray(toolMcpGateways.profileId, intentProfileIds),
+        ));
+      const gatewayProfileIds = new Set(intentGateways.map((row) => row.profileId));
       await db.delete(toolProfileEntries).where(and(
         eq(toolProfileEntries.companyId, connection.companyId),
         inArray(toolProfileEntries.profileId, intentProfileIds),
@@ -493,6 +492,7 @@ async function removeConnection(
           .update(toolProfiles)
           .set({ status: "archived", defaultAction: "deny", updatedAt: now })
           .where(inArray(toolProfiles.id, archivableIds));
+        await revokeGatewayCredentials(intentGateways.map((row) => row.id));
       }
     }
     await deleteConnectionIntentPolicies(db, {
