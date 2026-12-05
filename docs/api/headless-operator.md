@@ -93,24 +93,26 @@ GOAL_ID=$(curl -sS -X POST "$BASE/api/companies/$COMPANY_ID/goals" \
   -H 'Content-Type: application/json' \
   -d '{"title":"Ship operator sidecar"}' | jq -r '.id')
 
-# 3) Create a goal-linked issue assigned to the hired agent
+# 3) Create a goal-linked issue as backlog (assigned backlog does not wake yet)
 ISSUE_ID=$(curl -sS -X POST "$BASE/api/companies/$COMPANY_ID/issues" \
   -H 'Content-Type: application/json' \
-  -d "{\"title\":\"List issues from sidecar\",\"goalId\":\"$GOAL_ID\",\"assigneeAgentId\":\"$AGENT_ID\",\"status\":\"todo\"}" \
+  -d "{\"title\":\"List issues from sidecar\",\"goalId\":\"$GOAL_ID\",\"assigneeAgentId\":\"$AGENT_ID\",\"status\":\"backlog\"}" \
   | jq -r '.id')
 
 # 4) Page issues (limit/offset; follow X-Paperclip-Has-More / X-Paperclip-Next-Offset)
 curl -sS -D - "$BASE/api/companies/$COMPANY_ID/issues?view=rows&limit=10&offset=0" -o /tmp/issues-page.json
 
-# 5) Checkout the issue (atomic single-assignee)
+# 5) Checkout starts work (todo+assignee would wake before this and can 409)
 curl -sS -X POST "$BASE/api/issues/$ISSUE_ID/checkout" \
   -H 'Content-Type: application/json' \
-  -d "{\"agentId\":\"$AGENT_ID\",\"expectedStatuses\":[\"todo\",\"backlog\"]}"
+  -d "{\"agentId\":\"$AGENT_ID\",\"expectedStatuses\":[\"backlog\",\"todo\"]}"
 ```
 
-After call 4, the new goal-linked issue should appear in the page JSON. A second
-user or company membership sees only their company; another company is
-invisible. No plugin.
+Use `backlog` on create so assignment does not enqueue a wake before checkout.
+An assigned `todo` can start a run and hold `executionRunId`, so a later board
+checkout returns `409`. After call 4, the new goal-linked issue should appear in
+the page JSON. A second user or company membership sees only their company;
+another company is invisible. No plugin.
 
 Issue list paging details: [Issues](issues.md). Goal and issue field shapes:
 [Goals](goals-and-projects.md) and [Issues](issues.md).
