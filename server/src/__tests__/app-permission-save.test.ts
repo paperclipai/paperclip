@@ -234,6 +234,19 @@ const support = await getEmbeddedPostgresTestSupport();
     ));
     expect(remaining.map(row => row.id).sort()).toEqual([activePolicy!.id, operatorPolicy!.id].sort());
     expect(remaining.some(row => row.id === orphanedPolicy!.id)).toBe(false);
+
+    // If an operator edits an active intent profile to permit the same tool via
+    // a broader entry (e.g. connection include) instead of catalog_entry, saving
+    // permissions or deleting the catalog_entry row must keep its approval rule.
+    await f.service.updateProfile(activeProfile!.id, {
+      entries: [{ selectorType: "connection", effect: "include", connectionId: f.connection.id }],
+    });
+    await f.save([orphanedAgent.id, activeAgent.id], f.catalog.map(entry => entry.id), []);
+    const afterBroadEdit = await db.select().from(toolPolicies).where(and(
+      eq(toolPolicies.companyId, f.company.id),
+      eq(toolPolicies.enabled, true),
+    ));
+    expect(afterBroadEdit.map(row => row.id).sort()).toEqual([activePolicy!.id, operatorPolicy!.id].sort());
   });
 
 });

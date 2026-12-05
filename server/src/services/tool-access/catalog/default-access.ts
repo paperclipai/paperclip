@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { connectionActorUserId } from "../actor.js";
-import { lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
+import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
 import { deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -60,6 +60,7 @@ export function createCatalogDefaultAccess(db: Db) {
     if (input.connection.status !== "active" && !input.restoreDraftDefaults)
       return;
     const profileKey = `app:${input.connection.id}`;
+    await lockConnectionManagedProfiles(dbClient, input.connection.companyId, input.connection.id);
     let [profile] = await dbClient
       .select()
       .from(toolProfiles)
@@ -69,7 +70,7 @@ export function createCatalogDefaultAccess(db: Db) {
           eq(toolProfiles.profileKey, profileKey),
         ),
       )
-      .limit(1).for("no key update");
+      .limit(1);
     await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";

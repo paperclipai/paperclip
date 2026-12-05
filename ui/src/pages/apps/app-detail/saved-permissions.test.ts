@@ -155,18 +155,92 @@ describe("extraApprovalRulesByCatalogId", () => {
     expect(extra.get("tool-read")).toBeUndefined();
     expect(extra.get("tool-delete")).toBeUndefined();
     expect(extra.get("tool-publish")).toEqual({
-      agentIds: ["storie"],
+      grantAgentIds: ["storie"],
+      policyAgentIds: [],
       policyNames: [],
-      hasAgentGrant: true,
+      agentPolicyNames: [],
+      allConditional: false,
     });
   });
 
-  it("surfaces operator-authored require_approval policies targeting the connection, tools, or risk levels", () => {
+  it("recognizes broader connection-intent profile grants (connection/defaultAction) and respects policy precedence and conditions", () => {
+    const broadProfile = makeIntentProfile("conn-1", "storie", [], { defaultAction: "allow" });
+    const policies = [
+      // Earlier unconditional allow shadows later require_approval on tool-read.
+      makePolicy({
+        id: "p-allow-read",
+        name: "Always allow reads",
+        policyType: "allow",
+        priority: 1,
+        selectors: { catalogEntryId: "tool-read" },
+      }),
+      makePolicy({
+        id: "p-shadowed-read",
+        name: "Shadowed approval",
+        policyType: "require_approval",
+        priority: 10,
+        selectors: { catalogEntryId: "tool-read" },
+      }),
+      // Conditional approval on tool-delete (argument filter).
+      makePolicy({
+        id: "p-cond-delete",
+        name: "Confirm force deletes",
+        policyType: "require_approval",
+        priority: 20,
+        selectors: { catalogEntryId: "tool-delete" },
+        conditions: { arguments: { fieldEquals: { force: true } } },
+      }),
+      // Active connection_intent policy backed by defaultAction: "allow".
+      makePolicy({
+        id: "p-broad-intent",
+        name: "connection-intent:storie:tool-publish",
+        policyType: "require_approval",
+        priority: 0,
+        selectors: { connectionId: "conn-1", catalogEntryId: "tool-publish" },
+        conditions: { actor: { agentId: "storie" } },
+        config: { source: "connection_intent", connectionId: "conn-1", agentId: "storie" },
+      }),
+    ];
+
+    const extra = extraApprovalRulesByCatalogId({
+      connectionId: "conn-1",
+      applicationId: "app-1",
+      catalog,
+      profiles: [broadProfile],
+      policies,
+    });
+
+    expect(extra.get("tool-read")).toBeUndefined();
+    expect(extra.get("tool-publish")).toEqual({
+      grantAgentIds: ["storie"],
+      policyAgentIds: [],
+      policyNames: [],
+      agentPolicyNames: [],
+      allConditional: false,
+    });
+    expect(extra.get("tool-delete")).toEqual({
+      grantAgentIds: [],
+      policyAgentIds: [],
+      policyNames: ["Confirm force deletes"],
+      agentPolicyNames: [],
+      allConditional: true,
+    });
+  });
+
+  it("surfaces operator-authored require_approval policies and preserves custom policy names alongside agent grants", () => {
+    const activeProfile = makeIntentProfile("conn-1", "storie", ["tool-delete"]);
     const policies = [
       makePolicy({
         id: "p-op-tool",
         name: "Approve publishes",
         selectors: { toolName: "notebook_publish" },
+      }),
+      makePolicy({
+        id: "p-grant-delete",
+        name: "connection-intent:storie:tool-delete",
+        selectors: { connectionId: "conn-1", catalogEntryId: "tool-delete" },
+        conditions: { actor: { agentId: "storie" } },
+        config: { source: "connection_intent", connectionId: "conn-1", agentId: "storie" },
       }),
       makePolicy({
         id: "p-op-agent",
@@ -197,20 +271,24 @@ describe("extraApprovalRulesByCatalogId", () => {
       connectionId: "conn-1",
       applicationId: "app-1",
       catalog,
-      profiles: [],
+      profiles: [activeProfile],
       policies,
     });
 
     expect(extra.get("tool-read")).toBeUndefined();
     expect(extra.get("tool-publish")).toEqual({
-      agentIds: [],
+      grantAgentIds: [],
+      policyAgentIds: [],
       policyNames: ["Approve publishes", "Approve all writes"],
-      hasAgentGrant: false,
+      agentPolicyNames: [],
+      allConditional: false,
     });
     expect(extra.get("tool-delete")).toEqual({
-      agentIds: ["storie"],
+      grantAgentIds: ["storie"],
+      policyAgentIds: ["storie"],
       policyNames: ["Approve all writes"],
-      hasAgentGrant: false,
+      agentPolicyNames: ["Approve Storie deletes"],
+      allConditional: false,
     });
   });
 });
@@ -221,22 +299,71 @@ describe("formatActionExtraApproval", () => {
     ["codie", { id: "codie", name: "Codie" }],
   ]);
 
-  it("formats single agent grant, multiple agent grants, and broad policies clearly", () => {
-    expect(formatActionExtraApproval({ agentIds: ["storie"], policyNames: [], hasAgentGrant: true }, agents)).toEqual({
+  it("only gives grant-removal advice when no separate custom approval policy remains", () => {
+    expect(formatActionExtraApproval({
+      grantAgentIds: ["storie"],
+      policyAgentIds: [],
+      policyNames: [],
+      agentPolicyNames: [],
+      allConditional: false,
+    }, agents)).toEqual({
       label: "Ask first: Storie",
       detail: "Storie has an active Ask first grant below. Remove that grant to use the Allowed setting above.",
     });
-    expect(formatActionExtraApproval({ agentIds: ["storie", "codie"], policyNames: [], hasAgentGrant: true }, agents)).toEqual({
+
+    expect(formatActionExtraApproval({
+      grantAgentIds: ["storie"],
+      policyAgentIds: ["storie"],
+      policyNames: [],
+      agentPolicyNames: ["Approve Storie deletes"],
+      allConditional: false,
+    }, agents)).toEqual({
+      label: "Ask first: Storie",
+      detail: 'Active Ask first grants below apply for Storie, and policy "Approve Storie deletes" requires approval for Storie.',
+    });
+
+    expect(formatActionExtraApproval({
+      grantAgentIds: ["storie", "codie"],
+      policyAgentIds: [],
+      policyNames: [],
+      agentPolicyNames: [],
+      allConditional: false,
+    }, agents)).toEqual({
       label: "Ask first: 2 agents",
       detail: "Ask first still applies for Storie, Codie. Remove their grants below to use the Allowed setting above.",
     });
-    expect(formatActionExtraApproval({ agentIds: ["storie"], policyNames: [], hasAgentGrant: true }, new Map())).toEqual({
+
+    expect(formatActionExtraApproval({
+      grantAgentIds: ["storie"],
+      policyAgentIds: [],
+      policyNames: [],
+      agentPolicyNames: [],
+      allConditional: false,
+    }, new Map())).toEqual({
       label: "Ask first for 1 agent",
       detail: "Additional agent access still requires approval for this action.",
     });
-    expect(formatActionExtraApproval({ agentIds: [], policyNames: ["Approve publishes"], hasAgentGrant: false }, agents)).toEqual({
+
+    expect(formatActionExtraApproval({
+      grantAgentIds: [],
+      policyAgentIds: [],
+      policyNames: ["Approve publishes"],
+      agentPolicyNames: [],
+      allConditional: false,
+    }, agents)).toEqual({
       label: "Ask first by policy",
       detail: 'Policy "Approve publishes" requires approval before running this action.',
+    });
+
+    expect(formatActionExtraApproval({
+      grantAgentIds: [],
+      policyAgentIds: [],
+      policyNames: ["Confirm force deletes"],
+      agentPolicyNames: [],
+      allConditional: true,
+    }, agents)).toEqual({
+      label: "Ask first (conditional)",
+      detail: 'Policy "Confirm force deletes" requires approval before running this action when its conditions match.',
     });
   });
 });

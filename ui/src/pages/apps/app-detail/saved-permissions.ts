@@ -3,9 +3,11 @@ import type { InstallState } from "@/lib/tool-installs";
 import type { AccessDraft } from "./types";
 
 export interface ActionExtraApprovalSummary {
-  agentIds: string[];
+  grantAgentIds: string[];
+  policyAgentIds: string[];
   policyNames: string[];
-  hasAgentGrant: boolean;
+  agentPolicyNames: string[];
+  allConditional: boolean;
 }
 
 export interface FormattedActionExtraApproval {
@@ -13,10 +15,68 @@ export interface FormattedActionExtraApproval {
   detail: string;
 }
 
+const RUNTIME_DEPENDENT_SELECTOR_KEYS = [
+  "projectId",
+  "projectIds",
+  "routineId",
+  "routineIds",
+  "issueId",
+  "issueIds",
+  "gatewayId",
+  "gatewayIds",
+  "gatewayPublicId",
+  "gatewayPublicIds",
+  "gatewayTokenId",
+  "gatewayTokenIds",
+  "clientSubjectType",
+  "clientSubjectTypes",
+  "clientName",
+  "clientNames",
+  "externalClient",
+  "providerType",
+  "providerTypes",
+  "applicationKey",
+  "applicationKeys",
+] as const;
+
+const RUNTIME_DEPENDENT_CONDITION_KEYS = [
+  "arguments",
+  "args",
+  "context",
+  "credentialScope",
+  "trustBoundary",
+  "timeWindow",
+] as const;
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+function hasNonEmptyValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
+  return true;
+}
+
+function hasRuntimeDependentFilter(
+  selectors: Record<string, unknown> | null,
+  conditions: Record<string, unknown> | null,
+): boolean {
+  if (selectors && RUNTIME_DEPENDENT_SELECTOR_KEYS.some((key) => hasNonEmptyValue(selectors[key]))) {
+    return true;
+  }
+  if (conditions && RUNTIME_DEPENDENT_CONDITION_KEYS.some((key) => hasNonEmptyValue(conditions[key]))) {
+    return true;
+  }
+  return false;
+}
+
+function createdAtMillis(value: Date | string): number {
+  return value instanceof Date ? value.getTime() : new Date(value).getTime();
 }
 
 function stringList(value: unknown): string[] {
@@ -76,6 +136,100 @@ function matchesRiskCondition(risk: Record<string, unknown> | null, riskLevel: T
   return true;
 }
 
+type CatalogEntryLike = Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">;
+
+function intentProfileEntryMatchesCatalog(
+  entry: ToolProfileConfiguration["entries"][number],
+  catalogEntry: CatalogEntryLike,
+  connectionId: string,
+  fallbackApplicationId: string | null | undefined,
+): boolean {
+  const applicationId = catalogEntry.applicationId ?? fallbackApplicationId ?? null;
+  if (entry.selectorType === "application") return entry.applicationId === applicationId;
+  if (entry.selectorType === "connection") return entry.connectionId === connectionId;
+  if (entry.selectorType === "catalog_entry") return entry.catalogEntryId === catalogEntry.id;
+  if (entry.selectorType === "tool_name") return entry.toolName === catalogEntry.toolName;
+  if (entry.selectorType === "risk_level") return entry.riskLevel === catalogEntry.riskLevel;
+  return false;
+}
+
+function intentProfileMayPermitCatalogEntry(
+  profile: ToolProfileConfiguration,
+  catalogEntry: CatalogEntryLike,
+  connectionId: string,
+  fallbackApplicationId: string | null | undefined,
+): boolean {
+  const matching = profile.entries.filter((entry) =>
+    intentProfileEntryMatchesCatalog(entry, catalogEntry, connectionId, fallbackApplicationId),
+  );
+  const hasUnconditionalExclude = matching.some(
+    (entry) => entry.effect === "exclude" && (!entry.conditions || Object.keys(entry.conditions).length === 0),
+  );
+  if (hasUnconditionalExclude) return false;
+  return profile.defaultAction === "allow" || matching.some((entry) => entry.effect === "include");
+}
+
+function matchPolicyCatalogEntries(
+  policy: ToolPolicy,
+  connectionId: string,
+  fallbackApplicationId: string | null | undefined,
+  catalog: readonly CatalogEntryLike[],
+  catalogById: ReadonlyMap<string, CatalogEntryLike>,
+  catalogByToolName: ReadonlyMap<string, readonly CatalogEntryLike[]>,
+): CatalogEntryLike[] {
+  const selectors = asRecord(policy.selectors);
+  const conditions = asRecord(policy.conditions);
+  const actorCondition = asRecord(conditions?.actor);
+  if (!matchesScalarConstraint(selectors, "actorType", "actorTypes", "agent")) return [];
+  if (!matchesScalarConstraint(actorCondition, "actorType", "actorTypes", "agent")) return [];
+  if (!matchesScalarConstraint(selectors, "connectionId", "connectionIds", connectionId)) return [];
+
+  const riskCondition = asRecord(conditions?.risk);
+  const selectedEntryIds = selectorValues(selectors, "catalogEntryId", "catalogEntryIds");
+  const selectedToolNames = selectorValues(selectors, "toolName", "toolNames");
+
+  let candidates: readonly CatalogEntryLike[];
+  if (selectedEntryIds.length > 0) {
+    candidates = selectedEntryIds.flatMap((id) => {
+      const entry = catalogById.get(id);
+      return entry ? [entry] : [];
+    });
+  } else if (selectedToolNames.length > 0) {
+    const seen = new Set<string>();
+    const matched: CatalogEntryLike[] = [];
+    for (const toolName of selectedToolNames) {
+      for (const entry of catalogByToolName.get(toolName) ?? []) {
+        if (!seen.has(entry.id)) {
+          seen.add(entry.id);
+          matched.push(entry);
+        }
+      }
+    }
+    candidates = matched;
+  } else {
+    candidates = catalog;
+  }
+
+  return candidates.filter((entry) => {
+    const applicationId = entry.applicationId ?? fallbackApplicationId ?? null;
+    if (!matchesScalarConstraint(selectors, "applicationId", "applicationIds", applicationId)) return false;
+    if (!matchesScalarConstraint(selectors, "catalogEntryId", "catalogEntryIds", entry.id)) return false;
+    if (!matchesScalarConstraint(selectors, "toolName", "toolNames", entry.toolName)) return false;
+    if (!matchesScalarConstraint(selectors, "riskLevel", "riskLevels", entry.riskLevel)) return false;
+    if (!matchesRiskCondition(riskCondition, entry.riskLevel)) return false;
+    return true;
+  });
+}
+
+function policyScopedAgentIds(policy: ToolPolicy): string[] {
+  const selectors = asRecord(policy.selectors);
+  const actorCondition = asRecord(asRecord(policy.conditions)?.actor);
+  return [...new Set([
+    ...selectorValues(selectors, "agentId", "agentIds"),
+    ...selectorValues(actorCondition, "agentId", "agentIds"),
+  ])];
+}
+
 export function enabledCatalogIds(profile: ToolProfileConfiguration | undefined): Set<string> {
   const ids = new Set<string>();
   for (const entry of profile?.entries ?? []) {
@@ -113,23 +267,25 @@ export function activeConnectionIntentProfiles(
 
 /**
  * Active `require_approval` policies beyond the connection's own
- * `app_gallery_finish` toggles that still apply to catalog actions at runtime:
- * active `connection_intent` agent grants and custom/operator approval rules.
- * Orphaned `connection_intent` policies (whose profile is gone or no longer
- * includes the action) are excluded to match runtime evaluation.
+ * `app_gallery_finish` toggles that can still apply to catalog actions at
+ * runtime: active `connection_intent` agent grants and custom/operator approval
+ * rules. Mirrors runtime policy ordering, earlier unconditional allow/block
+ * precedence, and conditional rule detection, while excluding orphaned
+ * `connection_intent` policies whose backing profile can no longer permit the
+ * action.
  */
 export function extraApprovalRulesByCatalogId(input: {
   connectionId: string;
   applicationId?: string | null;
-  catalog: ReadonlyArray<Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">>;
+  catalog: readonly CatalogEntryLike[];
   profiles: readonly ToolProfileConfiguration[];
   policies: readonly ToolPolicy[];
 }): Map<string, ActionExtraApprovalSummary> {
   const result = new Map<string, ActionExtraApprovalSummary>();
   if (input.catalog.length === 0 || input.policies.length === 0) return result;
 
-  const catalogById = new Map<string, Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">>();
-  const catalogByToolName = new Map<string, Array<Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">>>();
+  const catalogById = new Map<string, CatalogEntryLike>();
+  const catalogByToolName = new Map<string, CatalogEntryLike[]>();
   for (const entry of input.catalog) {
     catalogById.set(entry.id, entry);
     const group = catalogByToolName.get(entry.toolName) ?? [];
@@ -137,102 +293,176 @@ export function extraApprovalRulesByCatalogId(input: {
     catalogByToolName.set(entry.toolName, group);
   }
 
-  const activeIntentGrants = new Set<string>();
+  const activeIntentProfileByAgentId = new Map<string, ToolProfileConfiguration>();
   for (const profile of activeConnectionIntentProfiles(input.profiles, input.connectionId)) {
-    const agentId = profile.metadata!.agentId as string;
-    for (const entry of profile.entries) {
-      if (entry.effect === "include" && entry.catalogEntryId) {
-        activeIntentGrants.add(`${agentId}:${entry.catalogEntryId}`);
+    activeIntentProfileByAgentId.set(profile.metadata!.agentId as string, profile);
+  }
+
+  const orderedEnabledPolicies = input.policies
+    .filter((policy) => policy.enabled !== false)
+    .sort((left, right) => left.priority - right.priority || createdAtMillis(left.createdAt) - createdAtMillis(right.createdAt));
+
+  // Runtime checks explicit blocks even when a lower-priority-number
+  // connection_intent require_approval appears earlier.
+  const unconditionalBlockedAll = new Set<string>();
+  const unconditionalBlockedAgentsByEntry = new Map<string, Set<string>>();
+  for (const policy of orderedEnabledPolicies) {
+    if (policy.policyType !== "block") continue;
+    if (hasRuntimeDependentFilter(asRecord(policy.selectors), asRecord(policy.conditions))) continue;
+    const matched = matchPolicyCatalogEntries(
+      policy,
+      input.connectionId,
+      input.applicationId,
+      input.catalog,
+      catalogById,
+      catalogByToolName,
+    );
+    if (matched.length === 0) continue;
+    const scopedAgents = policyScopedAgentIds(policy);
+    for (const entry of matched) {
+      if (scopedAgents.length === 0) {
+        unconditionalBlockedAll.add(entry.id);
+      } else {
+        let blocked = unconditionalBlockedAgentsByEntry.get(entry.id);
+        if (!blocked) {
+          blocked = new Set();
+          unconditionalBlockedAgentsByEntry.set(entry.id, blocked);
+        }
+        for (const agentId of scopedAgents) blocked.add(agentId);
       }
     }
   }
 
-  const record = (catalogEntryId: string, update: { agentIds?: readonly string[]; policyName?: string; hasAgentGrant?: boolean }) => {
+  const resolvedAllAgents = new Set<string>();
+  const resolvedAgentsByEntry = new Map<string, Set<string>>();
+  const markAgentResolved = (entryId: string, agentId: string) => {
+    let set = resolvedAgentsByEntry.get(entryId);
+    if (!set) {
+      set = new Set();
+      resolvedAgentsByEntry.set(entryId, set);
+    }
+    set.add(agentId);
+  };
+
+  const record = (
+    catalogEntryId: string,
+    update: {
+      grantAgentId?: string;
+      policyAgentIds?: readonly string[];
+      policyName?: string;
+      agentPolicyName?: string;
+      conditional: boolean;
+    },
+  ) => {
     let summary = result.get(catalogEntryId);
     if (!summary) {
-      summary = { agentIds: [], policyNames: [], hasAgentGrant: false };
+      summary = {
+        grantAgentIds: [],
+        policyAgentIds: [],
+        policyNames: [],
+        agentPolicyNames: [],
+        allConditional: true,
+      };
       result.set(catalogEntryId, summary);
     }
-    if (update.agentIds) {
-      for (const agentId of update.agentIds) {
-        if (!summary.agentIds.includes(agentId)) summary.agentIds.push(agentId);
+    if (update.grantAgentId && !summary.grantAgentIds.includes(update.grantAgentId)) {
+      summary.grantAgentIds.push(update.grantAgentId);
+    }
+    if (update.policyAgentIds) {
+      for (const agentId of update.policyAgentIds) {
+        if (!summary.policyAgentIds.includes(agentId)) summary.policyAgentIds.push(agentId);
       }
     }
     if (update.policyName && !summary.policyNames.includes(update.policyName)) {
       summary.policyNames.push(update.policyName);
     }
-    if (update.hasAgentGrant) summary.hasAgentGrant = true;
+    if (update.agentPolicyName && !summary.agentPolicyNames.includes(update.agentPolicyName)) {
+      summary.agentPolicyNames.push(update.agentPolicyName);
+    }
+    if (!update.conditional) summary.allConditional = false;
   };
 
-  for (const policy of input.policies) {
-    if (policy.policyType !== "require_approval" || policy.enabled === false) continue;
+  for (const policy of orderedEnabledPolicies) {
+    const selectors = asRecord(policy.selectors);
+    const conditions = asRecord(policy.conditions);
+
+    if (policy.policyType === "allow" || policy.policyType === "block") {
+      if (hasRuntimeDependentFilter(selectors, conditions)) continue;
+      const matched = matchPolicyCatalogEntries(
+        policy,
+        input.connectionId,
+        input.applicationId,
+        input.catalog,
+        catalogById,
+        catalogByToolName,
+      );
+      if (matched.length === 0) continue;
+      const scopedAgents = policyScopedAgentIds(policy);
+      for (const entry of matched) {
+        if (scopedAgents.length === 0) {
+          resolvedAllAgents.add(entry.id);
+        } else {
+          for (const agentId of scopedAgents) markAgentResolved(entry.id, agentId);
+        }
+      }
+      continue;
+    }
+
+    if (policy.policyType !== "require_approval") continue;
     const config = asRecord(policy.config);
     const source = config?.source;
     if (source === "app_gallery_finish") continue;
 
-    const selectors = asRecord(policy.selectors);
     if (source === "connection_intent") {
       if (config?.connectionId !== input.connectionId || typeof config.agentId !== "string") continue;
       const catalogEntryId = typeof selectors?.catalogEntryId === "string" ? selectors.catalogEntryId : null;
-      if (!catalogEntryId || !catalogById.has(catalogEntryId)) continue;
-      if (!activeIntentGrants.has(`${config.agentId}:${catalogEntryId}`)) continue;
-      record(catalogEntryId, { agentIds: [config.agentId], hasAgentGrant: true });
+      if (!catalogEntryId) continue;
+      const catalogEntry = catalogById.get(catalogEntryId);
+      if (!catalogEntry) continue;
+      if (resolvedAllAgents.has(catalogEntryId) || unconditionalBlockedAll.has(catalogEntryId)) continue;
+      if (
+        resolvedAgentsByEntry.get(catalogEntryId)?.has(config.agentId)
+        || unconditionalBlockedAgentsByEntry.get(catalogEntryId)?.has(config.agentId)
+      ) {
+        continue;
+      }
+      const intentProfile = activeIntentProfileByAgentId.get(config.agentId);
+      if (!intentProfile) continue;
+      if (!intentProfileMayPermitCatalogEntry(intentProfile, catalogEntry, input.connectionId, input.applicationId)) {
+        continue;
+      }
+      record(catalogEntryId, { grantAgentId: config.agentId, conditional: false });
       continue;
     }
 
-    const conditions = asRecord(policy.conditions);
-    const actorCondition = asRecord(conditions?.actor);
-    if (!matchesScalarConstraint(selectors, "actorType", "actorTypes", "agent")) continue;
-    if (!matchesScalarConstraint(actorCondition, "actorType", "actorTypes", "agent")) continue;
-    if (!matchesScalarConstraint(selectors, "connectionId", "connectionIds", input.connectionId)) continue;
-
-    const riskCondition = asRecord(conditions?.risk);
-    const selectedEntryIds = selectorValues(selectors, "catalogEntryId", "catalogEntryIds");
-    const selectedToolNames = selectorValues(selectors, "toolName", "toolNames");
-
-    let candidates: ReadonlyArray<Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">>;
-    if (selectedEntryIds.length > 0) {
-      candidates = selectedEntryIds.flatMap((id) => {
-        const entry = catalogById.get(id);
-        return entry ? [entry] : [];
-      });
-    } else if (selectedToolNames.length > 0) {
-      const seen = new Set<string>();
-      const matched: Array<Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">> = [];
-      for (const toolName of selectedToolNames) {
-        for (const entry of catalogByToolName.get(toolName) ?? []) {
-          if (!seen.has(entry.id)) {
-            seen.add(entry.id);
-            matched.push(entry);
-          }
-        }
-      }
-      candidates = matched;
-    } else {
-      candidates = input.catalog;
-    }
-
-    const matchedEntries = candidates.filter((entry) => {
-      const applicationId = entry.applicationId ?? input.applicationId ?? null;
-      if (!matchesScalarConstraint(selectors, "applicationId", "applicationIds", applicationId)) return false;
-      if (!matchesScalarConstraint(selectors, "catalogEntryId", "catalogEntryIds", entry.id)) return false;
-      if (!matchesScalarConstraint(selectors, "toolName", "toolNames", entry.toolName)) return false;
-      if (!matchesScalarConstraint(selectors, "riskLevel", "riskLevels", entry.riskLevel)) return false;
-      if (!matchesRiskCondition(riskCondition, entry.riskLevel)) return false;
-      return true;
-    });
+    const matchedEntries = matchPolicyCatalogEntries(
+      policy,
+      input.connectionId,
+      input.applicationId,
+      input.catalog,
+      catalogById,
+      catalogByToolName,
+    );
     if (matchedEntries.length === 0) continue;
 
-    const scopedAgentIds = [...new Set([
-      ...selectorValues(selectors, "agentId", "agentIds"),
-      ...selectorValues(actorCondition, "agentId", "agentIds"),
-    ])];
+    const conditional = hasRuntimeDependentFilter(selectors, conditions);
+    const scopedAgentIds = policyScopedAgentIds(policy);
 
     for (const entry of matchedEntries) {
+      if (resolvedAllAgents.has(entry.id)) continue;
       if (scopedAgentIds.length > 0) {
-        record(entry.id, { agentIds: scopedAgentIds });
+        const resolvedForEntry = resolvedAgentsByEntry.get(entry.id);
+        const remainingAgents = resolvedForEntry
+          ? scopedAgentIds.filter((agentId) => !resolvedForEntry.has(agentId))
+          : scopedAgentIds;
+        if (remainingAgents.length === 0) continue;
+        record(entry.id, {
+          policyAgentIds: remainingAgents,
+          agentPolicyName: policy.name,
+          conditional,
+        });
       } else {
-        record(entry.id, { policyName: policy.name });
+        record(entry.id, { policyName: policy.name, conditional });
       }
     }
   }
@@ -240,53 +470,80 @@ export function extraApprovalRulesByCatalogId(input: {
   return result;
 }
 
+function describePolicyList(names: readonly string[], conditional: boolean, target?: string): string {
+  const whenSuffix = conditional ? " when its conditions match" : "";
+  const forTarget = target ? ` for ${target}` : " before running this action";
+  if (names.length === 1) {
+    return `Policy "${names[0]}" requires approval${forTarget}${whenSuffix}.`;
+  }
+  const pluralWhen = conditional ? " when their conditions match" : "";
+  return `${names.length} approval policies (${names.join(", ")}) require approval${forTarget}${pluralWhen}.`;
+}
+
 export function formatActionExtraApproval(
   summary: ActionExtraApprovalSummary,
   agentsById: ReadonlyMap<string, Pick<Agent, "id" | "name">>,
 ): FormattedActionExtraApproval {
-  const agentNames = summary.agentIds.map((id) => agentsById.get(id)?.name ?? "Agent");
+  const allAgentIds = [...new Set([...summary.grantAgentIds, ...summary.policyAgentIds])];
+  const agentNames = allAgentIds.map((id) => agentsById.get(id)?.name ?? "Agent");
   const hasKnownAgents = agentsById.size > 0;
 
   if (summary.policyNames.length > 0) {
-    const policyDetail = summary.policyNames.length === 1
-      ? `Policy "${summary.policyNames[0]}" requires approval before running this action.`
-      : `${summary.policyNames.length} approval policies (${summary.policyNames.join(", ")}) require approval before running this action.`;
-    if (summary.agentIds.length === 0) {
-      return { label: "Ask first by policy", detail: policyDetail };
+    const label = summary.allConditional ? "Ask first (conditional)" : "Ask first by policy";
+    const policyDetail = describePolicyList(summary.policyNames, summary.allConditional);
+    if (allAgentIds.length === 0) {
+      return { label, detail: policyDetail };
     }
     const agentPart = hasKnownAgents
       ? ` Additional agent approval rules also apply for ${agentNames.join(", ")}.`
-      : ` Additional agent approval rules also apply for ${summary.agentIds.length} ${summary.agentIds.length === 1 ? "agent" : "agents"}.`;
-    return { label: "Ask first by policy", detail: `${policyDetail}${agentPart}` };
+      : ` Additional agent approval rules also apply for ${allAgentIds.length} ${allAgentIds.length === 1 ? "agent" : "agents"}.`;
+    return { label, detail: `${policyDetail}${agentPart}` };
   }
 
-  if (!hasKnownAgents) {
+  const onlyIntentGrants = summary.grantAgentIds.length > 0 && summary.agentPolicyNames.length === 0;
+  if (onlyIntentGrants) {
+    if (!hasKnownAgents) {
+      return {
+        label: allAgentIds.length === 1 ? "Ask first for 1 agent" : `Ask first for ${allAgentIds.length} agents`,
+        detail: "Additional agent access still requires approval for this action.",
+      };
+    }
+    if (allAgentIds.length === 1) {
+      const name = agentNames[0]!;
+      return {
+        label: `Ask first: ${name}`,
+        detail: `${name} has an active Ask first grant below. Remove that grant to use the Allowed setting above.`,
+      };
+    }
     return {
-      label: summary.agentIds.length === 1
-        ? "Ask first for 1 agent"
-        : `Ask first for ${summary.agentIds.length} agents`,
-      detail: summary.hasAgentGrant
-        ? "Additional agent access still requires approval for this action."
-        : "An agent-scoped approval policy still requires approval for this action.",
+      label: `Ask first: ${allAgentIds.length} agents`,
+      detail: `Ask first still applies for ${agentNames.join(", ")}. Remove their grants below to use the Allowed setting above.`,
     };
   }
 
-  if (summary.agentIds.length === 1) {
-    const name = agentNames[0]!;
+  const prefix = summary.allConditional ? "Ask first (conditional)" : "Ask first";
+  const label = !hasKnownAgents
+    ? `${prefix} for ${allAgentIds.length} ${allAgentIds.length === 1 ? "agent" : "agents"}`
+    : allAgentIds.length === 1
+      ? `${prefix}: ${agentNames[0]!}`
+      : `${prefix}: ${allAgentIds.length} agents`;
+
+  const policyTarget = hasKnownAgents
+    ? summary.policyAgentIds.map((id) => agentsById.get(id)?.name ?? "Agent").join(", ")
+    : `${summary.policyAgentIds.length} ${summary.policyAgentIds.length === 1 ? "agent" : "agents"}`;
+  const policySentence = describePolicyList(summary.agentPolicyNames, summary.allConditional, policyTarget);
+
+  if (summary.grantAgentIds.length > 0) {
+    const grantTarget = hasKnownAgents
+      ? summary.grantAgentIds.map((id) => agentsById.get(id)?.name ?? "Agent").join(", ")
+      : `${summary.grantAgentIds.length} ${summary.grantAgentIds.length === 1 ? "agent" : "agents"}`;
     return {
-      label: `Ask first: ${name}`,
-      detail: summary.hasAgentGrant
-        ? `${name} has an active Ask first grant below. Remove that grant to use the Allowed setting above.`
-        : `An approval policy still requires approval for ${name}.`,
+      label,
+      detail: `Active Ask first grants below apply for ${grantTarget}, and ${policySentence[0]!.toLowerCase()}${policySentence.slice(1)}`,
     };
   }
 
-  return {
-    label: `Ask first: ${summary.agentIds.length} agents`,
-    detail: summary.hasAgentGrant
-      ? `Ask first still applies for ${agentNames.join(", ")}. Remove their grants below to use the Allowed setting above.`
-      : `Approval policies still require approval for ${agentNames.join(", ")}.`,
-  };
+  return { label, detail: policySentence };
 }
 
 const EMPTY_AGENTS = new Map<string, Pick<Agent, "id" | "name">>();
@@ -294,7 +551,7 @@ const EMPTY_AGENTS = new Map<string, Pick<Agent, "id" | "name">>();
 export function formattedExtraApprovalsByCatalogId(input: {
   connectionId: string;
   applicationId?: string | null;
-  catalog: ReadonlyArray<Pick<ToolCatalogEntry, "id" | "toolName" | "riskLevel" | "applicationId">>;
+  catalog: readonly CatalogEntryLike[];
   profiles: readonly ToolProfileConfiguration[];
   policies: readonly ToolPolicy[];
   agents?: ReadonlyArray<Pick<Agent, "id" | "name">>;

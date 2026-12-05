@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
+  toolCatalogEntries,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
@@ -11,6 +12,59 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+type ProfileEntryLike = {
+  selectorType: string;
+  effect?: string | null;
+  applicationId?: string | null;
+  connectionId?: string | null;
+  catalogEntryId?: string | null;
+  toolName?: string | null;
+  riskLevel?: string | null;
+  conditions?: Record<string, unknown> | null;
+};
+
+type CatalogEntryLike = {
+  id: string;
+  applicationId: string | null;
+  connectionId: string | null;
+  toolName: string;
+  riskLevel: string | null;
+};
+
+function profileEntryMatchesCatalog(
+  entry: ProfileEntryLike,
+  catalogEntry: CatalogEntryLike,
+): boolean {
+  if (entry.selectorType === "application") return entry.applicationId === catalogEntry.applicationId;
+  if (entry.selectorType === "connection") return entry.connectionId === catalogEntry.connectionId;
+  if (entry.selectorType === "catalog_entry") return entry.catalogEntryId === catalogEntry.id;
+  if (entry.selectorType === "tool_name") return entry.toolName === catalogEntry.toolName;
+  if (entry.selectorType === "risk_level") return entry.riskLevel === catalogEntry.riskLevel;
+  return false;
+}
+
+/**
+ * Matches runtime profile permission semantics fail-closed: an unconditional
+ * exclude blocks the tool, whereas any matching include (catalog_entry,
+ * connection, application, tool_name, or risk_level) or `defaultAction: "allow"`
+ * means the profile can still permit calls to that tool, so its approval rule
+ * must be kept.
+ */
+export function intentProfileMayPermitCatalogEntry(
+  profile: { defaultAction: string },
+  entries: readonly ProfileEntryLike[],
+  catalogEntry: CatalogEntryLike,
+): boolean {
+  const matching = entries.filter((entry) => profileEntryMatchesCatalog(entry, catalogEntry));
+  const hasUnconditionalExclude = matching.some(
+    (entry) => (entry.effect ?? "include") === "exclude"
+      && (!entry.conditions || Object.keys(entry.conditions).length === 0),
+  );
+  if (hasUnconditionalExclude) return false;
+  return profile.defaultAction === "allow"
+    || matching.some((entry) => (entry.effect ?? "include") === "include");
 }
 
 export function connectionIntentProfileScope(profile: {
@@ -59,7 +113,6 @@ export async function deleteConnectionIntentPolicies(
     connectionId: string;
     agentId?: string;
     catalogEntryIds?: readonly string[];
-    keepCatalogEntryIds?: readonly string[];
   },
 ) {
   const conditions = [
@@ -77,65 +130,106 @@ export async function deleteConnectionIntentPolicies(
       sql`(${toolPolicies.selectors}->>'catalogEntryId') = any(${sql.param([...input.catalogEntryIds])}::text[])`,
     );
   }
-  if (input.keepCatalogEntryIds && input.keepCatalogEntryIds.length > 0) {
-    conditions.push(
-      sql`(${toolPolicies.selectors}->>'catalogEntryId' is null or not ((${toolPolicies.selectors}->>'catalogEntryId') = any(${sql.param([...input.keepCatalogEntryIds])}::text[])))`,
-    );
-  }
   await client.delete(toolPolicies).where(and(...conditions));
 }
 
-export async function syncConnectionIntentPoliciesForProfileEntries(
+async function loadCatalogEntriesById(
   client: ToolAccessMutationDb,
   companyId: string,
-  profile: { profileKey: string; metadata: unknown },
-  entries: ReadonlyArray<{ effect?: string | null; catalogEntryId?: string | null }>,
+  catalogEntryIds: readonly string[],
+): Promise<Map<string, CatalogEntryLike>> {
+  const uniqueIds = [...new Set(catalogEntryIds)];
+  if (uniqueIds.length === 0) return new Map();
+  const rows = await client
+    .select({
+      id: toolCatalogEntries.id,
+      applicationId: toolCatalogEntries.applicationId,
+      connectionId: toolCatalogEntries.connectionId,
+      toolName: toolCatalogEntries.toolName,
+      riskLevel: toolCatalogEntries.riskLevel,
+    })
+    .from(toolCatalogEntries)
+    .where(and(
+      eq(toolCatalogEntries.companyId, companyId),
+      inArray(toolCatalogEntries.id, uniqueIds),
+    ));
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
+export async function syncConnectionIntentPoliciesForProfile(
+  client: ToolAccessMutationDb,
+  companyId: string,
+  profile: { id: string; profileKey: string; metadata: unknown; defaultAction: string },
+  entries?: readonly ProfileEntryLike[],
 ) {
   const intentScope = connectionIntentProfileScope(profile);
   if (!intentScope) return;
-  const keepCatalogEntryIds = entries.flatMap((entry) =>
-    (entry.effect ?? "include") === "include" && entry.catalogEntryId
-      ? [entry.catalogEntryId]
-      : [],
-  );
-  await deleteConnectionIntentPolicies(client, {
-    companyId,
-    connectionId: intentScope.connectionId,
-    agentId: intentScope.agentId,
-    keepCatalogEntryIds,
+  const policies = await client
+    .select({ id: toolPolicies.id, selectors: toolPolicies.selectors })
+    .from(toolPolicies)
+    .where(and(
+      eq(toolPolicies.companyId, companyId),
+      eq(toolPolicies.policyType, "require_approval"),
+      sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
+      sql`${toolPolicies.config}->>'connectionId' = ${intentScope.connectionId}`,
+      sql`${toolPolicies.config}->>'agentId' = ${intentScope.agentId}`,
+    ));
+  if (policies.length === 0) return;
+
+  const currentEntries = entries ?? await client
+    .select({
+      selectorType: toolProfileEntries.selectorType,
+      effect: toolProfileEntries.effect,
+      applicationId: toolProfileEntries.applicationId,
+      connectionId: toolProfileEntries.connectionId,
+      catalogEntryId: toolProfileEntries.catalogEntryId,
+      toolName: toolProfileEntries.toolName,
+      riskLevel: toolProfileEntries.riskLevel,
+      conditions: toolProfileEntries.conditions,
+    })
+    .from(toolProfileEntries)
+    .where(and(
+      eq(toolProfileEntries.companyId, companyId),
+      eq(toolProfileEntries.profileId, profile.id),
+    ));
+
+  const catalogEntryIds = policies.flatMap((policy) => {
+    const id = asRecord(policy.selectors)?.catalogEntryId;
+    return typeof id === "string" ? [id] : [];
   });
+  const catalogById = await loadCatalogEntriesById(client, companyId, catalogEntryIds);
+
+  const stalePolicyIds = policies
+    .filter((policy) => {
+      const catalogEntryId = asRecord(policy.selectors)?.catalogEntryId;
+      if (typeof catalogEntryId !== "string") return false;
+      const catalogEntry = catalogById.get(catalogEntryId);
+      if (!catalogEntry) return false;
+      return !intentProfileMayPermitCatalogEntry(profile, currentEntries, catalogEntry);
+    })
+    .map((policy) => policy.id);
+
+  if (stalePolicyIds.length > 0) {
+    await client.delete(toolPolicies).where(and(
+      eq(toolPolicies.companyId, companyId),
+      inArray(toolPolicies.id, stalePolicyIds),
+    ));
+  }
 }
 
 export async function cleanupConnectionIntentPolicyAfterEntryDelete(
   client: ToolAccessMutationDb,
-  profile: { profileKey: string; metadata: unknown } | undefined,
+  profile: { id: string; profileKey: string; metadata: unknown; defaultAction: string } | undefined,
   deletedEntry: { companyId: string; profileId: string; effect: string; catalogEntryId: string | null },
 ) {
-  const intentScope = profile ? connectionIntentProfileScope(profile) : null;
-  if (!intentScope || deletedEntry.effect !== "include" || !deletedEntry.catalogEntryId) return;
-  const [remainingInclude] = await client
-    .select({ id: toolProfileEntries.id })
-    .from(toolProfileEntries)
-    .where(and(
-      eq(toolProfileEntries.companyId, deletedEntry.companyId),
-      eq(toolProfileEntries.profileId, deletedEntry.profileId),
-      eq(toolProfileEntries.effect, "include"),
-      eq(toolProfileEntries.catalogEntryId, deletedEntry.catalogEntryId),
-    ))
-    .limit(1);
-  if (remainingInclude) return;
-  await deleteConnectionIntentPolicies(client, {
-    companyId: deletedEntry.companyId,
-    connectionId: intentScope.connectionId,
-    agentId: intentScope.agentId,
-    catalogEntryIds: [deletedEntry.catalogEntryId],
-  });
+  if (!profile || deletedEntry.effect !== "include") return;
+  await syncConnectionIntentPoliciesForProfile(client, deletedEntry.companyId, profile);
 }
 
 /**
  * Deletes connection_intent require_approval policies for a connection that no
- * longer have an active, agent-bound connection-intent profile including that
- * catalog entry. Issues no writes when no policies are orphaned.
+ * longer have an active, agent-bound connection-intent profile that can permit
+ * that catalog entry. Issues no writes when no policies are orphaned.
  */
 export async function deleteOrphanedConnectionIntentPolicies(
   client: ToolAccessMutationDb,
@@ -149,6 +243,7 @@ export async function deleteOrphanedConnectionIntentPolicies(
     .select({
       id: toolProfiles.id,
       profileKey: toolProfiles.profileKey,
+      defaultAction: toolProfiles.defaultAction,
       metadata: toolProfiles.metadata,
     })
     .from(toolProfiles)
@@ -166,32 +261,43 @@ export async function deleteOrphanedConnectionIntentPolicies(
         and ${toolProfileBindings.targetId} = ${toolProfiles.metadata}->>'agentId')`,
     ));
 
-  const activeAgentByProfileId = new Map<string, string>();
+  const profileByAgentId = new Map<string, (typeof activeProfiles)[number]>();
   for (const profile of activeProfiles) {
     const scope = connectionIntentProfileScope(profile);
-    if (scope) activeAgentByProfileId.set(profile.id, scope.agentId);
+    if (scope) profileByAgentId.set(scope.agentId, profile);
   }
 
-  const activeGrantKeys = new Set<string>();
-  if (activeAgentByProfileId.size > 0) {
+  const entriesByProfileId = new Map<string, ProfileEntryLike[]>();
+  if (activeProfiles.length > 0) {
     const entries = await client
       .select({
         profileId: toolProfileEntries.profileId,
+        selectorType: toolProfileEntries.selectorType,
+        effect: toolProfileEntries.effect,
+        applicationId: toolProfileEntries.applicationId,
+        connectionId: toolProfileEntries.connectionId,
         catalogEntryId: toolProfileEntries.catalogEntryId,
+        toolName: toolProfileEntries.toolName,
+        riskLevel: toolProfileEntries.riskLevel,
+        conditions: toolProfileEntries.conditions,
       })
       .from(toolProfileEntries)
       .where(and(
         eq(toolProfileEntries.companyId, companyId),
-        inArray(toolProfileEntries.profileId, [...activeAgentByProfileId.keys()]),
-        eq(toolProfileEntries.effect, "include"),
+        inArray(toolProfileEntries.profileId, activeProfiles.map((profile) => profile.id)),
       ));
     for (const entry of entries) {
-      const agentId = activeAgentByProfileId.get(entry.profileId);
-      if (agentId && entry.catalogEntryId) {
-        activeGrantKeys.add(`${agentId}:${entry.catalogEntryId}`);
-      }
+      const list = entriesByProfileId.get(entry.profileId) ?? [];
+      list.push(entry);
+      entriesByProfileId.set(entry.profileId, list);
     }
   }
+
+  const catalogEntryIds = candidatePolicies.flatMap((policy) => {
+    const id = asRecord(policy.selectors)?.catalogEntryId;
+    return typeof id === "string" ? [id] : [];
+  });
+  const catalogById = await loadCatalogEntriesById(client, companyId, catalogEntryIds);
 
   const orphanedIds = candidatePolicies
     .filter((policy) => {
@@ -200,7 +306,15 @@ export async function deleteOrphanedConnectionIntentPolicies(
       const agentId = typeof config?.agentId === "string" ? config.agentId : null;
       const catalogEntryId = typeof selectors?.catalogEntryId === "string" ? selectors.catalogEntryId : null;
       if (!agentId || !catalogEntryId) return false;
-      return !activeGrantKeys.has(`${agentId}:${catalogEntryId}`);
+      const activeProfile = profileByAgentId.get(agentId);
+      if (!activeProfile) return true;
+      const catalogEntry = catalogById.get(catalogEntryId);
+      if (!catalogEntry) return false;
+      return !intentProfileMayPermitCatalogEntry(
+        activeProfile,
+        entriesByProfileId.get(activeProfile.id) ?? [],
+        catalogEntry,
+      );
     })
     .map((policy) => policy.id);
 

@@ -16,7 +16,7 @@ import {
   connectionIntentProfileScope,
   deleteConnectionIntentPolicies,
   lockConnectionIntentPolicies,
-  syncConnectionIntentPoliciesForProfileEntries,
+  syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
@@ -592,7 +592,14 @@ export function createToolProfileService(db: Db, now: () => Date) {
               .where(eq(toolProfiles.id, profileId));
             if (input.entries) {
               await replaceProfileEntries(existing.companyId, profileId, input.entries, tx);
-              await syncConnectionIntentPoliciesForProfileEntries(tx, existing.companyId, current, input.entries);
+            }
+            if (input.entries || input.defaultAction !== undefined) {
+              await syncConnectionIntentPoliciesForProfile(
+                tx,
+                existing.companyId,
+                { ...current, defaultAction: input.defaultAction ?? current.defaultAction },
+                input.entries,
+              );
             }
           });
           break;
@@ -886,8 +893,12 @@ export function createToolProfileService(db: Db, now: () => Date) {
       const db = tx as unknown as Db;
       const [existing] = await tx.select().from(toolProfileEntries).where(eq(toolProfileEntries.id, entryId));
       if (!existing) throw notFound("Tool profile entry not found");
-      const [profile] = await tx.select({ id: toolProfiles.id, profileKey: toolProfiles.profileKey, metadata: toolProfiles.metadata })
-        .from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
+      const [profile] = await tx.select({
+        id: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        defaultAction: toolProfiles.defaultAction,
+        metadata: toolProfiles.metadata,
+      }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
       const [row] = await db
         .delete(toolProfileEntries)
         .where(eq(toolProfileEntries.id, entryId))
