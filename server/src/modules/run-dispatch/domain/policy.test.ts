@@ -586,3 +586,39 @@ describe("AI subscription wait ownership", () => {
       .toMatchObject({ stale: true, errorCode: "issue_execution_lock_changed" });
   });
 });
+
+
+describe("pending question recipient admission", () => {
+  it("admits a verified recipient without changing task ownership", () => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(),
+      issueAssigneeAgentId: "other-agent", pendingInteractionRecipient: "authorized" }, NOW)).toEqual({ stale: false });
+  });
+  it("lets the addressee answer while another agent is the review participant", () => {
+    const reviewParticipant = { isInReview: true, hasParticipant: true, participantIsAgent: true,
+      participantAgentId: "reviewer", currentStageType: "review" as const,
+      currentParticipant: { type: "agent" as const, agentId: "reviewer" } };
+    const facts = { ...baseStalenessFacts(), issueStatus: "in_review", issueAssigneeAgentId: "other-agent", reviewParticipant };
+    expect(decideQueuedRunStaleness({ ...facts, pendingInteractionRecipient: "authorized" }, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...facts, isInteractionWake: true }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_review_participant_changed" });
+  });
+  it("rejects a retired recipient wake even when the recipient is now the assignee", () => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(),
+      pendingInteractionRecipient: "stale" }, NOW)).toMatchObject({ stale: true, errorCode: "interaction_recipient_stale" });
+  });
+  it.each(["done", "cancelled"])("keeps terminal task admission for %s", issueStatus => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), issueStatus,
+      issueAssigneeAgentId: "other-agent", pendingInteractionRecipient: "authorized" }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_terminal_status" });
+  });
+  it("keeps pending approval admission", () => {
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), pendingResponse: "approval",
+      pendingInteractionRecipient: "authorized" }, NOW)).toMatchObject({ stale: true, errorCode: "issue_waiting_for_response" });
+  });
+});
+
+
+it("does not exempt caller-provided pending-interaction context from reassignment", () => {
+  expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), issueAssigneeAgentId: "other-agent",
+    wakeReason: "interaction_pending" }, NOW)).toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+});

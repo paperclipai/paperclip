@@ -198,7 +198,7 @@ import { shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, isPendingQuestionAddressee, readPendingQuestionRecipient, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
@@ -1371,7 +1371,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
           blockerStallVerified,
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
-            issueId, agentId: run.agentId, context }),
+            issueId, agentId: run.agentId, context })
+            || await readPendingQuestionRecipient(db, { companyId: run.companyId, issueId,
+              agentId: run.agentId, runId: run.id, contextSnapshot: context }, false) === "authorized",
           monitorWakeVerified,
         )
       ) {
@@ -4529,7 +4531,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
-                issueId: issue.id, agentId, context: enrichedContextSnapshot }),
+                issueId: issue.id, agentId, context: enrichedContextSnapshot })
+                || await isPendingQuestionAddressee(tx, { companyId: issue.companyId,
+                  issueId: issue.id, agentId, contextSnapshot: enrichedContextSnapshot }),
             );
 
           if (blockedInteractionWake) {
