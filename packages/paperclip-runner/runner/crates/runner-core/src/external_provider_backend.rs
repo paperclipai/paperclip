@@ -47,6 +47,20 @@ impl ExternalProviderCodec {
             Self::Muse => "muse_assignment_expired",
         }
     }
+    fn assignment_expired_message(self, offer_expired: bool) -> String {
+        match self {
+            Self::Muse if offer_expired => {
+                "Muse didn't pick up this task before the deadline.".to_owned()
+            }
+            Self::Muse => "Muse ran out of execution time on this task.".to_owned(),
+            Self::Dot | Self::Grok => {
+                format!(
+                    "{} assignment acceptance or execution authority expired.",
+                    self.label()
+                )
+            }
+        }
+    }
     fn driver(self) -> &'static str {
         match self {
             Self::Dot => "openai_dot_mcp",
@@ -983,10 +997,14 @@ impl CommandExecutor for ExternalCommandExecutor {
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         self.restore()?;
         let now = crate::durable::current_unix_ms()?;
-        let expired = self.state.as_ref().is_some_and(|s| {
-            (s.lifecycle == "offered" && now >= s.descriptor.accept_by_unix_ms)
-                || (s.lifecycle == "running" && now >= s.descriptor.expires_at_unix_ms)
-        });
+        let offer_expired = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.lifecycle == "offered" && now >= s.descriptor.accept_by_unix_ms);
+        let expired = offer_expired
+            || self.state.as_ref().is_some_and(|s| {
+                s.lifecycle == "running" && now >= s.descriptor.expires_at_unix_ms
+            });
         if expired {
             let prior = self.state.clone();
             let s = self.state.as_mut().unwrap();
@@ -995,7 +1013,7 @@ impl CommandExecutor for ExternalCommandExecutor {
                 s.tools.settle_turn("authority_expired").map_err(|e| invalid(e.to_string()))?;
                 s.push("external_provider.dispatch_requested", json!({"binding":s.binding(),"kind":"authority_revoked","reason":"authority_expired","externalStopConfirmed":false}))?;
                 let codec = s.codec()?;
-                s.push("turn.failed", json!({"provider":s.descriptor.kind,"providerTurnId":s.turn_id,"error":{"code":codec.assignment_expired_code(),"message":format!("{} assignment acceptance or execution authority expired.", codec.label())}}))?;
+                s.push("turn.failed", json!({"provider":s.descriptor.kind,"providerTurnId":s.turn_id,"error":{"code":codec.assignment_expired_code(),"message":codec.assignment_expired_message(offer_expired)}}))?;
                 s.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"failed","runTerminalState":"failed","reportedWorkDisposition":"needs_review"}))?;
                 Ok(())
             })().and_then(|_| self.save());
@@ -1473,7 +1491,8 @@ mod tests {
     fn assert_assignment_expiry_provider(
         codec: ExternalProviderCodec,
         expected_code: &str,
-        expected_message: &str,
+        expected_offer_message: &str,
+        expected_run_message: &str,
     ) {
         for running in [false, true] {
             let dir = TestDirectory::new();
@@ -1487,6 +1506,11 @@ mod tests {
             if running {
                 state.descriptor.expires_at_unix_ms = now - 1;
             }
+            let expected_message = if running {
+                expected_run_message
+            } else {
+                expected_offer_message
+            };
             let events = executor.poll_events().unwrap();
             let failed: Vec<_> = events
                 .iter()
@@ -1537,7 +1561,8 @@ mod tests {
         assert_assignment_expiry_provider(
             ExternalProviderCodec::Muse,
             "muse_assignment_expired",
-            "Muse assignment acceptance or execution authority expired.",
+            "Muse didn't pick up this task before the deadline.",
+            "Muse ran out of execution time on this task.",
         );
     }
     #[test]
@@ -1545,6 +1570,7 @@ mod tests {
         assert_assignment_expiry_provider(
             ExternalProviderCodec::Dot,
             "dot_assignment_expired",
+            "Dot assignment acceptance or execution authority expired.",
             "Dot assignment acceptance or execution authority expired.",
         );
     }
