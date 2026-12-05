@@ -213,7 +213,7 @@
     "packages/shared/src/cliplab/palette-tokens.ts": "e8a547c9f4e0fe0bff548114cb5942e1a948d0bf",
     "packages/shared/src/cliplab/particles.ts": "8ee5c63d1b8fc52367171b5fb6b63b3b3c554df5",
     "packages/shared/src/cliplab/renderer.ts": "47a1154009e4071740204962615af43078b14862",
-    "packages/shared/src/cliplab/runtime.ts": "a197f0f0eb28d7b06e1b956fa2feb1e396a35a8d",
+    "packages/shared/src/cliplab/runtime.ts": "e722e7352bec7c98fa939f68a0977618455052f7",
     "packages/shared/src/cliplab/static.ts": "179dae48eb00e0818c2be0a3203910b54c62e640",
     "packages/shared/src/cliplab/svg-canvas.ts": "2b1bb631749524487d05a61df435da7effb5d607",
     "packages/shared/src/cliplab/svg-path.ts": "69ab5fc506a0ad9965837ddb41ecc245b2df1916",
