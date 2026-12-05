@@ -4,7 +4,7 @@ import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
-import { notifyExternalAgentSettlement, withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
+import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 import { resolveNativeReconciliationStatus } from "./native-reconciliation-status.js";
@@ -70,14 +70,10 @@ import {
   isNativeRunnerOwnershipHeld,
   nativeRunnerOwnershipNotHeldCondition,
 } from "./native-runner-ownership.js";
-import {
-  type NativeAuthoritativeIssueStatus,
-} from "./status-arbiter.js";
-
-import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { type NativeAuthoritativeIssueStatus } from "./status-arbiter.js";
+import { admitNativeSessionResumption, readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "../heartbeat/run-slot-admission.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -315,15 +311,7 @@ export async function claimNativeSessionResumptions(input: {
         return false;
       }
 
-      try {
-        await withExternalAdmissionGuard(tx, row.run.companyId, row.run.agentId, async () => {
-          await assertNoExternalOverlap(tx, row.run.companyId, row.run.agentId);
-          await assertAgentRunSlotFree(tx, row.run);
-        });
-      } catch (error) {
-        if (error instanceof AgentRunSlotsFull) return false;
-        throw error;
-      }
+      if (!await admitNativeSessionResumption(tx, row.run)) return false;
 
       const leaseExpiresAt = new Date(now.getTime() + 20 * 60_000);
       await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
