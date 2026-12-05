@@ -364,6 +364,9 @@ import {
   buildAnsweredQuestionsDeliveryText,
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
+import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "../lib/document-annotation-hash";
+import { isGeneralTaskDocumentKey } from "../lib/issue-artifacts";
+import type { TaskDocumentEditIntent } from "../components/task-side-panel/TaskDocumentPanel";
 import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
 import {
   buildIssueSiblingNavigation,
@@ -3373,8 +3376,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     setOpenSkill((current) => current?.id === skillId ? null : current);
   }, []);
   const [documentDeepLink, setDocumentDeepLink] = useState<
-    (IssuePropertiesDocumentDeepLink & { issueId: string; focusActivePlan?: boolean }) | null
+    (IssuePropertiesDocumentDeepLink & { issueId: string; focusActivePlan?: boolean; editIntent?: TaskDocumentEditIntent }) | null
   >(null);
+  const documentClickId = useRef(0);
+  const pendingDocumentEdit = useRef<{ click: number; hash: string; intent: TaskDocumentEditIntent } | null>(null);
+  const clearPendingDocumentEdit = useCallback(() => { pendingDocumentEdit.current = null; }, []);
   const [fileViewerPromptOpen, setFileViewerPromptOpen] = useState(false);
   const [detailTab, setDetailTab] = useState("chat");
   // Redesign: the center tab strip is hidden, so chat is the only surface —
@@ -6713,7 +6719,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const lastMaximizeRequestKeyRef = useRef<string | null>(null);
   const planExpandNavigation = useRef<{ pathname: string; hash: string } | null>(null);
   const routeIssueDocumentDeepLink = useCallback(
-    (hash: string, focusActivePlan = false) => {
+    (hash: string, focusActivePlan = false, editIntent?: TaskDocumentEditIntent) => {
       const resolvedRoute = resolveIssueDocumentDeepLink(hash);
       // A handoff is a saved document too. Opening it must not switch the
       // conversation to full activity just because it has a legacy hash.
@@ -6757,6 +6763,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         tab: route.tab,
         documentKey: route.documentKey,
         focusActivePlan,
+        editIntent,
         requestId:
           current?.issueId === targetIssueId ? current.requestId + 1 : 1,
       }));
@@ -6777,7 +6784,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   useEffect(() => {
     const expand = planExpandNavigation.current;
     planExpandNavigation.current = null;
-    if (!routeIssueDocumentDeepLink(location.hash, expand?.pathname === location.pathname && expand.hash === location.hash)) {
+    const queued = pendingDocumentEdit.current;
+    const routeClick = (location.state as { taskDocumentClick?: number } | null)?.taskDocumentClick;
+    const editIntent = queued?.click === routeClick && queued?.hash === location.hash ? queued?.intent : undefined;
+    if (!editIntent) clearPendingDocumentEdit();
+    if (!routeIssueDocumentDeepLink(location.hash, expand?.pathname === location.pathname && expand.hash === location.hash, editIntent)) {
       setDocumentDeepLink(null);
       // The deep link ended (hash cleared or issue changed): drop any
       // maximize request the panel never consumed so it cannot maximize a
@@ -6789,6 +6800,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     issueId,
     location.hash,
     location.pathname,
+    location.state,
+    clearPendingDocumentEdit,
     routeIssueDocumentDeepLink,
     clearPanelMaximizeRequest,
   ]);
@@ -6797,9 +6810,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   useEffect(
     () => () => {
       clearPanelMaximizeRequest();
+      clearPendingDocumentEdit();
     },
-    [clearPanelMaximizeRequest],
+    [clearPanelMaximizeRequest, clearPendingDocumentEdit],
   );
+
+  const documentPaneOpen = isMobile ? mobilePropsOpen : panelVisible;
+  const previousDocumentPaneOpen = useRef(documentPaneOpen);
+  useLayoutEffect(() => {
+    if (previousDocumentPaneOpen.current && !documentPaneOpen) clearPendingDocumentEdit();
+    previousDocumentPaneOpen.current = documentPaneOpen;
+  }, [documentPaneOpen, clearPendingDocumentEdit]);
 
   // Keep first and repeated document clicks inside the mounted task and its
   // query cache. Native anchors reset thread scroll or reload alias URLs.
@@ -6823,18 +6844,45 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       const currentUrl = new URL(`${location.pathname}${location.search}${location.hash}`, window.location.origin);
       const issueReferences = [issue?.id, issue?.identifier, issueId].filter((id): id is string => !!id);
+      clearPendingDocumentEdit();
       const hash = persistedAgentChat && anchor.hasAttribute("data-sidebar-document-link")
         ? chatSidebarDocumentHash(rawHref, currentUrl, issueReferences)
         : sameIssueDocumentHash(rawHref, currentUrl, issueReferences);
       if (!hash) return;
       const route = resolveIssueDocumentDeepLink(hash);
       if (route?.kind === "properties-pane" && (!taskInterfaceSettingsLoaded || !taskChatShellEnabled)) return;
+      const documentTarget = parseDocumentAnnotationHash(hash);
+      const document = issue?.documentSummaries?.find((entry) => entry.key === documentTarget?.documentKey);
+      let editIntent: TaskDocumentEditIntent | undefined;
+      let click: number | undefined;
+      if (route?.kind === "properties-pane" && route.tab === "document" && issue && document && currentUserId &&
+          anchor.closest("#main-content") && anchor.closest('[data-testid="task-chat-thread"]') &&
+          document.issueId === issue.id && document.companyId === issue.companyId &&
+          document.format === "markdown" && !document.lockedAt && isGeneralTaskDocumentKey(document.key) &&
+          hash === buildDocumentAnnotationHash({ documentKey: document.key, threadId: null, commentId: null })) {
+        const account = bindAccount(queryClient);
+        click = ++documentClickId.current;
+        const isPending = () => pendingDocumentEdit.current?.intent === editIntent;
+        const dismiss = () => { if (isPending()) clearPendingDocumentEdit(); };
+        editIntent = {
+          documentId: document.id,
+          isPending,
+          dismiss,
+          claim: () => {
+            const valid = isPending() && account.isCurrentAccount() && window.location.hash === hash &&
+              window.location.pathname === currentUrl.pathname && window.location.search === currentUrl.search;
+            dismiss();
+            return valid;
+          },
+        };
+        pendingDocumentEdit.current = { click, hash, intent: editIntent };
+      }
       event.preventDefault();
       // Let link handlers close any hovered task preview. Router links and
       // popover triggers honor defaultPrevented and skip their navigation.
       const focusActivePlan = anchor.hasAttribute("data-plan-expand") && !isMobile && panelVisible && !suppressPanelUntilPlan;
       if (hash === location.hash) {
-        routeIssueDocumentDeepLink(hash, focusActivePlan);
+        routeIssueDocumentDeepLink(hash, focusActivePlan, editIntent);
       } else {
         planExpandNavigation.current = focusActivePlan ? { pathname: location.pathname, hash } : null;
         navigate(`${location.pathname}${location.search}${hash}`, {
@@ -6842,6 +6890,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           state: {
             ...(location.state && typeof location.state === "object" ? location.state : {}),
             taskDocumentScrollEntry: taskChatScrollEntry(location),
+            taskDocumentClick: click,
           },
         });
       }
@@ -6866,6 +6915,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     location.state,
     taskChatShellEnabled,
     taskInterfaceSettingsLoaded,
+    issue,
+    currentUserId,
+    queryClient,
+    clearPendingDocumentEdit,
     routeIssueDocumentDeepLink,
   ]);
 
@@ -9196,7 +9249,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           />
 
           {/* Mobile properties drawer */}
-          <Sheet open={mobilePropsOpen} onOpenChange={setMobilePropsOpen}>
+          <Sheet open={mobilePropsOpen} onOpenChange={(open) => { if (!open) clearPendingDocumentEdit(); setMobilePropsOpen(open); }}>
             <SheetContent
               side={
                 taskChatShellEnabled
@@ -9288,7 +9341,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         ? documentDeepLink
                         : null
                     }
-                    onRequestClose={() => setMobilePropsOpen(false)}
+                    onRequestClose={() => { clearPendingDocumentEdit(); setMobilePropsOpen(false); }}
                   />
                 </>
               ) : (

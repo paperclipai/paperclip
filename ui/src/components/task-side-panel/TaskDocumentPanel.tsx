@@ -1,3 +1,6 @@
+import { useEffect, useRef, type ReactNode } from "react";
+import { accessApi } from "@/api/access";
+import type { IssueDocumentEditorSurfaces } from "@/components/IssueDocumentsSection";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { IssueDocument } from "@paperclipai/shared";
@@ -37,6 +40,45 @@ export function TaskDocumentSourceLink({ taskRef }: { taskRef: string }) {
       Open source task <ArrowUpRight className="size-4" aria-hidden />
     </Link>
   );
+}
+
+export interface TaskDocumentEditIntent {
+  documentId: string;
+  isPending: () => boolean;
+  claim: () => boolean;
+  dismiss: () => void;
+}
+
+export function TaskDocumentEditorEntry({ intent, companyId, issueId, documentKey, surfaces, reader }: {
+  intent?: TaskDocumentEditIntent;
+  companyId: string;
+  reader: ReactNode;
+  issueId: string;
+  documentKey: string;
+  surfaces: IssueDocumentEditorSurfaces;
+}) {
+  const editor = useRef(surfaces);
+  editor.current = surfaces;
+  useEffect(() => {
+    if (!surfaces.loaded || !intent?.isPending()) return;
+    const request = new AbortController();
+    const options = { fresh: true, cache: "no-store" as const, signal: request.signal };
+    void Promise.all([accessApi.getCurrentBoardAccess(options), issuesApi.getDocument(issueId, documentKey, options)]).then(([access, candidate]) => {
+      if (request.signal.aborted || !intent.claim() || candidate.id !== intent.documentId) return;
+      const membership = access.memberships?.find((entry) => entry.companyId === companyId);
+      const allowed = access.source === "local_implicit" || (access.companyIds.includes(companyId) &&
+        (access.isInstanceAdmin || (membership?.status === "active" && membership.membershipRole !== "viewer")));
+      if (allowed) editor.current.beginPanelEdit(candidate);
+    }, () => { if (!request.signal.aborted) intent.dismiss(); });
+    return () => request.abort();
+  }, [intent, companyId, issueId, documentKey, surfaces.loaded]);
+
+  const editing = surfaces.editingKey === documentKey;
+  const mounted = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (editing) mounted.current?.querySelector<HTMLElement>('[contenteditable="true"]')?.focus();
+  }, [editing]);
+  return editing ? <div ref={mounted}>{surfaces.document(documentKey)}</div> : reader;
 }
 
 export function TaskDocumentPanel({

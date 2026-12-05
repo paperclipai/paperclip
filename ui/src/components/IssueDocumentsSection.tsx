@@ -320,6 +320,7 @@ export interface IssueDocumentEditorSurfaces {
   list: () => ReactNode;
   document: (key: string) => ReactNode;
   editingKey: string | null;
+  loaded: boolean;
   beginPanelEdit: (document: IssueDocument) => boolean;
 }
 
@@ -1671,6 +1672,7 @@ function AccountIssueDocumentsSection({
     list: render,
     document: render,
     editingKey: draft && !draft.isNew ? draft.key : null,
+    loaded: documents !== undefined,
     beginPanelEdit: (candidate) => {
       if (!issue || !draftOwner || draftOwner === "signed-out" || draftOwner === "detached") return false;
       const current = sortedDocuments.find((doc) => doc.key === candidate.key);
