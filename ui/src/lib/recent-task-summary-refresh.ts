@@ -26,7 +26,9 @@ export function refreshRecentTaskSummaries(
   }
   for (const batch of batches) {
     const ids = batch.queryKey[4];
-    if (Array.isArray(ids) && ids.some(id => affected.has(id))) {
+    const rows = batch.state.data;
+    if ((Array.isArray(ids) && ids.some(id => affected.has(id)))
+      || (Array.isArray(rows) && rows.some(row => affected.has(row?.id)))) {
       void client.invalidateQueries({ queryKey: batch.queryKey, exact: true });
     }
   }
