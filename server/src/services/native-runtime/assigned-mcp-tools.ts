@@ -266,11 +266,40 @@ function runnerToolCode(code: string | undefined): string {
 }
 
 export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
+const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
 export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
   const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
   return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
     "tool_error", details.retryable ? { retryable: true } : undefined);
+}
+
+/**
+ * Ensures 4xx Paperclip gateway refusals carry their stable reasonCode prefix
+ * on the error message so runner sidecars (such as ACPX) surface the refusal
+ * code instead of collapsing it to a generic failure. Leaves 5xx errors and
+ * already-formatted tool_error responses unchanged.
+ */
+export function formatAssignedToolGatewayError(error: unknown): unknown {
+  if (
+    !(error instanceof ToolGatewayHttpError) ||
+    error.status < 400 ||
+    error.status >= 500 ||
+    error.reasonCode === "tool_error" ||
+    !STABLE_GATEWAY_REASON_CODE.test(error.reasonCode) ||
+    !/[_.-]/.test(error.reasonCode)
+  ) {
+    return error;
+  }
+  if (error.message === error.reasonCode || error.message.startsWith(`${error.reasonCode}:`)) {
+    return error;
+  }
+  return new ToolGatewayHttpError(
+    error.status,
+    `${error.reasonCode}: ${error.message}`,
+    error.reasonCode,
+    error.details,
+  );
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {

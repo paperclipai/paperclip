@@ -1228,10 +1228,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 rows[0]?.resultId === null,
             )
         : false;
+    const failedAttachment = describeFailedAttachment(adapterErr instanceof Error ? adapterErr.message : null);
+    if (failedAttachment) await Promise.resolve(onLog("stderr", `[paperclip] ${failedAttachment}\n`)).catch(() => undefined);
     if (nativeResumeScheduled) {
       input.effects.onNativeSessionResumeScheduled();
-      const failedAttachment = describeFailedAttachment(adapterErr instanceof Error ? adapterErr.message : null);
-      if (failedAttachment) await Promise.resolve(onLog("stderr", `[paperclip] ${failedAttachment}\n`)).catch(() => undefined);
       throw new NativeSessionResumeScheduledError(adapterErr);
     }
     // Adapter (or its restore finally) threw — or the finalize record
