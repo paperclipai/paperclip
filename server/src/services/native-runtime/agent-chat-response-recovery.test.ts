@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, type Db, approvals, issueApprovals } from "@paperclipai/db";
+import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, issueWorkProducts, type Db, approvals, issueApprovals } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
+import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../task-admission.js";
@@ -624,6 +626,56 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
     expect(await comments(f.runId)).toHaveLength(1);
   });
+  it.each([false, true])("keeps answered turns settled across later chat status versions (previously reassessed=%s)", async historical => {
+    const f = await fixture();
+    const work = nativeStatusReassessmentWork(db);
+    const scope = { companyId: f.companyId, issueId: f.issueId };
+    const decisions = () => db.select({ reason: statusDecisions.reasonCode }).from(statusDecisions)
+      .where(eq(statusDecisions.runId, f.runId)).orderBy(statusDecisions.decisionVersion);
+    const advance = (status: string, conversationState: "active" | "waiting") => db.update(issues)
+      .set({ status, conversationState, statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId));
+    await advance("in_progress", "active");
+    const [pending] = await work.load(scope);
+    expect(pending?.id).toBe(f.runId); // The accepted response is still missing.
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+    const [reply] = await comments(f.runId);
+    if (historical) {
+      // Reproduce the pre-fix audit history with a temporarily missing reply.
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, reply.id));
+      await work.check(pending);
+      await db.update(issueComments).set({ deletedAt: null }).where(eq(issueComments.id, reply.id));
+    } else {
+      const receipt = (id: string) => db.update(heartbeatRuns).set({
+        resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{presentationDecision,commentId}', to_jsonb(${id}::text))`,
+      }).where(eq(heartbeatRuns.id, f.runId));
+      for (const invalid of ["malformed-id", f.wakeId]) {
+        await receipt(invalid);
+        expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
+      }
+      await receipt(reply.id);
+    }
+    const history = await decisions();
+    expect(history.map(row => row.reason)).toEqual(historical
+      ? ["conversation_turn_finished", "prior_status_terminal_preserved"] : ["conversation_turn_finished"]);
+    for (let i = 0; i < 3; i++) {
+      await advance("in_progress", "active");
+      expect(await work.load(scope)).toEqual([]);
+      await advance("in_review", "waiting");
+      expect(await work.load(f.input)).toEqual([]);
+    }
+    await work.check(pending); // A wake that was already queued rechecks eligibility.
+    await reconcileNativeFinalizations(db, [f.runId]);
+    expect(await decisions()).toEqual(history);
+    expect(await comments(f.runId)).toHaveLength(1);
+
+    await advance("blocked", "waiting");
+    expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
+    await advance("in_progress", "active");
+    await db.insert(issueWorkProducts).values({ ...scope, type: "pull_request", provider: "git",
+      title: "New evidence", status: "open" });
+    expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
+  });
+
   it("recovers a server-finished yielded conversation from its completed unknown-channel reply", async () => {
     const f = await fixture(true, { disposition: "yielded", channel: "unknown" });
     expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId)))[0])

@@ -6,7 +6,7 @@ import { currentControllerProcessStamp } from "../controller-process-identity.js
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
-import { nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
+import { answeredConversationStatusCondition, nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 import { resolveNativeReconciliationStatus } from "./native-reconciliation-status.js";
 export { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
@@ -43,6 +43,7 @@ import {
   nativeRunResults,
   statusDecisionEffects,
   statusDecisions,
+  workAssessments,
   workspaceOperations,
 } from "@paperclipai/db";
 import {
@@ -528,6 +529,7 @@ async function reconcileNativeFinalizationsPass(
       issueStatus: issues.status,
       issueStatusVersion: issues.statusVersion,
       issueDecisionId: issues.lastStatusDecisionId,
+      answeredConversationStatus: options.skipNativeStatusReassessment ? sql<boolean>`false` : answeredConversationStatusCondition(),
       coordinatorPhase: nativeRunFinalizations.phase,
       runProjectionPending: options.skipNativeRunProjection ? pendingNativeRunProjectionCondition(db) : sql<boolean>`false`,
       resultId: nativeRunFinalizations.resultId,
@@ -542,6 +544,8 @@ async function reconcileNativeFinalizationsPass(
       eq(issues.id, nativeRunFinalizations.issueId),
       eq(issues.companyId, heartbeatRuns.companyId),
     ))
+    .leftJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
+    .leftJoin(workAssessments, eq(workAssessments.id, nativeRunFinalizations.assessmentId))
     .where(and(
       eq(heartbeatRuns.runtimeMode, "native"),
       isNotNull(nativeRunFinalizations.resultId),
