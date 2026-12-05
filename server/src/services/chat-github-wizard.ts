@@ -21,7 +21,7 @@ import {
   type GitHubAppWizardState,
   type GitHubAppCloudState,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { HttpError, badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import {
   githubBotCredentials,
@@ -895,10 +895,14 @@ export function githubChatWizardService(
         (resource) => resource.enabled && resource.availability === "available",
       );
     }
+    let repositorySyncFailed = false;
     if (shouldRefreshRepositories) {
       try {
         await options.refreshRepositories(id, userId, managementContext);
       } catch (error) {
+        if (error instanceof HttpError && [401, 403, 404].includes(error.status)) {
+          throw error;
+        }
         if (needsInitialInstall || bot.status !== "verifying") {
           const installationUrl = safeGitHubAppInstallUrl(
             bot.setup.github?.installationUrl,
@@ -913,13 +917,17 @@ export function githubChatWizardService(
                 : "Waiting for installation or administrator approval on GitHub.",
           };
         }
-        // An already-configured App whose installation was suspended or lost
-        // permissions falls through to verification so the user sees the
-        // specific check failure and GitHub App installation link.
+        // An already-configured App whose installation was suspended, removed,
+        // lost permissions, or hit a transient repository sync failure falls
+        // through to verification so installation checks confirm the cause or
+        // surface a retryable repositories_sync_failed diagnostic.
+        repositorySyncFailed = true;
       }
     }
     bot = await endpoint(id, userId);
-    await importInitialRepositories(bot, userId, !!session, managementContext);
+    if (!repositorySyncFailed) {
+      await importInitialRepositories(bot, userId, !!session, managementContext);
+    }
     // Installation callbacks can precede the separately delivered signed ping.
     // Keep the same vaulted App in the wizard instead of throwing JSON from
     // the browser callback or relaxing the configure action's signature gate.
@@ -1006,7 +1014,9 @@ export function githubChatWizardService(
             : undefined,
       };
     }
-    const verification = await management.verification(id);
+    const verification = await management.verification(id, {
+      repositorySyncFailed,
+    });
     const connectionChecks = verification.checks.filter(
       (check) => !["runtime", "isolation"].includes(check.key),
     );

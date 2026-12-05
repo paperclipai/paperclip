@@ -465,6 +465,74 @@ describe("GitHub verification check diagnostics and installation links", () => {
     });
   });
 
+  it("reports repositories_sync_failed instead of no_installation_repositories when repository sync failed with valid permissions", async () => {
+    const { service } = verificationFixture({ resources: [] });
+    const result = await service.verification(endpoint.id, {
+      repositorySyncFailed: true,
+    });
+    expect(result.ready).toBe(false);
+    expect(result.connectionReady).toBe(false);
+    expect(result.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: true,
+    });
+    const repoCheck = result.checks.find((check) => check.key === "repositories");
+    expect(repoCheck).toMatchObject({
+      ok: false,
+      code: "repositories_sync_failed",
+    });
+    expect(repoCheck?.detail).toContain("Could not refresh repositories from GitHub");
+    expect(repoCheck?.detail).not.toContain("Grant access to at least one repository");
+  });
+
+  it("preserves typed installation_missing, installation_suspended, and permissions_missing guidance even when repository sync failed", async () => {
+    const missing = await verificationFixture({
+      resources: [],
+      installationStatus: 404,
+    }).service.verification(endpoint.id, { repositorySyncFailed: true });
+    expect(missing.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "installation_missing",
+    });
+    expect(missing.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+
+    const suspended = await verificationFixture({
+      resources: [],
+      installation: {
+        permissions: { contents: "read", pull_requests: "write", checks: "write" },
+        suspended_at: "2026-10-10T01:00:00Z",
+        html_url: "https://github.com/organizations/acme/settings/installations/12345",
+      },
+    }).service.verification(endpoint.id, { repositorySyncFailed: true });
+    expect(suspended.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "installation_suspended",
+    });
+    expect(suspended.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+
+    const missingPerms = await verificationFixture({
+      resources: [],
+      installation: {
+        permissions: { contents: "read", pull_requests: "write" },
+        suspended_at: null,
+        html_url: "https://github.com/organizations/acme/settings/installations/12345",
+      },
+    }).service.verification(endpoint.id, { repositorySyncFailed: true });
+    expect(missingPerms.checks.find((check) => check.key === "permissions")).toMatchObject({
+      ok: false,
+      code: "permissions_missing",
+    });
+    expect(missingPerms.checks.find((check) => check.key === "repositories")).toMatchObject({
+      ok: false,
+      code: "permissions_required",
+    });
+  });
+
   it("validates shared GitHub App and installation management URLs strictly", async () => {
     const {
       safeGitHubAppInstallUrl,

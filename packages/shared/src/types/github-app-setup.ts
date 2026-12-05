@@ -21,6 +21,7 @@ export type GitHubVerificationCheckCode =
   | "permissions_required"
   | "no_installation_repositories"
   | "no_enabled_repositories"
+  | "repositories_sync_failed"
   | "repositories_inaccessible"
   | "runtime_unsupported"
   | "sandbox_required"

@@ -383,7 +383,11 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
   }
   return {
     linkObservedIdentity,
-    verification: async (endpointId: string) => {
+    verification: async (
+      endpointId: string,
+      options?: { repositorySyncFailed?: boolean },
+    ) => {
+      const repositorySyncFailed = options?.repositorySyncFailed === true;
       const bot = await endpoint(endpointId);
       const checks: GitHubVerificationCheck[] = [];
       checks.push({
@@ -500,7 +504,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
       );
       const resources = allResources.filter((resource) => resource.enabled);
       const inaccessible: string[] = [];
-      if (permissionsOk) {
+      if (permissionsOk && !repositorySyncFailed) {
         // Ask GitHub to authorize the selected repository IDs now. A cached
         // inventory alone cannot prove access after an installation is changed.
         const verifiable = resources.filter((resource) => {
@@ -551,16 +555,21 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         }
       }
       const repositoriesOk =
-        permissionsOk && resources.length > 0 && inaccessible.length === 0;
+        permissionsOk &&
+        !repositorySyncFailed &&
+        resources.length > 0 &&
+        inaccessible.length === 0;
       const repositoriesCode = repositoriesOk
         ? undefined
         : !permissionsOk
           ? ("permissions_required" as const)
-          : resources.length === 0
-            ? availableResources.length > 0
-              ? ("no_enabled_repositories" as const)
-              : ("no_installation_repositories" as const)
-            : ("repositories_inaccessible" as const);
+          : repositorySyncFailed
+            ? ("repositories_sync_failed" as const)
+            : resources.length === 0
+              ? availableResources.length > 0
+                ? ("no_enabled_repositories" as const)
+                : ("no_installation_repositories" as const)
+              : ("repositories_inaccessible" as const);
       const repositoriesDetail = repositoriesOk
         ? `GitHub confirmed review access to ${resources.length === 1 ? "1 enabled repository" : `all ${resources.length} enabled repositories`}.`
         : repositoriesCode === "permissions_required"
@@ -569,11 +578,13 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
             : installationSuspended
               ? "Unsuspend the GitHub App installation before verifying repository access."
               : "Approve the required GitHub App installation permissions before verifying repository access."
-          : repositoriesCode === "no_enabled_repositories"
-            ? `${availableResources.length} ${availableResources.length === 1 ? "repository is" : "repositories are"} synced from GitHub, but none are enabled in Paperclip. Enable at least one repository in Access settings, then try again.`
-            : repositoriesCode === "no_installation_repositories"
-              ? "No repositories are accessible to this GitHub App installation. Grant access to at least one repository on GitHub, then try again."
-              : `GitHub could not authorize access to: ${inaccessible.join(", ")}. Restore installation access on GitHub, then try again.`;
+          : repositoriesCode === "repositories_sync_failed"
+            ? "Could not refresh repositories from GitHub right now. Try again in a moment."
+            : repositoriesCode === "no_enabled_repositories"
+              ? `${availableResources.length} ${availableResources.length === 1 ? "repository is" : "repositories are"} synced from GitHub, but none are enabled in Paperclip. Enable at least one repository in Access settings, then try again.`
+              : repositoriesCode === "no_installation_repositories"
+                ? "No repositories are accessible to this GitHub App installation. Grant access to at least one repository on GitHub, then try again."
+                : `GitHub could not authorize access to: ${inaccessible.join(", ")}. Restore installation access on GitHub, then try again.`;
       checks.push({
         key: "repositories",
         label: "Enabled repositories",

@@ -443,4 +443,79 @@ describe("GitHubChatSetup verify UX", () => {
     });
     expect(container.textContent).not.toContain("Checking GitHub access…");
   });
+
+  it("uses the management label when installation_missing falls back to managementUrl without a safe installationUrl", async () => {
+    mocks.getEndpoint.mockResolvedValue({
+      ...baseEndpoint,
+      setup: {
+        ...baseEndpoint.setup,
+        github: {
+          ...baseEndpoint.setup.github,
+          installationUrl: "https://evil.example/apps/maya-reviews/installations/new",
+          managementUrl: "https://github.com/organizations/acme/settings/installations/12345",
+        },
+      },
+    });
+    mocks.advance.mockResolvedValue({
+      endpointId: "endpoint-1",
+      state: "verify",
+      managementUrl: "https://github.com/organizations/acme/settings/installations/12345",
+      installationUrl: undefined,
+      verification: {
+        ready: false,
+        checks: [
+          {
+            key: "permissions",
+            label: "Review installation permissions",
+            ok: false,
+            code: "installation_missing",
+            detail: "This GitHub App is not installed on an accessible account. Install the App on GitHub, then try again.",
+          },
+        ],
+      },
+    } satisfies GitHubAppWizardState);
+
+    await renderWizard();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("GitHub App installation is missing");
+    });
+
+    const githubLink = [...container.querySelectorAll("a")].find(
+      (link) =>
+        link.getAttribute("href") ===
+        "https://github.com/organizations/acme/settings/installations/12345",
+    );
+    expect(githubLink).toBeDefined();
+    expect(githubLink?.textContent).toContain("Manage GitHub App installation");
+    expect(container.textContent).not.toContain("Install App on GitHub");
+  });
+
+  it("shows a retryable repository sync error instead of empty-installation guidance when GitHub inventory sync fails", async () => {
+    mocks.advance.mockResolvedValue({
+      endpointId: "endpoint-1",
+      state: "verify",
+      managementUrl: "https://github.com/organizations/acme/settings/installations/12345",
+      verification: {
+        ready: false,
+        checks: [
+          {
+            key: "repositories",
+            label: "Enabled repositories",
+            ok: false,
+            code: "repositories_sync_failed",
+            detail: "Could not refresh repositories from GitHub right now. Try again in a moment.",
+          },
+        ],
+      },
+    } satisfies GitHubAppWizardState);
+
+    await renderWizard();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Could not load repositories from GitHub");
+    });
+    expect(container.textContent).toContain("Could not refresh repositories from GitHub right now");
+    expect(container.textContent).not.toContain("No repositories granted on GitHub");
+    expect(container.textContent).not.toContain("Checking GitHub access…");
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+  });
 });
