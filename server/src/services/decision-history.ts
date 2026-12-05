@@ -17,6 +17,9 @@ type HistoryOptions = DecisionHistoryQuery & {
 };
 type Cursor = { at: string; id: string; sort: "newest" | "oldest" };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Cap pre-fetched receipt and instigator arrays so huge user histories never
+// materialize unbounded UUID parameters; overflow falls back to inline SQL.
+const MAX_HISTORY_PREFETCH_IDS = 5_000;
 
 export function itemVerdictsHistoryLabel(result: unknown): string | null {
   if (!result || typeof result !== "object" || !("outcome" in result) || result.outcome !== "resolved"
@@ -174,25 +177,64 @@ export function pageDecisionHistory(items: DecisionHistoryItem[], limit: number,
     ? Buffer.from(JSON.stringify({ at: last.resolvedAt, id: last.id, sort })).toString("base64url") : null };
 }
 
+type HistorySourceId = typeof issueThreadInteractions.id | typeof decisions.id | typeof approvals.id;
+
 type UserReceiptSources = {
+  overflowed: boolean;
   interactionIds: string[];
   decisionIds: string[];
   approvalIds: string[];
+};
+
+type InstigatedIssueSources = {
+  overflowed: boolean;
+  issueIds: string[];
 };
 
 function uuidAnySql(column: SQL | typeof issues.id | typeof issueThreadInteractions.id | typeof decisions.id | typeof approvals.id, ids: readonly string[]) {
   return sql<boolean>`${column} = any(${sql.param([...ids])}::uuid[])`;
 }
 
+function receiptSourceFallbackCondition(
+  companyId: string,
+  userId: string,
+  mode: "handled_for_me" | "handled_by_or_for_me",
+  sourceKind: DecisionHistoryItem["sourceKind"],
+  sourceId: HistorySourceId,
+) {
+  const person = mode === "handled_for_me"
+    ? sql`(${activityLog.details} ->> 'handledForUserId') = ${userId}`
+    : sql`(${activityLog.details} ->> 'handledForUserId') >= ''
+        and ((${activityLog.details} ->> 'handledForUserId') = ${userId}
+          or (${activityLog.details} -> 'receipt' ->> 'actorUserId') = ${userId})`;
+  const budgetReceipt = sourceKind === "approval"
+    ? sql`or (${activityLog.details} -> 'receipt' ->> 'sourceKind' = 'budget_alert'
+        and ${activityLog.details} -> 'receipt' ->> 'sourceId' in (
+          select ${budgetIncidents.id}::text from ${budgetIncidents}
+          where ${budgetIncidents.companyId} = ${companyId} and ${budgetIncidents.approvalId} = ${sourceId}))`
+    : sql``;
+  return sql<boolean>`exists (
+    select 1 from ${activityLog}
+    where ${activityLog.companyId} = ${companyId}
+      and (${activityLog.details} ->> 'handledForUserId') is not null
+      and ${person}
+      and ((${activityLog.details} -> 'receipt' ->> 'sourceKind' = ${sourceKind}
+        and ${activityLog.details} -> 'receipt' ->> 'sourceId' = ${sourceId}::text)
+        ${budgetReceipt})
+  )`;
+}
+
 /**
- * Pre-fetch the source ids named by attention receipts for `userId` in one
- * indexed scan of `activity_log_company_handled_for_created_idx` (plus one PK
- * lookup on `budget_incidents` when any `budget_alert` receipt exists).
+ * Pre-fetch up to `MAX_HISTORY_PREFETCH_IDS` distinct source ids named by
+ * attention receipts for `userId` in one indexed scan of
+ * `activity_log_company_handled_for_created_idx` (plus one PK lookup on
+ * `budget_incidents` when any `budget_alert` receipt exists).
  *
  * Every attention receipt written by `attentionHandledDetails` carries
  * `details.handledForUserId`, matching the partial index predicate. Resolving
  * these ids once eliminates correlated per-row `EXISTS` subqueries over
- * `activity_log` across interactions, decisions, and approvals.
+ * `activity_log` across interactions, decisions, and approvals while bounding
+ * memory and parameter sizes via exact SQL fallback if the cap is exceeded.
  */
 async function loadUserReceiptSources(
   db: Db,
@@ -216,7 +258,12 @@ async function loadUserReceiptSources(
       eq(activityLog.companyId, companyId),
       sql`(${activityLog.details} ->> 'handledForUserId') IS NOT NULL`,
       personCondition,
-    ));
+    ))
+    .limit(MAX_HISTORY_PREFETCH_IDS + 1);
+
+  if (rows.length > MAX_HISTORY_PREFETCH_IDS) {
+    return { overflowed: true, interactionIds: [], decisionIds: [], approvalIds: [] };
+  }
 
   const interactionIds = new Set<string>();
   const decisionIds = new Set<string>();
@@ -239,7 +286,7 @@ async function loadUserReceiptSources(
       .from(budgetIncidents)
       .where(and(
         eq(budgetIncidents.companyId, companyId),
-        inArray(budgetIncidents.id, [...budgetIncidentIds]),
+        sql`${budgetIncidents.id} = any(${sql.param([...budgetIncidentIds])}::uuid[])`,
         isNotNull(budgetIncidents.approvalId),
       ));
     for (const row of incidentRows) {
@@ -248,23 +295,17 @@ async function loadUserReceiptSources(
   }
 
   return {
+    overflowed: false,
     interactionIds: [...interactionIds],
     decisionIds: [...decisionIds],
     approvalIds: [...approvalIds],
   };
 }
 
-/**
- * The tasks `userId` instigated: the ones they created by hand, and the agent
- * or routine work under them up to the next hand-made task, the same walk as
- * the live audience (`resolveIssueAudienceContextMap`). Computed once per
- * request and shared across all three history sources.
- */
-async function loadInstigatedIssueIds(db: Db, companyId: string, userId: string): Promise<string[]> {
+function instigatedIssueIdsSql(companyId: string, userId: string) {
   const root = alias(issues, "history_instigator_root");
   const child = alias(issues, "history_instigator_child");
-  const rows = await db.execute(sql`
-    with recursive history_instigated(id, depth) as (
+  return sql`with recursive history_instigated(id, depth) as (
       select ${root.id}, 0
       from ${issues} ${sql.identifier("history_instigator_root")}
       where ${root.companyId} = ${companyId}
@@ -278,9 +319,28 @@ async function loadInstigatedIssueIds(db: Db, companyId: string, userId: string)
         and not ${humanCreatedIssueCondition(child)}
         and history_instigated.depth < ${MAX_INSTIGATOR_CHAIN_DEPTH}
     )
-    select distinct id from history_instigated
+    select distinct id from history_instigated`;
+}
+
+/**
+ * The tasks `userId` instigated: the ones they created by hand, and the agent
+ * or routine work under them up to the next hand-made task, the same walk as
+ * the live audience (`resolveIssueAudienceContextMap`). Computed once per
+ * request up to `MAX_HISTORY_PREFETCH_IDS` and shared across all three history
+ * sources; overflow falls back to the inline SQL recursive subquery.
+ */
+async function loadInstigatedIssueIds(db: Db, companyId: string, userId: string): Promise<InstigatedIssueSources> {
+  const rows = await db.execute(sql`
+    ${instigatedIssueIdsSql(companyId, userId)}
+    limit ${MAX_HISTORY_PREFETCH_IDS + 1}
   `) as unknown as Array<{ id: string }>;
-  return rows.map((row) => row.id).filter((id) => UUID_RE.test(id));
+  if (rows.length > MAX_HISTORY_PREFETCH_IDS) {
+    return { overflowed: true, issueIds: [] };
+  }
+  return {
+    overflowed: false,
+    issueIds: rows.map((row) => row.id).filter((id) => UUID_RE.test(id)),
+  };
 }
 
 /**
@@ -289,13 +349,19 @@ async function loadInstigatedIssueIds(db: Db, companyId: string, userId: string)
  * left out: a card that reached its project's or the company's decision owner
  * is in their history once they handle it.
  */
-function issueAudienceIsUserCondition(userId: string, instigatedIssueIds: readonly string[]) {
+function issueAudienceIsUserCondition(companyId: string, userId: string, instigated: InstigatedIssueSources) {
   const branches: Array<SQL | undefined> = [
     eq(issues.conversationUserId, userId),
     and(isNull(issues.conversationUserId), eq(issues.assigneeUserId, userId)),
-    instigatedIssueIds.length > 0
-      ? and(isNull(issues.conversationUserId), isNull(issues.assigneeUserId), uuidAnySql(issues.id, instigatedIssueIds))
-      : undefined,
+    instigated.overflowed
+      ? and(
+          isNull(issues.conversationUserId),
+          isNull(issues.assigneeUserId),
+          sql`${issues.id} in (${instigatedIssueIdsSql(companyId, userId)})`,
+        )
+      : instigated.issueIds.length > 0
+        ? and(isNull(issues.conversationUserId), isNull(issues.assigneeUserId), uuidAnySql(issues.id, instigated.issueIds))
+        : undefined,
   ];
   return or(...branches);
 }
@@ -404,24 +470,24 @@ export function decisionHistoryService(db: Db) {
           }),
           needsReceipts || needsInstigated
             ? timing.time("scope_inputs", async (setScopeAttrs) => {
-                const [receipts, instigatedIssueIds] = await Promise.all([
+                const [receipts, instigated] = await Promise.all([
                   needsReceipts
                     ? loadUserReceiptSources(db, companyId, userId, handledForMe ? "handled_for_me" : "handled_by_or_for_me")
-                    : Promise.resolve<UserReceiptSources>({ interactionIds: [], decisionIds: [], approvalIds: [] }),
+                    : Promise.resolve<UserReceiptSources>({ overflowed: false, interactionIds: [], decisionIds: [], approvalIds: [] }),
                   needsInstigated
                     ? loadInstigatedIssueIds(db, companyId, userId)
-                    : Promise.resolve<string[]>([]),
+                    : Promise.resolve<InstigatedIssueSources>({ overflowed: false, issueIds: [] }),
                 ]);
                 setScopeAttrs({
                   "attention.history.receipt_source_count":
                     receipts.interactionIds.length + receipts.decisionIds.length + receipts.approvalIds.length,
-                  "attention.history.instigated_issue_count": instigatedIssueIds.length,
+                  "attention.history.instigated_issue_count": instigated.issueIds.length,
                 });
-                return { receipts, instigatedIssueIds };
+                return { receipts, instigated };
               })
             : Promise.resolve({
-                receipts: { interactionIds: [], decisionIds: [], approvalIds: [] } as UserReceiptSources,
-                instigatedIssueIds: [] as string[],
+                receipts: { overflowed: false, interactionIds: [], decisionIds: [], approvalIds: [] } as UserReceiptSources,
+                instigated: { overflowed: false, issueIds: [] } as InstigatedIssueSources,
               }),
         ]);
 
@@ -430,7 +496,7 @@ export function decisionHistoryService(db: Db) {
           setRootAttrs({ "attention.history.item_count": 0 });
           return { items: [], nextCursor: null };
         }
-        const { receipts, instigatedIssueIds } = scopeInputs;
+        const { receipts, instigated } = scopeInputs;
         const isBudgetOwner = company.budgetOwnerUserId === userId;
 
         // Cursor timestamps use the JSON/Date millisecond precision. Normalize SQL
@@ -481,7 +547,17 @@ export function decisionHistoryService(db: Db) {
             ? sql`false`
             : options.outcome ? eq(approvals.status, approvalStatusByFilter[options.outcome] ?? options.outcome) : undefined;
 
-        const audienceIsUser = needsInstigated ? issueAudienceIsUserCondition(userId, instigatedIssueIds) : undefined;
+        const audienceIsUser = needsInstigated ? issueAudienceIsUserCondition(companyId, userId, instigated) : undefined;
+        const receiptMode = handledForMe ? "handled_for_me" : "handled_by_or_for_me";
+        const receiptFilterFor = (sourceKind: DecisionHistoryItem["sourceKind"], sourceId: HistorySourceId, ids: readonly string[]) =>
+          receipts.overflowed
+            ? receiptSourceFallbackCondition(companyId, userId, receiptMode, sourceKind, sourceId)
+            : ids.length > 0
+              ? uuidAnySql(sourceId, ids)
+              : undefined;
+        const interactionReceiptFilter = receiptFilterFor("issue_thread_interaction", issueThreadInteractions.id, receipts.interactionIds);
+        const decisionReceiptFilter = receiptFilterFor("decision", decisions.id, receipts.decisionIds);
+        const approvalReceiptFilter = receiptFilterFor("approval", approvals.id, receipts.approvalIds);
         // "Handled by me or for me": what the person answered, withdrew or
         // transferred, what a different person handled for them, and the cards
         // whose audience is them: the addressee or requester, else the task's person.
@@ -489,12 +565,12 @@ export function decisionHistoryService(db: Db) {
           eq(issueThreadInteractions.resolvedByUserId, userId),
           eq(issueThreadInteractions.addresseeUserId, userId),
           and(isNull(issueThreadInteractions.addresseeUserId), audienceIsUser),
-          receipts.interactionIds.length > 0 ? uuidAnySql(issueThreadInteractions.id, receipts.interactionIds) : undefined,
+          interactionReceiptFilter,
         ) : undefined;
         const decisionScope = mine && !handledForMe ? or(
           eq(decisions.decidedByUserId, userId),
           audienceIsUser,
-          receipts.decisionIds.length > 0 ? uuidAnySql(decisions.id, receipts.decisionIds) : undefined,
+          decisionReceiptFilter,
         ) : undefined;
         const approvalScope = mine && !handledForMe ? or(
           eq(approvals.decidedByUserId, userId),
@@ -502,7 +578,7 @@ export function decisionHistoryService(db: Db) {
           and(isNull(approvals.requestedByUserId), isNotNull(issues.id), audienceIsUser),
           // A hard stop's override approval is folded into the budget owner's card.
           isBudgetOwner ? eq(approvals.type, "budget_override_required") : undefined,
-          receipts.approvalIds.length > 0 ? uuidAnySql(approvals.id, receipts.approvalIds) : undefined,
+          approvalReceiptFilter,
         ) : undefined;
 
         const searchPattern = options.search ? `%${options.search.replace(/[\\%_]/g, "\\$&")}%` : null;
@@ -522,9 +598,9 @@ export function decisionHistoryService(db: Db) {
           batchCursor ? sql`(${truncatedTime}, ${key}) ${sql.raw(sort === "oldest" ? ">" : "<")} (${batchCursor.at}::timestamptz, ${batchCursor.id})` : undefined,
         ];
         const order = sort === "oldest" ? asc : desc;
-        const skipInteractions = handledForMe && receipts.interactionIds.length === 0;
-        const skipDecisions = decisionImpossible || (handledForMe && receipts.decisionIds.length === 0);
-        const skipApprovals = approvalImpossible || (handledForMe && receipts.approvalIds.length === 0);
+        const skipInteractions = handledForMe && !receipts.overflowed && receipts.interactionIds.length === 0;
+        const skipDecisions = decisionImpossible || (handledForMe && !receipts.overflowed && receipts.decisionIds.length === 0);
+        const skipApprovals = approvalImpossible || (handledForMe && !receipts.overflowed && receipts.approvalIds.length === 0);
 
         const firstApprovalLink = db
           .select({ issueId: sql<string>`first_link.issue_id`.as("issue_id") })
@@ -572,7 +648,7 @@ export function decisionHistoryService(db: Db) {
                     notInArray(issueThreadInteractions.status, ["pending"]),
                     interactionOutcome,
                     interactionScope,
-                    handledForMe ? uuidAnySql(issueThreadInteractions.id, receipts.interactionIds) : undefined,
+                    handledForMe ? interactionReceiptFilter : undefined,
                     options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
                     ...sharedConditions(rawInteractionTime, interactionTime, interactionKey, issueThreadInteractions.title, cursor),
                   ))
@@ -610,7 +686,7 @@ export function decisionHistoryService(db: Db) {
                     sql`not exists (select 1 from ${decisionTargetIssues} where ${decisionTargetIssues.decisionId} = ${decisions.id} and (${decisionTargetIssues.companyId} <> ${companyId} or not exists (select 1 from ${issues} where ${issues.companyId} = ${companyId} and ${issues.id} = ${decisionTargetIssues.issueId} and ${readable})))`,
                     decisionOutcome,
                     decisionScope,
-                    handledForMe ? uuidAnySql(decisions.id, receipts.decisionIds) : undefined,
+                    handledForMe ? decisionReceiptFilter : undefined,
                     options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
                     ...sharedConditions(rawDecisionTime, decisionTime, decisionKey, decisions.title, cursor),
                   ))
@@ -633,10 +709,12 @@ export function decisionHistoryService(db: Db) {
         const approvalRows = skipApprovals
           ? []
           : await timing.time("approvals", () => {
-              // Order cheap approval candidates first (`OFFSET 0` fence) so
-              // PostgreSQL evaluates `approvalReadable` lazily in sort order
-              // and stops at `limit + 1` authorized rows without ever returning
-              // unauthorized payloads or scanning old approvals past the cutoff.
+              // Filter cheap approval scope, outcome, cutoff, and linked-issue
+              // readability inside an `OFFSET 0` optimization fence so
+              // PostgreSQL does not push `approvalReadable` below `approvalScope`
+              // on unrelated approvals. Ordering is enforced explicitly on
+              // `authorizedApprovals` before `LIMIT` so pagination never depends
+              // on the fence preserving row order.
               const candidateApprovals = db
                 .select({
                   id: approvals.id,
@@ -664,12 +742,11 @@ export function decisionHistoryService(db: Db) {
                   or(isNull(firstApprovalLink.issueId), and(isNotNull(issues.id), readable)),
                   approvalOutcome,
                   approvalScope,
-                  handledForMe ? uuidAnySql(approvals.id, receipts.approvalIds) : undefined,
+                  handledForMe ? approvalReceiptFilter : undefined,
                   options.agentId ? eq(approvals.requestedByAgentId, options.agentId) : undefined,
                   approvalCutoffCondition,
                   ...sharedConditions(rawApprovalTime, approvalTime, approvalKey, approvalTitleSql, cursor),
                 ))
-                .orderBy(order(approvalTime), order(approvalKey))
                 .offset(0)
                 .as("approvals");
 
@@ -688,6 +765,7 @@ export function decisionHistoryService(db: Db) {
                 })
                 .from(candidateApprovals)
                 .where(approvalReadable!)
+                .orderBy(order(candidateApprovals.resolvedAt), order(candidateApprovals.sortKey))
                 .limit(limit + 1)
                 .as("authorized_approvals");
 
