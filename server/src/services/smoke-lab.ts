@@ -1,3 +1,4 @@
+import { workspaceProcessEnv } from "./workspace-process-env.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -997,7 +998,7 @@ export function smokeLabService(db: Db, options: {
     const fixturePath = smokeLabFixturePath("http-fixture.mjs");
     const port = await allocateFetchAllowedLoopbackPort();
     const child = spawn(process.execPath, [fixturePath], {
-      env: { ...process.env, HOST: "127.0.0.1", PORT: String(port) },
+      env: workspaceProcessEnv({ HOST: "127.0.0.1", PORT: String(port) }),
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
