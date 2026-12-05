@@ -42,5 +42,5 @@ export function useAuthorizationWindow() {
   const fallback = fallbackUrl ? <Button variant="outline" asChild>
     <a href={fallbackUrl} target="_blank" rel="noopener noreferrer">Open sign-in in a new tab</a>
   </Button> : null;
-  return { reserve, open, cancel, fallback, windowRef: popup };
+  return { reserve, open, cancel, fallback, fallbackUrl, windowRef: popup };
 }

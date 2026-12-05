@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { chatCompletionDeliveries, chatTaskHandoffs, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
@@ -14,14 +14,31 @@ const handoffCursorIdSchema = z.uuid();
  * Both the source chat's current audience and every task's current access are
  * checked on every read, including history pagination after a chat reset. */
 export function conversationDecisionReceiptsService(db: Db) {
-  async function source(companyId: string, conversationId: string, options: { actor: AuthorizationActor; userId: string }) {
+  type AuthorizedConversation = Pick<
+    typeof issues.$inferSelect,
+    "id" | "companyId" | "conversationAgentId" | "conversationUserId" | "conversationSessionGeneration" | "conversationBoundaryCommentId" | "createdAt"
+  >;
+  async function source(
+    companyId: string,
+    conversationId: string,
+    options: { actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation },
+  ): Promise<AuthorizedConversation> {
+    if (
+      options.conversation &&
+      options.conversation.id === conversationId &&
+      options.conversation.companyId === companyId &&
+      options.conversation.conversationAgentId &&
+      options.conversation.conversationUserId === options.userId
+    ) {
+      return options.conversation;
+    }
     const readable = await issueReadSqlCondition(db, options.actor);
     const [conversation] = await db.select().from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
       isNotNull(issues.conversationAgentId), eq(issues.conversationUserId, options.userId), readable));
     if (!conversation) throw notFound("Conversation not found");
     return conversation;
   }
-  async function taskScopes(companyId: string, conversation: typeof issues.$inferSelect, options: {
+  async function taskScopes(companyId: string, conversation: AuthorizedConversation, options: {
     actor: AuthorizationActor; userId: string;
   }) {
     const readable = await issueReadSqlCondition(db, options.actor);
@@ -47,7 +64,7 @@ export function conversationDecisionReceiptsService(db: Db) {
   }
   return {
     async listPendingQuestions(companyId: string, conversationId: string, options: {
-      actor: AuthorizationActor; userId: string;
+      actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation;
     }): Promise<AttentionItem[]> {
       const conversation = await source(companyId, conversationId, options);
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, options);
@@ -59,7 +76,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       return attentionService(db).taskQuestions(companyId, [...taskIds], options);
     },
     async listCreatedTasks(companyId: string, conversationId: string, options: {
-      actor: AuthorizationActor; userId: string; cursor?: string; limit?: number;
+      actor: AuthorizationActor; userId: string; cursor?: string; limit?: number; conversation?: AuthorizedConversation;
     }): Promise<ConversationTaskHandoffPage> {
       const conversation = await source(companyId, conversationId, options);
       const limit = Math.max(1, Math.min(options.limit ?? 40, 100));
@@ -81,6 +98,11 @@ export function conversationDecisionReceiptsService(db: Db) {
           and ${issueThreadInteractions.kind} = 'suggest_tasks' and ${issueThreadInteractions.status} = 'accepted'
           and ${issueThreadInteractions.result}->'createdTasks' @> jsonb_build_array(jsonb_build_object('issueId', ${issues.id}::text))
           order by ${issueThreadInteractions.resolvedAt} desc limit 1)`,
+        // The latest completion of this task, and only once it was delivered.
+        completionReportCommentId: sql<string | null>`(select case when ${chatCompletionDeliveries.status} = 'delivered'
+          then ${chatCompletionDeliveries.responseCommentId} end from ${chatCompletionDeliveries}
+          where ${chatCompletionDeliveries.companyId} = ${companyId} and ${chatCompletionDeliveries.taskId} = ${issues.id}
+          order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
       }).from(chatTaskHandoffs).innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)))
         .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
@@ -98,6 +120,7 @@ export function conversationDecisionReceiptsService(db: Db) {
     async list(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor;
       userId: string;
+      conversation?: AuthorizedConversation;
     } & Pick<DecisionHistoryQuery, "cursor" | "limit">): Promise<DecisionHistoryPage> {
       const conversation = await source(companyId, conversationId, options);
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, options);
