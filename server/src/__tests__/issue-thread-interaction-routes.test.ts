@@ -979,6 +979,7 @@ describe("issue thread interaction routes", () => {
   });
 
   it.each(["human_only", "board_only", "anyone"])("rejects agent-supplied resolver policy %s", async (resolverPolicy) => {
+    mockIssueService.getById.mockResolvedValue(createIssue({ status: "todo" }));
     const app = await createApp({ type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", runId: RUN_2 });
     const response = await request(app).post(`/api/issues/${ISSUE_ID}/interactions`).send({
       kind: "ask_user_questions",
