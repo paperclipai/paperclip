@@ -1030,6 +1030,24 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await expect(extractSkillPackageArchive(archive, bad, manifest)).rejects.toThrow();
   });
 
+  it("restores exact manifest modes when the filesystem overrides creation modes", async () => {
+    const root = await fs.mkdtemp(path.join(home, "mode-restore-"));
+    const archive = path.join(root, "files.tar.gz");
+    const manifest = skillPackageManifest(files);
+    await writeSkillPackageArchive(archive, files);
+    const output = path.join(root, "out");
+    await fs.mkdir(output);
+    const open = fs.open.bind(fs);
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      if (String(args[0]).startsWith(output)) return open(args[0], args[1], 0o700);
+      return open(...args);
+    });
+    await extractSkillPackageArchive(archive, output, manifest);
+    expect(await verifySkillPackageDirectory(output, manifest.files)).toBe(true);
+    expect((await fs.stat(path.join(output, "skills/one/SKILL.md"))).mode & 0o777).toBe(0o444);
+    expect((await fs.stat(path.join(output, "shared/run.sh"))).mode & 0o777).toBe(0o555);
+  });
+
   it("stores and converts a saved directory package above 64 MiB without losing its history", async () => {
     const companyId = await company();
     const content = "x".repeat(1024 * 1024);
