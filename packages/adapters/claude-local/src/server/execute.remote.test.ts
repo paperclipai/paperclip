@@ -725,6 +725,23 @@ describe("claude remote execution", () => {
       return { args: call?.[2] ?? [], result };
     }
 
+    it("reports a refused subscription token from the credentials of the remote target, not of the server", async () => {
+      const run = async (env: Record<string, string>) => {
+        runChildProcess.mockResolvedValueOnce({
+          exitCode: 1, signal: null, timedOut: false, stderr: "", pid: 123, startedAt: new Date().toISOString(),
+          stdout: JSON.stringify({ type: "result", session_id: "claude-session-1", is_error: true, api_error_status: 401, api_error_origin: "first_party", result: "Failed to authenticate. API Error: 401 OAuth access token is invalid." }),
+        });
+        return (await executeWithModel("paperclip-claude-remote-refused-", { env })).result;
+      };
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      expect((await run({ CLAUDE_CODE_OAUTH_TOKEN: "fixture-token" })).resultJson?.providerFailure).toMatchObject({ provider: "anthropic", category: "authentication" });
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "fixture-server-token");
+      const serverOnly = await run({});
+      expect(serverOnly.errorCode).toBe("claude_auth_required");
+      expect(serverOnly.resultJson?.providerFailure).toBeUndefined();
+    });
+
     it.each(["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"])("passes %s as --model on the CLI lane", async (model) => {
       const { args } = await executeWithModel("paperclip-claude-model-direct-", {
         model,
