@@ -234,6 +234,13 @@ Returns selectable models for an adapter type.
 - For `opencode_local`, models are discovered from `opencode models` and returned in `provider/model` format.
 - `opencode_local` does not return static fallback models; if discovery is unavailable, this list can be empty.
 
+Optional query parameters:
+
+- `agentId` answers from the managed AI connection of that agent instead of the adapter catalog. The declared routing models come first, then the models of the connection provider: the OpenRouter catalog, or the `/models` endpoint of a gateway or local provider. The caller needs read access to the agent; an agent key needs the `agent_config:read` grant. If the agent has no routed connection, or the provider cannot be read, the route returns the adapter catalog.
+- `refresh=1` bypasses the cached catalog for this request.
+
+Each model has an `id` and a `label`. Two optional fields can be present: `provider`, which serves the model, and `detail`, which carries short facts such as the input price, the output price, and the context window.
+
 ## Config Revisions
 
 ```

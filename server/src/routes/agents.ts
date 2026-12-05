@@ -37,6 +37,8 @@ import { agentFileStore, agentFileTokenFromHash } from "../services/agent-file-s
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { clearGatewayModelsCache, listGatewayModels } from "../services/gateway-models.js";
+import { mergeModelsWithCatalogFacts, normalizeOpenRouterModelId } from "../services/model-catalog-format.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
@@ -45,6 +47,7 @@ import {
   aiConnectionBindingSchema,
   aiConnectionMetadataSchema,
   aiRoutingModel,
+  aiRoutingHarness,
   aiRuntimeConnectionBindingSchema,
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
@@ -65,6 +68,7 @@ import { canRetryStoppedRun } from "../services/cancelled-native-startup.js";
 import { rejectedModelRetryRefusal } from "../services/native-runtime/model-rejected-retry.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "../services/native-runtime/native-review-participant.js";
 import { paperclipRunnerTransitionConfig, normalizeLegacyRunnerProvider, isPaperclipRunnerProvider, PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import type { AdapterModel } from "@paperclipai/adapter-utils";
 import { applyMcpReasoningEffort } from "../services/public-mcp/agent-config.js";
 import { executionProjectionForRun, executionProjectionsForRuns } from "../services/execution-projection.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
@@ -3182,6 +3186,66 @@ export function agentRoutes(
     }
   });
 
+  function requestedDraftBinding(req: Request): AiConnectionBinding | undefined {
+    if (typeof req.query.aiConnection !== "string" || req.query.aiConnection.length > 4096) return undefined;
+    try {
+      return aiConnectionBindingSchema.safeParse(JSON.parse(req.query.aiConnection)).data;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function managedConnectionModels(
+    req: Request,
+    companyId: string,
+    adapterType: string,
+    agentId: string,
+    refresh: boolean,
+    draftBinding?: AiConnectionBinding,
+  ): Promise<AdapterModel[] | null> {
+    const agent = await svc.getById(agentId);
+    if (!agent || agent.companyId !== companyId) return null;
+    await assertCanReadAgent(req, agent);
+    const binding = draftBinding ?? aiRuntimeConnectionBindingSchema
+      .safeParse(asRecord(agent.runtimeConfig)?.aiConnection).data;
+    if (!binding || binding.mode === "router") return null;
+    const config = asRecord(agent.adapterConfig) ?? {};
+    const service = aiConnectionService(db);
+    let selection: Awaited<ReturnType<typeof service.select>>;
+    try {
+      selection = await service.select({
+        companyId, userId: responsibleUserForAiRequest(req), agentId, adapterType, binding,
+        model: config.model, runnerProvider: config.provider, acpxAgent: config.acpxAgent,
+        allowUninstalledPersonal: true, allowUninstalledShared: true,
+      });
+    } catch {
+      return null;
+    }
+    const routing = aiConnectionMetadataSchema
+      .safeParse(selection.connection.config.ai).data?.routing;
+    if (!routing) return null;
+    const harness = aiRoutingHarness(adapterType, config.provider, config.acpxAgent);
+    const declared: AdapterModel[] = (routing.models ?? []).map((model) => {
+      const id = routing.kind === "openrouter" ? normalizeOpenRouterModelId(harness, model.id) : model.id;
+      return { id, label: model.label ?? id, provider: routing.kind };
+    });
+    if (routing.kind === "openrouter") {
+      const catalog = (await listOpenRouterModels(refresh)).map((model) => ({
+        ...model,
+        id: normalizeOpenRouterModelId(harness, model.id),
+      }));
+      return mergeModelsWithCatalogFacts(declared, catalog);
+    }
+    if (routing.kind !== "gateway" && routing.kind !== "local") return null;
+    const credential = await service.credential(selection).catch(() => "");
+    if (refresh) clearGatewayModelsCache(routing.baseUrl ?? "");
+    const catalog = await listGatewayModels({
+      baseUrl: routing.baseUrl ?? "", auth: routing.auth, apiKey: credential,
+    });
+    if (catalog && catalog.length > 0) return mergeModelsWithCatalogFacts(declared, catalog);
+    return declared.length > 0 ? declared : null;
+  }
+
   router.get("/companies/:companyId/adapters/:type/models", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -3280,6 +3344,20 @@ export function agentRoutes(
     if (type === "opencode_local" && provider === "openrouter") {
       res.json(await listOpenRouterModels(refresh));
       return;
+    }
+    // A binding in the request is the caller's unsaved choice, so it wins over the
+    // saved connection: the settings form then lists the models of what it is about
+    // to save, not the models it currently has. Without one, the saved connection
+    // answers for the agent.
+    const catalogAgentId = asNonEmptyString(req.query.agentId);
+    if (catalogAgentId) {
+      const routed = await managedConnectionModels(
+        req, companyId, type, catalogAgentId, refresh, requestedDraftBinding(req));
+      if (routed) {
+        res.setHeader("Cache-Control", "no-store");
+        res.json(routed);
+        return;
+      }
     }
     if (type === "paperclip_runner" && provider && !isPaperclipRunnerProvider(provider)) {
       throw unprocessable("Unknown Paperclip Runner provider");
