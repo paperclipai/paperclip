@@ -625,6 +625,7 @@ describe("ssh env-lab fixture", () => {
         const remoteCommandLine = String(target.args.at(-1) ?? "");
         const output = execFileSync(dashPath!, ["-c", remoteCommandLine], {
           encoding: "utf8",
+          input: target.stdinPrefix,
           env: { HOME: homeDir, PATH: `${binDir}:/usr/bin:/bin` },
         });
 

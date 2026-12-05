@@ -47,9 +47,10 @@ export function isWaitingMonitorState(state: MonitorDisplayState): boolean {
   return WAITING_STATES.includes(state);
 }
 
-export function hasVisibleMonitorSurface(issue: Issue): boolean {
+export function hasVisibleMonitorSurface(issue: Issue, hasActiveRun = false): boolean {
   const derived = deriveMonitorState(issue);
-  return isWaitingMonitorState(derived.state) && derived.nextCheckAt !== null;
+  return isWaitingMonitorState(derived.state) && derived.nextCheckAt !== null
+    && !(derived.source === "monitor" && hasActiveRun);
 }
 
 export interface MonitorSurfaceCopy {
@@ -88,6 +89,7 @@ export function buildMonitorSurfaceCopy(
   hasActiveRun = false,
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
+  if (derived.source === "monitor" && hasActiveRun) return null;
 
   if (derived.source === "monitor" && areAutomaticMonitorChecksPaused({ status: issueStatus })) {
     const canCheckNow = canCheckIssueMonitorNow({ status: issueStatus }, derived.serviceName);
@@ -131,21 +133,6 @@ export function buildMonitorSurfaceCopy(
   const eta = formatMonitorEta(derived.nextCheckAt, now); // "in 2h 12m" | "due now" | "overdue by 18m"
   const absolute = formatMonitorAbsolute(derived.nextCheckAt, {}, now); // local time, e.g. "Today, 4:08 PM"
   const awaitingPullRequestReview = derived.source === "monitor" && derived.serviceName?.toLowerCase() === "github" && pendingPullRequestReviews > 0;
-  if (derived.source === "monitor" && hasActiveRun) {
-    const hint = "The check can start after the current run finishes saving its work.";
-    return {
-      bannerTitle: "Monitor waits for current run",
-      stripTitle: "Monitor waits for current run",
-      bannerMeta: [hint, `Scheduled for ${absolute} (your time)`],
-      stripMeta: [hint, `Scheduled for ${absolute}`],
-      stripHint: awaitingPullRequestReview
-        ? "Review on GitHub while the current run finishes saving its work."
-        : "You can keep sending instructions while the agent waits.",
-      tone: "info",
-      checkUnavailable: true,
-      pullRequestReview: awaitingPullRequestReview,
-    };
-  }
   if (awaitingPullRequestReview) {
     return {
       bannerTitle: "Pull request review requested",

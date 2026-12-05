@@ -64,6 +64,10 @@ import { presentStorageFailureMessage } from "../../storage/storage-unavailable.
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
 
+// Task keys of plugin agent sessions: `plugin:<pluginKey>:session:<uuid>`
+// (see `agentSessions.create` in plugin-host-services.ts).
+const PLUGIN_SESSION_TASK_KEY = /^plugin:.+:session:/;
+
 const heartbeatRunProcessGroupIdColumn =
   heartbeatRuns.processGroupId ?? sql<number | null>`NULL`.as("processGroupId");
 
@@ -1672,6 +1676,10 @@ export function createHeartbeatRunState(db: Db) {
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
     const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
+    // Only `agentSessions.create` opens a plugin session row, and
+    // `agentSessions.close` deletes it. A run that finalizes after the plugin
+    // closed its session must not re-create the row.
+    if (!existing && PLUGIN_SESSION_TASK_KEY.test(input.taskKey)) return null;
     if (existing) {
       return tx
         .update(agentTaskSessions)
@@ -1814,11 +1822,17 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean; latestFailuresOnly?: boolean } = {},
+      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
       const latestFailuresOnly = options.latestFailuresOnly === true;
+      const offset =
+        typeof options.offset === "number" &&
+        Number.isFinite(options.offset) &&
+        options.offset > 0
+          ? Math.floor(options.offset)
+          : 0;
       const boundedLimit = Number.isFinite(limit)
         ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, Math.trunc(limit!)))
         : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
@@ -1849,7 +1863,7 @@ export function createHeartbeatRunState(db: Db) {
           // Window the latest `boundedLimit` runs using a deterministic total order
           // (`created_at DESC, id DESC`) over narrow scalar columns so TOASTed JSONB
           // blobs are detoasted only for the winning failed/timed-out runs.
-          const bounded = db
+          const boundedQuery = db
             .select({
               id: heartbeatRuns.id,
               agentId: heartbeatRuns.agentId,
@@ -1859,8 +1873,8 @@ export function createHeartbeatRunState(db: Db) {
             .from(heartbeatRuns)
             .where(scopeWhere)
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-            .limit(boundedLimit)
-            .as("bounded_runs");
+            .limit(boundedLimit);
+          const bounded = (offset ? boundedQuery.offset(offset) : boundedQuery).as("bounded_runs");
           const rankedRuns = db
             .select({
               id: bounded.id,
@@ -1906,9 +1920,12 @@ export function createHeartbeatRunState(db: Db) {
           .leftJoin(heartbeatRunListUsageRecord, sql`true`)
           .leftJoin(heartbeatRunListCostRecord, sql`true`)
           .where(scopeWhere)
+          // The id tiebreak keeps page boundaries stable when runs share a
+          // createdAt timestamp, so offset paging cannot repeat or skip rows.
           .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
 
-        return await query.limit(boundedLimit);
+        const limited = query.limit(boundedLimit);
+        return offset ? await limited.offset(offset) : await limited;
       });
       return rows.map((row) => {
         const {
