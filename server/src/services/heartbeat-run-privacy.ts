@@ -102,6 +102,7 @@ export async function getHeartbeatRunReadDecisions(
       && !actor.ignoreInstanceAdmin
       && !actor.authorizingUserId
       && issuePrivacyMode() !== "shadow"
+      && bindings.every((run) => run.companyId === verifiedCompanyId)
       && issuesByCompany.size === 1
       && issuesByCompany.has(verifiedCompanyId),
     );

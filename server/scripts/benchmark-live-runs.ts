@@ -18,7 +18,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -29,7 +29,6 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
-  agents,
   companies,
   companyMemberships,
   createDb,
@@ -46,6 +45,7 @@ import {
   type Db,
 } from "../../packages/db/src/index.js";
 import { errorHandler } from "../src/middleware/index.js";
+import { createAgentLifecycle } from "../src/services/agent-lifecycle.js";
 import { authorizationReadScope } from "../src/services/authorization-read-scope.js";
 import { clearAgentQueueLineCache } from "../src/services/heartbeat/queued-run-line.js";
 import { agentRoutes } from "../src/routes/agents.js";
@@ -63,6 +63,20 @@ const ISSUE_COUNT = envInt("ISSUE_COUNT", 4_000);
 const AGENT_COUNT = envInt("AGENT_COUNT", 40);
 const WATCHDOG_DECISIONS = envInt("WATCHDOG_DECISIONS", 5_000);
 const SAMPLES = envInt("SAMPLES", 5);
+const SIMULATED_RTT_MS = envInt("SIMULATED_RTT_MS", 25);
+
+/** Generates deterministic high-entropy text so PostgreSQL stores large JSONB payloads out-of-line in TOAST instead of compressing repeated characters inline. */
+function incompressibleText(seed: string, length: number): string {
+  const chunks: string[] = [];
+  let produced = 0;
+  let block = 0;
+  while (produced < length) {
+    const digest = createHash("sha256").update(`${seed}:${block++}`).digest("base64");
+    chunks.push(digest);
+    produced += digest.length;
+  }
+  return chunks.join("").slice(0, length);
+}
 
 const baselineArg = process.argv.find((arg) => arg.startsWith("--baseline-ref="))?.slice(15);
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -140,50 +154,50 @@ async function loadBaselineModules(ref: string) {
 }
 
 async function explainQuery(rawDb: Db, query: string, params: unknown[]) {
+  const trimmed = query.trim();
+  if (!/^(select|with|--)/i.test(trimmed)) return null;
+  let rows: any[];
   try {
-    const trimmed = query.trim();
-    if (!/^(select|with|--)/i.test(trimmed)) return null;
-    const rows = await (rawDb.$client as any).unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${trimmed}`, params);
-    const plan = rows?.[0]?.["QUERY PLAN"]?.[0];
-    if (!plan) return null;
-    const seqScans: string[] = [];
-    const idxScans: string[] = [];
-    const walk = (node: any) => {
-      if (!node || typeof node !== "object") return;
-      if (node["Node Type"] === "Seq Scan") {
-        seqScans.push(`${node["Relation Name"]}(rows=${node["Actual Rows"]},loops=${node["Actual Loops"]})`);
-      }
-      if (String(node["Node Type"]).includes("Index")) {
-        idxScans.push(
-          `${node["Node Type"]}:${node["Index Name"] ?? "?"}@${node["Relation Name"] ?? "?"}(rows=${node["Actual Rows"]},loops=${node["Actual Loops"]})`,
-        );
-      }
-      if (Array.isArray(node.Plans)) node.Plans.forEach(walk);
-    };
-    walk(plan.Plan);
-    return {
-      execMs: Number((plan["Execution Time"] ?? 0).toFixed(2)),
-      planMs: Number((plan["Planning Time"] ?? 0).toFixed(2)),
-      hit: plan.Plan?.["Shared Hit Blocks"] ?? 0,
-      read: plan.Plan?.["Shared Read Blocks"] ?? 0,
-      seqScans,
-      idxScans,
-    };
+    rows = await (rawDb.$client as any).unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${trimmed}`, params);
   } catch (err) {
-    return { error: String(err).slice(0, 180) };
+    throw new Error(`EXPLAIN failed for query "${trimmed.slice(0, 180)}": ${String(err)}`);
   }
+  const plan = rows?.[0]?.["QUERY PLAN"]?.[0];
+  assert.ok(plan?.Plan, `EXPLAIN returned no plan for query "${trimmed.slice(0, 180)}"`);
+  const seqScans: string[] = [];
+  const idxScans: string[] = [];
+  const walk = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (node["Node Type"] === "Seq Scan") {
+      seqScans.push(`${node["Relation Name"]}(rows=${node["Actual Rows"]},loops=${node["Actual Loops"]})`);
+    }
+    if (String(node["Node Type"]).includes("Index")) {
+      idxScans.push(
+        `${node["Node Type"]}:${node["Index Name"] ?? "?"}@${node["Relation Name"] ?? "?"}(rows=${node["Actual Rows"]},loops=${node["Actual Loops"]})`,
+      );
+    }
+    if (Array.isArray(node.Plans)) node.Plans.forEach(walk);
+  };
+  walk(plan.Plan);
+  return {
+    execMs: Number((plan["Execution Time"] ?? 0).toFixed(2)),
+    planMs: Number((plan["Planning Time"] ?? 0).toFixed(2)),
+    hit: plan.Plan?.["Shared Hit Blocks"] ?? 0,
+    read: plan.Plan?.["Shared Read Blocks"] ?? 0,
+    seqScans,
+    idxScans,
+  };
 }
 
 function instrumentDb(baseDb: Db) {
   const client = baseDb.$client as any;
-  const statements: Array<{ query: string; params: unknown[]; wave: number }> = [];
-  let inFlight = 0;
-  let wave = 0;
+  const statements: Array<{ query: string; params: unknown[] }> = [];
+  let simulatedRttMs = 0;
   const rawDb = drizzle(client, {
     schema: (baseDb as any)._.fullSchema,
     logger: {
       logQuery(query, params) {
-        statements.push({ query, params, wave });
+        statements.push({ query, params });
       },
     },
   }) as any;
@@ -192,13 +206,10 @@ function instrumentDb(baseDb: Db) {
   const origPrepare = origSession.prepareQuery.bind(origSession);
   const wrapAsync = <T extends (...args: any[]) => Promise<any>>(fn: T): T =>
     (async (...args: any[]) => {
-      if (inFlight === 0) wave += 1;
-      inFlight += 1;
-      try {
-        return await fn(...args);
-      } finally {
-        inFlight -= 1;
+      if (simulatedRttMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, simulatedRttMs));
       }
+      return fn(...args);
     }) as T;
 
   origSession.prepareQuery = (...args: any[]) => {
@@ -215,13 +226,11 @@ function instrumentDb(baseDb: Db) {
   return {
     wrappedDb: rawDb as Db,
     statements,
+    setSimulatedRttMs(ms: number) {
+      simulatedRttMs = ms;
+    },
     reset() {
       statements.length = 0;
-      wave = 0;
-      inFlight = 0;
-    },
-    getWaves() {
-      return wave;
     },
   };
 }
@@ -311,24 +320,30 @@ async function main() {
 
     const agentIds = Array.from({ length: AGENT_COUNT }, () => randomUUID());
     const otherAgentId = randomUUID();
-    await db.insert(agents).values([
-      ...agentIds.map((id, i) => ({
-        id,
-        companyId,
-        name: `Agent ${i}`,
-        role: i === 0 ? "ceo" : "engineer",
-        adapterType: "codex_local",
-        status: "active",
-        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
-      })),
-      {
+    const lifecycle = createAgentLifecycle(db);
+    await Promise.all([
+      ...agentIds.map((id, i) =>
+        lifecycle.requestHire(companyId, {
+          id,
+          name: `Agent ${i}`,
+          role: i === 0 ? "ceo" : "engineer",
+          adapterType: "codex_local",
+          status: "active",
+          adapterConfig: {},
+          runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+          permissions: {},
+        }, { runnerResolved: true }),
+      ),
+      lifecycle.requestHire(otherCompanyId, {
         id: otherAgentId,
-        companyId: otherCompanyId,
         name: "Other Agent",
         role: "engineer",
         adapterType: "codex_local",
         status: "active",
-      },
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      }, { runnerResolved: true }),
     ]);
 
     const openProjectId = randomUUID();
@@ -365,9 +380,9 @@ async function main() {
       await db.insert(issues).values(batch);
     }
 
-    const bigPrompt = "X".repeat(60_000);
-    const bigSummary = "S".repeat(30_000);
-    const bigProfile = "P".repeat(25_000);
+    const bigPrompt = incompressibleText("context-prompt", 60_000);
+    const bigSummary = incompressibleText("result-summary", 30_000);
+    const bigProfile = incompressibleText("runner-profile", 25_000);
     const nowMs = Date.now();
     const statuses = ["succeeded", "failed", "cancelled", "timed_out"];
     const histRunIds: string[] = [];
@@ -380,7 +395,7 @@ async function main() {
         const issueId = issueIds[idx % ISSUE_COUNT]!;
         const agentId = agentIds[idx % AGENT_COUNT]!;
         const createdAt = new Date(nowMs - (HIST_RUNS - idx) * 60_000);
-        const isBig = idx % 5 === 0;
+        const isBig = idx % 20 === 0;
         return {
           id,
           companyId,
@@ -431,7 +446,7 @@ async function main() {
       })),
     );
     await db.insert(issueRecoveryActions).values(
-      Array.from({ length: 1_000 }, (_, i) => ({
+      Array.from({ length: Math.min(1_000, ISSUE_COUNT) }, (_, i) => ({
         id: randomUUID(),
         companyId,
         sourceIssueId: issueIds[i % ISSUE_COUNT]!,
@@ -585,7 +600,33 @@ async function main() {
     }
 
     await db.execute(sql`ANALYZE`);
-    console.log(`Seed + ANALYZE finished in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
+    const [storageStats] = await db.execute<{
+      mainBytes: string;
+      toastBytes: string;
+      activeCtxStoredBytes: string;
+      activeResStoredBytes: string;
+    }>(sql`
+      select
+        pg_relation_size('heartbeat_runs')::text as "mainBytes",
+        coalesce(pg_relation_size(c.reltoastrelid), 0)::text as "toastBytes",
+        (select min(pg_column_size(context_snapshot))::text from heartbeat_runs where id in (${sql.join(activeRunIds.map((id) => sql`${id}::uuid`), sql`, `)})) as "activeCtxStoredBytes",
+        (select min(pg_column_size(result_json))::text from heartbeat_runs where id in (${sql.join(activeRunIds.map((id) => sql`${id}::uuid`), sql`, `)})) as "activeResStoredBytes"
+      from pg_class c
+      where c.oid = 'heartbeat_runs'::regclass
+    `);
+    const toastBytes = Number(storageStats?.toastBytes ?? 0);
+    const activeCtxStoredBytes = Number(storageStats?.activeCtxStoredBytes ?? 0);
+    const activeResStoredBytes = Number(storageStats?.activeResStoredBytes ?? 0);
+    assert.ok(toastBytes > 0, `Expected heartbeat_runs TOAST relation to be non-empty, got ${toastBytes} bytes`);
+    assert.ok(
+      activeCtxStoredBytes > 30_000 && activeResStoredBytes > 15_000,
+      `Expected incompressible TOASTed active-run JSONB payloads, got context=${activeCtxStoredBytes}B result=${activeResStoredBytes}B`,
+    );
+    console.log(
+      `Seed + ANALYZE finished in ${((performance.now() - t0) / 1000).toFixed(1)}s ` +
+        `(heartbeat_runs main=${(Number(storageStats?.mainBytes ?? 0) / 1024 / 1024).toFixed(1)}MB, ` +
+        `TOAST=${(toastBytes / 1024 / 1024).toFixed(1)}MB, active stored ctx=${activeCtxStoredBytes}B res=${activeResStoredBytes}B)`,
+    );
 
     const cloudActor: AuthorizationActor = {
       type: "board",
@@ -690,24 +731,28 @@ async function main() {
 
     for (const sc of scenarios) {
       actorRef.current = sc.actor;
-      const runOnce = async (arm: "baseline" | "treatment") => {
+      const runOnce = async (arm: "baseline" | "treatment", rttMs = 0) => {
         if (sc.coldCache) {
           baseline.clearQueueCache();
           clearAgentQueueLineCache();
         }
         inst.reset();
-        const start = performance.now();
-        const res = await request(arm === "baseline" ? baselineApp : treatmentApp).get(sc.url);
-        const ms = performance.now() - start;
-        assert.equal(res.status, 200, `${sc.name} (${arm}) failed with ${res.status}: ${JSON.stringify(res.body)}`);
-        return {
-          ms,
-          body: res.body,
-          bytes: JSON.stringify(res.body).length,
-          serverTiming: res.headers["server-timing"] as string | undefined,
-          stmts: [...inst.statements],
-          waves: inst.getWaves(),
-        };
+        inst.setSimulatedRttMs(rttMs);
+        try {
+          const start = performance.now();
+          const res = await request(arm === "baseline" ? baselineApp : treatmentApp).get(sc.url);
+          const ms = performance.now() - start;
+          assert.equal(res.status, 200, `${sc.name} (${arm}) failed with ${res.status}: ${JSON.stringify(res.body)}`);
+          return {
+            ms,
+            body: res.body,
+            bytes: JSON.stringify(res.body).length,
+            serverTiming: res.headers["server-timing"] as string | undefined,
+            stmts: [...inst.statements],
+          };
+        } finally {
+          inst.setSimulatedRttMs(0);
+        }
       };
 
       // Warmup 1 call per arm (if not coldCache)
@@ -732,6 +777,13 @@ async function main() {
         tMs.push(tLast.ms);
       }
 
+      // Measure actual end-to-end latency under uniform controlled DB RTT so
+      // overlapping serial branches are never understated by a concurrency counter.
+      const bRtt = await runOnce("baseline", SIMULATED_RTT_MS);
+      const tRtt = await runOnce("treatment", SIMULATED_RTT_MS);
+      const bCriticalRounds = Math.max(1, Math.round(bRtt.ms / SIMULATED_RTT_MS));
+      const tCriticalRounds = Math.max(1, Math.round(tRtt.ms / SIMULATED_RTT_MS));
+
       // Assert exact payload equivalence (excluding wall-clock ms counters)
       assert.deepStrictEqual(
         normalizeWallClockFields(tLast.body),
@@ -743,33 +795,36 @@ async function main() {
         `Missing ${sc.expectServerTiming} Server-Timing header on ${sc.name}: ${tLast.serverTiming}`,
       );
 
-      // EXPLAIN (ANALYZE, BUFFERS) for both arms
+      // EXPLAIN (ANALYZE, BUFFERS) for every executed SELECT/WITH statement (fails loudly on error).
       const explainAll = async (stmts: typeof bLast.stmts) => {
         let hit = 0;
         let read = 0;
         let execMs = 0;
+        let explained = 0;
         const seqScans: string[] = [];
         for (const st of stmts) {
           const ex = await explainQuery(db, st.query, st.params);
-          if (ex && !("error" in ex)) {
+          if (ex) {
+            explained += 1;
             hit += ex.hit;
             read += ex.read;
             execMs += ex.execMs;
             for (const s of ex.seqScans) seqScans.push(s);
           }
         }
-        return { hit, read, execMs: Number(execMs.toFixed(2)), seqScans };
+        assert.ok(explained > 0, `Expected at least one explained query for ${sc.name}`);
+        return { hit, read, execMs: Number(execMs.toFixed(2)), explained, seqScans };
       };
 
       const [bEx, tEx] = await Promise.all([explainAll(bLast.stmts), explainAll(tLast.stmts)]);
       summaryRows.push({
         scenario: sc.name,
-        stmts: `${bLast.stmts.length} -> ${tLast.stmts.length}`,
-        waves: `${bLast.waves} -> ${tLast.waves}`,
+        stmts: `${bLast.stmts.length} -> ${tLast.stmts.length} (explained: ${bEx.explained} -> ${tEx.explained})`,
+        criticalRounds: `~${bCriticalRounds} -> ~${tCriticalRounds}`,
         buffers: `${bEx.hit + bEx.read} -> ${tEx.hit + tEx.read}`,
         execMs: `${bEx.execMs} -> ${tEx.execMs}`,
         localMedianMs: `${median(bMs)} -> ${median(tMs)}`,
-        neonEst40msRtt: `${Math.round(bLast.waves * 40 + bEx.execMs)}ms -> ${Math.round(tLast.waves * 40 + tEx.execMs)}ms`,
+        simulatedRttMs: `${Math.round(bRtt.ms)}ms -> ${Math.round(tRtt.ms)}ms (@${SIMULATED_RTT_MS}ms/query)`,
         parity: "EXACT",
         serverTiming: tLast.serverTiming,
         treatmentSeqScans: tEx.seqScans.length ? tEx.seqScans.join("; ") : "none",
@@ -781,11 +836,11 @@ async function main() {
       console.log(
         `\n[${row.scenario}]\n` +
           `  SQL statements : ${row.stmts}\n` +
-          `  Serial DB waves: ${row.waves}\n` +
+          `  Critical rounds: ${row.criticalRounds}\n` +
           `  Shared buffers : ${row.buffers}\n` +
           `  EXPLAIN exec   : ${row.execMs} ms\n` +
           `  Local median   : ${row.localMedianMs} ms\n` +
-          `  Est @40ms RTT  : ${row.neonEst40msRtt}\n` +
+          `  Measured RTT   : ${row.simulatedRttMs}\n` +
           `  Payload parity : ${row.parity}\n` +
           `  Server-Timing  : ${row.serverTiming}\n` +
           `  Treatment Seq  : ${row.treatmentSeqScans}`,
