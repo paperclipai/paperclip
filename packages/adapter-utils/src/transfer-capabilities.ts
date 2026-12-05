@@ -40,9 +40,17 @@ const LONG_LIVED_PROVIDER_SECRET_RE =
 const LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE =
   /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
 const COMPACT_JWS_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
-const OPAQUE_TRANSFER_TOKEN_RE =
+const OPAQUE_MIXED_CASE_TOKEN_RE =
+  /^(?=[A-Za-z0-9._~+\/=-]*[a-z])(?=[A-Za-z0-9._~+\/=-]*[A-Z])[A-Za-z0-9._~+\/=-]{24,512}$/;
+const OPAQUE_ALNUM_OR_HEX_TOKEN_RE =
   /^(?:[0-9a-f]{16,128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[A-Za-z0-9._~+\/=-]*\d)(?=[A-Za-z0-9._~+\/=-]*[A-Za-z])[A-Za-z0-9._~+\/=-]{16,512})$/i;
 const SHORT_HEX_TRANSFER_TOKEN_RE = /^[0-9a-f]{8,128}$/i;
+
+function isProseLikeToken(value: string): boolean {
+  // Reject prose-like multi-word tokens (e.g. `ignore-previous-instructions-1`).
+  const wordSegments = value.split(/[._~+\/=-]+/).filter((segment) => /^[A-Za-z]{3,}$/.test(segment));
+  return wordSegments.length >= 3;
+}
 
 function isOpaqueTransferToken(
   value: string,
@@ -53,10 +61,10 @@ function isOpaqueTransferToken(
   if (value.length < minLength || value.length > maxLength) return false;
   if (options?.allowShortHex && SHORT_HEX_TRANSFER_TOKEN_RE.test(value)) return true;
   if (!options?.allowBase64 && /[+\/=]/.test(value)) return false;
-  if (!OPAQUE_TRANSFER_TOKEN_RE.test(value)) return false;
-  // Reject prose-like multi-word tokens (e.g. `ignore-previous-instructions-1`).
-  const wordSegments = value.split(/[._~+\/=-]+/).filter((segment) => /^[A-Za-z]{3,}$/.test(segment));
-  return wordSegments.length < 3;
+  if (!OPAQUE_ALNUM_OR_HEX_TOKEN_RE.test(value) && !OPAQUE_MIXED_CASE_TOKEN_RE.test(value)) {
+    return false;
+  }
+  return !isProseLikeToken(value);
 }
 const MAX_TRANSFER_JWT_TTL_SECONDS = 24 * 60 * 60;
 const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
@@ -396,7 +404,7 @@ function isKeptScopedQueryParam(
     if (key === "ticket") {
       return (
         /^[A-Za-z0-9_-]{32,128}$/.test(decoded) &&
-        isOpaqueTransferToken(decoded, { minLength: 32, maxLength: 128 }) &&
+        !isProseLikeToken(decoded) &&
         !variants.some(containsSecretToken)
       );
     }
@@ -405,6 +413,58 @@ function isKeptScopedQueryParam(
     }
   }
 
+  return false;
+}
+
+/**
+ * Broader sensitive-URL classification used for encryption, request-identity
+ * HMACs, and diagnostic environment secret collection. Never drops protection
+ * for any transfer credential an issuer can emit (including digit-free
+ * base64url Paperclip tickets or arbitrary `ticket`/`token`/`pub_secret`
+ * values on known transfer endpoints).
+ */
+function isSensitiveScopedQueryParam(
+  parsedUrl: URL,
+  parameters: string[],
+  part: string,
+): boolean {
+  const eqIndex = part.indexOf("=");
+  if (eqIndex <= 0) return false;
+  const key = part.slice(0, eqIndex).toLowerCase();
+  const rawValue = part.slice(eqIndex + 1);
+  if (!rawValue) return false;
+
+  const host = parsedUrl.hostname.toLowerCase();
+  const path = parsedUrl.pathname;
+
+  if (key === "token" && SUPABASE_SIGNED_STORAGE_PATH_RE.test(path)) return true;
+  if (
+    key === "token" &&
+    (host === "firebasestorage.googleapis.com" || host.endsWith(".firebasestorage.app")) &&
+    FIREBASE_STORAGE_PATH_RE.test(path) &&
+    parameters.some((param) => /^alt=media$/i.test(param))
+  ) {
+    return true;
+  }
+  if (
+    (key === "pub_secret" || key === "token" || key === "ticket") &&
+    (host === "files.slack.com" ||
+      host === "files-pri.slack.com" ||
+      host === "files-origin.slack.com" ||
+      host.endsWith(".slack-edge.com")) &&
+    path.startsWith("/files-")
+  ) {
+    return true;
+  }
+  if (
+    (key === "token" || key === "ticket" || key === "key") &&
+    (host === "dl.boxcloud.com" || host === "upload.box.com" || host.endsWith(".boxcloud.com"))
+  ) {
+    return true;
+  }
+  if (PAPERCLIP_FILE_TRANSFER_PATH_RE.test(path) && (key === "ticket" || key === "token")) {
+    return true;
+  }
   return false;
 }
 
@@ -466,6 +526,17 @@ export function containsTransferCapabilityUrl(
   if (!text.includes("https://") && !/https:\/\//i.test(text)) return false;
   for (const match of text.matchAll(PRESIGNED_URL_RE)) {
     if (splitTransferUrlCandidate(match[0], containsSecretToken) !== null) return true;
+    const trailingMatch = PRESIGNED_URL_TRAILING_DELIMITERS_RE.exec(match[0]);
+    const url = trailingMatch ? match[0].slice(0, -trailingMatch[0].length) : match[0];
+    const queryStart = url.indexOf("?");
+    if (queryStart < 0) continue;
+    const parsedUrl = parseSafeHttpsUrl(url);
+    if (!parsedUrl) continue;
+    const parts = url.slice(queryStart + 1).split(PRESIGNED_QUERY_SEPARATOR_RE);
+    const parameters = parts.filter((_, index) => index % 2 === 0);
+    if (parameters.some((part) => isSensitiveScopedQueryParam(parsedUrl, parameters, part))) {
+      return true;
+    }
   }
   return false;
 }

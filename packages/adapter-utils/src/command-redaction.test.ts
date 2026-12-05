@@ -445,6 +445,8 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
     "https://dl.boxcloud.com/d/1/file.pdf?ticket=9f3a8c7b2e1d4a5f6b7c8d9e0f1a2b3c&download=1";
   const paperclipTransferUrl =
     "https://app.paperclip.example/mcp/files/upload?ticket=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
+  const paperclipDigitFreeTicketUrl =
+    "https://app.paperclip.example/mcp/files/upload?ticket=AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQ";
 
   it("preserves complete GCS V4 signed URLs when opted in while redacting sibling secrets and failing closed by default", () => {
     const result = JSON.stringify({ uploadUrl: gcsUrl });
@@ -487,6 +489,7 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
       slackFileUrl,
       boxFileUrl,
       paperclipTransferUrl,
+      paperclipDigitFreeTicketUrl,
     ]) {
       const json = JSON.stringify({ url });
       expect(redactCommandText(json, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toBe(json);

@@ -38,9 +38,17 @@ const PAPERCLIP_SENSITIVE_KEY =
 const PAPERCLIP_SECRET_VALUE =
   /(?:\bBearer\s+(?!(?:tokens?|authentication|authorization|credentials?|schemes?|flows?)[.,;:!?]?(?:\s|$))[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|pk|pcgw|ghp|github_pat)_[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/gi;
 const PAPERCLIP_SECRET_QUERY =
-  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)(?:[^&#\s"'`<>\\]|\\(?!\\{0,7}u0026|\\{0,7}["'](?:\s|$|[,}\]"'>]))[^\s])+/gi;
+  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)(?:[^&#\s"'`<>\\]|\\(?!\\?u0026)[^\s])+/gi;
+const PAPERCLIP_PARSED_JSON_SECRET_QUERY =
+  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)(?:[^&#\s"'`<>\\]|["'](?=\S)|\\(?!\\?u0026)[^\s])+/gi;
+const PAPERCLIP_STANDALONE_URL_SECRET_QUERY =
+  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)[^&#\s]+/gi;
 const PAPERCLIP_PAPERCLIP_SECRET_QUERY_DETECT =
-  /[?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=(?:[^&#\s"'`<>\\]|\\(?!\\{0,7}u0026|\\{0,7}["'](?:\s|$|[,}\]"'>]))[^\s])+/i;
+  /[?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=(?:[^&#\s"'`<>\\]|\\(?!\\?u0026)[^\s])+/i;
+const PAPERCLIP_JSON_CREDENTIAL_KEY =
+  /^(?:x-amz-credential|x-amz-security-token|x-goog-credential)$/i;
+const PAPERCLIP_STANDALONE_URL_RE = /^https?:\/\/\S+$/i;
+const PAPERCLIP_MAX_NESTED_JSON_DEPTH = 6;
 const PAPERCLIP_JSON_CREDENTIAL_FIELD =
   /("(?:x-amz-credential|x-amz-security-token|x-goog-credential)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
 const PAPERCLIP_JSON_CREDENTIAL_FIELD_DETECT =
@@ -169,15 +177,119 @@ function inspect(
   }
 }
 
+function redactParsedJsonNode(
+  node: unknown,
+  preserveTransferCapabilities: boolean,
+  jsonDepth: number,
+  ctx: { changed: boolean; nodes: number; exceeded: boolean },
+): unknown {
+  ctx.nodes += 1;
+  if (ctx.nodes > PAPERCLIP_MAX_NODES) {
+    ctx.exceeded = true;
+    return node;
+  }
+  if (typeof node === "string") {
+    const redacted = redactString(node, preserveTransferCapabilities, jsonDepth);
+    if (redacted !== node) ctx.changed = true;
+    return redacted;
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) =>
+      redactParsedJsonNode(item, preserveTransferCapabilities, jsonDepth, ctx),
+    );
+  }
+  if (typeof node === "object" && node !== null) {
+    const record = node as Record<string, unknown>;
+    const sigV4PostKeys = preserveTransferCapabilities
+      ? getSemanticPreservedSigV4PostKeys(record)
+      : null;
+    const out: Record<string, unknown> = {};
+    for (const [childKey, childValue] of Object.entries(record)) {
+      let nextValue: unknown;
+      if (
+        typeof childValue === "string" &&
+        PAPERCLIP_JSON_CREDENTIAL_KEY.test(childKey)
+      ) {
+        if (preserveTransferCapabilities && sigV4PostKeys?.has(childKey)) {
+          nextValue = childValue;
+        } else {
+          nextValue = PAPERCLIP_SEMANTIC_REDACTED;
+          if (childValue !== PAPERCLIP_SEMANTIC_REDACTED) ctx.changed = true;
+        }
+      } else {
+        nextValue = redactParsedJsonNode(
+          childValue,
+          preserveTransferCapabilities,
+          jsonDepth,
+          ctx,
+        );
+      }
+      Object.defineProperty(out, childKey, {
+        value: nextValue,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return out;
+  }
+  return node;
+}
+
+function tryRedactJsonString(
+  value: string,
+  preserveTransferCapabilities: boolean,
+  jsonDepth: number,
+): string | null {
+  if (
+    jsonDepth >= PAPERCLIP_MAX_NESTED_JSON_DEPTH ||
+    value.length > PAPERCLIP_MAX_STRING_LENGTH
+  ) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < 2) return null;
+  const first = trimmed[0];
+  const last = trimmed[trimmed.length - 1];
+  const looksJson =
+    (first === "{" && last === "}") ||
+    (first === "[" && last === "]") ||
+    (first === '"' && last === '"');
+  if (!looksJson) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  const ctx = { changed: false, nodes: 0, exceeded: false };
+  const redacted = redactParsedJsonNode(
+    parsed,
+    preserveTransferCapabilities,
+    jsonDepth + 1,
+    ctx,
+  );
+  if (ctx.exceeded) return null;
+  return ctx.changed ? JSON.stringify(redacted) : value;
+}
+
 function redactString(
   value: string,
   preserveTransferCapabilities: boolean,
+  jsonDepth = 0,
 ): string {
+  const jsonRedacted = tryRedactJsonString(value, preserveTransferCapabilities, jsonDepth);
+  if (jsonRedacted !== null) return jsonRedacted;
+  const queryRe = PAPERCLIP_STANDALONE_URL_RE.test(value)
+    ? PAPERCLIP_STANDALONE_URL_SECRET_QUERY
+    : jsonDepth > 0
+      ? PAPERCLIP_PARSED_JSON_SECRET_QUERY
+      : PAPERCLIP_SECRET_QUERY;
   if (!preserveTransferCapabilities) {
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
     const redacted = value
       .replace(PAPERCLIP_SECRET_VALUE, PAPERCLIP_SEMANTIC_REDACTED)
-      .replace(PAPERCLIP_SECRET_QUERY, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
+      .replace(queryRe, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
       .replace(PAPERCLIP_JSON_CREDENTIAL_FIELD, `$1${PAPERCLIP_SEMANTIC_REDACTED}$3`);
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
     return redacted;
@@ -187,7 +299,7 @@ function redactString(
   PAPERCLIP_SECRET_VALUE.lastIndex = 0;
   const redacted = urls.text
     .replace(PAPERCLIP_SECRET_VALUE, PAPERCLIP_SEMANTIC_REDACTED)
-    .replace(PAPERCLIP_SECRET_QUERY, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
+    .replace(queryRe, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
     .replace(PAPERCLIP_JSON_CREDENTIAL_FIELD, `$1${PAPERCLIP_SEMANTIC_REDACTED}$3`);
   PAPERCLIP_SECRET_VALUE.lastIndex = 0;
   return structured.restore(urls.restore(redacted));

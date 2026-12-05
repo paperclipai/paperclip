@@ -33,9 +33,16 @@ const STANDALONE_SECRET_TOKEN_RE =
 const COMMAND_JWT_RE =
   /\b(?<![A-Za-z0-9_]-*)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2}(?:\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})?\b/g;
 const COMPACT_JWS_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
-const OPAQUE_TRANSFER_TOKEN_RE =
+const OPAQUE_MIXED_CASE_TOKEN_RE =
+  /^(?=[A-Za-z0-9._~+\/=-]*[a-z])(?=[A-Za-z0-9._~+\/=-]*[A-Z])[A-Za-z0-9._~+\/=-]{24,512}$/;
+const OPAQUE_ALNUM_OR_HEX_TOKEN_RE =
   /^(?:[0-9a-f]{16,128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[A-Za-z0-9._~+\/=-]*\d)(?=[A-Za-z0-9._~+\/=-]*[A-Za-z])[A-Za-z0-9._~+\/=-]{16,512})$/i;
 const SHORT_HEX_TRANSFER_TOKEN_RE = /^[0-9a-f]{8,128}$/i;
+
+function isProseLikeToken(value: string): boolean {
+  const wordSegments = value.split(/[._~+\/=-]+/).filter((segment) => /^[A-Za-z]{3,}$/.test(segment));
+  return wordSegments.length >= 3;
+}
 
 function isOpaqueTransferToken(
   value: string,
@@ -46,9 +53,10 @@ function isOpaqueTransferToken(
   if (value.length < minLength || value.length > maxLength) return false;
   if (options?.allowShortHex && SHORT_HEX_TRANSFER_TOKEN_RE.test(value)) return true;
   if (!options?.allowBase64 && /[+\/=]/.test(value)) return false;
-  if (!OPAQUE_TRANSFER_TOKEN_RE.test(value)) return false;
-  const wordSegments = value.split(/[._~+\/=-]+/).filter((segment) => /^[A-Za-z]{3,}$/.test(segment));
-  return wordSegments.length < 3;
+  if (!OPAQUE_ALNUM_OR_HEX_TOKEN_RE.test(value) && !OPAQUE_MIXED_CASE_TOKEN_RE.test(value)) {
+    return false;
+  }
+  return !isProseLikeToken(value);
 }
 const MAX_TRANSFER_JWT_TTL_SECONDS = 24 * 60 * 60;
 const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
@@ -366,7 +374,7 @@ function isKeptScopedQueryParam(parsedUrl: URL, parameters: string[], part: stri
     if (key === "ticket") {
       return (
         /^[A-Za-z0-9_-]{32,128}$/.test(decoded) &&
-        isOpaqueTransferToken(decoded, { minLength: 32, maxLength: 128 }) &&
+        !isProseLikeToken(decoded) &&
         !variants.some(containsStandaloneSecretToken)
       );
     }

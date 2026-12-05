@@ -564,6 +564,23 @@ describe("tool content guards", () => {
       canonicalArguments: canonical,
       signingSecret,
     }), "base64url").toString("utf8")).version).toBe(2);
+
+    // Every valid Paperclip transfer ticket (including digit-free base64url tickets)
+    // must keep v2 A256GCM approval encryption instead of falling back to v1.
+    for (const ticket of [
+      "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQ",
+      "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopq",
+    ]) {
+      const signedTicket = signToolArguments({
+        invocationId: "invocation-paperclip-ticket",
+        toolName: "mcp_upload_file",
+        canonicalArguments: canonicalToolArguments({
+          uploadUrl: `https://app.paperclip.example/mcp/files/upload?ticket=${ticket}`,
+        }),
+        signingSecret,
+      });
+      expect(JSON.parse(Buffer.from(signedTicket, "base64url").toString("utf8")).version).toBe(2);
+    }
   });
 
   it("preserves S3 presigned POST fields, GCS V4 signed URLs, and Supabase signed URLs on live results while redacting durable audit copies", async () => {

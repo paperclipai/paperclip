@@ -42,6 +42,11 @@ describe("run-scoped semantic tool authority", () => {
     const escapedMid = '{"url":"https://example.com/files?token=opaque\\/secret-0123456789"}';
     const escapedQuoteMid = '{"url":"https://example.com/files?token=opaque\\"secret-0123456789"}';
     const escapedQuoteStart = '{"url":"https://example.com/files?token=\\"opaque-secret-0123456789"}';
+    const escapedQuotePunct = JSON.stringify({
+      url: 'https://example.com/files?token=prefix",suffixsecretvalue',
+      note: 'see https://example.com/files?token=prefix",suffixsecretvalue now',
+      keep: "visible",
+    });
     const escapedAmp = '{"url":"https://example.com/files?token=opaque-secret-0123456789\\u0026keep=1"}';
     for (const sample of [escapedStart, escapedMid, escapedQuoteMid, escapedQuoteStart, escapedAmp]) {
       expect(inspectPaperclipSemanticValue({ body: sample }).containsProtectedData).toBe(true);
@@ -55,12 +60,26 @@ describe("run-scoped semantic tool authority", () => {
         expect(() => JSON.parse(redacted.body)).not.toThrow();
       }
     }
+    expect(inspectPaperclipSemanticValue({ body: escapedQuotePunct }).containsProtectedData).toBe(true);
+    for (const preserveTransferCapabilities of [false, true]) {
+      const redactedPunct = redactPaperclipSemanticValue(
+        { body: escapedQuotePunct },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedPunct.body).not.toContain("prefix");
+      expect(redactedPunct.body).not.toContain("suffixsecretvalue");
+      const parsedPunct = JSON.parse(redactedPunct.body) as { url: string; note: string; keep: string };
+      expect(parsedPunct.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(parsedPunct.note).toBe("see https://example.com/files?token=[REDACTED] now");
+      expect(parsedPunct.keep).toBe("visible");
+    }
     const ampParsed = JSON.parse((redactPaperclipSemanticValue({ body: escapedAmp }) as { body: string }).body) as { url: string };
     expect(ampParsed.url).toBe("https://example.com/files?token=[REDACTED]&keep=1");
 
     const nestedJson = JSON.stringify({
       payload: JSON.stringify({
         url: "https://example.com/files?token=opaque-secret-0123456789",
+        punctUrl: 'https://example.com/files?token=prefix",suffixsecretvalue',
         keep: "visible",
       }),
       rawUrl: JSON.stringify("https://example.com/files?token=opaque-secret-0123456789"),
@@ -77,9 +96,11 @@ describe("run-scoped semantic tool authority", () => {
         { preserveTransferCapabilities },
       ) as { body: string };
       expect(redactedNested.body).not.toContain("opaque-secret-0123456789");
+      expect(redactedNested.body).not.toContain("suffixsecretvalue");
       const outer = JSON.parse(redactedNested.body) as { payload: string; rawUrl: string; deep: string };
-      const inner = JSON.parse(outer.payload) as { url: string; keep: string };
+      const inner = JSON.parse(outer.payload) as { url: string; punctUrl: string; keep: string };
       expect(inner.url).toBe("https://example.com/files?token=[REDACTED]");
+      expect(inner.punctUrl).toBe("https://example.com/files?token=[REDACTED]");
       expect(inner.keep).toBe("visible");
       expect(JSON.parse(outer.rawUrl)).toBe("https://example.com/files?token=[REDACTED]");
       const deepOuter = JSON.parse(outer.deep) as { nested: string };
