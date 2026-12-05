@@ -3,6 +3,8 @@ import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
+import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
+import { approvals, issueApprovals } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
@@ -2319,7 +2321,13 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   it("preserves connection identity and defaults through reconnect; revocation wins over older attempts", async () => {
     const current = await service.select({ ...input, userId: "bob" });
     const reconnect = { ...binding, ownership: "personal" as const, name: current.connection.name, apiKey: "fixture", agentIds: [], allAgents: true, connectionId: current.connection.id };
-    const result = await service.save(companyId, "bob", reconnect, "fixture-reconnected");
+    const notified = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, notified);
+    let result;
+    try {
+      result = await service.save(companyId, "bob", reconnect, "fixture-reconnected");
+      expect(notified).toHaveBeenCalledOnce();
+    } finally { unsubscribe(); }
     expect(result.grantId).toBe(current.grant.id);
     expect(await service.credential(await service.select({ ...input, userId: "bob" }))).toBe("fixture-reconnected");
     const beforeRevocation = new Date(Date.now() - 1000);
@@ -3313,6 +3321,74 @@ describe("AI connection recovery delivery", () => {
     expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(task.status).toBe(scenario === "closed task" ? "done" : "blocked");
+  });
+
+  it.each(["default", "agent binding", "install", "enable", "audience"] as const)("rechecks stale AI repair after %s transaction settlement", async repair => {
+    const f = await staleRepairFixture();
+    if (repair === "default") await db.delete(aiProviderDefaults).where(eq(aiProviderDefaults.userId, f.userId));
+    if (repair === "agent binding") await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.id));
+    if (repair === "install") await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.current.connectionId));
+    if (repair === "enable") await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.current.connectionId));
+    if (repair === "audience") {
+      await db.update(connectionGrants).set({ kind: "organization", subjectUserId: null }).where(eq(connectionGrants.id, f.current.grantId));
+      await db.update(agents).set({ runtimeConfig: { aiConnection: { ...binding, mode: "shared", ...f.current } } }).where(eq(agents.id, f.id));
+      await db.insert(connectionGrantMembers).values({ companyId, grantId: f.current.grantId, subjectType: "user", subjectId: "bob" });
+    }
+    const wake = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, wake);
+    const mutate = async (tx: Db) => {
+      if (repair === "default") await aiConnectionService(tx).setDefault(companyId, f.userId, f.current.grantId);
+      if (repair === "agent binding") await updateAgentConfigurationInTransaction(tx, f.id, { runtimeConfig: { aiConnection: binding } });
+      if (repair === "install") await toolAccessService(tx).putConnectionInstalls(f.current.connectionId, { installs: [{ targetType: "agent", targetId: f.id }] });
+      if (repair === "enable") await toolAccessService(tx).updateConnection(f.current.connectionId, { enabled: true });
+      if (repair === "audience") await toolAccessService(tx).replaceConnectionGrantMembers(f.current.connectionId, f.current.grantId, [f.userId]);
+    };
+    try {
+      await expect(db.transaction(async tx => {
+        await mutate(tx as unknown as Db);
+        expect(wake).not.toHaveBeenCalled();
+        throw new Error("Rollback repair");
+      })).rejects.toThrow("Rollback repair");
+      expect(wake).toHaveBeenCalledOnce();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("pending");
+      wake.mockClear();
+      await db.transaction(async tx => {
+        await mutate(tx as unknown as Db);
+        expect(wake).not.toHaveBeenCalled();
+      });
+      expect(wake).toHaveBeenCalledOnce();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    } finally { unsubscribe(); }
+  });
+
+  it("ignores a retired AI provider after an explicit provider change but preserves pending requests", async () => {
+    const f = await staleRepairFixture();
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await db.update(agents).set({ adapterType: "gemini_local", runtimeConfig: { aiConnection: { provider: "google", method: "api_key", mode: "responsible_user" } } }).where(eq(agents.id, f.id));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+    const intents = connectionIntentService(db);
+    expect(await intents.aiRequestHasSupersededProvider(companyId, f.id, "antigravity")).toBe(false);
+    await db.update(issueThreadInteractions).set({ status: "pending" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+  });
+
+  it.each(["question", "approval"] as const)("keeps a separate %s pending after automatic AI repair", async kind => {
+    const f = await staleRepairFixture();
+    if (kind === "question") await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "pending", addresseeUserId: f.userId, payload: { version: 1, questions: [] } });
+    else {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "tool_action", status: "pending", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval.id });
+    }
+    const wakeup = vi.fn();
+    await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe(kind === "question" ? "interaction" : "approval");
+    expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
   });
 
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
