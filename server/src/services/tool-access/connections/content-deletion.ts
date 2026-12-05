@@ -165,6 +165,13 @@ export function settledRunSql(runId: SQL | typeof toolInvocations.runId): SQL {
 function invocationWorkLiveSql(companyId: string): SQL {
   return sql`((${toolInvocations.runId} is not null and not ${settledRunSql(sql`${toolInvocations.runId}`)})
     or (${toolInvocations.runId} is null and ${toolInvocations.updatedAt} > now() - interval '10 minutes')
+    or (${toolInvocations.status} = 'executing' and ${toolInvocations.agentId} is not null and exists (
+      select 1 from ${heartbeatRuns} retry where retry.company_id = ${companyId}
+        and retry.agent_id = ${toolInvocations.agentId}
+        and retry.id is distinct from ${toolInvocations.runId}
+        and retry.started_at is not null
+        and retry.started_at <= coalesce(${toolInvocations.startedAt}, ${toolInvocations.updatedAt})
+        and not ${settledRunSql(sql`retry.id`)}))
     or exists (select 1 from ${toolActionRequests} request where request.company_id = ${companyId}
       and request.invocation_id = ${toolInvocations.id}
       and request.status in (${listSql(UNSETTLED_ACTION_REQUEST_STATUSES)})))`;

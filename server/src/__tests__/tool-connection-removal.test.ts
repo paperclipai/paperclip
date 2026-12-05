@@ -715,21 +715,22 @@ describeEmbeddedPostgres("tool connection removal", () => {
     expect(again.removal.runtimeSlotsStopped).toBe(0);
   });
 
-  it("closes tool calls its ended runs left open, and keeps calls of running work and calls waiting on a review", async () => {
+  it("closes tool calls its ended runs left open, and keeps calls of running work, calls a later run retries, and calls waiting on a review", async () => {
     installMcpFixture(HEADER);
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const { service, connectionId } = await connectHeaderApp(company.id, agent.id);
     const [endedRun, runningRun] = await db.insert(heartbeatRuns).values([
       { companyId: company.id, agentId: agent.id, status: "succeeded", finishedAt: new Date(Date.now() - 60_000) },
-      { companyId: company.id, agentId: agent.id, status: "running" },
+      { companyId: company.id, agentId: agent.id, status: "running", startedAt: new Date(Date.now() - 10_000) },
     ]).returning();
-    const [askedQuestion, neverStarted, stillRunning, inReview, finished] = await db.insert(toolInvocations).values([
+    const [askedQuestion, neverStarted, stillRunning, inReview, finished, retriedByLaterRun] = await db.insert(toolInvocations).values([
       { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "awaiting_approval", errorCode: "elicitation_required" },
       { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "pending" },
       { companyId: company.id, connectionId, runId: runningRun!.id, toolName: "list_things", status: "executing" },
       { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "delete_thing", status: "awaiting_approval" },
       { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "succeeded" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, agentId: agent.id, toolName: "list_things", status: "executing", startedAt: new Date() },
     ]).returning();
     await db.insert(toolActionRequests).values({
       companyId: company.id, invocationId: inReview!.id, status: "pending", canonicalArgumentsHash: "args",
@@ -747,6 +748,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
     expect(statuses.get(stillRunning!.id)!.status).toBe("executing");
     expect(statuses.get(inReview!.id)!.status).toBe("awaiting_approval");
     expect(statuses.get(finished!.id)!.status).toBe("succeeded");
+    expect(statuses.get(retriedByLaterRun!.id)!.status).toBe("executing");
   });
 
   it("removes over the route with a secret-free receipt, then requires fresh credentials to reconnect", async () => {

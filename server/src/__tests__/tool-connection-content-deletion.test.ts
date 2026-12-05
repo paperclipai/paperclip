@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
   connectionGrants,
@@ -739,6 +739,15 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
     const { seed, abandoned } = await seedAbandonedCalls(runLogs);
     await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.id, seed.liveCall.id));
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId: seed.company.id, agentId: seed.agent.id, status: "running", startedAt: new Date(Date.now() - 10_000),
+    }).returning();
+    const [retried] = await db.insert(toolInvocations).values({
+      companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, agentId: seed.agent.id,
+      toolName: "search_threads", status: "executing", startedAt: new Date(),
+      argumentsSummary: { summary: SECRET, sizeBytes: 42, sha256: "hash-42", redactedFields: [] },
+      createdAt: new Date(Date.now() - 26 * 60 * 60_000),
+    }).returning();
     const { deletion } = await requestConnectionContentDeletion(db, seed.connection, { actorType: "user", actorId: "board-user" }, "connection_removed");
     await db.update(toolConnectionContentDeletions).set({ requestedAt: new Date(Date.now() - 25 * 60 * 60_000) })
       .where(eq(toolConnectionContentDeletions.id, deletion.id));
@@ -751,8 +760,10 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     }
     const [running] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, seed.liveCall.id));
     expect(running!.resultSummary?.summary).toBe(SECRET);
+    const [retrying] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, retried!.id));
+    expect(retrying!.argumentsSummary?.summary).toBe(SECRET);
 
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, seed.liveRun.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [seed.liveRun.id, retryRun!.id]));
     await db.update(toolConnectionContentDeletions).set({ notBefore: new Date(Date.now() - 1_000) }).where(eq(toolConnectionContentDeletions.id, deletion.id));
     await drain(service);
 
