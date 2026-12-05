@@ -153,7 +153,7 @@ type AssignedCatalog = Readonly<{
 }>;
 type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
 type SharedCatalogEntry = { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
-type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number };
+type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
 
 export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
@@ -169,8 +169,6 @@ const pendingCatalogs = new Map<string, Promise<AssignedCatalog>>();
 const loggedCatalogWarnings = new Map<string, number>();
 let sharedCatalogBytes = 0;
 let retainedCatalogBytes = 0;
-let retainedCatalogTimer: ReturnType<typeof setTimeout> | undefined;
-let retainedCatalogTimerDueAt: number | undefined;
 const collectedSessions = new FinalizationRegistry<() => void>(release => release());
 const collectedCatalogs = new FinalizationRegistry<{ key: string; catalog: WeakRef<AssignedCatalog> }>(({ key, catalog }) => {
   if (sharedCatalogs.get(key)?.catalog === catalog) forgetSharedCatalog(key);
@@ -181,53 +179,29 @@ function forgetSharedCatalog(key: string): void {
   if (!entry) return;
   sharedCatalogs.delete(key);
   sharedCatalogBytes -= entry.bytes;
+  const catalog = entry.catalog.deref();
+  if (catalog) collectedCatalogs.unregister(catalog);
 }
 
 function forgetRetainedCatalog(key: string): void {
   const entry = retainedCatalogs.get(key);
   if (!entry) return;
+  clearTimeout(entry.timer);
   retainedCatalogs.delete(key);
   retainedCatalogBytes -= entry.bytes;
-}
-
-function syncRetainedCatalogTimer(now = Date.now()): void {
-  let nextDue: number | undefined;
-  for (const entry of retainedCatalogs.values()) {
-    if (nextDue === undefined || entry.expiresAt < nextDue) nextDue = entry.expiresAt;
-  }
-  if (nextDue === undefined) {
-    if (retainedCatalogTimer !== undefined) {
-      clearTimeout(retainedCatalogTimer);
-      retainedCatalogTimer = undefined;
-      retainedCatalogTimerDueAt = undefined;
-    }
-    return;
-  }
-  if (retainedCatalogTimer !== undefined && retainedCatalogTimerDueAt === nextDue) return;
-  if (retainedCatalogTimer !== undefined) clearTimeout(retainedCatalogTimer);
-  retainedCatalogTimerDueAt = nextDue;
-  retainedCatalogTimer = setTimeout(() => {
-    retainedCatalogTimer = undefined;
-    retainedCatalogTimerDueAt = undefined;
-    pruneRetainedCatalogs();
-  }, Math.max(0, nextDue - now));
-  retainedCatalogTimer.unref?.();
 }
 
 function pruneRetainedCatalogs(now = Date.now()): void {
   for (const [key, entry] of retainedCatalogs) {
     if (entry.expiresAt <= now) forgetRetainedCatalog(key);
   }
-  syncRetainedCatalogTimer(now);
 }
 
 function takeRetainedCatalog(key: string, identity: string): AssignedCatalog | undefined {
-  const now = Date.now();
-  pruneRetainedCatalogs(now);
+  pruneRetainedCatalogs(Date.now());
   const entry = retainedCatalogs.get(key);
   if (!entry || entry.catalog.identity !== identity) return undefined;
   forgetRetainedCatalog(key);
-  syncRetainedCatalogTimer(now);
   return entry.catalog;
 }
 
@@ -236,13 +210,16 @@ function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
   const now = Date.now();
   pruneRetainedCatalogs(now);
   forgetRetainedCatalog(key);
-  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS });
+  const timer = setTimeout(() => {
+    if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
+  }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
+  timer.unref?.();
+  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer });
   retainedCatalogBytes += catalog.bytes;
   for (const oldest of retainedCatalogs.keys()) {
     if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
     forgetRetainedCatalog(oldest);
   }
-  syncRetainedCatalogTimer(now);
 }
 
 function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string): boolean {
@@ -267,7 +244,6 @@ export function assignedCatalogCacheStats(): { entries: number; bytes: number } 
 }
 
 export function assignedRetainedCatalogCacheStats(): { entries: number; bytes: number } {
-  pruneRetainedCatalogs();
   return { entries: retainedCatalogs.size, bytes: retainedCatalogBytes };
 }
 
@@ -343,16 +319,14 @@ function sharedAssignedCatalog(key: string, identity: string): AssignedCatalog |
 }
 
 function shareAssignedCatalog(key: string, catalog: AssignedCatalog): void {
-  if (retainedCatalogs.has(key)) {
-    forgetRetainedCatalog(key);
-    syncRetainedCatalogTimer();
-  }
+  if (retainedCatalogs.has(key)) forgetRetainedCatalog(key);
   if (catalog.bytes > ASSIGNED_CATALOG_CACHE_BYTES) return;
   forgetSharedCatalog(key);
   const reference = new WeakRef(catalog);
   sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0 });
   sharedCatalogBytes += catalog.bytes;
-  collectedCatalogs.register(catalog, { key, catalog: reference });
+  collectedCatalogs.unregister(catalog);
+  collectedCatalogs.register(catalog, { key, catalog: reference }, catalog);
   for (const oldest of sharedCatalogs.keys()) {
     if (sharedCatalogs.size <= ASSIGNED_CATALOG_CACHE_ENTRIES && sharedCatalogBytes <= ASSIGNED_CATALOG_CACHE_BYTES) break;
     forgetSharedCatalog(oldest);

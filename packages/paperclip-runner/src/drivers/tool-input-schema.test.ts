@@ -149,6 +149,11 @@ describe("tool input schema admission", () => {
       expect(admitToolInputSchema(broken)).toEqual({ ok: false, reason: "uncompilable" });
       expect(admitToolInputSchema(broken)).toEqual({ ok: false, reason: "uncompilable" });
       expect(compile2020).toHaveBeenCalledTimes(2);
+
+      const asyncSchema = { $async: true, type: "object", title: "uncached-async", properties: { ok: { type: "boolean" } } };
+      expect(admitToolInputSchema(asyncSchema).ok).toBe(true);
+      expect(admitToolInputSchema(asyncSchema).ok).toBe(true);
+      expect(compile2020).toHaveBeenCalledTimes(4);
     } finally {
       compile2020.mockRestore();
       compileDraft7.mockRestore();
