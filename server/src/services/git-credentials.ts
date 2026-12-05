@@ -430,8 +430,14 @@ export async function resolveManagedGitHubIdentitySelection(
     context.explicitGrantId ? eq(connectionGrants.id, context.explicitGrantId) : undefined,
     or(eq(connectionGrants.kind, "agent"), eq(connectionGrants.kind, "user")),
   ));
+  const perAgentConnectionIds = new Set(githubConnections
+    .filter((connection) => connection.credentialPolicy === "per_agent")
+    .map((connection) => connection.id));
   const ownDedicated = context.agentId
-    ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
+    ? grants.filter((grant) =>
+        grant.kind === "agent"
+        && grant.subjectAgentId === context.agentId
+        && (grant.status === "active" || perAgentConnectionIds.has(grant.connectionId)))
     : [];
   const sharedDedicated = ownDedicated.length > 0 || !context.agentId
     ? []
