@@ -20,18 +20,33 @@ export function externalConversationStateSql() {
       and not exists (select 1 from chat_publications p
         where p.company_id = c.company_id and p.conversation_id = c.id
           and p.state in ('pending', 'streaming', 'retry', 'delivery_unknown', 'failed', 'awaiting_consent'))
-      and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
-        and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId', r.native_issue_id::text) = c.issue_id::text
-        and r.status in ('queued', 'running', 'scheduled_retry'))
-      and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
-        and coalesce(w.payload->>'issueId', w.payload->>'taskId', w.payload->'_paperclipWakeContext'->>'issueId') = c.issue_id::text
-        and w.status in ('queued', 'claimed', 'deferred_issue_execution')
-        and not exists (select 1 from heartbeat_runs owner where owner.id = w.run_id
-          and owner.company_id = w.company_id and owner.status = 'succeeded'))
       and not exists (select 1 from agent_task_sessions session where session.company_id = c.company_id
         and session.task_key = c.issue_id::text and session.goal_status is not null and session.goal_status <> 'complete')
       and not exists (select 1 from issue_relations edge join issues blocker on blocker.id = edge.issue_id and blocker.company_id = edge.company_id
         where edge.company_id = c.company_id and edge.related_issue_id = c.issue_id and edge.type = 'blocks' and blocker.status <> 'done')
+      and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
+        and (r.context_snapshot->>'issueId') = c.issue_id::text
+        and r.status in ('queued', 'running', 'scheduled_retry'))
+      and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
+        and (r.context_snapshot->>'issueId') is null
+        and (r.context_snapshot->>'taskId') = c.issue_id::text
+        and r.status in ('queued', 'running', 'scheduled_retry'))
+      and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
+        and (r.context_snapshot->>'issueId') is null
+        and (r.context_snapshot->>'taskId') is null
+        and r.native_issue_id = c.issue_id
+        and r.status in ('queued', 'running', 'scheduled_retry'))
+      and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
+        and (w.payload->>'issueId') = c.issue_id::text
+        and w.status in ('queued', 'claimed', 'deferred_issue_execution')
+        and not exists (select 1 from heartbeat_runs owner where owner.id = w.run_id
+          and owner.company_id = w.company_id and owner.status = 'succeeded'))
+      and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
+        and (w.payload->>'issueId') is null
+        and coalesce(w.payload->>'taskId', w.payload->'_paperclipWakeContext'->>'issueId') = c.issue_id::text
+        and w.status in ('queued', 'claimed', 'deferred_issue_execution')
+        and not exists (select 1 from heartbeat_runs owner where owner.id = w.run_id
+          and owner.company_id = w.company_id and owner.status = 'succeeded'))
       then 'waiting' else 'active' end
     from chat_conversations c join chat_endpoints e on e.id = c.endpoint_id and e.company_id = c.company_id
     where c.company_id = "issues"."company_id" and c.issue_id = "issues"."id"
@@ -42,7 +57,17 @@ export function externalConversationStateSql() {
 }
 
 export function nonIdleSlackIssueCondition() {
-  return sql`${externalConversationStateSql()} is distinct from 'waiting'`;
+  // Strictly two-valued scalar short-circuit: externalConversationStateSql() can
+  // only return 'waiting' when every scalar precondition below holds.
+  return sql<boolean>`(
+    "issues"."status" is distinct from 'in_review'
+    or "issues"."assignee_agent_id" is null
+    or "issues"."execution_run_id" is not null
+    or "issues"."monitor_next_check_at" is not null
+    or coalesce("issues"."execution_state"->>'status', '') in ('pending', 'changes_requested')
+    or coalesce("issues"."execution_state"->'monitor'->>'status', '') in ('scheduled', 'triggered')
+    or ${externalConversationStateSql()} is distinct from 'waiting'
+  )`;
 }
 
 /** Called inside message admission while its transaction owns the issue lock. */

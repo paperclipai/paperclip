@@ -269,4 +269,100 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
     expect(between.status, JSON.stringify(between.body)).toBe(200);
     expect(between.body.map((issue: { id: string }) => issue.id)).toEqual([edgeBlockedId]);
   });
+
+  it("emits Server-Timing on view=index, view=rows, and coalesced requests and keeps Wave 4 fail-closed without company_scope:read", async () => {
+    const companyId = randomUUID();
+    const visibleId = randomUUID();
+    const privateId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip Timing",
+      issuePrefix: uniqueIssuePrefix(),
+      requireBoardApprovalForNewAgents: false,
+    });
+    await seedCloudTenantMember(companyId);
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "limited-user-1",
+      status: "active",
+      membershipRole: "member",
+      updatedAt: new Date(),
+    });
+    await db.insert(issues).values([
+      {
+        id: visibleId,
+        companyId,
+        title: "Visible task",
+        status: "todo",
+        priority: "medium",
+        createdByUserId: "limited-user-1",
+      },
+      {
+        id: privateId,
+        companyId,
+        title: "Private owner task",
+        status: "in_review",
+        priority: "high",
+        visibility: "private",
+        privacyRootIssueId: privateId,
+        createdByUserId: "cloud-user-1",
+        responsibleUserId: "cloud-user-1",
+      },
+    ]);
+
+    const ownerApp = createApp(companyId);
+    const [indexA, indexB] = await Promise.all([
+      request(ownerApp)
+        .get(`/api/companies/${companyId}/issues`)
+        .query({ limit: "20", sortField: "updated", sortDir: "desc", view: "index" }),
+      request(ownerApp)
+        .get(`/api/companies/${companyId}/issues`)
+        .query({ limit: "20", sortField: "updated", sortDir: "desc", view: "index" }),
+    ]);
+    for (const res of [indexA, indexB]) {
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const timing = res.headers["server-timing"] ?? "";
+      expect(timing).toMatch(/paperclip_issues;dur=\d+\.\d/);
+      expect(timing).toMatch(/issues_access;dur=\d+\.\d/);
+      expect(timing).toMatch(/issues_candidates;dur=\d+\.\d/);
+      expect(timing).toMatch(/issues_list;dur=\d+\.\d/);
+    }
+
+    const rowsRes = await request(ownerApp)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ view: "rows", ids: `${visibleId},${privateId}`, limit: "20", includeRoutineExecutions: "true" });
+    expect(rowsRes.status, JSON.stringify(rowsRes.body)).toBe(200);
+    const rowsTiming = rowsRes.headers["server-timing"] ?? "";
+    expect(rowsTiming).toMatch(/paperclip_issues;dur=\d+\.\d/);
+    expect(rowsTiming).toMatch(/issues_query;dur=\d+\.\d/);
+    expect(rowsTiming).toMatch(/issues_interruptions;dur=\d+\.\d/);
+    expect(rowsTiming).toMatch(/issues_blocker_attention;dur=\d+\.\d/);
+    expect(rowsTiming).toMatch(/issues_review_attention;dur=\d+\.\d/);
+
+    // Non-company-scope actor must not see the private issue (fail-closed post-filter path).
+    const limitedApp = express();
+    limitedApp.use(express.json());
+    limitedApp.use((req, _res, next) => {
+      (req as any).actor = {
+        type: "board",
+        userId: "limited-user-1",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "member", status: "active" }],
+        source: "cloud_tenant",
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    limitedApp.use("/api", issueRoutes(db, {} as any));
+    limitedApp.use(errorHandler);
+
+    const limitedRes = await request(limitedApp)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ view: "rows", ids: `${visibleId},${privateId}`, limit: "20" });
+    expect(limitedRes.status, JSON.stringify(limitedRes.body)).toBe(200);
+    expect(limitedRes.body.map((issue: { id: string }) => issue.id)).toEqual([visibleId]);
+    expect(limitedRes.headers["server-timing"] ?? "").toMatch(/paperclip_issues;dur=\d+\.\d/);
+  });
 });

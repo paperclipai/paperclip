@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
 import type { SuccessfulRunHandoffState } from "@paperclipai/shared";
@@ -36,7 +36,13 @@ export async function hydrateSuccessfulRunHandoffLiveness(
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         inArray(heartbeatRuns.status, [...SUCCESSFUL_RUN_HANDOFF_LIVE_RUN_STATUSES]),
-        inArray(heartbeatRunIssueId, unresolvedIssueIds),
+        or(
+          inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, unresolvedIssueIds),
+          and(
+            sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') IS NULL`,
+            inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`, unresolvedIssueIds),
+          ),
+        ),
       )),
     dbOrTx
       .select({ issueId: wakeRequestIssueId })
@@ -44,7 +50,20 @@ export async function hydrateSuccessfulRunHandoffLiveness(
       .where(and(
         eq(agentWakeupRequests.companyId, companyId),
         inArray(agentWakeupRequests.status, [...SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES]),
-        inArray(wakeRequestIssueId, unresolvedIssueIds),
+        or(
+          inArray(sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`, unresolvedIssueIds),
+          and(
+            sql`(${agentWakeupRequests.payload} ->> 'issueId') IS NULL`,
+            inArray(
+              sql<string>`coalesce(
+                ${agentWakeupRequests.payload} ->> 'taskId',
+                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+              )`,
+              unresolvedIssueIds,
+            ),
+          ),
+        ),
       )),
   ]);
 
