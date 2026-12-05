@@ -19,6 +19,7 @@ import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnec
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
+import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
 import { useState, useEffect, useRef, useMemo, useCallback, Children, isValidElement, type ReactNode } from "react";
 import type { AdapterConfigSection } from "../adapters/types";
 import { useConfigSchema } from "../adapters/schema-config-fields";
@@ -1229,6 +1230,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const connectionModels = useConnectionModels(isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId, isCreate ? undefined : modelAiBinding, aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent));
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
+  const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
+    && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
   const modelQueryKey = selectedCompanyId
     ? queryKeys.agents.adapterModels(selectedCompanyId, modelAdapterType, currentDefaultEnvironmentId || null, modelCacheIdentity)
     : ["agents", "none", "adapter-models", adapterType];
@@ -1456,9 +1459,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
+  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentSettingUp = props.mode === "edit"
+    && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
   const testActionLabel = "Test";
   const isSavePending = !isCreate && Boolean(props.isSaving);
-  const testEnvironmentDisabled = testActionPending || isSavePending || !selectedCompanyId;
+  const testEnvironmentDisabled = testActionPending || isSavePending || agentSettingUp || !selectedCompanyId;
 
   // Drop a stale Test result when the adapter type or the effective environment
   // changes. A held result would keep the login affordance visible for a target
@@ -1467,6 +1473,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // re-run on every render (the mutation object has a new identity each render).
   const resetTestEnvironmentRef = useRef(testEnvironment.reset);
   resetTestEnvironmentRef.current = testEnvironment.reset;
+
+  useEffect(() => {
+    if (!agentSettingUp) return;
+    resetTestEnvironmentRef.current();
+    setTestActionError(null);
+  }, [agentSettingUp]);
 
   // Clear a stale Claude login claim when the adapter type or the effective
   // environment changes. A login binds `CLAUDE_CODE_OAUTH_TOKEN` to one specific
@@ -2283,7 +2295,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                       return result.data?.model ?? null;
                     }}
                 onRefreshModels={
-                  connectionModels ? connectionModels.refreshModels : accountBoundCatalog || supportsAdapterModelRefresh(adapterType)
+                  connectionModels ? connectionModels.refreshModels : accountBoundCatalog || allowAdapterRefresh
                     ? handleRefreshModels
                     : undefined
                 }

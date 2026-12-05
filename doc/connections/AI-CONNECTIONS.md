@@ -57,7 +57,8 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
 
@@ -381,6 +382,12 @@ After explicit, validated adoption, the durable delivery reopens only the
 blocked task whose latest failure and active configuration recovery still match
 the card. A newer failure, reassignment, manual hold, or restricted external chat
 does not resume through an old card.
+
+Codex CLI authentication failures are classified from protocol error events and
+process diagnostics. Command output and agent messages may quote application
+errors such as "expired refresh token" during a source review; those quotes do
+not invalidate the selected AI connection. A non-authentication provider failure
+keeps its original message and does not request sign-in again on that basis.
 
 An attributed managed credential is marked as needing reauthorization only if
 its stored generation still matches the failed run. Late failures cannot
@@ -714,7 +721,7 @@ Claude, Codex, and Grok check only their connection-specific login home. The
 health response selects whether a self-hosted user may sign in.
 
 Leaving and returning to a local sign-in screen resumes its active attempt. Navigation
-does not delete its credential home. **Start sign-in again**
+does not delete its credential home. **Restart sign-in**
 explicitly cancels the old attempt; abandoned attempts expire after 30 minutes.
 Completed and expired attempts are cleaned up through the existing lifecycle.
 

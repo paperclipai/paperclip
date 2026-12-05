@@ -33,6 +33,7 @@ import {
 } from "./headless-channels.js";
 import {
   appendBoardEvent,
+  appendBoardEvents,
   assertIssueChannelScopeAccess,
   assertProjectReadAccess,
   buildNextIssueCounterSql,
@@ -41,6 +42,7 @@ import {
   publishCommittedBoardEvent,
   resolveIssueByIdOrIdentifier,
   resolveProjectReference,
+  touchChannelsLastActivity,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import {
@@ -163,12 +165,7 @@ export async function mutateIssueKvLabels(
       })
       .where(eq(issues.id, locked.id));
 
-    if (locked.channelId) {
-      await tx
-        .update(channels)
-        .set({ lastActivityAt: now, updatedAt: now })
-        .where(eq(channels.id, locked.channelId));
-    }
+    await touchChannelsLastActivity(tx, [locked.channelId], now);
 
     await logActivity(
       tx as unknown as Db,
@@ -569,15 +566,11 @@ export async function createBatchIssuesPlan(
       }
     }
 
-    if (channel) {
-      await tx
-        .update(channels)
-        .set({ lastActivityAt: now, updatedAt: now })
-        .where(eq(channels.id, channel.id));
-    }
+    await touchChannelsLastActivity(tx, [channel?.id], now);
 
-    for (const evInput of pendingEvents) {
-      const evt = await appendBoardEvent(tx, {
+    const appendedBatchEvents = await appendBoardEvents(
+      tx,
+      pendingEvents.map((evInput) => ({
         companyId,
         type: evInput.type,
         channelId: channel?.id ?? null,
@@ -586,9 +579,12 @@ export async function createBatchIssuesPlan(
         identifier: evInput.identifier,
         actor,
         payload: evInput.payload,
-      });
+      })),
+    );
+    for (let i = 0; i < appendedBatchEvents.length; i += 1) {
+      const evt = appendedBatchEvents[i]!;
       committedEvents.push(evt);
-      cursorByIssueId.set(evInput.issueId, evt.cursor);
+      cursorByIssueId.set(pendingEvents[i]!.issueId, evt.cursor);
     }
 
     const issueViews = await loadHeadlessIssueViews(tx, createdRows);

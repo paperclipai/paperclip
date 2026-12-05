@@ -349,6 +349,7 @@ import {
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
   renderOnboardingGreeting,
@@ -3693,6 +3694,17 @@ async function recordAgentChildTaskRead(db: Db, req: Request, issue: { id: strin
   await recordChildTaskRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
     parentIssueId: issue.parentId, children: [issue] })
     .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the child task a run read"));
+}
+
+async function agentWakeHeldByWorkspace(db: Db, input: {
+  actorType: string; companyId: string; issueId: string; assigneeAgentId: string;
+}): Promise<boolean> {
+  if (input.actorType !== "agent") return false;
+  return agentTaskWorkspaceHoldRefusesStart(db, { companyId: input.companyId, issueId: input.issueId, agentId: input.assigneeAgentId })
+    .catch(error => {
+      logger.warn({ err: error, issueId: input.issueId }, "could not read the task workspace hold before an agent-requested wake");
+      return false;
+    });
 }
 
 /** How long a Retry answer waits for admission before it reports the saved request as accepted. */
@@ -8707,7 +8719,7 @@ export function issueRoutes(
           recentComments.comments.map((comment) => comment.id).sort(),
         ),
       })),
-      activitySvc.forIssue(issue.id, 50).then(rows => activitySvc.withActorNames(rows)),
+      activitySvc.forIssue(issue.id, 50, issue.companyId).then(rows => activitySvc.withActorNames(rows)),
       activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
       issueThreadInteractionService(db).listForIssue(issue.id),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
@@ -10612,7 +10624,7 @@ export function issueRoutes(
           if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status) {
             throw conflict("Record workspace repair without changing the current task status or requesting a retry.");
           }
-          await validateExecutionReconciliation({ db: tx as unknown as Db,
+          await validateExecutionReconciliation({ db: tx as unknown as Db, telemetryDb: db,
             companyId: lockedIssue.companyId, issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
             sourceRunId: workspaceRepairAction.evidence.runId, decision: executionReconciliation,
             workspaceRepairOnly: true,
@@ -10848,7 +10860,7 @@ export function issueRoutes(
           if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status || !actionId
             || activeRecoveryAction.id !== actionId || workspaceBaseRef || workspaceRetry)
             throw conflict("Containment only records the original execution. Keep the task unchanged, then use Retry separately.");
-          await validateExecutionReconciliation({ db: tx as unknown as Db, companyId: lockedIssue.companyId,
+          await validateExecutionReconciliation({ db: tx as unknown as Db, telemetryDb: db, companyId: lockedIssue.companyId,
             issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
             sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
             controllerContainment: { actionId, actorId: actor.actorId } });
@@ -10859,6 +10871,7 @@ export function issueRoutes(
           assertBoard(req);
           await validateExecutionReconciliation({
             db: tx as unknown as Db,
+            telemetryDb: db,
             companyId: lockedIssue.companyId,
             issueId: lockedIssue.id,
             agentId: lockedIssue.assigneeAgentId,
@@ -17413,13 +17426,23 @@ export function issueRoutes(
           });
         }
 
+        let assigneeWakeHeld: Promise<boolean> | null = null;
+        const assigneeWakeHeldByWorkspace = (assigneeAgentId: string) =>
+          (assigneeWakeHeld ??= agentWakeHeldByWorkspace(db, {
+            actorType: actor.actorType,
+            companyId: issue.companyId,
+            issueId: issue.id,
+            assigneeAgentId,
+          }));
+
         if (
           !assigneeChanged &&
           (statusChangedFromBacklog ||
             statusChangedFromBlockedToTodo ||
             statusChangedFromClosedToTodo ||
             userResumedFromReviewToTodo) &&
-          issue.assigneeAgentId
+          issue.assigneeAgentId &&
+          !(await assigneeWakeHeldByWorkspace(issue.assigneeAgentId))
         ) {
           addWakeup(issue.assigneeAgentId, {
             source: "automation",
@@ -17471,7 +17494,8 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
-            shouldWakeAssigneeForComment
+            shouldWakeAssigneeForComment &&
+            !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
             addWakeup(assigneeId, {
               source: "automation",
@@ -18484,7 +18508,7 @@ export function issueRoutes(
     }).strict().safeParse(req.query);
     if (!query.success) throw badRequest("Invalid chat handoff filters");
     res.json(await conversationDecisionReceiptsService(db).listCreatedTasks(issue.companyId, issue.id, {
-      ...query.data, actor: req.actor, userId: req.actor.userId,
+      ...query.data, actor: req.actor, userId: req.actor.userId, conversation: issue,
     }));
   });
 
@@ -18499,7 +18523,7 @@ export function issueRoutes(
     }
     if (!z.object({}).strict().safeParse(req.query).success) throw badRequest("Invalid pending question filters");
     res.json(await conversationDecisionReceiptsService(db).listPendingQuestions(issue.companyId, issue.id, {
-      actor: req.actor, userId: req.actor.userId,
+      actor: req.actor, userId: req.actor.userId, conversation: issue,
     }));
   });
 
@@ -18518,7 +18542,7 @@ export function issueRoutes(
     }).strict().safeParse(req.query);
     if (!query.success) throw badRequest("Invalid decision receipt filters");
     res.json(await conversationDecisionReceiptsService(db).list(issue.companyId, issue.id, {
-      ...query.data, actor: req.actor, userId: req.actor.userId,
+      ...query.data, actor: req.actor, userId: req.actor.userId, conversation: issue,
     }));
   });
 
@@ -20974,7 +20998,17 @@ export function issueRoutes(
           reopened,
           currentStatus: wakeIssueSnapshot.status,
         });
-        if (assigneeId && !goalCommentSteered && shouldWakeAssigneeForComment) {
+        if (
+          assigneeId &&
+          !goalCommentSteered &&
+          shouldWakeAssigneeForComment &&
+          !(await agentWakeHeldByWorkspace(db, {
+            actorType: actor.actorType,
+            companyId: currentIssue.companyId,
+            issueId: currentIssue.id,
+            assigneeAgentId: assigneeId,
+          }))
+        ) {
           if (reopened) {
             addWakeup(assigneeId, {
               source: "automation",
@@ -21376,6 +21410,7 @@ export function issueRoutes(
         attachment = await svc.createAttachment({
           issueId,
           issueCommentId: parsedMeta.data.issueCommentId ?? null,
+          issueLevel: parsedMeta.data.issueLevel === true,
           provider: stored.provider,
           objectKey: stored.objectKey,
           contentType: stored.contentType,

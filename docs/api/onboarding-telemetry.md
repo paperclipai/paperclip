@@ -62,3 +62,26 @@ Example:
 | `400` | Validation error (unknown event name, disallowed extra property, or invalid slug/enum). |
 | `403` | Unauthenticated, non-board actor, or caller lacks access to `companyId`. |
 | `429` | Per-actor rate limit exceeded (default 120 events per 60 seconds). |
+
+The chat send event includes the submitted input UUID (`message_id`) and its
+conversation UUID (`chat_id`). A composer send uses its saved comment ID. Explicitly sending an onboarding
+welcome answer uses the answered interaction ID. Selecting an option alone
+produces no event.
+
+The Cloud browser emits `agent_chat_reply_displayed` when the signed-in chat
+owner can see reply text in the focused onboarding chat. The event carries
+`surface=onboarding_chat`, `reply_kind=response_to_user`, and the same chat
+and triggering message IDs as the send. It uses the run's triggering input to
+attribute the reply. A stored browser receipt suppresses repeat displays in
+the same chat, including after reload. Count unique people in the funnel.
+Historical run success cannot establish that a person saw a reply.
+
+## Server-Emitted Chat Event
+
+The browser events above depend on the wizard and on the browser. So Paperclip Cloud also emits `chat.started` from the server when a person actually starts a chat.
+
+| Event | When | Properties |
+| --- | --- | --- |
+| `chat.started` | The chat owner's first turn in a chat with an agent commits: their first message (from the app or the headless API), or their first answer to a question card such as the onboarding welcome card. It fires once per chat. Opening or preparing a chat, cancelled or skipped question cards (including a headless one-line skip), system or agent messages, other people's messages, and rolled-back writes emit nothing. | `surface`: `onboarding_chat` \| `agent_chat`; `agent_id` |
+
+Onboarding prepares the chat before the person clicks Launch, so chat creation is not used as the signal. `task.created` does not fire for chats, so `chat.started` is the server-side "chat started" step for activation funnels. The event goes only through direct PostHog delivery. Self-hosted installs and `PAPERCLIP_POSTHOG_DIRECT=0` emit nothing. The event uses the chat owner's user id as its distinct id, the same as the other server-side Cloud events.

@@ -2,10 +2,17 @@ import { isRetryableSlackFormUpdate } from "../services/chat-channels/slack/form
 import { slackFormConnectorIdentity, selectSlackFormRetainedConsumer } from "../services/chat-channels/slack/cloud-consumer.js";
 import { createHash, createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chatActions, chatEndpoints, chatPublications, toolConnections, type Db } from "@paperclipai/db";
 import { slackFormSubmissionEvidence, withSlackFormSubmissionEvidence, assertSlackFormTerminalAck, lookupSlackFormDelivery, parseSlackFormOperation, type SlackFormBinding, type SlackFormView, type SlackFormOperation } from "../services/chat-channels/slack/cloud-forms.js";
 
 import { parseSlackFormProofAcceptance, prepareSlackFormProofAcceptance, projectSlackFormRetainedOwner, type SlackFormTerminalIntent, type SlackFormRetainedRow, openSlackFormSubmissionIntent, prepareSlackFormSubmissionIntent } from "../services/chat-channels/slack/form-session.js";
+import { createSlackFormPublicationStage } from "../services/chat-channels/slack/form-publication.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
+
+const formPublicationInteractions = vi.hoisted(() => ({ rows: [] as unknown[] }));
+vi.mock("../services/issue-thread-interactions.js", () => ({
+  issueThreadInteractionService: () => ({ listForIssue: async () => formPublicationInteractions.rows }),
+}));
 
 afterEach(() => { vi.unstubAllEnvs(); });
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -326,5 +333,223 @@ describe("Slack held-view retry boundary", () => {
   it("preserves definite invalid-view and stale-hash refusals as nonretryable", () => {
     for (const error of ["invalid_arguments", "hash_conflict"]) expect(isRetryableSlackFormUpdate(held(),
       Object.assign(new Error("controlled definite view refusal"), { code: "slack_webapi_platform_error", data: { error } }))).toBe(false);
+  });
+});
+
+describe("Slack form publication enrollment wait backoff", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    formPublicationInteractions.rows = [];
+  });
+
+  function stageFixture(setup: Record<string, unknown>, owners: unknown[] = []) {
+    const f = fixture();
+    const binding = f.current.binding;
+    const { credentialFingerprint: _, eventBindingId, ...identity } = binding;
+    const enrollment = { ...identity, bindingId: eventBindingId };
+    formPublicationInteractions.rows = [{
+      id: "interaction-1",
+      companyId: binding.companyId,
+      issueId: "issue-1",
+      kind: "ask_user_questions",
+      status: "pending",
+      title: "Question",
+      payload: {
+        version: 1,
+        title: "Question",
+        submitLabel: "Submit",
+        questions: [{
+          id: "q1",
+          prompt: "Choose one",
+          selectionMode: "single",
+          required: true,
+          allowOther: false,
+          options: [{ id: "o1", label: "One" }],
+        }],
+      },
+    }];
+    const endpoint = {
+      id: binding.endpointId,
+      companyId: binding.companyId,
+      connectionId: binding.connectionId,
+      publicId: binding.publicId,
+      provider: "slack",
+      providerAccountId: binding.teamId,
+      status: "active",
+      setup,
+    };
+    const connection = {
+      id: binding.connectionId,
+      companyId: binding.companyId,
+      status: "active",
+      enabled: true,
+    };
+    const publication = {
+      id: "publication-1",
+      companyId: binding.companyId,
+      endpointId: binding.endpointId,
+      conversationId: "conversation-1",
+      issueId: "issue-1",
+      payload: { interactionId: "interaction-1", text: "Question" },
+    } as unknown as typeof chatPublications.$inferSelect;
+    let actionReads = 0;
+    const db = {
+      select: () => {
+        let table: object;
+        const rows = () => {
+          if (table === chatActions) {
+            actionReads += 1;
+            return actionReads === 1 ? [{ id: "open-1" }] : owners;
+          }
+          if (table === chatEndpoints) return [endpoint];
+          if (table === toolConnections) return [connection];
+          return [];
+        };
+        const query = {
+          from: (value: object) => { table = value; return query; },
+          where: () => query,
+          limit: async () => rows(),
+        };
+        return query;
+      },
+    } as unknown as Db;
+    return {
+      binding,
+      enrollment,
+      endpoint: endpoint as unknown as Parameters<ReturnType<typeof createSlackFormPublicationStage>>[0],
+      publication,
+      prepare: createSlackFormPublicationStage(db),
+    };
+  }
+
+  it.each([
+    ["60s backoff", 60_000, 60_000],
+    ["300s backoff", 300_000, 300_000],
+    ["far future capped at 300s", 900_000, 300_000],
+    ["past deadline floored at 2s", -10_000, 2_000],
+    ["sub-2s deadline floored at 2s", 500, 2_000],
+  ] as const)("computes retryAfterMs from slackCloudIntent.nextAttemptAt (%s)", async (_label, offsetMs, expectedMs) => {
+    vi.useFakeTimers();
+    const now = Date.UTC(2099, 0, 1, 0, 0, 0);
+    vi.setSystemTime(now);
+    const f = fixture();
+    const { binding } = f.current;
+    const stage = stageFixture({
+      runtimeGeneration: 1,
+      slackCloudIntent: {
+        version: 1,
+        id: "intent-1",
+        active: true,
+        subject: "actor",
+        instanceId: binding.instanceId,
+        companyId: binding.companyId,
+        endpointId: binding.endpointId,
+        connectionId: binding.connectionId,
+        publicId: binding.publicId,
+        runtimeGeneration: 1,
+        teamId: binding.teamId,
+        appId: binding.appId,
+        attempts: 3,
+        nextAttemptAt: new Date(now + offsetMs).toISOString(),
+      },
+    });
+    await expect(stage.prepare(stage.endpoint, stage.publication)).resolves.toMatchObject({
+      kind: "wait",
+      reason: "form_publication_enrollment_pending",
+      retryAfterMs: expectedMs,
+    });
+  });
+
+  it.each([
+    ["60s backoff", 60_000, 60_000],
+    ["300s backoff", 300_000, 300_000],
+    ["far future capped at 300s", 900_000, 300_000],
+    ["past deadline floored at 2s", -10_000, 2_000],
+    ["sub-2s deadline floored at 2s", 500, 2_000],
+  ] as const)("computes retryAfterMs from slack_form_owner.result.nextAttemptAt (%s)", async (_label, offsetMs, expectedMs) => {
+    vi.useFakeTimers();
+    const now = Date.UTC(2099, 0, 1, 0, 0, 0);
+    vi.setSystemTime(now);
+    const f = fixture();
+    const { binding } = f.current;
+    const { credentialFingerprint: _, eventBindingId, ...identity } = binding;
+    const enrollment = { ...identity, bindingId: eventBindingId };
+    const owner = {
+      id: "owner-1",
+      companyId: binding.companyId,
+      endpointId: binding.endpointId,
+      kind: "slack_form_owner",
+      status: "issued",
+      payload: { enrollment, subject: "actor", environment: "test" },
+      result: { phase: "staged", desiredActive: true, nextAttemptAt: new Date(now + offsetMs).toISOString() },
+    };
+    const stage = stageFixture({
+      runtimeGeneration: 1,
+      slackCloudInstanceId: binding.instanceId,
+      slackCloudSubject: "actor",
+      slackCloudEvents: {
+        version: 1,
+        bindingId: eventBindingId,
+        runtimeGeneration: 1,
+        teamId: binding.teamId,
+        appId: binding.appId,
+      },
+    }, [owner]);
+    await expect(stage.prepare(stage.endpoint, stage.publication)).resolves.toMatchObject({
+      kind: "wait",
+      reason: "form_publication_enrollment_pending",
+      retryAfterMs: expectedMs,
+    });
+  });
+
+  it("throws retryable unavailability instead of waiting when enrollment is in attention", async () => {
+    const f = fixture();
+    const { binding } = f.current;
+    const { credentialFingerprint: _, eventBindingId, ...identity } = binding;
+    const enrollment = { ...identity, bindingId: eventBindingId };
+    const attentionIntent = stageFixture({
+      runtimeGeneration: 1,
+      slackCloudIntent: {
+        version: 1,
+        id: "intent-1",
+        active: true,
+        subject: "actor",
+        instanceId: binding.instanceId,
+        companyId: binding.companyId,
+        endpointId: binding.endpointId,
+        connectionId: binding.connectionId,
+        publicId: binding.publicId,
+        runtimeGeneration: 1,
+        teamId: binding.teamId,
+        appId: binding.appId,
+        attempts: 1,
+        nextAttemptAt: null,
+      },
+    });
+    await expect(attentionIntent.prepare(attentionIntent.endpoint, attentionIntent.publication))
+      .rejects.toMatchObject({ code: "form_publication_enrollment_pending", disposition: "retry" });
+
+    const attentionOwner = stageFixture({
+      runtimeGeneration: 1,
+      slackCloudInstanceId: binding.instanceId,
+      slackCloudSubject: "actor",
+      slackCloudEvents: {
+        version: 1,
+        bindingId: eventBindingId,
+        runtimeGeneration: 1,
+        teamId: binding.teamId,
+        appId: binding.appId,
+      },
+    }, [{
+      id: "owner-1",
+      companyId: binding.companyId,
+      endpointId: binding.endpointId,
+      kind: "slack_form_owner",
+      status: "attention",
+      payload: { enrollment, subject: "actor", environment: "test" },
+      result: { phase: "staged", desiredActive: true, nextAttemptAt: null },
+    }]);
+    await expect(attentionOwner.prepare(attentionOwner.endpoint, attentionOwner.publication))
+      .rejects.toMatchObject({ code: "form_publication_enrollment_pending", disposition: "retry" });
   });
 });

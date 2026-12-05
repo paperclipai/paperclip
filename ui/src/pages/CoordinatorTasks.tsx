@@ -13,6 +13,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
+import { TaskListPagination } from "@/components/TaskListPagination";
 import { TaskList, type TaskListItem } from "@/components/TaskList";
 import { TaskListToolbar } from "@/components/TaskListToolbar";
 import { TruncatedTextMarqueeProvider } from "@/components/TruncatedText";
@@ -145,7 +146,11 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: !!companyId && !!userId && needsAttention });
   // Resolve every pending task in bounded index batches, including tasks outside
   // the first list page. Keep full task enrichment out of the collection read.
-  const attentionIds = needsAttention ? attention.data?.taskIds ?? [] : [];
+  const attentionScope = JSON.stringify([companyId, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, originKind, includeBlockedBy]);
+  const [attentionPaging, setAttentionPaging] = useState({ scope: attentionScope, limit: 100 });
+  const attentionLimit = attentionPaging.scope === attentionScope ? attentionPaging.limit : 100;
+  const allAttentionIds = needsAttention ? attention.data?.taskIds ?? [] : [];
+  const attentionIds = allAttentionIds.slice(0, attentionLimit);
   const attentionBatches = Array.from({ length: Math.ceil(attentionIds.length / 100) }, (_, index) => attentionIds.slice(index * 100, (index + 1) * 100));
   const attentionTasks = useQueries({ queries: attentionBatches.map(ids => ({
     queryKey: [...queryKeys.issues.list(companyId!), "coordinator-attention-index", userId, participantAgentId, deferredQuery, originKind, includeBlockedBy, ids],
@@ -264,11 +269,26 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const update = useMutation({ mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) => data.status === "cancelled" ? cancelTask(id, data) : issuesApi.update(id, data),
     onSuccess: () => { void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId!) }); void client.invalidateQueries({ queryKey: queryKeys.attention(companyId!) }); },
   });
-  const error = (needsAttention ? attention.error ?? attentionTasks.find(task => task.error)?.error : tasks.error)
+  const attentionMoreError = attentionTasks.slice(1).find(task => task.error)?.error;
+  const isLoadingMore = needsAttention ? attentionTasks.slice(1).some(task => task.isFetching) : tasks.isFetchingNextPage;
+  const loadMoreError = needsAttention ? attentionMoreError : tasks.isFetchNextPageError ? tasks.error : null;
+  const loadMore = () => {
+    if (!needsAttention) {
+      if (tasks.hasNextPage && !tasks.isFetching) void tasks.fetchNextPage({ cancelRefetch: false });
+    } else if (!attentionTasks.some(task => task.isFetching)) {
+      if (attentionMoreError) {
+        for (const task of attentionTasks) if (task.error) void task.refetch();
+      } else {
+        setAttentionPaging(current => current.scope === attentionScope && current.limit !== attentionLimit
+          ? current : { scope: attentionScope, limit: attentionLimit + 100 });
+      }
+    }
+  };
+  const error = (needsAttention ? attention.error ?? attentionTasks[0]?.error : tasks.isFetchNextPageError ? null : tasks.error)
     ?? (view === "unread" ? parentContext.error : null)
     ?? agents.error ?? projects.error ?? directory.error ?? labels.error ?? (update.error instanceof TaskCancellationDismissedError ? null : update.error)
     ?? (collection.filters.liveOnly ? liveRuns.error : null);
-  const pending = (needsAttention ? attention.isPending || attentionTasks.some(task => task.isPending) : tasks.isPending)
+  const pending = (needsAttention ? attention.isPending || (records.length === 0 && attentionTasks.some(task => task.isPending)) : tasks.isPending)
     || (view === "unread" && parentIds.length > 0 && parentContext.isPending)
     || (collection.filters.liveOnly && liveRuns.isPending);
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
@@ -313,7 +333,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
         getArchiveAction={getArchiveAction} issueLinkState={issueLinkState} collapsedIds={collection.collapsedIds} onCollapsedIdsChange={collection.setCollapsedIds} /> : empty}</div>
       {collection.layout === "board" ? collection.matchingItems.length
         ? <KanbanBoard showOverflowFades issues={collection.matchingItems.map(item => enrichIssueRow(item.issue))} agents={agents.data} onUpdateIssue={(id, data) => update.mutate({ id, data })} /> : empty : null}
-      {!needsAttention && tasks.hasNextPage ? <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground"><span>{view === "unread" ? unreadIds.size : items.length} tasks loaded. Load more to include them in filters.</span><Button variant="outline" size="sm" disabled={tasks.isFetchingNextPage} onClick={() => void tasks.fetchNextPage()}>{tasks.isFetchingNextPage ? "Loading…" : "Load more tasks"}</Button></div> : null}
+      <TaskListPagination hasMore={needsAttention ? attentionLimit < allAttentionIds.length : tasks.hasNextPage}
+        isLoadingMore={isLoadingMore} error={loadMoreError} loadMore={loadMore}
+        autoLoad={!deferredQuery && collection.activeFilterCount === 0} />
     </>}
   </section></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>;
 }
