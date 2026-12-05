@@ -64,7 +64,7 @@ import { createConnectionTokenBroker } from "./tool-access/token-broker/service.
 import { createToolProfileService } from "./tool-access/profiles/service.js";
 import { createToolProfileResolver } from "./tool-access/profiles/resolution.js";
 import { toProfile, toProfileEntry, toProfileBinding } from "./tool-access/profiles/projection.js";
-import { lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
+import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
 export { lockToolConnectionRuntimeInputs } from "./tool-access/assignment-locks.js";
 import type { ActorInfo } from "./tool-access/types.js";
 import { normalizeKey, connectionUid } from "./tool-access/identifiers.js";
@@ -3585,6 +3585,7 @@ export function toolAccessService(
         )
         .for("update");
       if (!lockedConnection) throw notFound("Tool connection not found");
+      await lockConnectionManagedProfiles(tx, companyId, connection.id);
       const [existingProfile] = await tx
         .select()
         .from(toolProfiles)
@@ -3594,7 +3595,7 @@ export function toolAccessService(
             eq(toolProfiles.profileKey, profileKey),
           ),
         )
-        .limit(1).for("no key update");
+        .limit(1);
       await lockManagedAppPolicies(tx, companyId, connection.id);
       const existingBindings = existingProfile ? await tx.select().from(toolProfileBindings)
         .where(and(eq(toolProfileBindings.companyId, companyId), eq(toolProfileBindings.profileId, existingProfile.id))) : [];

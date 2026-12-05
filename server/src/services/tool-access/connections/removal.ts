@@ -10,6 +10,7 @@ import type { ActivityPublication } from "../../../types/activity-publication.js
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { actorBinding, connectionActorUserId } from "../actor.js";
+import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";
 import { stageSlackCloudEnrollmentIntent } from "../../chat-channels/slack/cloud-enrollment.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
@@ -370,6 +371,39 @@ async function removeConnection(
     let appProfileBindingsRemoved = 0;
     let gatewayTokensRevoked = 0;
     let gatewaySessionsRevoked = 0;
+    const revokeGatewayCredentials = async (gatewayIds: string[]) => {
+      if (gatewayIds.length === 0) return;
+      const revokedTokens = await db
+        .update(toolMcpGatewayTokens)
+        .set({ revokedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(toolMcpGatewayTokens.companyId, connection.companyId),
+            inArray(toolMcpGatewayTokens.gatewayId, gatewayIds),
+            isNull(toolMcpGatewayTokens.revokedAt),
+          ),
+        )
+        .returning({ id: toolMcpGatewayTokens.id });
+      gatewayTokensRevoked += revokedTokens.length;
+      if (revokedTokens.length > 0) {
+        gatewaySessionsRevoked += (
+          await db
+            .update(toolGatewaySessions)
+            .set({ revokedAt: now, updatedAt: now })
+            .where(
+              and(
+                eq(toolGatewaySessions.companyId, connection.companyId),
+                inArray(
+                  toolGatewaySessions.gatewayTokenId,
+                  revokedTokens.map((row) => row.id),
+                ),
+                isNull(toolGatewaySessions.revokedAt),
+              ),
+            )
+            .returning({ id: toolGatewaySessions.id })
+        ).length;
+      }
+    };
     if (appProfile) {
       appProfileEntriesRemoved = await db.transaction(async tx => {
         await tx.select({ id: toolProfiles.id }).from(toolProfiles)
@@ -414,41 +448,57 @@ async function removeConnection(
           .set({ status: "archived", defaultAction: "deny", updatedAt: now })
           .where(eq(toolProfiles.id, appProfile.id));
         appProfileOutcome = "archived";
-        const revokedTokens = await db
-          .update(toolMcpGatewayTokens)
-          .set({ revokedAt: now, updatedAt: now })
-          .where(
-            and(
-              eq(toolMcpGatewayTokens.companyId, connection.companyId),
-              inArray(
-                toolMcpGatewayTokens.gatewayId,
-                gatewayRows.map((row) => row.id),
-              ),
-              isNull(toolMcpGatewayTokens.revokedAt),
-            ),
-          )
-          .returning({ id: toolMcpGatewayTokens.id });
-        gatewayTokensRevoked = revokedTokens.length;
-        if (revokedTokens.length > 0) {
-          gatewaySessionsRevoked = (
-            await db
-              .update(toolGatewaySessions)
-              .set({ revokedAt: now, updatedAt: now })
-              .where(
-                and(
-                  eq(toolGatewaySessions.companyId, connection.companyId),
-                  inArray(
-                    toolGatewaySessions.gatewayTokenId,
-                    revokedTokens.map((row) => row.id),
-                  ),
-                  isNull(toolGatewaySessions.revokedAt),
-                ),
-              )
-              .returning({ id: toolGatewaySessions.id })
-          ).length;
-        }
+        await revokeGatewayCredentials(gatewayRows.map((row) => row.id));
       }
     }
+
+    // Per-agent connection-intent grants and their Ask-first policies belong to
+    // this connection too; clean them up so a reconnect never inherits stale rules.
+    const intentProfiles = await db
+      .select({ id: toolProfiles.id })
+      .from(toolProfiles)
+      .where(
+        and(
+          eq(toolProfiles.companyId, connection.companyId),
+          sql`${toolProfiles.metadata}->>'source' = 'connection_intent'`,
+          sql`${toolProfiles.metadata}->>'connectionId' = ${connection.id}`,
+        ),
+      );
+    if (intentProfiles.length > 0) {
+      const intentProfileIds = intentProfiles.map((row) => row.id);
+      const intentGateways = await db
+        .select({ id: toolMcpGateways.id, profileId: toolMcpGateways.profileId })
+        .from(toolMcpGateways)
+        .where(and(
+          eq(toolMcpGateways.companyId, connection.companyId),
+          inArray(toolMcpGateways.profileId, intentProfileIds),
+        ));
+      const gatewayProfileIds = new Set(intentGateways.map((row) => row.profileId));
+      await db.delete(toolProfileEntries).where(and(
+        eq(toolProfileEntries.companyId, connection.companyId),
+        inArray(toolProfileEntries.profileId, intentProfileIds),
+      ));
+      await db.delete(toolProfileBindings).where(and(
+        eq(toolProfileBindings.companyId, connection.companyId),
+        inArray(toolProfileBindings.profileId, intentProfileIds),
+      ));
+      const deletableIds = intentProfileIds.filter((id) => !gatewayProfileIds.has(id));
+      const archivableIds = intentProfileIds.filter((id) => gatewayProfileIds.has(id));
+      if (deletableIds.length > 0) {
+        await db.delete(toolProfiles).where(inArray(toolProfiles.id, deletableIds));
+      }
+      if (archivableIds.length > 0) {
+        await db
+          .update(toolProfiles)
+          .set({ status: "archived", defaultAction: "deny", updatedAt: now })
+          .where(inArray(toolProfiles.id, archivableIds));
+        await revokeGatewayCredentials(intentGateways.map((row) => row.id));
+      }
+    }
+    await deleteConnectionIntentPolicies(db, {
+      companyId: connection.companyId,
+      connectionId: connection.id,
+    });
 
     // A local runtime already holds the injected credential inside a live child
     // process, so archiving rows is not enough — the process itself is an access
