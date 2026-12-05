@@ -1,5 +1,5 @@
 {
-  "id": "3b97d9cc-c45a-4352-99c2-a1422e73e443",
+  "id": "38224836-29c5-4aa9-a11a-95ed71510753",
   "prevId": "b87b425a-7bcf-46df-b784-bae302302953",
   "version": "7",
   "dialect": "postgresql",
@@ -6311,7 +6311,13 @@
               "nulls": "last"
             },
             {
-              "expression": "coalesce(\"decided_at\", \"updated_at\") desc",
+              "expression": "date_trunc('milliseconds', coalesce(\"decided_at\", \"updated_at\"), 'UTC') desc",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "\"id\" desc",
               "asc": true,
               "isExpression": true,
               "nulls": "last"
@@ -44225,9 +44231,15 @@
               "nulls": "last"
             },
             {
-              "expression": "resolved_at",
-              "isExpression": false,
-              "asc": false,
+              "expression": "date_trunc('milliseconds', \"resolved_at\", 'UTC') desc",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "\"id\" desc",
+              "asc": true,
+              "isExpression": true,
               "nulls": "last"
             }
           ],

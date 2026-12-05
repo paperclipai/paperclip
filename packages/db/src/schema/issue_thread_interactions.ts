@@ -79,7 +79,11 @@ export const issueThreadInteractions = pgTable(
     addresseeAgentIdx: index("issue_thread_interactions_addressee_agent_idx").on(table.addresseeAgentId),
     addresseeUserIdx: index("issue_thread_interactions_addressee_user_idx").on(table.addresseeUserId),
     companyResolvedAtIdx: index("issue_thread_interactions_company_resolved_at_idx")
-      .on(table.companyId, table.resolvedAt.desc())
+      .on(
+        table.companyId,
+        sql`date_trunc('milliseconds', ${table.resolvedAt}, 'UTC') desc`,
+        sql`${table.id} desc`,
+      )
       .where(sql`${table.status} <> 'pending' AND ${table.resolvedAt} IS NOT NULL`)
       .concurrently(),
   }),

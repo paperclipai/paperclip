@@ -195,8 +195,8 @@ import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
 import {
+  activeWakeupRequestStatusCondition,
   hydrateSuccessfulRunHandoffLiveness,
-  SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES,
 } from "./successful-run-handoff-state.js";
 import {
   defaultIssueExecutionWorkspaceSettingsForProject,
@@ -3475,10 +3475,11 @@ async function watchdogMapForIssues(
 
 const ACTIVE_RUN_STATUSES = ["queued", "running"];
 const BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES = ["queued", "running"];
-const BLOCKER_ATTENTION_ACTIVE_WAKE_STATUSES = [
-  "queued",
-  "deferred_issue_execution",
-];
+// Literal SQL subset of the `agent_wakeup_requests` active-wake partial index
+// predicate so PostgreSQL can prove index eligibility under generic prepared plans.
+function blockerAttentionActiveWakeStatusCondition() {
+  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`;
+}
 const BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES = ["pending"];
 const BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES = [
   "pending",
@@ -4272,10 +4273,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(agentWakeupRequests.companyId, companyId),
-                inArray(
-                  agentWakeupRequests.status,
-                  BLOCKER_ATTENTION_ACTIVE_WAKE_STATUSES,
-                ),
+                blockerAttentionActiveWakeStatusCondition(),
                 or(
                   sql`${agentWakeupRequests.runId} is null`,
                   inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
@@ -4489,10 +4487,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(agentWakeupRequests.companyId, companyId),
-                inArray(
-                  agentWakeupRequests.status,
-                  BLOCKER_ATTENTION_ACTIVE_WAKE_STATUSES,
-                ),
+                blockerAttentionActiveWakeStatusCondition(),
                 sql`(${agentWakeupRequests.payload} ->> 'recoveryActionId') IS NOT NULL`,
                 inArray(
                   sql<string>`${agentWakeupRequests.payload} ->> 'recoveryActionId'`,
@@ -5084,11 +5079,7 @@ async function listIssueReviewAttentionMap(
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-            "claimed",
-          ]),
+          activeWakeupRequestStatusCondition(),
           or(
             inArray(sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`, activeReviewIds),
             and(
@@ -5781,8 +5772,6 @@ async function blockedByMapForIssues(
 
 const BLOCKED_INBOX_TERMINAL_STATUSES = ["done", "cancelled"] as const;
 const BLOCKED_INBOX_ACTIVE_RUN_STATUSES = ["queued", "running"] as const;
-const BLOCKED_INBOX_ACTIVE_WAKE_STATUSES =
-  SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES;
 const BLOCKED_INBOX_PENDING_INTERACTION_STATUSES = ["pending"] as const;
 const BLOCKED_INBOX_PENDING_APPROVAL_STATUSES = [
   "pending",
@@ -6317,9 +6306,7 @@ async function listIssueBlockedInboxAttentionMap(
           .where(
             and(
               eq(agentWakeupRequests.companyId, companyId),
-              inArray(agentWakeupRequests.status, [
-                ...BLOCKED_INBOX_ACTIVE_WAKE_STATUSES,
-              ]),
+              activeWakeupRequestStatusCondition(),
               or(
                 inArray(sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`, graphIssueIds),
                 and(
