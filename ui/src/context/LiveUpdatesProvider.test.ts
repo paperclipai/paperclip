@@ -2790,6 +2790,7 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
   it("classifies attention surfaces and direct attention live events accurately", () => {
     const { isAttentionSurfaceLocation, isDirectAttentionLiveEvent } = __liveUpdatesTestUtils;
     expect(isAttentionSurfaceLocation("/DEMO/decisions", "")).toBe(true);
+    expect(isAttentionSurfaceLocation("/DEMO/decisions/queues/ops", "")).toBe(true);
     expect(isAttentionSurfaceLocation("/decisions", "")).toBe(true);
     expect(isAttentionSurfaceLocation("/DEMO/issues", "?view=needs_attention")).toBe(true);
     expect(isAttentionSurfaceLocation("/DEMO/issues", "?view=mine")).toBe(false);

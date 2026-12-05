@@ -4,8 +4,11 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, InboxDismissal, Issue } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
+import * as inboxLib from "@/lib/inbox";
+import * as liveInvalidationPolicy from "@/lib/live-invalidation-policy";
+import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { Inbox } from "./Inbox";
@@ -89,7 +92,10 @@ vi.mock("@/components/TaskList", async (importOriginal) => ({
 vi.mock("@/components/TaskListToolbar", () => ({ TaskListToolbar: () => null }));
 vi.mock("@/components/TruncatedText", () => ({ TruncatedTextMarqueeProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/components/ui/flyout", () => ({ FlyoutAppearanceProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("@/components/IssueRow", () => ({ IssueRow: ({ issue }: { issue: Issue }) => <span data-task>{issue.title}</span> }));
+vi.mock("@/components/IssueRow", () => ({
+  IssueRow: ({ issue }: { issue: Issue }) => <span data-task>{issue.title}</span>,
+  InboxArchiveButton: () => null,
+}));
 vi.mock("@/components/QueryView", () => ({
   useQueryView: (query: { data?: unknown; error?: unknown; refetch: unknown }) => ({
     kind: query.error ? "error" : query.data ? "ready" : "loading",
@@ -257,5 +263,173 @@ describe("Issues / Inbox page-load content readiness gates", () => {
       readySignal: "content",
       routeTemplate: "/:companyPrefix/issues",
     });
+  });
+
+  it("keeps Inbox Mine candidate approval and failed-run filtering linear over large non-empty collections", async () => {
+    let now = 100;
+    const rafQueue: Array<FrameRequestCallback> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+
+    // Realistic large collections (hundreds of tasks, historical/pending approvals,
+    // failed runs, and dismissals) with a deterministic counter that throws if work
+    // goes quadratic or recomputes on an unrelated re-render.
+    const approvalCount = 300;
+    const runCount = 200;
+    const taskCount = 150;
+    const tasks = Array.from({ length: taskCount }, (_, index) => createIssue({
+      id: `large-task-${index}`,
+      companyId: "company-1",
+      title: `Large task ${index}`,
+      parentId: null,
+    }));
+    const approvals = Array.from({ length: approvalCount }, (_, index) => ({
+      id: `approval-${index}`,
+      companyId: "company-1",
+      type: "hire_agent",
+      status: index < 20 ? "pending" : "approved",
+      requestedByUserId: index < 30 ? "user-1" : "other-user",
+      requestedByAgentId: `agent-${index % runCount}`,
+      decidedByUserId: null,
+      payload: { name: `Approval ${index}` },
+      createdAt: new Date(1_700_000_000_000 + index * 1_000),
+      updatedAt: new Date(1_700_000_000_000 + index * 1_000),
+    })) as unknown as Approval[];
+    const failureRuns = Array.from({ length: runCount }, (_, index) => ({
+      id: `run-${index}`,
+      companyId: "company-1",
+      agentId: `agent-${index}`,
+      status: "failed",
+      issueId: null,
+      contextSnapshot: { issueId: `large-task-${index % taskCount}` },
+      invocationSource: "assignment",
+      triggerDetail: null,
+      error: "boom",
+      createdAt: new Date(1_700_000_000_000 + index * 1_000),
+      startedAt: new Date(1_700_000_000_000 + index * 1_000),
+      finishedAt: new Date(1_700_000_001_000 + index * 1_000),
+    })) as unknown as HeartbeatRun[];
+    const dismissals = Array.from({ length: 220 }, (_, index) => ({
+      id: `dismiss-${index}`,
+      companyId: "company-1",
+      userId: "user-1",
+      itemKey: index < 15 ? `approval:approval-${index}` : `run:run-${index - 15}`,
+      dismissedAt: new Date(1_700_000_500_000),
+    })) as unknown as InboxDismissal[];
+    const agents = Array.from({ length: runCount }, (_, index) => ({
+      id: `agent-${index}`,
+      companyId: "company-1",
+      name: `Agent ${index}`,
+      status: "idle",
+    }));
+
+    api.inboxMine.mockResolvedValue({
+      userId: "user-1",
+      issues: tasks,
+      contextIssues: [],
+      failureRuns,
+      failureIssueIds: tasks.map((task) => task.id),
+    });
+    api.approvals.mockResolvedValue(approvals);
+    api.dismissals.mockResolvedValue(dismissals);
+    api.agents.mockResolvedValue(agents);
+
+    const WORK_LIMIT = 2_500;
+    let runIdLookups = 0;
+    let dismissalChecks = 0;
+    const realReadRunIssueId = liveInvalidationPolicy.readHeartbeatRunIssueId;
+    const realIsDismissed = inboxLib.isInboxEntityDismissed;
+    const readRunSpy = vi.spyOn(liveInvalidationPolicy, "readHeartbeatRunIssueId").mockImplementation((run) => {
+      if (++runIdLookups + dismissalChecks > WORK_LIMIT) {
+        throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      }
+      return realReadRunIssueId(run);
+    });
+    const dismissedSpy = vi.spyOn(inboxLib, "isInboxEntityDismissed").mockImplementation((map, key, ts) => {
+      if (runIdLookups + ++dismissalChecks > WORK_LIMIT) {
+        throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      }
+      return realIsDismissed(map, key, ts);
+    });
+
+    try {
+      const { recorder, ended, flushFrames } = startRecorder(() => now);
+      recorder.begin({ routeTemplate: "/:companyPrefix/issues", loadType: "hard", startTime: 0 });
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <PendingSidebarQueries />
+            <Inbox tab="mine" surfaceLabel="Tasks" />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => expect(container.querySelectorAll("[data-task]")).toHaveLength(taskCount));
+
+      now = 540;
+      while (rafQueue.length > 0) {
+        const next = rafQueue.splice(0);
+        for (const cb of next) cb(now);
+      }
+      flushFrames(3);
+
+      expect(ended).toHaveLength(1);
+      expect(ended[0]).toMatchObject({ outcome: "ready", readySignal: "content" });
+      expect(runIdLookups).toBeGreaterThan(0);
+      expect(dismissalChecks).toBeGreaterThan(0);
+      expect(runIdLookups + dismissalChecks).toBeLessThan(WORK_LIMIT);
+
+      // An unrelated re-render with unchanged query data must reuse the memos.
+      const lookupsAfterInitial = runIdLookups;
+      const checksAfterInitial = dismissalChecks;
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <PendingSidebarQueries />
+            <Inbox tab="mine" surfaceLabel="Tasks" toolbarContext={<span>stable</span>} />
+          </QueryClientProvider>,
+        );
+      });
+      expect(runIdLookups).toBe(lookupsAfterInitial);
+      expect(dismissalChecks).toBe(checksAfterInitial);
+    } finally {
+      readRunSpy.mockRestore();
+      dismissedSpy.mockRestore();
+    }
+  });
+
+  it("keeps attention summary enabled for navigation badge on /decisions/queues/:key while disabling it on /decisions and /issues?view=needs_attention", async () => {
+    api.attentionSummary.mockResolvedValue({ deskBadgeCount: 7, generatedAt: "2026-12-05T00:00:00.000Z" });
+    function BadgeHarness() {
+      const count = useCoordinatorAttentionCount("company-1", true);
+      return <span data-badge>{count}</span>;
+    }
+
+    // On a decision queue page, summary stays enabled so the sidebar badge stays live.
+    route.pathname = "/DEMO/decisions/queues/ops";
+    route.params = new URLSearchParams();
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><BadgeHarness /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("7"));
+    expect(api.attentionSummary).toHaveBeenCalledTimes(1);
+
+    // On /decisions and /issues?view=needs_attention, summary stays disabled (page owns shared feed/index).
+    api.attentionSummary.mockClear();
+    client.clear();
+    route.pathname = "/DEMO/decisions";
+    route.params = new URLSearchParams();
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><BadgeHarness /></QueryClientProvider>);
+    });
+    expect(api.attentionSummary).not.toHaveBeenCalled();
+
+    route.pathname = "/DEMO/issues";
+    route.params = new URLSearchParams("view=needs_attention");
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><BadgeHarness /></QueryClientProvider>);
+    });
+    expect(api.attentionSummary).not.toHaveBeenCalled();
   });
 });

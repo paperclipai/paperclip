@@ -42,23 +42,31 @@ export function isAttentionSummaryQueryKey(companyId: string | null, queryKey: r
   return isAttentionQueryKey(companyId, queryKey) && queryKey[queryKey.length - 1] === "summary";
 }
 
+/** Whether the route renders the shared `/decisions` attention feed query. */
+export function isAttentionFeedLocation(pathname: string): boolean {
+  return toCompanyRelativePath(pathname) === "/decisions";
+}
+
+/** Whether the route renders the shared `/issues?view=needs_attention` task index query. */
+export function isAttentionTasksLocation(pathname: string, search: string = ""): boolean {
+  if (toCompanyRelativePath(pathname) !== "/issues" || !search) return false;
+  try {
+    return new URLSearchParams(search).get("view") === "needs_attention";
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Routes where the user is actively viewing the Decisions/Attention surface
- * and expects immediate updates for every attention-affecting event.
+ * Routes where the user is actively viewing Decisions, a decision queue, or
+ * Needs Attention and expects immediate fast-lane live updates for every
+ * attention-affecting event.
  */
 export function isAttentionSurfaceLocation(pathname: string, search: string = ""): boolean {
-  const relativePath = toCompanyRelativePath(pathname);
-  if (relativePath === "/decisions" || relativePath.startsWith("/decisions/")) {
+  if (isAttentionFeedLocation(pathname) || isAttentionTasksLocation(pathname, search)) {
     return true;
   }
-  if (relativePath === "/issues" && search) {
-    try {
-      return new URLSearchParams(search).get("view") === "needs_attention";
-    } catch {
-      return false;
-    }
-  }
-  return false;
+  return toCompanyRelativePath(pathname).startsWith("/decisions/");
 }
 
 const DIRECT_ATTENTION_ENTITY_TYPES = new Set([
