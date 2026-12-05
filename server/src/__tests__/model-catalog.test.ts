@@ -128,6 +128,19 @@ it("normalizes an OpenRouter id for the harness that will send it", () => {
     .toBe("qwen/qwen4-35b-a3b");
 });
 
+it("takes the provider display name for a declared model whose label is its normalized id", () => {
+  const id = normalizeOpenRouterModelId("pi_local", "anthropic/claude-sonnet-4");
+  const merged = mergeModelsWithCatalogFacts(
+    [{ id, label: id, provider: "openrouter" }],
+    [{ id, label: "Anthropic: Claude Sonnet 4", provider: "openrouter", detail: "$3.00/M in" }],
+  );
+
+  expect(merged).toEqual([
+    { id: "openrouter/anthropic/claude-sonnet-4", label: "Anthropic: Claude Sonnet 4",
+      provider: "openrouter", detail: "$3.00/M in" },
+  ]);
+});
+
 it("does not serve one credential the models cached for another", async () => {
   const catalog = (ids: string[]) =>
     new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), { status: 200 });
