@@ -178,9 +178,6 @@ describe("native status authority", () => {
   });
 
   it("retries a turn whose OpenCode server was killed exactly once per chain, then blocks with a board Retry", () => {
-    // Retained live failure: the sandbox killed `opencode serve` (SIGKILL) mid-turn.
-    // The run must get one automatic continuation; a second failure in the same
-    // chain must block the task with a working Retry instead of looping.
     const killed: PrpEvent = {
       schema: "paperclip.prp.event.v1", runId: "run", normalizedSessionId: "session", turnId: "turn",
       sourceInstanceId: "runner", sourceEventId: "failure", sourceSeq: 1, sourceKind: "runner",
@@ -195,14 +192,13 @@ describe("native status authority", () => {
     };
     const observed = createNativeProviderFailureObservation({ kind: "opencode", model: "test-model" });
     observed.observe(killed);
-    // No provider classification claims the kill, so it takes the generic failed-turn path.
     const providerFailure = observed.forTerminal("turn", terminal);
     expect(providerFailure).toBeNull();
     const failedRun = {
       assessment: assessment({ reportedDisposition: "needs_review" }),
       terminalState: "failed" as const,
-      providerOverloaded: false,
-      providerModelRejected: false,
+      providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded",
+      providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected",
     };
 
     const first = arbitrate({ ...failedRun, failedTurnContinuationUsed: false });
