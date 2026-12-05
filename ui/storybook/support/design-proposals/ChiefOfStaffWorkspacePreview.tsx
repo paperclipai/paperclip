@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import {
   ArrowUp,
@@ -31,6 +32,7 @@ import { TaskChatBubble, TaskTranscriptAgents } from "@/components/task-chat/Tas
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useDialogActions } from "@/context/DialogContext";
+import { queryKeys } from "@/lib/queryKeys";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { cn } from "@/lib/utils";
 import { installFixtureApi } from "../capability-gaps/api";
@@ -51,6 +53,7 @@ import {
   CHIEF_OF_STAFF_CONVERSATION_ID,
   INITIAL_PROJECT_INSTRUCTIONS,
   chiefOfStaffAgent,
+  createDelegatedTaskRecord,
   createInitialDelegatedTasks,
   createInitialMessages,
   workspaceAgentMap,
@@ -92,9 +95,28 @@ const DEFAULT_TABS: SidePanelTabRecord<WorkspacePanelPayload>[] = [
   BUILTIN_TABS.files,
 ];
 
-function installChiefOfStaffWorkspaceFixtures({ needsAttention = false }: { needsAttention?: boolean } = {}) {
+const VALID_ISSUE_STATUSES = new Set<Issue["status"]>([
+  "backlog",
+  "todo",
+  "in_progress",
+  "in_review",
+  "done",
+  "blocked",
+  "cancelled",
+]);
+
+const VALID_ISSUE_PRIORITIES = new Set<Issue["priority"]>(["critical", "high", "medium", "low"]);
+
+function installChiefOfStaffWorkspaceFixtures({
+  needsAttention = false,
+  getTasks,
+  onTaskCreated,
+}: {
+  needsAttention?: boolean;
+  getTasks: () => DelegatedTaskRecord[];
+  onTaskCreated: (record: DelegatedTaskRecord) => void;
+}) {
   let interaction = { ...workspacePendingDecisionInteraction };
-  const initialTasks = createInitialDelegatedTasks(needsAttention);
 
   return installFixtureApi([
     {
@@ -134,9 +156,50 @@ function installChiefOfStaffWorkspaceFixtures({ needsAttention = false }: { need
       method: "GET",
       read: ({ url }) => {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
-        return initialTasks
+        return getTasks()
           .map((record) => record.issue)
           .filter((issue) => `${issue.identifier ?? ""} ${issue.title}`.toLowerCase().includes(q));
+      },
+    },
+    {
+      path: /\/api\/companies\/[^/]+\/issues$/,
+      method: "POST",
+      read: ({ body }) => {
+        const currentTasks = getTasks();
+        const nextNumber =
+          currentTasks.reduce((highest, record) => Math.max(highest, record.issue.issueNumber ?? 500), 511) + 1;
+        const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
+        const rawDescription = typeof body.description === "string" ? body.description.trim() : "";
+        const derivedTitle =
+          rawTitle ||
+          rawDescription
+            .split(/\r?\n/)
+            .map((line) => line.replace(/^#+\s*/, "").trim())
+            .find(Boolean)
+            ?.slice(0, 80) ||
+          "Untitled delegated task";
+        const rawStatus =
+          typeof body.status === "string" && VALID_ISSUE_STATUSES.has(body.status as Issue["status"])
+            ? (body.status as Issue["status"])
+            : "todo";
+        const rawPriority =
+          typeof body.priority === "string" && VALID_ISSUE_PRIORITIES.has(body.priority as Issue["priority"])
+            ? (body.priority as Issue["priority"])
+            : "medium";
+        const assigneeAgentId = typeof body.assigneeAgentId === "string" ? body.assigneeAgentId : null;
+        const parentId = typeof body.parentId === "string" ? body.parentId : null;
+
+        const record = createDelegatedTaskRecord({
+          number: nextNumber,
+          title: derivedTitle,
+          description: rawDescription || null,
+          status: rawStatus,
+          priority: rawPriority,
+          assigneeAgentId,
+          parentId,
+        });
+        onTaskCreated(record);
+        return Response.json(record.issue, { status: 201 });
       },
     },
     {
@@ -174,7 +237,7 @@ function DelegatedTaskReferenceRow({
       onClick={() => onInspect(record.issue.id)}
       data-testid={`chat-task-ref-${record.issue.identifier}`}
       className={cn(
-        "group flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
+        "group flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         selected
           ? "border-ring bg-muted text-foreground"
           : "border-border bg-card text-foreground hover:bg-muted/60",
@@ -207,6 +270,7 @@ function ChiefOfStaffWorkspaceContent({
   needsAttention = false,
   storageKeySuffix = "default",
 }: ChiefOfStaffWorkspacePreviewProps) {
+  const queryClient = useQueryClient();
   const { openNewIssue } = useDialogActions();
   const [panelOpen, setPanelOpen] = useState(initialPanelOpen);
   const [maximized, setMaximized] = useState(false);
@@ -223,15 +287,37 @@ function ChiefOfStaffWorkspaceContent({
   const panelToggleRef = useRef<HTMLSpanElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const threadRootRef = useRef<HTMLDivElement>(null);
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
   const [fixturesReady, setFixturesReady] = useState(false);
 
+  const handleTaskCreated = useRef((record: DelegatedTaskRecord) => {
+    setTasks((previous) => [...previous, record]);
+    if (record.issue.parentId) {
+      setCollapsedParents((previous) => {
+        if (!previous.has(record.issue.parentId!)) return previous;
+        const next = new Set(previous);
+        next.delete(record.issue.parentId!);
+        return next;
+      });
+    }
+  });
+
   useLayoutEffect(() => {
-    const installed = installChiefOfStaffWorkspaceFixtures({ needsAttention });
+    const installed = installChiefOfStaffWorkspaceFixtures({
+      needsAttention,
+      getTasks: () => tasksRef.current,
+      onTaskCreated: (record) => handleTaskCreated.current(record),
+    });
+    queryClient.removeQueries({ queryKey: ["issues", "pending-questions", CHIEF_OF_STAFF_CONVERSATION_ID] });
+    queryClient.removeQueries({ queryKey: queryKeys.issues.interactions(BLOCKED_SUBTASK_ID) });
     setFixturesReady(true);
     return () => {
       installed.cleanup();
+      queryClient.removeQueries({ queryKey: ["issues", "pending-questions", CHIEF_OF_STAFF_CONVERSATION_ID] });
+      queryClient.removeQueries({ queryKey: queryKeys.issues.interactions(BLOCKED_SUBTASK_ID) });
     };
-  }, [needsAttention]);
+  }, [needsAttention, queryClient]);
 
   const pendingQuestions = useCoordinatorChatPendingQuestions(
     CHIEF_OF_STAFF_CONVERSATION_ID,
@@ -360,6 +446,16 @@ function ChiefOfStaffWorkspaceContent({
     setPanelOpen(false);
     setMaximized(false);
     requestAnimationFrame(() => panelToggleRef.current?.querySelector("button")?.focus());
+  };
+
+  const handleFilterChange = (next: TaskStatusFilter) => {
+    setTaskFilter(next);
+    if (next !== "all") setCollapsedParents(new Set());
+  };
+
+  const handleSearchQueryChange = (next: string) => {
+    setTaskSearch(next);
+    if (next.trim()) setCollapsedParents(new Set());
   };
 
   const handleToggleParent = (parentId: string) => {
@@ -525,9 +621,9 @@ function ChiefOfStaffWorkspaceContent({
             tasks={tasks}
             selectedTaskId={selectedTaskId}
             filter={taskFilter}
-            onFilterChange={setTaskFilter}
+            onFilterChange={handleFilterChange}
             searchQuery={taskSearch}
-            onSearchQueryChange={setTaskSearch}
+            onSearchQueryChange={handleSearchQueryChange}
             collapsedParents={collapsedParents}
             onToggleParent={handleToggleParent}
             onSelectTask={openTaskTab}
@@ -790,9 +886,10 @@ function ChiefOfStaffWorkspaceContent({
 }
 
 export function ChiefOfStaffWorkspacePreview(props: ChiefOfStaffWorkspacePreviewProps) {
+  const workspaceKey = `${props.needsAttention ? "attention" : "default"}:${props.initialPanelOpen ?? true}:${props.initialActiveTab ?? "tasks"}:${props.storageKeySuffix ?? "default"}`;
   return (
     <DesignProposalAccess>
-      <ChiefOfStaffWorkspaceContent {...props} />
+      <ChiefOfStaffWorkspaceContent key={workspaceKey} {...props} />
     </DesignProposalAccess>
   );
 }

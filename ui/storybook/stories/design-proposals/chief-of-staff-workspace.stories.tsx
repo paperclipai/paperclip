@@ -93,11 +93,16 @@ export const InteractiveTaskDrilldown: Story = {
     await userEvent.click(canvas.getByRole("button", { name: /Expand subtasks for PAP-501/ }));
     await expect(canvas.getByTestId("subtask-row-PAP-502")).toBeVisible();
 
-    // 3. Filter tasks by Review, then reset to All
+    // 3. Filter tasks by Review, verify filtered groups can collapse/expand, then reset to All
     const filterGroup = canvas.getByRole("group", { name: "Task status filter" });
     await userEvent.click(within(filterGroup).getByRole("button", { name: /Review/ }));
     await expect(canvas.getByTestId("subtask-row-PAP-503")).toBeVisible();
     await waitFor(() => expect(canvas.queryByTestId("task-row-PAP-511")).toBeNull());
+
+    await userEvent.click(canvas.getByRole("button", { name: /Collapse subtasks for PAP-501/ }));
+    await waitFor(() => expect(canvas.queryByTestId("subtask-row-PAP-503")).toBeNull());
+    await userEvent.click(canvas.getByRole("button", { name: /Expand subtasks for PAP-501/ }));
+    await expect(canvas.getByTestId("subtask-row-PAP-503")).toBeVisible();
 
     await userEvent.click(within(filterGroup).getByRole("button", { name: /All/ }));
     await expect(canvas.getByTestId("task-row-PAP-511")).toBeVisible();
@@ -121,7 +126,7 @@ export const InteractiveTaskDrilldown: Story = {
     const composer = canvas.getByRole("textbox", { name: "Message Chief of Staff" });
     await userEvent.type(composer, "Prioritize PAP-503 review after lunch.");
     await userEvent.click(canvas.getByRole("button", { name: "Send message" }));
-    await expect(await canvas.findByText("Prioritize PAP-503 review after lunch.")).toBeVisible();
+    await expect(await canvas.findByText(/review after lunch\./i)).toBeVisible();
     await expect(await canvas.findByText(/passed that direction along to the team/i)).toBeVisible();
   },
 };

@@ -220,8 +220,8 @@ export function TasksPanel({
         <div className="space-y-0" data-testid="cos-task-tree">
           {visibleGroups.map(({ root, allChildren, visibleChildren }) => {
             const hasChildren = allChildren.length > 0;
-            const isExpanded =
-              hasChildren && (!collapsedParents.has(root.issue.id) || filter !== "all" || Boolean(searchQuery.trim()));
+            const hasVisibleChildren = visibleChildren.length > 0;
+            const isExpanded = hasVisibleChildren && !collapsedParents.has(root.issue.id);
             const doneSubtasks = allChildren.filter((child) => child.issue.status === "done").length;
             const rootSelected = selectedTaskId === root.issue.id;
 
@@ -235,7 +235,7 @@ export function TasksPanel({
                   data-testid={`task-row-${root.issue.identifier}`}
                 >
                   <div className="mt-0.5 flex shrink-0 items-center gap-1">
-                    {hasChildren ? (
+                    {hasVisibleChildren ? (
                       <button
                         type="button"
                         onClick={() => onToggleParent(root.issue.id)}
@@ -258,7 +258,7 @@ export function TasksPanel({
                   <button
                     type="button"
                     onClick={() => onSelectTask(root.issue.id)}
-                    className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-none"
+                    className="min-w-0 flex-1 space-y-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span
                       className={cn(
@@ -314,7 +314,7 @@ export function TasksPanel({
                           <button
                             type="button"
                             onClick={() => onSelectTask(child.issue.id)}
-                            className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-none"
+                            className="min-w-0 flex-1 space-y-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <span
                               className={cn(
@@ -381,7 +381,7 @@ export function TaskDetailPanel({
           <button
             type="button"
             onClick={() => onSelectTask(parent.issue.id)}
-            className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+            className="inline-flex items-center gap-1.5 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span>Parent:</span>
             <span className="font-mono">{parent.issue.identifier}</span>
@@ -446,7 +446,7 @@ export function TaskDetailPanel({
                 key={subtask.issue.id}
                 type="button"
                 onClick={() => onSelectTask(subtask.issue.id)}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/60"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
               >
                 <StatusIcon {...taskStatusIconProps(subtask.issue)} size="md" />
                 <span className="min-w-0 flex-1">
@@ -697,7 +697,7 @@ export function TeamPanel({
                       key={record.issue.id}
                       type="button"
                       onClick={() => onSelectTask(record.issue.id)}
-                      className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors hover:bg-muted/60"
+                      className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <StatusIcon {...taskStatusIconProps(record.issue)} size="sm" />
                       <span className="shrink-0 font-mono text-muted-foreground">{record.issue.identifier}</span>

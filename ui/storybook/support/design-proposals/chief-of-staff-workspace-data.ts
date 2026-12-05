@@ -130,6 +130,40 @@ function makeDelegatedTask(input: {
   };
 }
 
+export function createDelegatedTaskRecord(input: {
+  number: number;
+  title: string;
+  description?: string | null;
+  status?: Issue["status"];
+  priority?: Issue["priority"];
+  assigneeAgentId?: string | null;
+  parentId?: string | null;
+}): DelegatedTaskRecord {
+  const assignee =
+    (input.assigneeAgentId ? workspaceAgentMap.get(input.assigneeAgentId) : undefined) ??
+    engineerAgent;
+  const status: Issue["status"] = input.status ?? "todo";
+  const summary =
+    input.description?.trim() ||
+    "Created from the Chief of Staff workspace and queued for specialist execution.";
+  const record = makeDelegatedTask({
+    id: `cos-task-${input.number}`,
+    number: input.number,
+    title: input.title,
+    status,
+    parentId: input.parentId ?? null,
+    assignee,
+    updatedMinutesAgo: 0,
+    summary,
+    latestUpdate: `Assigned to ${assignee.name} via New task.`,
+  });
+
+  if (input.priority) {
+    record.issue = { ...record.issue, priority: input.priority };
+  }
+  return record;
+}
+
 export function createInitialDelegatedTasks(needsAttention: boolean): DelegatedTaskRecord[] {
   return [
     makeDelegatedTask({
