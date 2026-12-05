@@ -1090,6 +1090,7 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
+    /** Alias for `comment`; the route rejects the request when both are sent and differ. */
     body: multilineTextSchema.pipe(z.string().min(1)).optional(),
     kvLabels: issueKvLabelsPatchSchema.optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
