@@ -3955,9 +3955,12 @@ export function heartbeatService(
         }
         if (err instanceof NativeCancellationPendingRecoveryError) {
           await preserveNativeWorkspaceOnFailure();
+          // This executor ended before provider work; it is the run's only
+          // controller, so it settles the recorded Stop itself.
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
+            { nativeLocalExecutorExited: true },
           );
           return;
         }
