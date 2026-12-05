@@ -41,6 +41,9 @@ Returns the agent record including ID, company, role, chain of command, and budg
 
 ## Board Operator Authentication
 
+For external clients and colocated sidecars that use existing company APIs after
+board hire, see [Headless operator](headless-operator.md).
+
 ### Local Trusted Mode
 
 No authentication required. All requests are treated as the local board operator.
