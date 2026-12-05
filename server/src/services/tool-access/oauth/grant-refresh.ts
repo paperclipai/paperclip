@@ -99,12 +99,21 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
         typeof grantOauth.refreshedAt === "string"
           ? Date.parse(grantOauth.refreshedAt)
           : Number.NaN;
+      const nowMs = now().getTime();
+      const hasRefreshToken = initialGrant.credentialSecretRefs.some(
+        (ref) => ref.configPath === "oauth.refresh_token",
+      );
+      // Managed providers without a refresh token (such as LinkedIn's 60-day
+      // self-serve access tokens) cannot rotate ahead of expiry; skip
+      // age-based rotation and require reconnect only when the access token
+      // approaches expiry.
       const rotationDue =
+        hasRefreshToken &&
         Number.isFinite(expiresAt) &&
         (!Number.isFinite(refreshedAt) ||
-          refreshedAt <= Date.now() - 30 * 24 * 60 * 60_000);
+          refreshedAt <= nowMs - 30 * 24 * 60 * 60_000);
       const refreshDue =
-        Number.isFinite(expiresAt) && expiresAt <= Date.now() + 60 * 60_000;
+        Number.isFinite(expiresAt) && expiresAt <= nowMs + 60 * 60_000;
       // A GitHub App can deliberately issue a non-expiring ghu_ token. Its
       // continuity is checked against /user below; only an expiring token pair
       // enters this rotation path.
