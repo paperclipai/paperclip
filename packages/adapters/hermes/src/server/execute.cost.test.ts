@@ -88,6 +88,8 @@ describe("hermes-local adapter cost and usage", () => {
     ["a quoted resume command in a run that timed out", "Run:\n  hermes --resume x\n\nNote: x\nCost: 99\n", "", true],
     ["a session_id line in the agent answer", `Log:\nsession_id: ${SESSION_ID}\n${COST_LINES}`, "", false],
     ["cost lines after the quiet-mode session line", AGENT_PROSE, `\nsession_id: ${SESSION_ID}\n${COST_LINES}`, false],
+    ["a bare cost line before the session line", `cost: $0.0123\nsession_id: ${SESSION_ID}\n`, "", false],
+    ["a cost word without a number", `the round it spent.\nsession_id: ${SESSION_ID}\n`, "", false],
   ])("does not book cost or usage from %s", async (_source, stdout, stderr, timedOut) => {
     const result = await runWithOutput(stdout, stderr, timedOut);
 
@@ -96,5 +98,12 @@ describe("hermes-local adapter cost and usage", () => {
     expect(result.usage).toBeUndefined();
     expect(result.resultJson).not.toHaveProperty("cost_usd");
     expect(result.resultJson).not.toHaveProperty("usage");
+  });
+
+  it("still reports the session, so the next heartbeat can resume it", async () => {
+    const result = await runWithOutput(`the round it spent.\nFixture completed\nsession_id: ${SESSION_ID}\n`, "", false);
+
+    expect(result.sessionParams).toEqual({ sessionId: SESSION_ID });
+    expect(result.sessionDisplayId).toBe(SESSION_ID.slice(0, 16));
   });
 });

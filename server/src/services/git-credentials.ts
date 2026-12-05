@@ -1,6 +1,7 @@
 import {
   companySecrets,
   heartbeatRuns,
+  issues,
   companyMemberships,
   connectionGrantDelegations,
   connectionGrants,
@@ -9,10 +10,11 @@ import {
   userSecretDefinitions,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
+import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
 
 /**
  * Server-side git credentials for managed project checkouts and execution-workspace base
@@ -199,6 +201,54 @@ type GitCredentialSecretsDeps = {
   resolveUserSecretValue?: SecretServiceLike["resolveUserSecretValue"];
 };
 
+export type GitHubApiCredentialSource = "managed_connection" | "company_secret" | "server_env";
+
+export type GitHubApiCredential = {
+  token: string;
+  source: GitHubApiCredentialSource;
+  /** The company-secret name the token came from; null for a server-environment token. */
+  secretName: string | null;
+};
+
+/**
+ * Resolve a GitHub API credential for company-scoped, non-run work (for example the
+ * external-object refresh sweep, which has no agent or responsible-user context).
+ *
+ * This is the background-safe subset of the git credential order: it reads a company
+ * secret by well-known name, then the server process environment (`GITHUB_TOKEN`/`GH_TOKEN`)
+ * that self-hosted operators already set for Git. It deliberately cannot resolve a managed
+ * GitHub connection, because every managed grant is scoped to one agent or one person and a
+ * background sweep has neither. Callers that have a run context must use
+ * `createGitRemoteAuthProvider`/`resolveManagedGitHubCredential` instead so the managed
+ * identity and its consent boundary are honored.
+ *
+ * The `source` matters to callers that show company data. A server-environment token is
+ * instance-wide, so it can see repositories the company cannot. A caller must treat a
+ * `server_env` token differently from a `company_secret` token and keep it away from
+ * private repositories. Without any credential a caller runs anonymous, and anonymous
+ * GitHub requests are capped at 60/hour, so a busy company is rate-limited into
+ * misleading failures.
+ */
+export async function resolveGitHubApiCredential(
+  db: Db,
+  companyId: string,
+  opts: { secretNames?: readonly string[]; env?: NodeJS.ProcessEnv; secrets?: GitCredentialSecretsDeps } = {},
+): Promise<GitHubApiCredential | null> {
+  const secrets = opts.secrets ?? secretService(db);
+  for (const secretName of opts.secretNames ?? DEFAULT_GITHUB_TOKEN_SECRET_NAMES) {
+    const secret = await Promise.resolve(secrets.getByName(companyId, secretName)).catch(() => null);
+    if (!secret) continue;
+    const token = await secrets
+      .resolveSecretValue(companyId, secret.id, "latest")
+      .then((value) => value.trim())
+      .catch(() => "");
+    if (token) return { token, source: "company_secret", secretName };
+  }
+  const env = opts.env ?? process.env;
+  const envToken = env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || "";
+  return envToken ? { token: envToken, source: "server_env", secretName: null } : null;
+}
+
 /**
  * Build the credential provider for one run. Resolution order: the managed GitHub identity
  * resolver, then a company secret by well-known name, then the server process environment
@@ -207,6 +257,19 @@ type GitCredentialSecretsDeps = {
  * provider instance so one run performs at most one secret resolution (and writes at most
  * one audit event) no matter how many git operations it authenticates.
  */
+export function createIssueGitRemoteAuthProvider(db: Db, companyId: string, issueId: string,
+  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider): GitRemoteAuthProvider {
+  let provider: Promise<GitRemoteAuthProvider> | null = null;
+  return async (remoteUrl: string) => {
+    provider ??= db.select({ responsibleUserId: issues.responsibleUserId, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+      .then(([issue]) => create(db, companyId, {
+        issueId, responsibleUserId: issue?.responsibleUserId ?? null, agentId: issue?.assigneeAgentId ?? null,
+      }));
+    return (await provider)(remoteUrl);
+  };
+}
+
 export function createGitRemoteAuthProvider(
   db: Db,
   companyId: string,
@@ -215,6 +278,7 @@ export function createGitRemoteAuthProvider(
     heartbeatRunId?: string | null;
     responsibleUserId?: string | null;
     agentId?: string | null;
+    purpose?: "workspace_prepare";
   },
   deps?: {
     secrets?: GitCredentialSecretsDeps;
@@ -270,10 +334,23 @@ export function createGitRemoteAuthProvider(
         eq(heartbeatRuns.id, context.heartbeatRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, context.agentId),
       ));
       if (run?.contextId) {
-        const { resolveGitHubOperationCredentials } = await import("./github-operation-credentials.js");
-        const result = await resolveGitHubOperationCredentials(db, {
-          companyId, runId: context.heartbeatRunId, agentId: context.agentId,
-        });
+        const {
+          resolveGitHubOperationCredentials,
+          resolveGitHubWorkspacePrepareCredentials,
+        } = await import("./github-operation-credentials.js");
+        const result =
+          context.purpose === "workspace_prepare"
+            ? await resolveGitHubWorkspacePrepareCredentials(db, {
+                companyId,
+                runId: context.heartbeatRunId,
+                agentId: context.agentId,
+                remoteUrl,
+              })
+            : await resolveGitHubOperationCredentials(db, {
+                companyId,
+                runId: context.heartbeatRunId,
+                agentId: context.agentId,
+              });
         if (result.status === "absent") {
           const credential = await resolveCredential();
           return credential ? buildGitAuthInvocation(credential) : null;
@@ -301,6 +378,7 @@ export async function resolveManagedGitHubIdentitySelection(
     agentId?: string | null;
     allowStandingDelegation?: boolean;
     excludeGrantId?: string;
+    explicitGrantId?: string;
   },
 ): Promise<{
   configured: boolean;
@@ -310,6 +388,10 @@ export async function resolveManagedGitHubIdentitySelection(
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
+    or(
+      sql`${toolConnections.config}->'sourceTemplateKey' = '"github"'::jsonb`,
+      sql`${toolConnections.transportConfig}->'sourceTemplateKey' = '"github"'::jsonb`,
+    ),
   ));
   const githubConnections = connections.filter((connection) => {
     const config = connection.config && typeof connection.config === "object" ? connection.config as Record<string, unknown> : {};
@@ -325,12 +407,18 @@ export async function resolveManagedGitHubIdentitySelection(
     eq(toolConnectionInstalls.companyId, companyId),
     inArray(toolConnectionInstalls.connectionId, connectionIds),
   ));
-  const eligibleConnectionIds = new Set(githubConnections.filter((connection) => installs.some((install) =>
-    install.connectionId === connection.id && (
-      (install.targetType === "company" && install.targetId === companyId)
-      || (install.targetType === "agent" && install.targetId === context.agentId)
-    )
-  )).map((connection) => connection.id));
+  const sharedGrants = context.agentId
+    ? await sharedAgentGrantIds(db, companyId, context.agentId, githubConnections
+      .filter((connection) => connection.credentialPolicy === "per_agent").map((connection) => connection.id))
+    : new Map<string, string>();
+  const sharedConnectionIds = new Set(sharedGrants.values());
+  const eligibleConnectionIds = new Set(githubConnections.filter((connection) => sharedConnectionIds.has(connection.id)
+    || installs.some((install) =>
+      install.connectionId === connection.id && (
+        (install.targetType === "company" && install.targetId === companyId)
+        || (install.targetType === "agent" && install.targetId === context.agentId)
+      )
+    )).map((connection) => connection.id));
   // A GitHub connection installed only for another agent is not configured for
   // this run. Treating the company-wide connection as configured here would
   // make unrelated agents fail before their adapter starts and would also
@@ -339,11 +427,19 @@ export async function resolveManagedGitHubIdentitySelection(
   const grants = await db.select().from(connectionGrants).where(and(
     eq(connectionGrants.companyId, companyId),
     inArray(connectionGrants.connectionId, [...eligibleConnectionIds]),
+    context.explicitGrantId ? eq(connectionGrants.id, context.explicitGrantId) : undefined,
     or(eq(connectionGrants.kind, "agent"), eq(connectionGrants.kind, "user")),
   ));
-  const dedicated = context.agentId
+  const ownDedicated = context.agentId
     ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
     : [];
+  const sharedDedicated = ownDedicated.length > 0 || !context.agentId
+    ? []
+    : grants.filter((grant) => grant.kind === "agent" && sharedGrants.has(grant.id));
+  const liveSharedDedicated = sharedDedicated.filter((grant) => grant.status === "active");
+  const dedicated = ownDedicated.length > 0
+    ? ownDedicated
+    : liveSharedDedicated.length > 0 ? liveSharedDedicated : sharedDedicated;
   // Connections are already restricted above to the owner-selected install
   // targets. Within that consent boundary the server-resolved responsible user
   // is authoritative; standing delegation is only an ownerless-run fallback.
@@ -471,6 +567,7 @@ export async function resolveManagedGitHubCredential(
     responsibleUserId?: string | null;
     agentId?: string | null;
     allowStandingDelegation?: boolean;
+    explicitGrantId?: string;
   },
 ): Promise<{ configured: boolean; identitySource?: "personal" | "dedicated"; credential?: GitCredential; error?: string }> {
   const selection = await resolveManagedGitHubIdentitySelection(db, companyId, context);
@@ -565,6 +662,7 @@ export async function resolveManagedGitHubCredential(
   } catch {
     failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable" };
   }
+  if (context.explicitGrantId) return failure;
   // Retry credential acquisition, never the GitHub operation. An alternate
   // authorization must still belong to this exact principal and account.
   const alternate = await resolveManagedGitHubIdentitySelection(db, companyId, {

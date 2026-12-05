@@ -500,6 +500,43 @@ describe("sandbox callback bridge", () => {
     expect(forwarded).toEqual(["GET /api/openapi.json"]);
   });
 
+  it.each([
+    { method: "GET", suffix: "", query: "?scopeId=project-1", body: "" },
+    { method: "GET", suffix: "/revisions", query: "?scopeId=project-1", body: "" },
+    { method: "PUT", suffix: "", query: "", body: JSON.stringify({ markdown: "# Summary", scopeId: "project-1" }) },
+  ])("relays summary slot $method $suffix and preserves controller denials", async ({ method, suffix, query, body }) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-summary-"));
+    cleanupDirs.push(rootDir);
+    const queueDir = path.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    const handleRequest = vi.fn()
+      .mockResolvedValueOnce({ status: 200, body: JSON.stringify({ ok: true }) })
+      .mockResolvedValueOnce({ status: 403, body: JSON.stringify({ error: "Actor denied" }) });
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: createFileSystemSandboxCallbackBridgeQueueClient(), queueDir, handleRequest,
+    });
+    cleanupFns.push(() => worker.stop());
+    const request = {
+      method, path: `/api/companies/co-1/summary-slots/project/header${suffix}`,
+      query, headers: { "content-type": "application/json" }, body,
+    };
+    for (const [index, status] of [200, 403].entries()) {
+      const id = `summary-${index}`;
+      await publishBridgeRequest(path.join(directories.requestsDir, `${id}.json`), JSON.stringify({
+        id, ...request, createdAt: new Date().toISOString(),
+      }));
+      await vi.waitFor(async () => {
+        expect(await createFileSystemSandboxCallbackBridgeQueueClient().listJsonFiles(directories.responsesDir))
+          .toContain(`${id}.json`);
+      }, { timeout: 5_000 });
+      const response = JSON.parse(await readFile(path.join(directories.responsesDir, `${id}.json`), "utf8"));
+      expect(response.status, response.body).toBe(status);
+      expect(JSON.parse(response.body)).toEqual(index === 0 ? { ok: true } : { error: "Actor denied" });
+      expect(handleRequest.mock.calls[index][0]).toMatchObject(request);
+      expect(handleRequest).toHaveBeenCalledTimes(index + 1);
+    }
+  });
+
   it("denies non-allowlisted requests by default", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-default-policy-"));
     cleanupDirs.push(rootDir);
@@ -1262,11 +1299,15 @@ describe("sandbox callback bridge", () => {
     });
 
     const requestFile = await waitForJsonFile(directories.requestsDir);
+    const responsePath = path.posix.join(directories.responsesDir, requestFile);
+    // Publish the complete malformed envelope atomically, like the host writer.
+    // A direct write can instead exercise the reader's file-size race guard.
     await writeFile(
-      path.posix.join(directories.responsesDir, requestFile),
+      `${responsePath}.tmp`,
       '{"status":200,"headers":{"content-type":"application/json"},"body"',
       "utf8",
     );
+    await fs.rename(`${responsePath}.tmp`, responsePath);
 
     const response = await responsePromise;
     expect(response.status).toBe(502);
@@ -1442,6 +1483,31 @@ describe("sandbox callback bridge", () => {
     ).resolves.toEqual([]);
   });
 
+  it("creates every staged copy of a private file without group or other access", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-private-sync-"));
+    cleanupDirs.push(rootDir);
+    const shimDir = path.join(rootDir, "shim");
+    const umaskLog = path.join(rootDir, "umask.log");
+    await mkdir(shimDir);
+    await writeFile(path.join(shimDir, "base64"),
+      `#!/bin/sh\numask > ${JSON.stringify(umaskLog)}\nPATH=${JSON.stringify(process.env.PATH ?? "")} exec base64 "$@"\n`, { mode: 0o700 });
+    const inner = createExecRunner();
+    const runner = {
+      execute: (input: Parameters<typeof inner.execute>[0]) =>
+        inner.execute({ ...input, env: { ...input.env, PATH: `${shimDir}:${process.env.PATH ?? ""}` } }),
+    };
+    const remoteDir = path.join(rootDir, "launchers");
+    const remotePath = path.posix.join(remoteDir, "broker.json");
+    const result = await syncRemoteTextFileWithHashSkip({
+      runner, remoteCwd: rootDir, remoteDir, remotePath, body: "{\"token\":\"fixture\"}\n",
+      label: "Private fixture", action: "sync private fixture",
+      lockDir: path.posix.join(remoteDir, ".broker.json.lock"), private: true, timeoutMs: 30_000,
+    });
+    expect(result.uploaded).toBe(true);
+    expect((await readFile(umaskLog, "utf8")).trim()).toMatch(/^0?077$/);
+    expect((await fs.stat(remotePath)).mode & 0o777).toBe(0o600);
+  });
+
   it("test_process_session_script_rewritten_on_hash_mismatch: a mismatched remote hash still rewrites the script", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-hashskip-cold-"));
     cleanupDirs.push(rootDir);
@@ -1567,6 +1633,10 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/approvals" },
       { method: "GET", path: "/api/companies/co-1/routines" },
       { method: "GET", path: "/api/companies/co-1/skills" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/workspaces_overview/header" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/execution_workspace/header" },
+      { method: "GET", path: "/api/agents/me/mcp-skills/skill-1/files" },
       { method: "GET", path: "/api/companies/co-1/email/inboxes" },
       { method: "GET", path: "/api/companies/co-1/email/tasks/issue-1" },
       { method: "GET", path: "/api/companies/co-1/email/deliveries/send-1" },
@@ -1629,6 +1699,17 @@ describe("sandbox callback bridge", () => {
     }
 
     const denied: Array<{ method: string; path: string }> = [
+      { method: "POST", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "PATCH", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "DELETE", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "POST", path: "/api/companies/co-1/summary-slots/project/header/generate" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/extra" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions/extra" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots-extra/project/header" },
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
       { method: "GET", path: "/api/companies/co-1/activity" },
@@ -1677,6 +1758,9 @@ describe("sandbox callback bridge", () => {
 
     // Both transports admit the full attachment workflow.
     const http2Allowed: Array<{ method: string; path: string }> = [
+      { method: "GET", path: "/api/companies/co-1/summary-slots/workspaces_overview/header" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/execution_workspace/header" },
       { method: "GET", path: "/api/issues/issue-1/attachments" },
       { method: "POST", path: "/api/companies/co-1/issues/issue-1/attachments" },
       { method: "GET", path: "/api/attachments/att-1/content" },
@@ -3292,8 +3376,10 @@ describe("sandbox callback bridge", () => {
   async function startHttp2GatewayForTest(options: {
     bridgeToken: string;
     maxBodyBytes?: number;
+    holdProbeOpen?: () => boolean;
+    deferStderrUntilExit?: boolean;
     forwardRequest: (request: Http2BridgeForwardRequest) => Promise<Http2BridgeForwardResult>;
-  }): Promise<{ baseUrl: string; stop: () => Promise<void> }> {
+  }, attempt = 0): Promise<{ baseUrl: string; stop: () => Promise<void> }> {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-http2-test-"));
     cleanupDirs.push(rootDir);
     const entrypoint = path.join(rootDir, "paperclip-bridge-server.mjs");
@@ -3308,7 +3394,12 @@ describe("sandbox callback bridge", () => {
           reject(new Error("Could not reserve a loopback port for the test."));
           return;
         }
-        probe.close(() => resolve(address.port));
+        if (options.holdProbeOpen?.()) {
+          cleanupFns.push(() => new Promise<void>((resolve) => probe.close(() => resolve())));
+          resolve(address.port);
+        } else {
+          probe.close(() => resolve(address.port));
+        }
       });
     });
 
@@ -3329,6 +3420,16 @@ describe("sandbox callback bridge", () => {
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
+
+    if (options.deferStderrUntilExit) {
+      const resume = child.stderr.resume.bind(child.stderr);
+      child.stderr.pause();
+      child.stderr.resume = () => child.stderr;
+      child.once("exit", () => setImmediate(() => {
+        child.stderr.resume = resume;
+        resume();
+      }));
+    }
 
     const dataListeners: Array<(chunk: Uint8Array) => void> = [];
     const pending: Buffer[] = [];
@@ -3367,7 +3468,7 @@ describe("sandbox callback bridge", () => {
       }
       deliver(chunk);
     });
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       clearTimeout(readyTimer);
       if (!sawReadyLine) {
         rejectReady(new Error("The http2 gateway exited early with code " + String(code) + ". stderr: " + stderr));
@@ -3392,7 +3493,16 @@ describe("sandbox callback bridge", () => {
       },
     };
 
-    await readyPromise;
+    try {
+      await readyPromise;
+    } catch (error) {
+      child.kill();
+      if (attempt < 2 && child.exitCode === 1
+        && stderr.includes("http2 gateway could not bind port") && stderr.includes("EADDRINUSE")) {
+        return startHttp2GatewayForTest(options, attempt + 1);
+      }
+      throw error;
+    }
 
     const handle = createHttp2BridgeServer({
       bridgeToken: options.bridgeToken,
@@ -3828,15 +3938,38 @@ describe("sandbox callback bridge", () => {
     expect(seenRequests[0]?.body).toBe(requestBodyText);
   });
 
-  it("accepts the bridge token in X-API-Key on the HTTP/2 path and strips the header", async () => {
+  it("does not retry unrelated HTTP/2 fixture startup failures", async () => {
+    let attempts = 0;
+    await expect(startHttp2GatewayForTest({
+      bridgeToken: "",
+      holdProbeOpen: () => { attempts++; return false; },
+      forwardRequest: async () => { throw new Error("Unexpected request to an unstarted gateway"); },
+    })).rejects.toThrow("PAPERCLIP_BRIDGE_TOKEN");
+    expect(attempts).toBe(1);
+  });
+
+  it("limits HTTP/2 fixture retries when every assigned port is occupied", async () => {
+    let attempts = 0;
+    await expect(startHttp2GatewayForTest({
+      bridgeToken: createSandboxCallbackBridgeToken(),
+      holdProbeOpen: () => { attempts++; return true; },
+      forwardRequest: async () => { throw new Error("Unexpected request to an unstarted gateway"); },
+    })).rejects.toThrow("EADDRINUSE");
+    expect(attempts).toBe(3);
+  }, 15000);
+
+  it.each([[false, false], [true, false], [true, true]])("accepts the bridge token in X-API-Key on the HTTP/2 path and strips the header (collision=%s, late stderr=%s)", async (portCollision, lateStderr) => {
     // Both generated gateways share one token reader, so the HTTP/2 transport
     // must accept "X-API-Key" exactly as the file-mode transport does. The
     // header allowlist must still strip the credential before the gateway
     // forwards the request to the host.
     const bridgeToken = createSandboxCallbackBridgeToken();
     const seenHeaders: Array<Record<string, string>> = [];
+    let attempts = 0;
     const gateway = await startHttp2GatewayForTest({
       bridgeToken,
+      holdProbeOpen: () => { attempts++; return portCollision && attempts === 1; },
+      deferStderrUntilExit: lateStderr,
       forwardRequest: async (request) => {
         seenHeaders.push(request.headers);
         return {
@@ -3846,6 +3979,9 @@ describe("sandbox callback bridge", () => {
         };
       },
     });
+
+    expect(attempts).toBeGreaterThanOrEqual(portCollision ? 2 : 1);
+    expect(attempts).toBeLessThanOrEqual(3);
 
     const response = await fetch(`${gateway.baseUrl}/api/agents/me`, {
       headers: {
