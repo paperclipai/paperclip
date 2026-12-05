@@ -18,6 +18,12 @@ export const WORKSPACE_OPERATION_FAILURE_REASONS = [
   "storage_pending",
   /** The selected runtime is not ready. */
   "runtime_unavailable",
+  /**
+   * The selected runtime is applying an update and refuses new workspaces until
+   * it finishes. Core holds the run and retries the same workspace for longer
+   * than a transient failure.
+   */
+  "runtime_updating",
   /** The selected runtime's saved connection is invalid. */
   "runtime_connection_invalid",
   /** A remote storage or runtime request failed or returned an unusable result. */

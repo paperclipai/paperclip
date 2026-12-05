@@ -99,12 +99,16 @@ export function supportsSshRemoteWorkspace(adapterType: string, environmentDrive
   return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
 }
 
+export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
+  return adapterType === "paperclip_runner" && environmentDriver === "sandbox"
+    || supportsSshRemoteWorkspace(adapterType, environmentDriver);
+}
+
 export function shouldUseRemoteWorkspaces(input: {
   adapterType: string; environmentDriver: string | null; experimentalEnabled: boolean; existingWorkspace?: { metadata?: Record<string, unknown> | null } | null;
 }) {
   const enrolled = readRemoteWorkspaceAuthority(input.existingWorkspace?.metadata) !== null;
-  const supported = input.adapterType === "paperclip_runner" && input.environmentDriver === "sandbox"
-    || supportsSshRemoteWorkspace(input.adapterType, input.environmentDriver);
+  const supported = supportsRemoteWorkspaceExecution(input.adapterType, input.environmentDriver);
   if (enrolled && !supported) {
     throw conflict("This workspace requires a supported remote execution environment.", { code: "remote_workspace_execution_required" });
   }
@@ -195,6 +199,12 @@ async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId
   return issueId;
 }
 
+// An archived workspace, or one whose cleanup failed, is retired. A run never
+// writes to it again; the task continues in a new workspace instead.
+export function isRetiredExecutionWorkspaceStatus(status: string | null | undefined) {
+  return status === "archived" || status === "cleanup_failed";
+}
+
 export class RemoteWorkspaceWriterActiveError extends HttpError {
   constructor(
     readonly workspaceId: string,
@@ -226,6 +236,13 @@ export async function reserveRemoteWorkspace(input: {
     if (input.fresh && (issue.executionWorkspaceId !== input.fresh.previousWorkspaceId
       || issue.workspaceBindingRevision !== input.fresh.expectedBindingRevision)) throw conflict("The task workspace selection changed.");
     let selected = input.fresh ? input.fresh.attemptId : input.existingWorkspaceId ?? issue.executionWorkspaceId;
+    // Without a workspace chosen by the caller, a task still bound to a retired
+    // workspace gets a new one. The retired row and its snapshot stay unchanged.
+    if (!input.fresh && !input.existingWorkspaceId && selected) {
+      const [bound] = await tx.select({ status: executionWorkspaces.status }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, selected))).for("update");
+      if (bound && isRetiredExecutionWorkspaceStatus(bound.status)) selected = null;
+    }
     let selectedSharedSource = false;
     if (!selected && input.mode === "shared_workspace" && input.projectWorkspaceId) {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`remote-shared-workspace:${input.companyId}:${input.projectWorkspaceId}`}, 0))`);
@@ -243,7 +260,7 @@ export async function reserveRemoteWorkspace(input: {
     let authority = readRemoteWorkspaceAuthority(existing?.metadata);
     if (existing && !authority) throw conflict("Import this existing workspace before enabling remote storage.", { code: "remote_workspace_migration_required" });
     if (existing && authority) {
-      if (["archived", "cleanup_failed"].includes(existing.status)) throw conflict("Workspace ownership changed.");
+      if (isRetiredExecutionWorkspaceStatus(existing.status)) throw conflict("Workspace ownership changed.", { code: "remote_workspace_retired" });
       if (existing.sourceIssueId !== input.issueId) {
         const actor = { type: "agent", source: "agent_jwt", companyId: input.companyId,
           agentId: input.agentId, runId: input.runId,

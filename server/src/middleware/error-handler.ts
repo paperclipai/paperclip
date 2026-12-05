@@ -20,6 +20,7 @@ import {
 import { recordResponsibleUserDenialOnActiveRun } from "../services/responsible-user-denial-run-outcomes.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
+import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
@@ -219,7 +220,13 @@ export function errorHandler(
       );
       // An unreachable public provider catalog still answers 503 with its
       // retry guidance, but it is the provider's outage, not a server fault.
-      reportCrash(reportableError, req, !isExpectedMcpConnectionFailure(err) && !isOpenRouterCatalogUnavailable(err));
+      reportCrash(
+        reportableError,
+        req,
+        !isExpectedMcpConnectionFailure(err)
+          && !isOpenRouterCatalogUnavailable(err)
+          && !isExpectedOAuthProviderFailure(err),
+      );
     }
     const secretSensitiveServerError =
       err.status >= 500 &&
@@ -303,6 +310,16 @@ export function errorHandler(
     (rootError as NodeJS.ErrnoException).code === "ECONNRESET" &&
     !isStorageUnavailableError(rootError)
   ) {
+    if (!res.headersSent) res.status(499);
+    res.end();
+    return;
+  }
+
+  // multer (multipart uploads) rejects with a plain `Error: Request aborted` or
+  // `Error: Request closed` when the client drops the connection before the
+  // body ends. Treat it as a disconnect only when the request stream really
+  // stopped early, so the same text from a connected request is still reported.
+  if (isMultipartClientDisconnect(rootError, req)) {
     if (!res.headersSent) res.status(499);
     res.end();
     return;
@@ -394,6 +411,17 @@ export function errorHandler(
       ? { message: rootError.message }
       : {}),
   });
+}
+
+const MULTIPART_CLIENT_DISCONNECT_MESSAGES = new Set(["Request aborted", "Request closed"]);
+
+function isMultipartClientDisconnect(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    req.readableAborted === true
+  );
 }
 
 function shouldExposeTrustedCloudTenantImportError(req: Request) {

@@ -511,6 +511,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       reservationCents: policy.reservationCents,
       unpricedEventCount,
       pendingRunCount,
+      unpricedUsageBlocked: unpricedUsageBlocks(policy, observed),
       unpricedUsagePolicy: policy.unpricedUsagePolicy as "block" | "allow",
       remainingAmount: amount > 0 ? Math.max(0, amount - observedAmount) : 0,
       utilizationPercent,

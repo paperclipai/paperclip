@@ -17,6 +17,11 @@ type Attachment = {
   contentPath: string;
 };
 type Comment = { id: string; body: string; clientRequestId?: string | null };
+type CommentRequest = {
+  body: string;
+  clientRequestId: string;
+  attachmentIds?: string[];
+};
 
 async function body<T>(
   response: Pick<APIResponse, "json" | "ok" | "status" | "text">,
@@ -356,7 +361,7 @@ for (const classic of [false, true]) {
 
 {
   const classic = false;
-  test(`lost accepted response settles from its exact receipt without replay (classic=${classic})`, async ({
+  test(`lost accepted response settles without duplicate delivery (classic=${classic})`, async ({
     page,
     request,
   }, testInfo) => {
@@ -364,13 +369,13 @@ for (const classic of [false, true]) {
     await fixture.editor.fill("Accepted once: inspect this exact file.");
     const receipt = await upload(page, fixture, files[0]!);
     let accepted = false;
-    let attempts = 0;
+    const attempts: CommentRequest[] = [];
     let acceptedRequestId: string | undefined;
     await page.route("**/api/issues/*/comments", async (route) => {
       if (route.request().method() !== "POST") return route.continue();
-      attempts++;
+      attempts.push(route.request().postDataJSON());
       if (accepted) return route.continue();
-      acceptedRequestId = route.request().postDataJSON().clientRequestId;
+      acceptedRequestId = attempts[0]!.clientRequestId;
       const response = await route.fetch();
       expect(response.status()).toBe(201);
       accepted = true;
@@ -386,14 +391,16 @@ for (const classic of [false, true]) {
         ?.issueCommentId,
     ).toBeTruthy();
     await page.reload();
-    // The durable request receipt proves delivery even though the POST reply
-    // was lost. No manual Review/Discard bookkeeping or blind replay remains.
+    // A restored plain comment may retry with its original key before its
+    // receipt loads. That retry must preserve the payload and save no duplicate.
     await expect(fixture.editor).toBeEmpty();
     await expect(fixture.composer.getByRole("alert")).toHaveCount(0);
     await expect(fixture.composer.getByText("board-fresh.txt", { exact: true })).toHaveCount(0);
     await expect(fixture.send).toBeDisabled();
+    for (const attempt of attempts) expect(attempt).toEqual(attempts[0]);
+    const settledAttempts = attempts.length;
     await fixture.editor.press("Control+Enter");
-    expect(attempts).toBe(1);
+    expect(attempts).toHaveLength(settledAttempts);
     expect(await fixture.comments()).toHaveLength(1);
     await page.screenshot({
       path: testInfo.outputPath("accepted-response-lost.png"),
@@ -456,12 +463,13 @@ for (const classic of [false, true]) {
       release = resolve;
     });
     let accepted = false;
-    let attempts = 0;
+    const attempts: CommentRequest[] = [];
     let acceptedRequestId: string | undefined;
     await page.route("**/api/issues/*/comments", async (route) => {
       if (route.request().method() !== "POST") return route.continue();
-      attempts++;
-      acceptedRequestId ??= route.request().postDataJSON().clientRequestId;
+      const payload = route.request().postDataJSON() as CommentRequest;
+      attempts.push(payload);
+      acceptedRequestId ??= payload.clientRequestId;
       const response = await route.fetch();
       expect(response.status()).toBe(201);
       accepted = true;
@@ -482,13 +490,21 @@ for (const classic of [false, true]) {
       );
       await expect(fixture.composer.getByRole("alert")).toHaveCount(0);
       await expect(fixture.send).toBeEnabled();
-      expect(attempts).toBe(1);
+      // Reload can race the keyed resend backoff. Every attempt before the
+      // deliberate next send must still be the exact original request.
+      for (const attempt of attempts) expect(attempt).toEqual(attempts[0]);
       expect(await fixture.comments()).toHaveLength(1);
       expect(acceptedRequestId).toEqual(expect.any(String));
       expect((await fixture.comments())[0]!.clientRequestId).toBe(acceptedRequestId);
       await fixture.sendComment();
       await expect.poll(async () => (await fixture.comments()).length).toBe(2);
-      expect(attempts).toBe(2);
+      const nextRequest = attempts.find(attempt => attempt.clientRequestId !== acceptedRequestId);
+      expect(nextRequest).toMatchObject({ body: "A newer draft written while delivery was pending." });
+      for (const attempt of attempts) {
+        expect(attempt).toEqual(attempt.clientRequestId === acceptedRequestId ? attempts[0] : nextRequest);
+      }
+      expect(new Set((await fixture.comments()).map(comment => comment.clientRequestId)))
+        .toEqual(new Set([acceptedRequestId, nextRequest!.clientRequestId]));
       expect((await fixture.comments()).map((comment) => comment.body).sort()).toEqual([
         "A newer draft written while delivery was pending.",
         "One text-only save interrupted by reload.",

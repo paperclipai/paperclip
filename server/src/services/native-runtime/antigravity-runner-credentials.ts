@@ -178,6 +178,7 @@ export function antigravityCredentialTurn(input: {
   managedHome: string;
   runtimeHome: string;
   credential: string;
+  saveRotation?: () => Promise<void>;
   /** Remote Core sandbox runs export and scrub rotated tokens over the sandbox runner. */
   runtimeStore?: { read: () => Promise<string>; remove: () => Promise<void> };
 }) {
@@ -376,7 +377,8 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
     await proveRetirement();
     retired = true;
   };
-  const retain = () => retainGoogleCredentialCleanupForHome(input.managedHome, {
+  let retryHandoff: (() => Promise<void>) | undefined;
+  const retain = () => retryHandoff ??= retainGoogleCredentialCleanupForHome(input.managedHome, {
     cleanup: handoff, ...(retired ? {} : { retired: retirement, ...(proveRetirement ? { retryRetirement } : {}) }),
   });
   const retire: NativeSession["close"] = options => retirement ??= Promise.resolve().then(() => close(options)).catch(error => {
@@ -395,7 +397,7 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
         await retire({ reason: "Google Antigravity subscription credential handoff" });
         retired = true;
       }
-      if (!copied) { await callbacks.copyBack(); copied = true; }
+      if (!copied) { await (input.saveRotation ?? callbacks.copyBack)(); copied = true; }
       if (!removed) { await callbacks.remove(); removed = true; }
     } catch (error) {
       // Until copy-back succeeds, this private runtime can hold the only valid
@@ -416,7 +418,7 @@ export function bindAntigravityCredentialTurn(session: NativeSession, input: Par
     await managedClose(options);
     // The shared turn manager settles a failed turn once. Google retains its
     // failed handoff, so a later close also retries the original private files.
-    if (!removed) await handoff();
+    if (!removed) await (retryHandoff ?? handoff)();
   };
   return session;
 }

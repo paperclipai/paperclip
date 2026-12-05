@@ -2289,4 +2289,71 @@ return result};`);
       ref: "HEAD~1", pinnedCommit: receipt.pinnedCommit, resolveGitAuth: unavailableAuth })).resolves.toEqual(receipt);
     expect(unavailableAuth).not.toHaveBeenCalled();
   });
+
+  it("clones without history-only blobs and fetches an older revision's files with the clone credentials", async () => {
+    // A full clone downloads every historical blob. In a Cloud sandbox that alone
+    // can spend Git's per-command storage budget, so the clone fails with a full disk.
+    const origin = await repository({ revisions: true });
+    await fs.writeFile(path.join(origin, "history-only.bin"), randomBytes(64 * 1024));
+    await git(origin, "add", "history-only.bin");
+    await git(origin, "commit", "-m", "History-only blob");
+    const historyBlob = (await git(origin, "rev-parse", "HEAD:history-only.bin")).stdout.trim();
+    await git(origin, "rm", "-q", "history-only.bin");
+    await git(origin, "commit", "-m", "Remove history-only blob");
+    await git(origin, "config", "uploadpack.allowFilter", "true");
+    // The origin is reachable only through the credential rewrite, like a private repository.
+    const remoteUrl = "ssh://git@127.0.0.1:1/synthetic-partial-repository";
+    const resolveGitAuth = async () => ({ configArgs: [], env: { GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: `url.${pathToFileURL(origin).href}.insteadOf`, GIT_CONFIG_VALUE_0: remoteUrl },
+      source: "company_secret" as const, secretName: "SYNTHETIC_FIXTURE" });
+    const { remote } = target();
+    const missingObjects = async (repo: string) => (await git(repo, "rev-list", "--objects", "--missing=print", "--all"))
+      .stdout.split("\n").filter(line => line.startsWith("?")).map(line => line.slice(1));
+
+    const root = path.join(workspace, "partial-root");
+    await prepareRemoteWorkspaceDirectory({ target: remote, remoteCwd: root, preparationIdentity: "b".repeat(64),
+      source: { kind: "git", repoUrl: remoteUrl, ref: "HEAD" }, resolveGitAuth });
+    expect(await missingObjects(root)).toContain(historyBlob);
+    expect((await git(root, "config", "--get", "remote.origin.promisor")).stdout.trim()).toBe("true");
+    await expect(fs.access(path.join(root, "history-only.bin"))).rejects.toThrow();
+
+    // An older configured revision needs a blob the clone left on the server.
+    const older = path.join(workspace, "partial-older-root");
+    await prepareRemoteWorkspaceDirectory({ target: remote, remoteCwd: older, preparationIdentity: "c".repeat(64),
+      source: { kind: "git", repoUrl: remoteUrl, ref: "HEAD~1" }, resolveGitAuth });
+    expect((await fs.readFile(path.join(older, "history-only.bin"))).length).toBe(64 * 1024);
+
+    const nested = path.join(workspace, "partial-repository");
+    const receipt = await prepareRemoteRepository({ target: remote, remoteCwd: nested, repoUrl: remoteUrl,
+      ref: "HEAD~1", resolveGitAuth });
+    expect((await fs.readFile(path.join(nested, "history-only.bin"))).length).toBe(64 * 1024);
+    expect((await git(nested, "config", "--get", "remote.origin.promisor")).stdout.trim()).toBe("true");
+    expect(receipt.pinnedCommit).toMatch(/^[a-f0-9]{40}$/);
+
+    // A local origin stays a full clone: a saved workspace cannot keep a promisor
+    // remote that only exists on this machine.
+    const local = path.join(workspace, "partial-local-origin");
+    await prepareRemoteRepository({ target: remote, remoteCwd: local, repoUrl: pathToFileURL(origin).href,
+      ref: "HEAD", resolveGitAuth: async () => null });
+    expect(await missingObjects(local)).toEqual([]);
+    await expect(git(local, "config", "--get", "remote.origin.promisor")).rejects.toThrow();
+
+    // The blobless clone is saved and restored with its promisor remote; the
+    // restore does not need the origin.
+    await fs.writeFile(path.join(root, "source.txt"), "agent edit in a blobless clone\n");
+    const captured = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: root, operationId: randomUUID() });
+    try {
+      await fs.rm(origin, { recursive: true });
+      const restoredRoot = path.join(scratch, "partial-saved-root");
+      const restored = await restoreRemoteWorkspaceDirectory({ target: remote, remoteCwd: restoredRoot,
+        archivePath: captured.archivePath, manifestDigest: captured.manifestDigest, restorationIdentity: "d".repeat(64) });
+      await cleanupRemoteWorkspaceArchive({ target: remote, remoteCwd: restored.stagingRoot, operationId: restored.operationId });
+      expect(await fs.readFile(path.join(restoredRoot, "source.txt"), "utf8")).toBe("agent edit in a blobless clone\n");
+      expect((await git(restoredRoot, "config", "--get", "remote.origin.promisor")).stdout.trim()).toBe("true");
+      expect((await git(restoredRoot, "config", "--get", "remote.origin.url")).stdout.trim()).toBe(remoteUrl);
+      expect(await missingObjects(restoredRoot)).toContain(historyBlob);
+      expect((await git(restoredRoot, "rev-parse", "HEAD")).stdout.trim())
+        .toBe((await git(root, "rev-parse", "HEAD")).stdout.trim());
+    } finally { await captured.cleanup(); }
+  });
 });
