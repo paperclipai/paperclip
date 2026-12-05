@@ -14,6 +14,7 @@ import {
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
+import { parseSqlTimestamp } from "./issue-comment-stats.js";
 
 /**
  * Local inbox audit actions that do not count as canonical task activity when
@@ -134,6 +135,16 @@ function buildParticipationOrderSpec(
   };
 }
 
+export type ParticipationCandidateLastActivity = {
+  latestCommentAt: Date | null;
+  latestLogAt: Date | null;
+};
+
+export type ParticipationCandidateSelection = {
+  ids: string[];
+  lastActivityByIssueId: Map<string, ParticipationCandidateLastActivity> | null;
+};
+
 /**
  * Single-query CTE pipeline for `issueService.list` when
  * `touchedCandidates: "participation"` is requested.
@@ -142,8 +153,12 @@ function buildParticipationOrderSpec(
  * bounds canonical last-activity computation using the `offset + limit`
  * guaranteed-visible unarchived seed rows, and applies archive reactivation
  * lazily behind the outer `LIMIT`/`OFFSET`.
+ *
+ * When canonical last activity was computed for ranking, also returns the
+ * per-issue timestamps so `issueService.list` can skip a redundant
+ * `lastActivityStatsForIssues` pass.
  */
-export async function selectParticipationCandidateIds(
+export async function selectParticipationCandidates(
   db: Db,
   params: {
     companyId: string;
@@ -156,7 +171,7 @@ export async function selectParticipationCandidateIds(
     limit?: number;
     offset: number;
   },
-): Promise<string[]> {
+): Promise<ParticipationCandidateSelection> {
   const {
     companyId,
     touchedByUserId,
@@ -256,7 +271,10 @@ export async function selectParticipationCandidateIds(
       ORDER BY ${orderSpec.pageOrderBy}
     `);
     const resultRows = Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>);
-    return (resultRows as Array<{ id: string }>).map((row) => row.id);
+    return {
+      ids: (resultRows as Array<{ id: string }>).map((row) => row.id),
+      lastActivityByIssueId: null,
+    };
   }
 
   const useCutoff = sortField === "updated" && sortDir !== "asc" && limit !== undefined;
@@ -372,6 +390,8 @@ export async function selectParticipationCandidateIds(
           e.status,
           e.priority_rank,
           e.archived_at,
+          rc.latest_comment_at,
+          rl.latest_log_at,
           GREATEST(
             e.updated_at,
             COALESCE(rc.latest_comment_at, to_timestamp(0)),
@@ -386,9 +406,18 @@ export async function selectParticipationCandidateIds(
            OR rl.latest_log_at IS NOT NULL
         ORDER BY ${orderSpec.rankedOrderBy}
       )
-    SELECT page.id::text AS id
+    SELECT
+      page.id::text AS id,
+      page.latest_comment_at,
+      page.latest_log_at
     FROM (
-      SELECT r.id, r.priority_rank, r.canonical_at, r.updated_at
+      SELECT
+        r.id,
+        r.priority_rank,
+        r.canonical_at,
+        r.updated_at,
+        r.latest_comment_at,
+        r.latest_log_at
       FROM ranked r
       ${archiveFilterClause}
       ${limitOffsetClause}
@@ -396,5 +425,27 @@ export async function selectParticipationCandidateIds(
     ORDER BY ${orderSpec.pageOrderBy}
   `);
   const resultRows = Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>);
-  return (resultRows as Array<{ id: string }>).map((row) => row.id);
+  const typedRows = resultRows as Array<{
+    id: string;
+    latest_comment_at: Date | string | null;
+    latest_log_at: Date | string | null;
+  }>;
+  const lastActivityByIssueId = new Map<string, ParticipationCandidateLastActivity>();
+  for (const row of typedRows) {
+    lastActivityByIssueId.set(row.id, {
+      latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
+      latestLogAt: parseSqlTimestamp(row.latest_log_at),
+    });
+  }
+  return {
+    ids: typedRows.map((row) => row.id),
+    lastActivityByIssueId,
+  };
+}
+
+export async function selectParticipationCandidateIds(
+  db: Db,
+  params: Parameters<typeof selectParticipationCandidates>[1],
+): Promise<string[]> {
+  return (await selectParticipationCandidates(db, params)).ids;
 }

@@ -25,7 +25,9 @@ import {
   toolCatalogEntries,
   toolConnectionInstalls,
   toolConnections,
+  toolActionRequests,
   toolGatewaySessions,
+  toolInvocations,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolOauthStates,
@@ -713,6 +715,49 @@ describeEmbeddedPostgres("tool connection removal", () => {
     expect(again.removal.runtimeSlotsStopped).toBe(0);
   });
 
+  it("closes tool calls its ended runs left open, and keeps calls of running work, calls a later run retries, fresh calls with no run, and calls waiting on a review", async () => {
+    installMcpFixture(HEADER);
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { service, connectionId } = await connectHeaderApp(company.id, agent.id);
+    const [endedRun, runningRun] = await db.insert(heartbeatRuns).values([
+      { companyId: company.id, agentId: agent.id, status: "succeeded", finishedAt: new Date(Date.now() - 60_000) },
+      { companyId: company.id, agentId: agent.id, status: "running", startedAt: new Date(Date.now() - 10_000) },
+    ]).returning();
+    const staleAt = new Date(Date.now() - 20 * 60_000);
+    const [askedQuestion, neverStarted, stillRunning, inReview, finished, retriedByLaterRun, notRetried, freshRunless, staleRunless] = await db.insert(toolInvocations).values([
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "awaiting_approval", errorCode: "elicitation_required" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "pending" },
+      { companyId: company.id, connectionId, runId: runningRun!.id, toolName: "list_things", status: "executing" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "delete_thing", status: "awaiting_approval" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "succeeded" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, executionRunId: runningRun!.id, agentId: agent.id, toolName: "list_things", status: "executing", startedAt: new Date() },
+      { companyId: company.id, connectionId, runId: endedRun!.id, executionRunId: endedRun!.id, agentId: agent.id, toolName: "list_things", status: "executing", startedAt: new Date() },
+      { companyId: company.id, connectionId, toolName: "list_things", status: "executing", startedAt: new Date() },
+      { companyId: company.id, connectionId, toolName: "list_things", status: "executing", startedAt: staleAt, updatedAt: staleAt },
+    ]).returning();
+    await db.insert(toolActionRequests).values({
+      companyId: company.id, invocationId: inReview!.id, status: "pending", canonicalArgumentsHash: "args",
+      canonicalArgumentsSummary: { summary: "", sizeBytes: 0, sha256: "args", redactedFields: [] },
+    });
+
+    const removed = await service.archiveConnection(connectionId, company.id);
+
+    expect(removed.removal.openToolCallsClosed).toBe(4);
+    const statuses = new Map((await db.select().from(toolInvocations).where(eq(toolInvocations.connectionId, connectionId)))
+      .map((row) => [row.id, row]));
+    expect(statuses.get(askedQuestion!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+    expect(statuses.get(askedQuestion!.id)!.completedAt).not.toBeNull();
+    expect(statuses.get(neverStarted!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+    expect(statuses.get(stillRunning!.id)!.status).toBe("executing");
+    expect(statuses.get(inReview!.id)!.status).toBe("awaiting_approval");
+    expect(statuses.get(finished!.id)!.status).toBe("succeeded");
+    expect(statuses.get(retriedByLaterRun!.id)!.status).toBe("executing");
+    expect(statuses.get(notRetried!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+    expect(statuses.get(freshRunless!.id)!.status).toBe("executing");
+    expect(statuses.get(staleRunless!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+  });
+
   it("removes over the route with a secret-free receipt, then requires fresh credentials to reconnect", async () => {
     installMcpFixture(HEADER);
     const company = await createCompany(db);
@@ -763,16 +808,18 @@ describeEmbeddedPostgres("tool connection removal", () => {
       name: archived!.name,
       credentialValues: { [`headers.${HEADER.name}`]: HEADER.value },
     });
-    // Same connection identity, brand new credential.
-    expect(reconnected.connectionId).toBe(connectionId);
-    const [after] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    // A new connection under the same app, with a brand new credential. The
+    // removed connection stays archived with its history.
+    expect(reconnected.connectionId).not.toBe(connectionId);
+    expect(reconnected.application.id).toBe(archived!.applicationId);
+    const [stillArchived] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(stillArchived).toMatchObject({ status: "archived", credentialSecretRefs: archived!.credentialSecretRefs });
+    const [after] = await db.select().from(toolConnections).where(eq(toolConnections.id, reconnected.connectionId));
     expect(after!.credentialSecretRefs.length).toBeGreaterThan(0);
     const reconnectedSecretIds = after!.credentialSecretRefs.map((ref) => ref.secretId);
     // Not one of the revoked secrets came back.
     for (const secretId of originalSecretIds) expect(reconnectedSecretIds).not.toContain(secretId);
-    // A fresh connect recreates the deny-by-default profile, but does not restore installs.
-    await expect(db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connectionId}`)))
-      .resolves.toHaveLength(1);
-    expect(await service.listConnectionInstalls(connectionId, company.id)).toEqual([]);
+    // A fresh connect does not restore the removed connection's installs.
+    expect(await service.listConnectionInstalls(reconnected.connectionId, company.id)).toEqual([]);
   });
 });

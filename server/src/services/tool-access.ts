@@ -1,3 +1,4 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
@@ -1999,6 +2000,20 @@ export function toolAccessService(
       existingApplication = null;
       retainedConnection = undefined;
     }
+    // Removal ends that connection. Its creator, grants, and deletion and
+    // revocation history stay on the archived row. Only an explicit reconnect
+    // of that row revives it. A fresh gallery click or "add another
+    // connection" for the same app creates a new connection, so another
+    // member never inherits the removed one's identity. An app named
+    // explicitly for a personal identity stays a reconnect of that identity,
+    // so the fixed personal-owner check below still applies to it.
+    if (
+      !requestedResumeConnection &&
+      retainedConnection?.status === "archived" &&
+      !(input.applicationId && retainedConnection.credentialPolicy === "per_user")
+    ) {
+      retainedConnection = undefined;
+    }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
     if (!existingApplication) {
@@ -2019,6 +2034,9 @@ export function toolAccessService(
           and(
             eq(toolConnections.companyId, companyId),
             eq(toolConnections.applicationId, existingApplication.id),
+            // A removed connection does not hold its name: the replacement
+            // for a removed connection keeps the app's plain name.
+            ne(toolConnections.status, "archived"),
           ),
         );
       name = nextAvailableConnectionName(
@@ -2033,13 +2051,9 @@ export function toolAccessService(
           ? "agent"
           : "organization"
       : null;
-    // An explicit resume/application reconnect continues the retained identity.
-    // A fresh gallery connect may still reuse an archived non-personal row for
-    // stable history, but an explicit Access choice is a new identity
-    // decision and must replace the archived policy. Without this distinction,
-    // removing a dedicated-agent connection and reconnecting the default personal
-    // account leaves `per_agent` behind and the OAuth callback cannot persist its
-    // user grant.
+    // An explicit resume or reconnect continues the retained identity. A fresh
+    // connect that only recovered an interrupted draft is a new identity
+    // decision: an explicit Access choice replaces the draft's policy.
     const retainsIdentity = Boolean(
       retainedConnection &&
       (retainedConnection.status === "draft" ||
@@ -2736,9 +2750,8 @@ export function toolAccessService(
         ...credentialRefs,
         ...credentialSecretRefs,
       ]);
-      // Reconnecting an app revives its most recent archived connection instead
-      // of inserting a fresh row: keeps the connection id (and its activity
-      // history) stable and avoids the unique (company, name) constraint.
+      // An explicit reconnect revives the archived connection it names, and a
+      // resumed draft keeps its row. Everything else inserts a fresh row.
       // A personal credential never becomes the connection's shared secret: the
       // row carries the header shape only, and the secret refs go to the user
       // grant below. `ensureDefaultOrganizationGrant` copies this list, so
@@ -5137,6 +5150,7 @@ export function toolAccessService(
             return rows;
           })
         : await writeToolConnectionHealthChange(db, existing, async tx => {
+            if (existing.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, existing.companyId);
             if (input.enabled !== undefined || input.status !== undefined || input.config !== undefined || input.transportConfig !== undefined || input.credentialSecretRefs !== undefined || input.credentialRefs !== undefined) {
               await notifyGitHubCredentialChange(tx, existing);
               await notifyGitHubCredentialChange(tx, { companyId: existing.companyId, config });

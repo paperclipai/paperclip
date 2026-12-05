@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { ManagedSlackSetup } from "./ManagedSlackSetup";
 
 const authWindowMock = {
@@ -80,7 +81,7 @@ afterEach(() => {
   container.remove();
 });
 
-async function renderSetup(endpoint: ChatEndpoint) {
+async function renderSetup(endpoint: ChatEndpoint, props: { autoStart?: boolean } = {}) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(
@@ -89,6 +90,7 @@ async function renderSetup(endpoint: ChatEndpoint) {
           endpoint={endpoint}
           stage="credentials"
           disabled={false}
+          autoStart={props.autoStart}
           saveDetails={vi.fn(async () => {})}
           onSaved={vi.fn()}
           onBusy={vi.fn()}
@@ -136,12 +138,82 @@ describe("ManagedSlackSetup popup handling", () => {
 
   it("still reserves an authorization window when explicitly authorizing a new Slack workspace", async () => {
     await renderSetup(makeEndpoint());
-    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Connect another Slack workspace"));
+    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Pick another workspace"));
     expect(connectAnother).toBeTruthy();
 
     await act(async () => { connectAnother!.click(); });
 
     expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
     expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not auto-provision when one Slack workspace is already connected so the user can choose or connect another", async () => {
+    await renderSetup(makeEndpoint(), { autoStart: true });
+
+    expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
+    expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Add Codie to Dotta");
+    expect(container.textContent).toContain("Not what you want?");
+    expect(container.textContent).toContain("Pick another workspace");
+    const maskSelector = ANALYTICS_MASK_CLASS.split(/\s+/).map(token => `.${token}`).join("");
+    const avatar = container.querySelector('[data-slot="agent-avatar"]');
+    expect(avatar).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    const avatarImg = avatar?.querySelector("img");
+    expect(avatarImg).toBeTruthy();
+    await act(async () => { avatarImg!.dispatchEvent(new Event("error")); });
+    expect(avatar?.textContent?.trim()).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    expect(container.querySelector('img[src="/brands/apps/slack.svg"]')).toBeTruthy();
+  });
+
+  it("still auto-starts Slack workspace authorization when no workspace is connected yet", async () => {
+    apiMock.slackSetupOptions.mockResolvedValue({
+      defaultMethod: "managed",
+      managedAvailable: true,
+      workspaces: [],
+    });
+    await renderSetup(makeEndpoint(), { autoStart: true });
+
+    expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+    expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-authorize after Continue fails with manager reauthorization and workspaces refresh to empty", async () => {
+    let refreshFailed = false;
+    apiMock.slackSetupOptions.mockImplementation(async () => ({
+      defaultMethod: "managed",
+      managedAvailable: true,
+      workspaces: refreshFailed
+        ? []
+        : [{ grantId: GRANT_ID, workspaceId: "T0AJCURFA5D", workspaceName: "Dotta", userId: "U0AKNLJ4BNU" }],
+    }));
+    apiMock.provisionManagedSlack.mockImplementationOnce(async () => {
+      refreshFailed = true;
+      throw Object.assign(new Error("Reconnect your Slack workspace."), {
+        status: 422,
+        body: { error: "Reconnect your Slack workspace.", details: { code: "slack_manager_reauthorize" } },
+      });
+    });
+
+    await renderSetup(makeEndpoint(), { autoStart: true });
+    expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
+
+    const continueButton = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Continue"));
+    expect(continueButton).toBeTruthy();
+    await act(async () => { continueButton!.click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    // Failed provision + empty refreshed workspaces must wait for explicit Reconnect click.
+    expect(apiMock.provisionManagedSlack).toHaveBeenCalledTimes(1);
+    expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Reconnect your Slack workspace.");
+
+    const reconnectButton = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Reconnect Slack workspace"));
+    expect(reconnectButton).toBeTruthy();
+    await act(async () => { reconnectButton!.click(); });
+
+    expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+    expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
   });
 });
