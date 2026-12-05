@@ -185,6 +185,7 @@ function tryRedactJsonString(
   source: string,
   preserveTransferCapabilities: boolean,
   jsonDepth: number,
+  allowKeptPlaceholders: boolean,
 ): string | null {
   if (
     jsonDepth >= PAPERCLIP_MAX_NESTED_JSON_DEPTH ||
@@ -234,9 +235,11 @@ function tryRedactJsonString(
       continue;
     }
     if (topLevelStringDone) return null;
-    if (ch === JSON_KEPT_START_CODE) {
+    if (allowKeptPlaceholders && ch === JSON_KEPT_START_CODE) {
       const closeIndex = source.indexOf(JSON_KEPT_END, i + 1);
-      if (closeIndex < 0 || closeIndex >= end) return null;
+      if (closeIndex <= i + 1 || closeIndex >= end) return null;
+      const tokenBody = source.slice(i + 1, closeIndex);
+      if (!/^\d+$/.test(tokenBody)) return null;
       out.push(source.slice(i, closeIndex + 1));
       i = closeIndex + 1;
       pendingCredentialValue = false;
@@ -370,7 +373,13 @@ function redactString(
     ? protectSemanticStructuredTransferCapabilitiesInText(value)
     : null;
   const working = structured ? structured.text : value;
-  const jsonRedacted = tryRedactJsonString(working, preserveTransferCapabilities, jsonDepth);
+  const allowKeptPlaceholders = structured !== null && structured.text !== value;
+  const jsonRedacted = tryRedactJsonString(
+    working,
+    preserveTransferCapabilities,
+    jsonDepth,
+    allowKeptPlaceholders,
+  );
   if (jsonRedacted !== null) {
     return structured ? structured.restore(jsonRedacted) : jsonRedacted;
   }

@@ -112,6 +112,7 @@ describe("run-scoped semantic tool authority", () => {
     // JSON property names carrying credentials are still redacted, large 64-bit
     // integers preserve exact precision, and deeply nested JSON arrays never overflow.
     const credentialInKey = JSON.stringify({ "Bearer abcdefghijklmnop": "visible" });
+    const spoofedMarkerBody = `{"x":${String.fromCharCode(0xe002)}Bearer abcdefghijklmnop${String.fromCharCode(0xe003)}}`;
     const bigIntJson = '{"id":9007199254740993,"url":"https://example.com/files?token=opaque-secret-0123456789"}';
     const deeplyNestedArrays = `${"[".repeat(5000)}"https://example.com/files?token=opaque-secret-0123456789"${"]".repeat(5000)}`;
     for (const preserveTransferCapabilities of [false, true]) {
@@ -121,6 +122,13 @@ describe("run-scoped semantic tool authority", () => {
       ) as { body: string };
       expect(redactedKey.body).not.toContain("abcdefghijklmnop");
       expect(JSON.parse(redactedKey.body)).toEqual({ "[REDACTED]": "visible" });
+
+      const redactedSpoofedMarker = redactPaperclipSemanticValue(
+        { body: spoofedMarkerBody },
+        { preserveTransferCapabilities },
+      ) as { body: string };
+      expect(redactedSpoofedMarker.body).not.toContain("abcdefghijklmnop");
+      expect(redactedSpoofedMarker.body).toContain("[REDACTED]");
 
       const redactedBigInt = redactPaperclipSemanticValue(
         { body: bigIntJson },
