@@ -9,6 +9,13 @@
       "darkAsset": "/brands/apps/1password-dark.svg"
     },
     {
+      "slug": "adkit",
+      "provider": "AdKit",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adkit.svg",
+      "darkAsset": "/brands/apps/adkit-dark.svg"
+    },
+    {
       "slug": "agentmail",
       "provider": "AgentMail",
       "catalogVisible": true,

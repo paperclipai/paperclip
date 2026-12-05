@@ -63,6 +63,28 @@
       "liveProof": "not-run"
     },
     {
+      "app": "adkit",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "List, create and update AdKit projects; read connected ad platforms and assigned ad accounts; get a link that a person opens to connect an ad platform; read campaigns, ad groups, ads and results (spend, impressions, clicks, conversions) on Meta, Google, TikTok, LinkedIn, Reddit, Microsoft and X; create and change campaigns, ad groups and ads, which AdKit saves as drafts first, and publish drafts when the access level of the connection permits it; upload images and videos to an ad account; browse an ad library and keep advertiser watchlists and boards; generate ad images; read connected GA4, Search Console and Merchant Center data; read reference documentation; send feedback to AdKit. AdKit has one scope, mcp. The access level that the user chooses on the AdKit approval screen (Read-only, Draft only, or Draft + Publish) and the user's workspace role limit what the connection can do.",
+      "evidence": [
+        "https://adkit.so/features/ads-mcp",
+        "https://adkit.so/docs/agents/access-levels",
+        "https://adkit.so/docs/platforms",
+        "https://github.com/adkit/ads-mcp#tools",
+        "https://mcp.adkit.so/.well-known/oauth-protected-resource",
+        "https://mcp.adkit.so/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-03",
+      "liveProof": "2026-12-03, local instance with a loopback callback and a real AdKit account. Dynamic client registration and browser sign-in connected; the grant holds the scope mcp, an access token reference and a refresh token reference, and the stored expiry was 30 days after sign-in. Discovery returned 11 actions: 4 read, 3 write, 4 destructive. The connection was Read-only in AdKit. The board Test calls for adkit_help, adkit_projects (projects.list) and adkit_status each returned in less than 1 s; result values omitted. Health check and catalog refresh retained all 11 actions. A call with an agent from another company got HTTP 403. After removal the call returned tool_not_found. No token appeared in API responses or server logs.",
+      "evidenceLimit": "Board Test calls only; no agent run. No write or destructive tool was called. Token refresh, reconnect after removal and revocation in AdKit were not run. Sign-in needed two approvals in this run, and the cause was not isolated: the sign-in link was opened in the tab of the connect screen, not in the standard new window. Both approvals used the default access level; the entry in use was set to Read-only in AdKit before the first call. Registration probes returned HTTP 200 for a localhost callback, a Paperclip Cloud HTTPS callback and a self-hosted HTTPS callback; sign-in and calls from an HTTPS instance were not exercised."
+    },
+    {
       "app": "airtable",
       "method": "mcp-oauth",
       "auth": "oauth",
