@@ -40,6 +40,8 @@ import { listOpenRouterModels } from "../services/openrouter-models.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
+  OPENCODE_CREDENTIAL_ENV_KEYS,
+  OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS,
   aiConnectionBindingSchema,
   aiConnectionMetadataSchema,
   aiRoutingModel,
@@ -157,6 +159,7 @@ import {
   collectAgentAdapterWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { importAgentEnvironmentSkillsInBackground } from "../services/environment-skills.js";
 import { environmentService } from "../services/environments.js";
 
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -2369,9 +2372,8 @@ export function agentRoutes(
     claude_local: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
     codex_local: ["OPENAI_API_KEY", "CODEX_API_KEY"],
     grok_local: ["XAI_API_KEY"],
-    // OpenCode reaches its models through OpenRouter, the provider account
-    // AI connections bind for opencode_local.
-    opencode_local: ["OPENROUTER_API_KEY"],
+    // OpenCode reaches its models through provider API keys configured as env vars.
+    opencode_local: OPENCODE_CREDENTIAL_ENV_KEYS,
   };
 
   function isInheritableCredentialReference(value: unknown): value is Record<string, unknown> {
@@ -2423,10 +2425,50 @@ export function agentRoutes(
       claudeCredentialKeys.some((key) => existingEnv[key] !== undefined);
     if (childHasClaudeCredential) return noInheritance;
 
+    let keysToInherit: readonly string[] = credentialKeys;
+    if (harness === "opencode_local") {
+      // If the hire already supplies any OpenCode provider credential (including
+      // either Google alias key), inherit none so parent keys cannot override or
+      // conflict with the child's chosen provider.
+      const childHasOpenCodeCredential =
+        existingEnv !== null &&
+        credentialKeys.some((key) => existingEnv[key] !== undefined);
+      if (childHasOpenCodeCredential) return noInheritance;
+
+      const parentProviderGroups = Object.entries(OPENCODE_PROVIDER_CREDENTIAL_ENV_KEYS)
+        .filter(([, keys]) => keys.some((key) => isInheritableCredentialReference(parentEnv[key])));
+      if (parentProviderGroups.length === 0) return noInheritance;
+
+      const childModelProvider = asNonEmptyString(adapterConfig.model)?.split("/")[0]?.trim().toLowerCase();
+      const parentModelProvider = asNonEmptyString(asRecord(parent.adapterConfig)?.model)?.split("/")[0]?.trim().toLowerCase();
+      const matchedChildGroup = childModelProvider
+        ? parentProviderGroups.find(([provider]) => provider === childModelProvider)
+        : undefined;
+      if (matchedChildGroup) {
+        keysToInherit = matchedChildGroup[1];
+      } else if (childModelProvider) {
+        // The hire explicitly chose a model provider the parent holds no
+        // credential for; do not copy an unrelated provider key.
+        return noInheritance;
+      } else {
+        const matchedParentGroup = parentModelProvider
+          ? parentProviderGroups.find(([provider]) => provider === parentModelProvider)
+          : undefined;
+        if (matchedParentGroup) {
+          keysToInherit = matchedParentGroup[1];
+        } else if (parentProviderGroups.length === 1) {
+          keysToInherit = parentProviderGroups[0]![1];
+        } else {
+          // Ambiguous multi-provider parent with no model to disambiguate.
+          return noInheritance;
+        }
+      }
+    }
+
     const nextEnv: Record<string, unknown> = { ...(existingEnv ?? {}) };
     let inheritedFixedClaudeOAuthBinding = false;
     let changed = false;
-    for (const key of credentialKeys) {
+    for (const key of keysToInherit) {
       if (existingEnv && existingEnv[key] !== undefined) continue;
       const parentValue = parentEnv[key];
       if (!isInheritableCredentialReference(parentValue)) continue;
@@ -2747,7 +2789,11 @@ export function agentRoutes(
     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
     gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     kimi_local: ["KIMI_MODEL_API_KEY"],
-    opencode_local: ["PAPERCLIP_OPENCODE_PROVIDERS", "OPENCODE_AUTH_JSON"],
+    opencode_local: [
+      ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS.opencode_local,
+      "PAPERCLIP_OPENCODE_PROVIDERS",
+      "OPENCODE_AUTH_JSON",
+    ],
   };
   const POOL_AUTH_OVERRIDE_ENV_KEYS = [
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "PAPERCLIP_OPENCODE_PROVIDERS", "OPENCODE_AUTH_JSON",
@@ -3511,9 +3557,29 @@ export function agentRoutes(
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
         return;
       }
+      const testCredentialKeys = new Set(Object.keys(req.body.testCredentials ?? {}));
+      if (testCredentialKeys.has("GEMINI_API_KEY")) testCredentialKeys.add("GOOGLE_GENERATIVE_AI_API_KEY");
+      if (testCredentialKeys.has("GOOGLE_GENERATIVE_AI_API_KEY")) testCredentialKeys.add("GEMINI_API_KEY");
+      const adapterConfigForSecretResolution = (() => {
+        if (testCredentialKeys.size === 0) return adapterConfigForTest;
+        const next: Record<string, unknown> = { ...adapterConfigForTest };
+        if (next.env && typeof next.env === "object" && !Array.isArray(next.env)) {
+          const filteredEnv = Object.fromEntries(
+            Object.entries(next.env as Record<string, unknown>).filter(
+              ([key]) => !testCredentialKeys.has(key),
+            ),
+          );
+          if (Object.keys(filteredEnv).length > 0) next.env = filteredEnv;
+          else delete next.env;
+        }
+        if (type === "hermes_gateway" && testCredentialKeys.has("API_SERVER_KEY")) {
+          delete next.apiKey;
+        }
+        return next;
+      })();
       const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
         companyId,
-        adapterConfigForTest,
+        adapterConfigForSecretResolution,
         { strictMode: strictSecretsMode, adapterType: type },
       );
       // Prospective, non-persisted config: resolve the acting user's own user
@@ -3553,7 +3619,7 @@ export function agentRoutes(
           const selectedEnvironment = await environmentsSvc.getById(requestedEnvironmentId);
           const environmentEnv = Object.fromEntries(
             Object.entries(aiBinding ? stripAiAuthBindings(selectedEnvironment?.envVars) : parseObject(selectedEnvironment?.envVars)).filter(
-              ([key]) => !isForbiddenConfigEnvKey(key),
+              ([key]) => !isForbiddenConfigEnvKey(key) && !testCredentialKeys.has(key),
             ),
           );
           if (Object.keys(environmentEnv).length > 0) {
@@ -5119,6 +5185,7 @@ export function agentRoutes(
         if (!(await assertAgentReadAllowed(req, res, createdAgent))) return;
         await assertCanReadConfigurations(req, companyId);
       }
+      importAgentEnvironmentSkillsInBackground(db, createdAgent);
       res.status(201).json({ ...redactAgentRowForResponse(createdAgent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
       return;
     }
@@ -5986,6 +6053,7 @@ export function agentRoutes(
 
     const actor = getActorInfo(req);
     const updateOptions = {
+      responsibleUserId: responsibleUserForAiRequest(req),
       expectedConfigurationRevision,
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
@@ -6035,7 +6103,7 @@ export function agentRoutes(
     const existing = await getAccessibleAgent(req, res, id);
     if (!existing) return;
     await assertCanConfigureAgentSetup(req, existing);
-    const agent = await svcLifecycle.retry(id);
+    const agent = await svcLifecycle.retry(id, responsibleUserForAiRequest(req));
     if (!agent) { res.status(404).json({ error: "Agent not found" }); return; }
     const actor = getActorInfo(req);
     await logActivity(db, { companyId: agent.companyId, actorType: actor.actorType, actorId: actor.actorId,

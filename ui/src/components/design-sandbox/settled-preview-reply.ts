@@ -9,5 +9,5 @@ export function settledPreviewReply(response: TaskChatMessageItem, entries: Para
     id: `${runId}:turn`, kind: "turn", settled: true, historical: true,
     items: settledRunChildren(parsed), summary: buildTurnSummary(entries, { durationMs, failed }),
   };
-  return attachSettledTurns([response, turn], new Map([[turn.id, { agentKey: "synthetic-agent", agentName: response.authorName, parts: [{ entries, durationMs, failed }] }]]));
+  return attachSettledTurns([response, turn], new Map([[turn.id, { agentKey: "synthetic-agent", agentName: response.authorName, anchorCommentId: null, parts: [{ entries, durationMs, failed }] }]]));
 }

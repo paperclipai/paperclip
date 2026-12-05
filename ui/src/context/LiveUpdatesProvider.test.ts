@@ -2475,6 +2475,13 @@ describe("activity toast attribution", () => {
       expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: details }, viewer)).toBeNull();
     }
   });
+  it("does not announce title changes", () => {
+    for (const details of [{ titleChanged: true }, { title: "Renamed task" }]) {
+      expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: details }, viewer)).toBeNull();
+    }
+    const toast = build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: { titleChanged: true, priority: "high" } }, viewer);
+    expect(toast?.body).toBe("Alex Example set priority to high");
+  });
   it("does not fall back to raw details when the server projected an empty update", () => {
     expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", notificationDetails: {}, details: { status: "done" } }, viewer)).toBeNull();
   });

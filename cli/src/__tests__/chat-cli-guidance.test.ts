@@ -68,6 +68,7 @@ describe("chat CLI guidance", () => {
 
   it("names only commands, arguments and flags this CLI supports", () => {
     for (const command of commands) expect(command.error, command.path).toBeUndefined();
+    expect(resolve(program, "issue create --project-id <projectId> --title <title>").error).toBeUndefined();
   });
 
   it("detects an invented command or flag", () => {
@@ -75,6 +76,6 @@ describe("chat CLI guidance", () => {
     expect(resolve(program, "context select <name>").error).toMatch(/unknown subcommand select/);
     expect(resolve(program, "issue document:get <task> and more").error).toMatch(/missing arguments/);
     expect(resolve(program, "context set --profile --use").error).toMatch(/missing value for --profile/);
-    expect(resolve(program, "issue create --project-id <projectId> creates").error).toMatch(/missing required --company-id/);
+    expect(resolve(program, "issue create --project-id <projectId> creates").error).toMatch(/missing required --title/);
   });
 });

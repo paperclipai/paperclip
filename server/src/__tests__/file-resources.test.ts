@@ -362,6 +362,39 @@ describeEmbeddedPostgres("workspace file resources", () => {
     expect(Buffer.compare(downloaded.body as Buffer, bytes)).toBe(0);
   });
 
+  it("downloads workspace files whose names are not Latin-1", async () => {
+    const { projectRoot, executionRoot } = await makeWorkspace();
+    const graph = await seedGraph(db, { projectRoot, executionRoot });
+    const filename = "Screenshot 10.32.55 PM ロゴ.bin";
+    const bytes = Buffer.from([0, 1, 2, 3]);
+    await fs.writeFile(path.join(projectRoot, filename), bytes);
+
+    const app = createApp(db, {
+      type: "board",
+      userId: "board-user",
+      companyIds: [graph.companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+
+    const downloaded = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/content`)
+      .query({ workspace: "project", path: filename, download: "1" })
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+        res.on("end", () => callback(null, Buffer.concat(chunks)));
+      });
+
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.headers["content-type"]).toBe("application/octet-stream");
+    expect(downloaded.headers["content-disposition"]).toBe(
+      `attachment; filename="Screenshot 10.32.55?PM ??.bin"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    );
+    expect(Buffer.compare(downloaded.body as Buffer, bytes)).toBe(0);
+  });
+
   it("falls back from an execution workspace miss to the project workspace", async () => {
     const { projectRoot, executionRoot } = await makeWorkspace();
     const graph = await seedGraph(db, { projectRoot, executionRoot });

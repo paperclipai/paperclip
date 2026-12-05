@@ -24,6 +24,7 @@ import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHa
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import * as codexAdapter from "@paperclipai/adapter-codex-local/server";
@@ -107,6 +108,94 @@ describe("managed AI connections", () => {
       expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider });
     } finally { await runtime.cleanup(); }
     await expect(prepareManagedAiRuntime(db, { ...piInput, config: { ...piInput.config, env: { PAPERCLIP_PI_PROVIDERS: "{}" } } })).rejects.toThrow("routing is incompatible");
+  });
+
+  it.each([
+    { adapterType: "opencode_local", config: { model: "google/gemini-2.5-flash" } },
+    { adapterType: "paperclip_runner", config: { provider: "opencode", model: "google/gemini-2.5-flash" } },
+  ] as const)("prepares OpenCode ($adapterType) with an Antigravity Google API key in both GEMINI_API_KEY and GOOGLE_GENERATIVE_AI_API_KEY", async ({ adapterType, config }) => {
+    const owner = `opencode-google-${adapterType}`;
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const token = "fixture-antigravity-gemini-key";
+    const account = await service.save(companyId, owner, {
+      provider: "google",
+      method: "api_key",
+      ownership: "personal",
+      name: owner,
+      apiKey: token,
+      allAgents: true,
+      agentIds: [],
+    }, token);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType,
+      binding: { provider: "google", method: "api_key", mode: "delegated", ...account },
+      config: { ...config, env: { OPENAI_API_KEY: "stale-openai", OPENROUTER_API_KEY: "stale-openrouter" } },
+    });
+    try {
+      expect(runtime.config.env).toMatchObject({
+        GEMINI_API_KEY: token,
+        GOOGLE_GENERATIVE_AI_API_KEY: token,
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENAI_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+      });
+      expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider: "google", method: "api_key" });
+    } finally {
+      await runtime.cleanup();
+    }
+  });
+
+  it("defaults OpenCode hires to the model-matching API-key connection while honoring direct and custom auth overrides", () => {
+    const manager = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
+    const router = { mode: "router", connectionId: randomUUID() } as const;
+
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash" }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("paperclip_runner", { provider: "opencode", model: "anthropic/claude-sonnet-4-5" }, manager)).toEqual({
+      provider: "anthropic",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GENERATIVE_AI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { PAPERCLIP_OPENCODE_PROVIDERS: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "groq/llama-3.3-70b-versatile", env: { GROQ_API_KEY: "explicit" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "user_secret_ref", key: "GEMINI_API_KEY", version: "latest" } } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "secret_ref", secretId: randomUUID(), version: "latest" } } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: { type: "user_secret_ref", key: "OPENCODE_AUTH_JSON", version: "latest" } } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("codex_local", { model: "gpt-5", env: { OPENAI_API_KEY: { type: "user_secret_ref", key: "OPENAI_API_KEY", version: "latest" } } }, manager)).toBeUndefined();
+
+    // Non-OpenCode provider config keys and blank values must not drop inherited OpenCode connections.
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GEMINI_BASE_URL: "https://generativelanguage.example.test" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "", GOOGLE_GENERATIVE_AI_API_KEY: { type: "plain", value: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "user_secret_ref", key: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { ANTHROPIC_BASE_URL: "https://proxy.example.test", CLAUDE_CONFIG_DIR: "/tmp/claude" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "openai/gpt-5", env: { OPENAI_BASE_URL: "https://proxy.example.test", CODEX_HOME: "/tmp/codex" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key", GOOGLE_GEMINI_BASE_URL: "https://proxy.example.test" } }, router)).toEqual(router);
   });
 
   it.each([200, 401])("reverifies native Pi OpenRouter keys without requiring the Legacy Pi CLI (HTTP %s)", async status => {

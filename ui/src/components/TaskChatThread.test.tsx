@@ -33,6 +33,7 @@ import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { HeartbeatRun } from "@paperclipai/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
 import { ApiError } from "@/api/api-error";
+import * as runAnswerVisibility from "@/lib/run-answer-visibility";
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
@@ -955,10 +956,77 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     expect(editor?.textContent).toBe("Keep this draft");
   });
 
-  it.each(["running", "failed", "no-reply", "placeholder", "chat", "yielded", "no-presentation", "progress"])("hydrates compact output when it is required (%s)", (scenario) => {
+  it("defers completed saved-reply runs in persistent agent chats while still hydrating required chat runs", async () => {
+    const savedProps = {
+      issueId: "saved-chat", compactHistory: true, conversationMode: true, onAdd: async () => {},
+      linkedRuns: [{ ...retryRun, runId: "saved-run", status: "succeeded", startedAt: retryRun.createdAt }],
+      comments: [{ ...createLongThreadComments()[3], id: "saved-answer", authorType: "agent" as const,
+        authorAgentId: "agent-1", body: "Saved chat reply", runId: "saved-run" }],
+    };
+    render(<TaskChatThread {...savedProps} />);
+    await settleThreadLayout();
+    expect(container.textContent).toContain("Saved chat reply");
+    expect(transcriptHookRuns.native.at(-1)).toEqual([]);
+    expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
+    render(<TaskChatThread {...savedProps} linkedRuns={[{ ...retryRun, runId: "live-chat-run", status: "running", startedAt: retryRun.createdAt }]} />);
+    expect((runtimeMode === "native" ? transcriptHookRuns.native : transcriptHookRuns.legacy).at(-1)).toMatchObject([{ id: "live-chat-run" }]);
+  });
+
+  it("defers 300 completed chat runs with linear indexing and no extra work on unchanged re-render", async () => {
+    const baseComment = createLongThreadComments()[3];
+    const runCount = 300;
+    const linkedRuns = Array.from({ length: runCount }, (_, index) => {
+      const ts = new Date(Date.UTC(2026, 7, 25, 18, 0, index)).toISOString();
+      return {
+        ...retryRun,
+        runId: `bulk-run-${index}`,
+        status: "succeeded",
+        createdAt: ts,
+        startedAt: ts,
+      };
+    });
+    const comments = Array.from({ length: runCount }, (_, index) => ({
+      ...baseComment,
+      id: `bulk-answer-${index}`,
+      authorType: "agent" as const,
+      authorAgentId: "agent-1",
+      body: `Saved reply ${index}`,
+      runId: `bulk-run-${index}`,
+      createdAt: new Date(Date.UTC(2026, 7, 25, 18, 0, index)),
+      updatedAt: new Date(Date.UTC(2026, 7, 25, 18, 0, index)),
+    }));
+    const onAdd = async () => {};
+    const indexSpy = vi.spyOn(runAnswerVisibility, "indexVisibleAgentCommentIdsByRun");
+    const lookupSpy = vi.spyOn(runAnswerVisibility, "hasIndexedVisibleRunAnswer");
+    try {
+      const props = {
+        issueId: "bulk-saved-chat",
+        compactHistory: true,
+        conversationMode: true,
+        onAdd,
+        linkedRuns,
+        comments,
+      };
+      render(<TaskChatThread {...props} />);
+      await settleThreadLayout();
+      expect(transcriptHookRuns.native.at(-1)).toEqual([]);
+      expect(transcriptHookRuns.legacy.at(-1)).toEqual([]);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(lookupSpy).toHaveBeenCalledTimes(runCount);
+
+      // An unchanged re-render must reuse the memoized deferral result.
+      render(<TaskChatThread {...props} />);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(lookupSpy).toHaveBeenCalledTimes(runCount);
+    } finally {
+      indexSpy.mockRestore();
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it.each(["running", "failed", "no-reply", "placeholder", "yielded", "no-presentation", "progress"])("hydrates compact output when it is required (%s)", (scenario) => {
     const props = {
       issueId: "required-output", compactHistory: true, onAdd: async () => {}, onExpandHistory: vi.fn(),
-      conversationMode: scenario === "chat",
       linkedRuns: [{ ...retryRun, runId: "saved-run", status: ["running", "failed"].includes(scenario) ? scenario : "succeeded", startedAt: retryRun.createdAt,
         resultJson: scenario === "yielded" ? { nativeResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded" } }
           : scenario === "no-presentation" ? { presentationDecision: { schema: "paperclip.run_presentation_decision.v1", commentId: null } }
@@ -6349,4 +6417,112 @@ it("explains a missing provider runtime with an installation repair", () => {
   flushSync(() => toggle.click());
   expect(container.textContent).toContain("Reinstall or rebuild Paperclip");
   expect(container.textContent).toContain("test the agent's runtime");
+});
+
+it("keeps each consecutive native runner turn's progress commentary on its own reply instead of stacking onto the latest message", () => {
+  nativeTranscriptState.transcriptByRun.set("codie-run-1", [
+    assistantEntry("2026-12-04T17:18:17.000Z", "I'll check the setup task's final notes.", "progress"),
+    assistantEntry("2026-12-04T17:18:39.000Z", "PAP-7268 is complete (first update).", "final"),
+  ]);
+  nativeTranscriptState.transcriptByRun.set("codie-run-2", [
+    assistantEntry("2026-12-04T17:52:43.000Z", "I'll check the latest saved result for PAP-7268.", "progress"),
+    assistantEntry("2026-12-04T17:53:12.000Z", "PAP-7268 is Done (second update).", "final"),
+  ]);
+
+  const codie = { id: "agent-codie", name: "Codie", urlKey: "codie", icon: null } as unknown as Agent;
+  renderThread({
+    issueId: "chat-codie",
+    conversationMode: true,
+    agentMap: new Map([[codie.id, codie]]),
+    comments: [
+      {
+        id: "reply-1",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "PAP-7268 is complete (first update).",
+        presentation: null,
+        metadata: null,
+        runId: "codie-run-1",
+        createdByRunId: "codie-run-1",
+        createdAt: new Date("2026-12-04T17:18:41.000Z"),
+        updatedAt: new Date("2026-12-04T17:18:41.000Z"),
+      },
+      {
+        id: "cross-task-msg",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "- Native recovery PR #23696 merged.",
+        presentation: null,
+        metadata: {
+          version: 1,
+          sections: [],
+          chatMessage: {
+            sourceTaskId: "task-7354",
+            sourceTaskIdentifier: "PAP-7354",
+            sourceRunId: "other-task-run",
+            contentHash: "hash-1",
+          },
+        },
+        runId: "other-task-run",
+        createdByRunId: "other-task-run",
+        createdAt: new Date("2026-12-04T17:35:00.000Z"),
+        updatedAt: new Date("2026-12-04T17:35:00.000Z"),
+      },
+      {
+        id: "reply-2",
+        companyId: "company-1",
+        issueId: "chat-codie",
+        authorType: "agent",
+        authorAgentId: codie.id,
+        authorUserId: null,
+        body: "PAP-7268 is Done (second update).",
+        presentation: null,
+        metadata: null,
+        runId: "codie-run-2",
+        createdByRunId: "codie-run-2",
+        createdAt: new Date("2026-12-04T17:53:15.000Z"),
+        updatedAt: new Date("2026-12-04T17:53:15.000Z"),
+      },
+    ],
+    onAdd: async () => {},
+    linkedRuns: [
+      {
+        runId: "codie-run-1",
+        runtimeMode: "native",
+        status: "succeeded",
+        agentId: codie.id,
+        agentName: "Codie",
+        adapterType: "paperclip_runner",
+        createdAt: "2026-12-04T17:17:24.000Z",
+        startedAt: "2026-12-04T17:17:24.000Z",
+        finishedAt: "2026-12-04T17:18:39.000Z",
+        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+      },
+      {
+        runId: "codie-run-2",
+        runtimeMode: "native",
+        status: "succeeded",
+        agentId: codie.id,
+        agentName: "Codie",
+        adapterType: "paperclip_runner",
+        createdAt: "2026-12-04T17:52:00.000Z",
+        startedAt: "2026-12-04T17:52:00.000Z",
+        finishedAt: "2026-12-04T17:53:12.000Z",
+        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+      },
+    ],
+  });
+
+  const firstCommentEl = container.querySelector("#comment-reply-1");
+  const secondCommentEl = container.querySelector("#comment-reply-2");
+  expect(firstCommentEl?.textContent).toContain("I'll check the setup task's final notes.");
+  expect(firstCommentEl?.textContent).not.toContain("I'll check the latest saved result for PAP-7268.");
+  expect(secondCommentEl?.textContent).toContain("I'll check the latest saved result for PAP-7268.");
+  expect(secondCommentEl?.textContent).not.toContain("I'll check the setup task's final notes.");
 });

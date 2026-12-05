@@ -1059,6 +1059,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   padding-bottom: 0;
 }
 
+/* Reading away from the latest message tucks the composer away with
+   the auto-hiding bottom nav so the thread takes the full height; heading back
+   toward the latest message brings both back. The shell clips the dock as it
+   slides below the main column. Typing (keyboard open) never collapses it. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    visibility 0s;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
+  padding-bottom: 0;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--sz-safe-bottom) + var(--spacing) * 3);
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-mobile-nav-enter: 0ms;
@@ -2340,18 +2371,46 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   padding-left: 1.6em;
 }
 
+.paperclip-mdxeditor-content li > ul,
+.paperclip-mdxeditor-content li > ol {
+  margin: 0.25em 0;
+}
+
 .paperclip-mdxeditor-content ul {
   list-style: disc;
+}
+
+.paperclip-mdxeditor-content ul ul {
+  list-style-type: circle;
+}
+
+.paperclip-mdxeditor-content ul ul ul {
+  list-style-type: square;
 }
 
 .paperclip-mdxeditor-content ol {
   list-style: decimal;
 }
 
+.paperclip-mdxeditor-content ol ol {
+  list-style-type: lower-alpha;
+}
+
+.paperclip-mdxeditor-content ol ol ol {
+  list-style-type: lower-roman;
+}
+
 .paperclip-mdxeditor-content li {
   display: list-item;
   margin: 0.3em 0;
   line-height: inherit;
+}
+
+.paperclip-mdxeditor-content li[class*="_nestedListItem_"],
+.paperclip-mdxeditor-content li:has(> ul:only-child),
+.paperclip-mdxeditor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
 }
 
 .paperclip-mdxeditor-content li::marker {

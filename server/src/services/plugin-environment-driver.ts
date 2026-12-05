@@ -86,10 +86,11 @@ export async function agentsNeedSetupForEnvironmentChange(db: Db, before: AgentE
   const usesEnvironment = or(users.environmentId ? eq(agents.defaultEnvironmentId, users.environmentId) : undefined,
     users.inheritsDefault ? isNull(agents.defaultEnvironmentId) : undefined);
   if (!usesEnvironment) return false;
-  const unprepared = previous?.pluginId === target.pluginId ? undefined
+  const changesDriver = previous?.pluginId === target.pluginId;
+  const unprepared = changesDriver ? undefined
     : sql`not coalesce(${agents.lifecycleRequiredPluginIds}, '[]'::jsonb) @> ${JSON.stringify([target.pluginId])}::jsonb`;
   const [waiting] = await db.select({ id: agents.id }).from(agents).where(and(usesEnvironment,
-    inArray(agents.lifecycleState, ["ready", "verifying"]), unprepared)).limit(1);
+    inArray(agents.lifecycleState, changesDriver ? ["ready", "preparing", "verifying"] : ["ready", "verifying"]), unprepared)).limit(1);
   return Boolean(waiting);
 }
 

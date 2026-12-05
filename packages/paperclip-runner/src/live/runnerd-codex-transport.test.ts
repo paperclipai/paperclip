@@ -3099,6 +3099,52 @@ it("passes only the Anthropic credential to Claude Managed runnerd", () => {
   expect(environment.DATABASE_URL).toBeUndefined();
 });
 
+it("forwards direct OpenCode provider API keys without leaking Paperclip controller credentials", () => {
+  const environment = createCapabilityRunnerdProviderEnvironment({
+    provider: "opencode",
+    options: {
+      provider: "opencode",
+      environment: {
+        PATH: "/bin",
+        OPENROUTER_API_KEY: "openrouter-canary",
+        OPENAI_API_KEY: "openai-canary",
+        ANTHROPIC_API_KEY: "anthropic-canary",
+        GEMINI_API_KEY: "gemini-canary",
+        GOOGLE_GENERATIVE_AI_API_KEY: "google-genai-canary",
+        XAI_API_KEY: "xai-canary",
+        GROQ_API_KEY: "groq-canary",
+        OPENCODE_API_KEY: "opencode-canary",
+        PAPERCLIP_API_KEY: "must-not-reach-provider",
+        DATABASE_URL: "must-not-reach-provider",
+      },
+    },
+    identity: {
+      runnerInstanceId: "runner-1",
+      environmentLeaseId: "lease-1",
+      runId: "run-1",
+      normalizedSessionId: "session-1",
+      turnId: "turn-1",
+      itemId: "item-1",
+    },
+    codexHome: "/isolated/codex-home",
+    runtimeContextPath: "/isolated/runtime-context.json",
+    hasRuntimeContext: false,
+  });
+  expect(environment).toMatchObject({
+    PATH: "/bin",
+    OPENROUTER_API_KEY: "openrouter-canary",
+    OPENAI_API_KEY: "openai-canary",
+    ANTHROPIC_API_KEY: "anthropic-canary",
+    GEMINI_API_KEY: "gemini-canary",
+    GOOGLE_GENERATIVE_AI_API_KEY: "google-genai-canary",
+    XAI_API_KEY: "xai-canary",
+    GROQ_API_KEY: "groq-canary",
+    OPENCODE_API_KEY: "opencode-canary",
+  });
+  expect(environment.PAPERCLIP_API_KEY).toBeUndefined();
+  expect(environment.DATABASE_URL).toBeUndefined();
+});
+
 it("uses file-backed AWS workload identity without forwarding access keys or Paperclip tokens", () => {
   const environment = createCapabilityRunnerdProviderEnvironment({
     provider: "aws_agentcore",
