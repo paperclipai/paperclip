@@ -188,7 +188,7 @@ it.each(["lost", "unreachable"] as const)("recovers a %s GitHub bridge after its
     timeout: 15_000,
   });
   expect(result.stdout).toBe("fixture-recovered");
-  expect(result.stderr).toBe("");
+  expect(result.stderr).toBe("Paperclip: GitHub ignored caller-set GH_TOKEN; managed git and gh use only the GitHub connection's credential.\n");
   expect(b.resolveCredentials.mock.calls.map(([binding]) => binding.runId)).toEqual(["recovered"]);
   release();
 }, 30_000);
