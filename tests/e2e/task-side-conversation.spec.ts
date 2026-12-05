@@ -415,6 +415,135 @@ test("a source access denial hides previously loaded side conversation content",
   await page.route(`**/api/issues/${source.id}/recent-comments`, route => route.fulfill({
     status: 403, json: { error: "Forbidden" },
   }));
-  await expect(side.getByRole("alert")).toContainText("Could not load task conversation", { timeout: 12_000 });
-  await expect(side.getByText("Previously visible source message", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Task conversation" }).getByRole("alert")).toBeVisible({ timeout: 12_000 });
+  await expect(page.getByText("Previously visible source message", { exact: true })).toHaveCount(0);
+});
+
+for (const scope of ["leaf", "subtree", "inherited"] as const) {
+  test(`a side conversation uses the shared pause takeover for a ${scope} hold`, async ({ page, request }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const inherited = scope === "inherited";
+    const mainCompany = await read(await request.post("/api/companies", { data: { name: "Open tasks" } }));
+    const sourceCompany = inherited
+      ? await read(await request.post("/api/companies", { data: { name: "Paused tasks" } }))
+      : mainCompany;
+    const main = await read(await request.post(`/api/companies/${mainCompany.id}/issues`, { data: { title: "Main task" } }));
+    const root = await read(await request.post(`/api/companies/${sourceCompany.id}/issues`, { data: { title: "Pause owner" } }));
+    const child = scope !== "leaf"
+      ? await read(await request.post(`/api/companies/${sourceCompany.id}/issues`, { data: { title: "Paused child", parentId: root.id } }))
+      : null;
+    const source = inherited ? child : root;
+    const mainPath = `/${mainCompany.issuePrefix}/issues/${main.identifier}`;
+    const sourcePath = `/${sourceCompany.issuePrefix}/issues/${source.identifier}`;
+    await read(await request.post(`/api/issues/${source.id}/comments`, { data: { body: "A message before the pause." } }));
+    await read(await request.post(`/api/issues/${main.id}/comments`, { data: { body: `[Open paused conversation](${sourcePath})` } }));
+    const pause = () => request.post(`/api/issues/${root.id}/tree-holds`, { data: { mode: "pause" } }).then(read);
+    const initialHold = scope !== "subtree" ? (await pause()).hold : null;
+    await page.goto(mainPath);
+    await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open paused conversation" }).first().click();
+    const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+    await expect(side.getByText("A message before the pause.")).toBeVisible();
+    if (scope === "subtree") {
+      await expect(side.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible();
+      await pause();
+    }
+    const takeover = side.getByTestId("paused-composer-takeover");
+    await expect(takeover).toBeVisible();
+    await expect(takeover.getByRole("heading")).toHaveText(inherited ? "Subtree is paused." : "Task is paused.");
+    await expect(side.getByTestId("task-chat-composer-input")).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
+    if (inherited) {
+      await expect(takeover.getByRole("link", { name: "Resume subtree" })).toHaveAttribute(
+        "href", `/${sourceCompany.issuePrefix}/issues/${root.id}`,
+      );
+      await read(await request.post(`/api/issues/${root.id}/tree-holds/${initialHold.id}/release`, { data: {} }));
+      await expect(side.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: 12_000 });
+      await expect(takeover).toHaveCount(0);
+    } else {
+      await expect(takeover.getByText("Open the task to review and resume work.")).toBeVisible();
+      await takeover.getByRole("link", { name: "Open task to resume" }).click();
+      await expect(page).toHaveURL(new RegExp(`${sourcePath}$`));
+      await expect(page.getByTestId("paused-composer-takeover").getByRole("button", {
+        name: scope === "subtree" ? "Resume subtree" : "Resume task", exact: true,
+      })).toBeVisible();
+    }
+  });
+}
+
+test("a side conversation preserves messages, drafts, and an open request when refresh fails", async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const current = await read(await request.post("/api/companies", { data: { name: "Current requests" } }));
+  const other = await read(await request.post("/api/companies", { data: { name: "Related requests" } }));
+  const main = await read(await request.post(`/api/companies/${current.id}/issues`, { data: { title: "Current task" } }));
+  const source = await read(await request.post(`/api/companies/${other.id}/issues`, { data: { title: "Related task" } }));
+  const mainPath = `/${current.issuePrefix}/issues/${main.identifier}`;
+  const sourceEndpoint = `/api/issues/${source.id}`;
+  await read(await request.post(`${sourceEndpoint}/comments`, { data: { body: "Previously loaded message." } }));
+  await read(await request.post(`${sourceEndpoint}/interactions`, { data: {
+    kind: "request_confirmation",
+    title: "Confirm a change",
+    continuationPolicy: "none",
+    payload: { version: 1, prompt: "Is the change ready?", rejectLabel: "Request a revision", rejectRequiresReason: true },
+  } }));
+  await read(await request.post(`/api/issues/${main.id}/comments`, { data: {
+    body: `[Open related request](/${other.issuePrefix}/issues/${source.identifier})`,
+  } }));
+  await page.goto(mainPath);
+  await page.locator(`a[href$="/issues/${source.identifier}"]`).filter({ hasText: "Open related request" }).first().click();
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  const editor = side.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
+  await editor.fill("Keep the draft here");
+  await side.getByRole("button", { name: "Open request: Confirm a change" }).click();
+  await side.getByRole("button", { name: "Request a revision", exact: true }).click();
+  const note = side.getByPlaceholder("Add a short note");
+  await note.fill("Keep the request form here");
+
+  let failingEndpoint: string | null = null;
+  let status = 500;
+  await page.route(url => url.pathname === `${sourceEndpoint}/recent-comments` || url.pathname === `${sourceEndpoint}/interactions`, route => {
+    return route.request().method() === "GET" && new URL(route.request().url()).pathname === failingEndpoint
+      ? route.fulfill({ status, json: { error: "Request unavailable" } })
+      : route.continue();
+  });
+  const retry = side.getByRole("button", { name: "Retry", exact: true });
+  for (const resource of ["recent-comments", "interactions"]) {
+    failingEndpoint = `${sourceEndpoint}/${resource}`;
+    await expect(retry).toBeVisible({ timeout: 20_000 });
+    await expect(side.getByText("Previously loaded message.")).toBeVisible();
+    await expect(editor).toHaveText("Keep the draft here");
+    await expect(note).toHaveValue("Keep the request form here");
+    const recoveredEndpoint = failingEndpoint;
+    const recovered = page.waitForResponse(response =>
+      new URL(response.url()).pathname === recoveredEndpoint && response.status() === 200);
+    failingEndpoint = null;
+    await retry.click();
+    await recovered;
+    await expect(retry).toHaveCount(0);
+    await expect(note).toHaveValue("Keep the request form here");
+  }
+
+  status = 403;
+  failingEndpoint = `${sourceEndpoint}/interactions`;
+  const denied = page.getByRole("region", { name: "Task conversation" });
+  await expect(denied.getByRole("alert")).toBeVisible({ timeout: 12_000 });
+  await expect(page.getByText("Previously loaded message.")).toHaveCount(0);
+  await expect(note).toHaveCount(0);
+  const deniedRetry = denied.getByRole("button", { name: "Retry", exact: true });
+  status = 500;
+  let retryFailures = 0;
+  const failedRetry = page.waitForResponse(response => {
+    if (new URL(response.url()).pathname !== failingEndpoint || response.status() !== 500) return false;
+    retryFailures += 1;
+    return retryFailures === 3;
+  });
+  await deniedRetry.click();
+  await failedRetry;
+  await expect(deniedRetry).toBeEnabled({ timeout: 12_000 });
+  await expect(page.getByText("Previously loaded message.")).toHaveCount(0);
+  await expect(note).toHaveCount(0);
+  failingEndpoint = null;
+  await deniedRetry.click();
+  await expect(side.getByText("Previously loaded message.")).toBeVisible();
+  await expect(side.getByRole("alert")).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
 });

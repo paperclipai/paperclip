@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssueComment } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { activityApi } from "@/api/activity";
-import { ApiError } from "@/api/client";
-import { describeError } from "@/api/errors";
+import { classifyError, describeError } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { TaskChatThread } from "@/components/TaskChatThread";
@@ -23,6 +22,10 @@ import { nativeConversationCandidateRunIds, nativeConversationContinuationStarte
 
 const EMPTY_COMMENTS: IssueComment[] = [];
 
+function isReadDenied(error: Error | null | undefined): error is Error {
+  return Boolean(error && ["auth", "forbidden", "not_found"].includes(classifyError(error)));
+}
+
 export function TaskConversationPanel({ issue, target, requestId, currentUserId, onResponse, onOpenFile, onOpenFolder }: {
   issue: Issue;
   target?: TaskConversationTarget;
@@ -35,14 +38,46 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const { id, companyId } = issue;
   const { companies } = useCompany();
   const companyPrefix = companies.find(company => company.id === companyId)?.issuePrefix ?? target?.companyPrefix;
-  const sourceHref = `${companyPrefix ? `/${encodeURIComponent(companyPrefix)}` : ""}/issues/${encodeURIComponent(issue.identifier ?? id)}`;
+  const taskBase = `${companyPrefix ? `/${encodeURIComponent(companyPrefix)}` : ""}/issues`;
+  const sourceHref = `${taskBase}/${encodeURIComponent(issue.identifier ?? id)}`;
   const client = useQueryClient();
+  const readKeys = useMemo(() => ({
+    comments: getIssueRecentCommentsQueryOptions(client, id),
+    interactions: queryKeys.issues.interactions(id),
+    detail: queryKeys.issues.detail(id),
+    pause: ["issues", "tree-control-state", id] as const,
+  }), [client, id]);
+  const [deniedReads, setDeniedReads] = useState(() => new Map<string, Error>());
+  useEffect(() => {
+    const cache = client.getQueryCache();
+    const keys = [readKeys.comments.queryKey, readKeys.interactions, readKeys.detail, readKeys.pause];
+    const hashes = new Set(keys.map(hashKey));
+    const store = (hash: string, error?: Error) => {
+      setDeniedReads(previous => {
+        if (previous.get(hash) === error) return previous;
+        const next = new Map(previous);
+        if (error) next.set(hash, error);
+        else next.delete(hash);
+        return next;
+      });
+    };
+    for (const key of keys) {
+      const error = client.getQueryState(key)?.error;
+      if (isReadDenied(error)) store(hashKey(key), error);
+    }
+    return cache.subscribe(event => {
+      if (event.type !== "updated" || !hashes.has(event.query.queryHash)) return;
+      const { action } = event;
+      if (action.type === "error" && isReadDenied(action.error)) store(event.query.queryHash, action.error);
+      if (action.type === "success" && !action.manual) store(event.query.queryHash);
+    });
+  }, [client, readKeys]);
   const container = useRef<HTMLDivElement>(null);
   const [responseId, setResponseId] = useState<string | undefined>(target?.interactionId);
   const hasLiveConnection = useHasCompanyLiveConnection(companyId);
   const conversationRefetchInterval = hasLiveConnection ? false : 5000;
   const comments = useQuery({
-    ...getIssueRecentCommentsQueryOptions(client, id),
+    ...readKeys.comments,
     refetchInterval: conversationRefetchInterval,
   });
   const recentComments = comments.data?.comments ?? EMPTY_COMMENTS;
@@ -64,7 +99,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const hasEarlier = earlier.data ? earlier.hasNextPage : comments.data?.hasMore;
   const historyError = earlier.error ? describeError(earlier.error, { action: "load earlier messages" }) : null;
   const interactions = useQuery({
-    queryKey: queryKeys.issues.interactions(id),
+    queryKey: readKeys.interactions,
     queryFn: () => issuesApi.listInteractions(id),
     refetchInterval: conversationRefetchInterval,
   });
@@ -79,10 +114,16 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     ["answered", "accepted", "rejected"].includes(card.status));
   const checkContinuation = Boolean(response && response.continuationPolicy !== "none");
   const liveIssue = useQuery({
-    queryKey: queryKeys.issues.detail(id),
+    queryKey: readKeys.detail,
     queryFn: () => issuesApi.get(id),
     refetchInterval: checkContinuation ? 5000 : false,
   });
+  const pause = useQuery({
+    queryKey: readKeys.pause,
+    queryFn: () => issuesApi.getTreeControlState(id),
+    refetchInterval: conversationRefetchInterval,
+  });
+  const activePause = pause.data?.activePauseHold;
   const source = liveIssue.data ?? issue;
   const connected = useTaskRunLiveUpdates({ companyId, issueId: id, issueQueryRef: id, assigneeAgentId: source.assigneeAgentId });
   const liveRuns = useQuery({
@@ -137,6 +178,17 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     },
     refetchInterval: query => query.state.data ? false : 5000,
   });
+  const reads = [
+    [readKeys.comments.queryKey, comments],
+    [readKeys.interactions, interactions],
+    [readKeys.detail, liveIssue],
+    [readKeys.pause, pause],
+  ] as const;
+  const denials = reads.map(([key, query]) => isReadDenied(query.error) ? query.error : deniedReads.get(hashKey(key)));
+  const accessDenied = denials.find(Boolean);
+  const failedReads = reads.flatMap(([, query], index) => query.error || denials[index] ? [query] : []);
+  const readFailure = accessDenied ?? failedReads[0]?.error;
+  const readError = readFailure ? describeError(readFailure, { action: "load task conversation" }) : null;
   const consumed = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -156,7 +208,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     });
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [anchor, requestId, comments.isPending, interactions.isPending]);
+  }, [accessDenied, anchor, requestId, comments.isPending, interactions.isPending]);
 
   useEffect(() => {
     setResponseId(target?.interactionId);
@@ -175,12 +227,10 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     onResponse?.();
     await refresh();
   };
-  const sourceDenied = liveIssue.error instanceof ApiError && [401, 403, 404].includes(liveIssue.error.status);
-  const unavailable = comments.isError || interactions.isError || sourceDenied;
 
   return (
-    <section className="flex h-full min-h-0 flex-col" aria-label={`Conversation ${issue.identifier ?? id}`}>
-      <div className="shrink-0 border-b px-4 py-2 text-sm">
+    <section className="flex h-full min-h-0 flex-col" aria-label={accessDenied ? "Task conversation" : `Conversation ${issue.identifier ?? id}`}>
+      {!accessDenied && <div className="shrink-0 border-b px-4 py-2 text-sm">
         <Link to={sourceHref}>{issue.identifier ?? "Open task"} · {issue.title}</Link>
         {response && (
           <div role="status" className="mt-1 text-xs text-muted-foreground">
@@ -191,13 +241,18 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
                 ? "Task is waiting for a recorded dependency or next check" : "Task continuation not yet verified"}</div>
           </div>
         )}
-      </div>
-      {unavailable ? (
-        <p role="alert" className="p-4 text-sm">
-          Could not load task conversation.{" "}
-          <button className="underline" type="button" onClick={() => { void refresh(); }}>Retry</button>
+      </div>}
+      {readError && (
+        <p role="alert" className="shrink-0 px-4 py-2 text-sm text-destructive">
+          {readError.title}. {readError.body}{" "}
+          <button className="underline disabled:opacity-50" type="button"
+            disabled={failedReads.some(query => query.isFetching)}
+            onClick={() => { for (const query of failedReads) void query.refetch(); }}>
+            Retry
+          </button>
         </p>
-      ) : (
+      )}
+      {!accessDenied && (
         <div ref={container} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <FileViewerProvider issueId={id} enabled={Boolean(onOpenFile)} taskPath={sourceHref} onOpenFile={onOpenFile} onOpenFolder={onOpenFolder}>
             <TaskChatThread
@@ -222,6 +277,13 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
                   </button>
                 </div>
               ) : undefined}
+              composerPause={activePause ? {
+                scope: activePause.isRoot ? undefined : "subtree",
+                resumeHref: activePause.isRoot ? sourceHref : `${taskBase}/${encodeURIComponent(activePause.rootIssueId)}`,
+              } : null}
+              composerDisabledReason={pause.error
+                ? "Couldn’t check whether this task is paused."
+                : !pause.data ? "Checking whether this task is paused…" : null}
               interactions={interactions.data ?? []}
               openInteraction={target?.interactionId && requestId !== undefined ? { id: target.interactionId, requestId } : undefined}
               initialHistoryPending={comments.isPending || interactions.isPending}
