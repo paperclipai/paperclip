@@ -1,3 +1,5 @@
+import { createIssueThreadInteractionSchema } from "@paperclipai/shared";
+import { interactionValidationFailure } from "./interaction-validation-failure.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -3699,7 +3701,7 @@ export class PaperclipRunnerToolAuthority {
             ).map(response => response.interactionId);
           }
         } catch {}
-        const interaction = await issueThreadInteractionService(tx).create(context.issue, {
+        const request = createIssueThreadInteractionSchema.safeParse({
           kind,
           idempotencyKey,
           sourceRunId: this.binding.runId,
@@ -3719,7 +3721,10 @@ export class PaperclipRunnerToolAuthority {
               supersedeOnUserComment: normalizedPayload.supersedeOnUserComment ?? false,
             } : {}),
           },
-        } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
+        });
+        if (!request.success) return interactionValidationFailure(request.error.issues);
+        const interaction = await issueThreadInteractionService(tx).create(context.issue, request.data,
+        { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
         { replayAcceptedInteractionIds, requireAcceptedReplay });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };
         const activity = await persistActivity(tx, {
