@@ -111,9 +111,6 @@ const requestedKeyCommentId = sql`${requestedReviewKey}."comment_id"`;
 const requestedKeyIssueId = sql`${requestedReviewKey}."issue_id"`;
 const requestedKeyAgentId = sql`${requestedReviewKey}."agent_id"`;
 
-/** The latest review for each (source comment, task, agent) key of one
- * company. For each key this is the row of the single prepared read: the same
- * joins and filters, and DISTINCT ON keeps the first row in the same order. */
 async function readInheritedReviewsForKeys(db: Db, companyId: string, keys: InheritedReviewKey[]) {
   const commentIds: string[] = [];
   const issueIds: string[] = [];
