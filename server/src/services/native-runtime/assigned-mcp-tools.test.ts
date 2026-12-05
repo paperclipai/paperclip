@@ -4,9 +4,11 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import { logger } from "../../middleware/logger.js";
 import { ToolGatewayHttpError, toolResultErrorDetails, toolResultErrorMessage, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
-  ASSIGNED_CATALOG_CACHE_BYTES, ASSIGNED_CATALOG_CACHE_ENTRIES, assignedCatalogCacheStats,
+  ASSIGNED_CATALOG_CACHE_BYTES, ASSIGNED_CATALOG_CACHE_ENTRIES, ASSIGNED_CATALOG_RETAIN_BYTES, ASSIGNED_CATALOG_RETAIN_ENTRIES,
+  ASSIGNED_CATALOG_RETAIN_TTL_MS, ASSIGNED_CATALOG_WARNING_DEDUP_MS, assignedCatalogCacheStats, assignedRetainedCatalogCacheStats,
   ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES, ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES, assignedSchemaAdmissionCacheSize,
   createAssignedMcpTools, getAssignedMcpGateway, PAPERCLIP_REFUSAL_MAX_CHARACTERS, registerAssignedMcpGateway,
 } from "./assigned-mcp-tools.js";
@@ -946,12 +948,25 @@ describe("shared assigned tool catalogs", () => {
       await new Promise(resolve => setTimeout(resolve, 10));
       gc();
     }
+    const beforeClose = assignedCatalogCacheStats();
     kept.close();
-    const fresh = await session(listing, company);
-    schemas(fresh).forEach((schema, index) => expect(schema).not.toBe(schemas(kept)[index]));
+    expect(assignedCatalogCacheStats().entries).toBe(beforeClose.entries - 1);
+    expect(assignedCatalogCacheStats().bytes).toBeLessThan(beforeClose.bytes);
+    const abandonedCompany = `company-abandoned-${randomUUID()}`;
+    const abandonedListing = () => catalog("abandoned", 2);
+    const beforeAbandoned = assignedCatalogCacheStats();
+    const firstAbandonedSchemas = new WeakRef(schemas(await session(abandonedListing, abandonedCompany))[0]!);
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      gc();
+    }
+    expect(assignedCatalogCacheStats().entries).toBeLessThanOrEqual(beforeAbandoned.entries);
+    const freshAbandoned = await session(abandonedListing, abandonedCompany);
+    expect(schemas(freshAbandoned)[0]).not.toBe(firstAbandonedSchemas.deref());
+    freshAbandoned.close();
   }, 30_000);
 
-  it("releases a shared catalog when its last session closes and bounds the number of shared catalogs", async () => {
+  it("retains released catalogs in a bounded warm cache for sequential runs and bounds active catalogs", async () => {
     const company = `company-${randomUUID()}`;
     const start = assignedCatalogCacheStats();
     const listing = () => catalog("released", 2);
@@ -964,9 +979,11 @@ describe("shared assigned tool catalogs", () => {
     expect(assignedCatalogCacheStats().entries).toBe(start.entries + 1);
     second.close();
     expect(assignedCatalogCacheStats()).toEqual(start);
+    expect(assignedRetainedCatalogCacheStats().entries).toBeGreaterThanOrEqual(1);
     expect(second.definitions()).toHaveLength(2);
     const third = await session(listing, company);
-    schemas(third).forEach((schema, index) => expect(schema).not.toBe(schemas(first)[index]));
+    schemas(third).forEach((schema, index) => expect(schema).toBe(schemas(first)[index]));
+    expect(assignedCatalogCacheStats().entries).toBe(start.entries + 1);
     third.close();
     const held = [];
     for (let index = 0; index < ASSIGNED_CATALOG_CACHE_ENTRIES + 5; index += 1) {
@@ -976,5 +993,84 @@ describe("shared assigned tool catalogs", () => {
     expect(assignedCatalogCacheStats().bytes).toBeLessThanOrEqual(ASSIGNED_CATALOG_CACHE_BYTES);
     for (const tools of held) tools.close();
     expect(assignedCatalogCacheStats()).toEqual({ entries: 0, bytes: 0 });
+    expect(assignedRetainedCatalogCacheStats().entries).toBeLessThanOrEqual(ASSIGNED_CATALOG_RETAIN_ENTRIES);
+    expect(assignedRetainedCatalogCacheStats().bytes).toBeLessThanOrEqual(ASSIGNED_CATALOG_RETAIN_BYTES);
   }, 30_000);
+
+  it("expires warm retained catalogs after their TTL and bypasses retention when tools change", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const company = `company-ttl-${randomUUID()}`;
+      let current = catalog("ttl", 2);
+      const listing = () => current.map(tool => structuredClone(tool));
+      const first = await session(listing, company);
+      const firstSchemas = schemas(first);
+      first.close();
+
+      const reused = await session(listing, company);
+      schemas(reused).forEach((schema, index) => expect(schema).toBe(firstSchemas[index]));
+      reused.close();
+
+      current = current.slice(1);
+      const changed = await session(listing, company);
+      expect(changed.definitions()).toHaveLength(1);
+      expect(schemas(changed)[0]).not.toBe(firstSchemas[0]);
+      changed.close();
+
+      vi.advanceTimersByTime(ASSIGNED_CATALOG_RETAIN_TTL_MS + 1);
+      expect(assignedRetainedCatalogCacheStats()).toEqual({ entries: 0, bytes: 0 });
+
+      const rebuilt = await session(listing, company);
+      expect(schemas(rebuilt)[0]).not.toBe(schemas(changed)[0]);
+      rebuilt.close();
+      vi.advanceTimersByTime(ASSIGNED_CATALOG_RETAIN_TTL_MS + 1);
+      expect(assignedRetainedCatalogCacheStats()).toEqual({ entries: 0, bytes: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("deduplicates compile-budget and uncompilable schema warnings per gateway and catalog within the dedup window", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => logger);
+    try {
+      const company = `company-warn-${randomUUID()}`;
+      const oversized = { ...descriptor("warn:oversized"), parametersSchema: sizedSchema(600 * 1024) };
+      const uncompilable = { ...descriptor("warn:broken"), parametersSchema: { type: "object", properties: { a: { type: "text" } } } };
+      const gateway = { listToolsForNamedGateway: async () => [oversized, uncompilable] } as unknown as ToolGatewayService;
+      const gatewayA = `gw-a-${randomUUID()}`;
+      const gatewayB = `gw-b-${randomUUID()}`;
+
+      const first = await createAssignedMcpTools({ gateway, gatewayPublicId: gatewayA, bearerToken: "token", companyId: company });
+      expect(warn).toHaveBeenCalledTimes(2);
+      first.close();
+
+      const sequential = await createAssignedMcpTools({ gateway, gatewayPublicId: gatewayA, bearerToken: "token", companyId: company });
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      const concurrent = await createAssignedMcpTools({ gateway, gatewayPublicId: gatewayA, bearerToken: "token", companyId: company });
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      const otherGateway = await createAssignedMcpTools({ gateway, gatewayPublicId: gatewayB, bearerToken: "token", companyId: company });
+      expect(warn).toHaveBeenCalledTimes(4);
+
+      const changedGateway = { listToolsForNamedGateway: async () => [oversized, uncompilable, descriptor("warn:extra")] } as unknown as ToolGatewayService;
+      const changed = await createAssignedMcpTools({ gateway: changedGateway, gatewayPublicId: gatewayA, bearerToken: "token", companyId: company });
+      expect(warn).toHaveBeenCalledTimes(6);
+
+      sequential.close();
+      concurrent.close();
+      otherGateway.close();
+      changed.close();
+
+      vi.advanceTimersByTime(ASSIGNED_CATALOG_WARNING_DEDUP_MS + 1);
+      const afterWindow = await createAssignedMcpTools({ gateway, gatewayPublicId: gatewayA, bearerToken: "token", companyId: company });
+      expect(warn).toHaveBeenCalledTimes(8);
+      afterWindow.close();
+      vi.advanceTimersByTime(ASSIGNED_CATALOG_RETAIN_TTL_MS + 1);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
