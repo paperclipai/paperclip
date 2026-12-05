@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Approval, InboxDismissal, JoinRequest } from "@paperclipai/shared";
+import type { InboxIssueColumn } from "./inbox";
 import {
   buildMineRevealSources,
   MINE_REVEAL_SOURCES_MAX_BYTES,
@@ -66,8 +67,8 @@ describe("Mine reveal sources", () => {
   });
 
   it("does not block default Mine reveal on optional metadata when no visible column, group, search, or non-issue item needs it", () => {
-    const defaultCols = new Set(["status", "id", "updated"]);
-    const allCols = new Set(["status", "id", "assignee", "creator", "project", "workspace", "updated"]);
+    const defaultCols = new Set<InboxIssueColumn>(["status", "id", "updated"]);
+    const allCols = new Set<InboxIssueColumn>(["status", "id", "assignee", "kickedOffBy", "project", "workspace", "updated"]);
     expect(resolveInboxOptionalRevealBlockers({
       tab: "mine",
       groupBy: "none",
@@ -90,7 +91,7 @@ describe("Mine reveal sources", () => {
     expect(resolveInboxOptionalRevealBlockers({
       tab: "mine",
       groupBy: "workspace",
-      visibleColumns: new Set(["status", "id", "workspace", "updated"]),
+      visibleColumns: new Set<InboxIssueColumn>(["status", "id", "workspace", "updated"]),
       availableColumns: allCols,
       hasSearchQuery: false,
       hasExternalObjectFilter: false,
@@ -102,6 +103,44 @@ describe("Mine reveal sources", () => {
       workspaceDataAffectsRows: true,
       projectsAffectRows: true,
       agentsAffectRows: false,
+      dismissalsAffectRows: false,
+    });
+
+    // The Created by column (`kickedOffBy`) waits for agents so rows do not flash short IDs.
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "none",
+      visibleColumns: new Set<InboxIssueColumn>(["status", "id", "kickedOffBy", "updated"]),
+      availableColumns: allCols,
+      hasSearchQuery: false,
+      hasExternalObjectFilter: false,
+      approvalCount: 0,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: false,
+      workspaceDataAffectsRows: false,
+      projectsAffectRows: false,
+      agentsAffectRows: true,
+      dismissalsAffectRows: false,
+    });
+
+    // Active search depends on isolatedWorkspacesEnabled (settings), workspace lookup, projects, and agents.
+    expect(resolveInboxOptionalRevealBlockers({
+      tab: "mine",
+      groupBy: "none",
+      visibleColumns: defaultCols,
+      availableColumns: allCols,
+      hasSearchQuery: true,
+      hasExternalObjectFilter: false,
+      approvalCount: 0,
+      joinRequestCount: 0,
+      failedRunCount: 0,
+    })).toEqual({
+      settingsAffectRows: true,
+      workspaceDataAffectsRows: true,
+      projectsAffectRows: true,
+      agentsAffectRows: true,
       dismissalsAffectRows: false,
     });
 

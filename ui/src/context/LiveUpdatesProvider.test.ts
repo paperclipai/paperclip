@@ -2808,7 +2808,8 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
   it("skips cascading refetches on coalesced heartbeat.run.queued and unchanged active running ticks", () => {
     const client = new QueryClient();
     const liveRunsKey = queryKeys.liveRuns(companyId);
-    const mineKey = [...queryKeys.issues.listMineByMe(companyId), "mine-context", "viewer"] as const;
+    const mineContextKey = [...queryKeys.issues.list(companyId), "mine-context", "viewer"] as const;
+    const mineKey = [...queryKeys.issues.listMineByMe(companyId), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"] as const;
     const summariesKey = queryKeys.issues.summaryBatch(companyId, "viewer", ["task-1"]);
     const agentsKey = queryKeys.agents.list(companyId);
     const attentionKey = [...queryKeys.attention(companyId), "viewer", "summary"] as const;
@@ -2826,13 +2827,14 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       adapterType: "claude_local",
       issueId: "task-1",
     }]);
-    client.setQueryData(mineKey, {
+    client.setQueryData(mineContextKey, {
       userId: "viewer",
       issues: [{ id: "task-1", interruption: null }],
       contextIssues: [],
       failureRuns: [],
       failureIssueIds: [],
     });
+    client.setQueryData(mineKey, [{ id: "task-1", interruption: null }]);
     client.setQueryData(summariesKey, [{ id: "task-1", title: "Task 1" }]);
     client.setQueryData(agentsKey, [{ id: "agent-1", name: "Agent One", status: "running" }]);
     client.setQueryData(attentionKey, { deskBadgeCount: 0 });
@@ -2857,15 +2859,38 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       gate(),
       actor,
     );
+    // Brand-new queued run (omitting issueId) refetches liveRuns once, NOT inbox/mine or summaries or agents.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/DEMO/issues?view=mine",
+      { id: 1015, companyId, type: "heartbeat.run.queued", createdAt: "2026-11-09T00:00:02.500Z", payload: { runId: "run-new", agentId: "agent-1" } } as never,
+      () => null,
+      gate(),
+      actor,
+    );
 
     expect(client.getQueryData<Array<{ id: string; status: string }>>(liveRunsKey)?.[0]?.status).toBe("running");
-    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(false);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(true);
     expect(client.getQueryState(mineKey)?.isInvalidated).toBe(false);
     expect(client.getQueryState(summariesKey)?.isInvalidated).toBe(false);
     expect(client.getQueryState(agentsKey)?.isInvalidated).toBe(false);
     expect(client.getQueryState(attentionKey)?.isInvalidated).toBe(false);
 
     // Failed run still refreshes inbox/mine and removes the run from liveRuns in place.
+    client.setQueryData(liveRunsKey, [{
+      id: "run-1",
+      status: "running",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: "2026-11-09T00:00:00.000Z",
+      finishedAt: null,
+      createdAt: "2026-11-09T00:00:00.000Z",
+      agentId: "agent-1",
+      agentName: "Agent One",
+      adapterType: "claude_local",
+      issueId: "task-1",
+    }]);
     __liveUpdatesTestUtils.handleLiveEvent(
       client,
       companyId,
@@ -2880,6 +2905,57 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(client.getQueryState(mineKey)?.isInvalidated).toBe(true);
     expect(client.getQueryState(agentsKey)?.isInvalidated).toBe(false);
     expect(client.getQueryState(attentionKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("gates inbox/mine heartbeat refreshes across queued, running, succeeded, parent, and failure-run branches", () => {
+    const client = new QueryClient();
+    const check = __liveUpdatesTestUtils.shouldRefreshInboxMineForHeartbeat;
+    const contextKey = [...queryKeys.issues.list(companyId), "mine-context", "viewer"] as const;
+
+    // Without a cached snapshot, fall back to refreshing.
+    expect(check(client, companyId, { agentId: "agent-1" }, "heartbeat.run.queued")).toBe(true);
+
+    client.setQueryData(contextKey, {
+      userId: "viewer",
+      issues: [
+        { id: "mine-clean", interruption: null },
+        { id: "mine-interrupted", interruption: { state: "stopped" } },
+      ],
+      contextIssues: [{ id: "ctx-parent" }],
+      failureRuns: [
+        { id: "fail-1", agentId: "agent-failed", issueId: null, contextSnapshot: { issueId: "fail-ctx-issue" } },
+        { id: "fail-2", agentId: "agent-failed-2", issueId: null, contextSnapshot: { taskId: "fail-task-id" } },
+      ],
+      failureIssueIds: ["fail-ctx-issue", "fail-task-id"],
+    });
+
+    // Server heartbeat.run.queued without issueId skips unrelated agent, refreshes failed agent.
+    expect(check(client, companyId, { runId: "r-new", agentId: "agent-ok" }, "heartbeat.run.queued")).toBe(false);
+    expect(check(client, companyId, { runId: "r-retry", agentId: "agent-failed" }, "heartbeat.run.queued")).toBe(true);
+
+    // Running ticks skip non-interrupted Mine or unrelated tasks; refresh interrupted Mine task or Mine parent.
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "mine-clean", recentSubtaskParentIds: [] })).toBe(false);
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "other-task", recentSubtaskParentIds: [] })).toBe(false);
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "mine-interrupted", recentSubtaskParentIds: [] })).toBe(true);
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "child-task", recentSubtaskParentIds: ["mine-clean"] })).toBe(true);
+
+    // Succeeded ticks refresh Mine and contextIssues tasks, skip unrelated tasks.
+    expect(check(client, companyId, { status: "succeeded", agentId: "agent-ok", issueId: "mine-clean", recentSubtaskParentIds: [] })).toBe(true);
+    expect(check(client, companyId, { status: "succeeded", agentId: "agent-ok", issueId: "ctx-parent", recentSubtaskParentIds: [] })).toBe(true);
+    expect(check(client, companyId, { status: "succeeded", agentId: "agent-ok", issueId: "other-task", recentSubtaskParentIds: [] })).toBe(false);
+
+    // Failure runs matched via contextSnapshot.issueId / contextSnapshot.taskId trigger refresh.
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "fail-ctx-issue", recentSubtaskParentIds: [] })).toBe(true);
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "fail-task-id", recentSubtaskParentIds: [] })).toBe(true);
+
+    // Failure or retry statuses always refresh.
+    for (const status of ["failed", "timed_out", "cancelled", "scheduled_retry"]) {
+      expect(check(client, companyId, { status, agentId: "agent-ok", issueId: "other-task", recentSubtaskParentIds: [] }), status).toBe(true);
+    }
+
+    // Old servers without recentSubtaskParentIds fall back safely.
+    expect(check(client, companyId, { status: "running", agentId: "agent-ok", issueId: "other-task" })).toBe(true);
     client.clear();
   });
 

@@ -1,5 +1,5 @@
 import type { Approval, InboxDismissal, JoinRequest } from "@paperclipai/shared";
-import { isApprovalVisibleInMine } from "./inbox";
+import { isApprovalVisibleInMine, type InboxIssueColumn } from "./inbox";
 
 /**
  * The approvals, join requests and dismissals that Mine showed on its last
@@ -65,8 +65,8 @@ export function readMineRevealSources(value: unknown, userId: string | null, com
 export interface InboxOptionalRevealDeps {
   tab: "mine" | "recent" | "unread" | "blocked" | "all";
   groupBy: "none" | "type" | "assignee" | "project" | "workspace";
-  visibleColumns: ReadonlySet<string>;
-  availableColumns: ReadonlySet<string>;
+  visibleColumns: ReadonlySet<InboxIssueColumn>;
+  availableColumns: ReadonlySet<InboxIssueColumn>;
   hasSearchQuery: boolean;
   hasExternalObjectFilter: boolean;
   approvalCount: number;
@@ -86,11 +86,12 @@ export function resolveInboxOptionalRevealBlockers(deps: InboxOptionalRevealDeps
   const projectColumnVisible = deps.visibleColumns.has("project") && deps.availableColumns.has("project");
   const assigneeOrCreatorColumnVisible =
     (deps.visibleColumns.has("assignee") && deps.availableColumns.has("assignee")) ||
-    (deps.visibleColumns.has("creator") && deps.availableColumns.has("creator"));
+    (deps.visibleColumns.has("kickedOffBy") && deps.availableColumns.has("kickedOffBy"));
 
   const settingsAffectRows =
     deps.groupBy === "workspace" ||
     deps.visibleColumns.has("workspace") ||
+    deps.hasSearchQuery ||
     deps.hasExternalObjectFilter;
 
   const workspaceDataAffectsRows =

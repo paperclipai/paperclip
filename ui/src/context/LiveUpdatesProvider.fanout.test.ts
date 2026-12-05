@@ -317,8 +317,16 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
       failureIssueIds: [],
     };
 
+    const mineContextKey = [...queryKeys.issues.list(COMPANY), "mine-context", "viewer"] as const;
+    const mineQueryKey = [...queryKeys.issues.listMineByMe(COMPANY), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"] as const;
+    const inboxMineRead = vi.fn(async () => {
+      client.setQueryData(mineContextKey, mineSnapshot);
+      return mineSnapshot.issues;
+    });
+    counters.inboxMine = inboxMineRead;
+
     const unsubscribes = [
-      observe(client, { queryKey: [...queryKeys.issues.listMineByMe(COMPANY), "mine-context", "viewer"], queryFn: read("inboxMine", mineSnapshot), staleTime: 30_000 }),
+      observe(client, { queryKey: mineQueryKey, queryFn: inboxMineRead, staleTime: 30_000 }),
       observe(client, { queryKey: queryKeys.issues.summaryBatch(COMPANY, "viewer", ["live-1", "live-2"]), queryFn: read("summaries", []), staleTime: 30_000 }),
       observe(client, { queryKey: queryKeys.agents.list(COMPANY), queryFn: read("agents", agentsFixture), staleTime: 30_000 }),
       observe(client, { queryKey: queryKeys.liveRuns(COMPANY), queryFn: read("liveRuns", liveRunsFixture), staleTime: 30_000 }),

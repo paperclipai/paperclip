@@ -331,10 +331,16 @@ export function shouldRefreshInboxMineForHeartbeat(
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string")
     : undefined;
 
+  const readRunIssueId = (run: InboxMineSnapshot["failureRuns"][number]): string | null => {
+    if (typeof run.issueId === "string" && run.issueId.length > 0) return run.issueId;
+    const context = readRecord(run.contextSnapshot);
+    return readString(context?.issueId) ?? readString(context?.taskId);
+  };
+
   const matchesFailureRun = snapshots.some((snapshot) =>
-    snapshot.failureRuns.some((run) =>
+    Array.isArray(snapshot.failureRuns) && snapshot.failureRuns.some((run) =>
       (agentId !== null && run.agentId === agentId) ||
-      (issueId !== null && run.issueId === issueId),
+      (issueId !== null && readRunIssueId(run) === issueId),
     ),
   );
   if (matchesFailureRun) return true;
@@ -362,7 +368,7 @@ export function shouldRefreshInboxMineForHeartbeat(
   if (status === "succeeded" && issueId !== null) {
     return snapshots.some((snapshot) =>
       snapshot.issues.some((issue) => issue.id === issueId) ||
-      snapshot.contextIssues.some((issue) => issue.id === issueId),
+      (Array.isArray(snapshot.contextIssues) && snapshot.contextIssues.some((issue) => issue.id === issueId)),
     );
   }
 

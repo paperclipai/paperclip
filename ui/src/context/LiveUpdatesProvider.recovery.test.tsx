@@ -690,7 +690,12 @@ describe("LiveUpdatesProvider connection recovery", () => {
     routeSelection.pathname = "/DEMO/issues";
     routeSelection.search = "?view=mine";
 
-    const inboxMineRead = vi.fn(async () => ({ userId: "viewer", issues: [], contextIssues: [], failureRuns: [], failureIssueIds: [] }));
+    const mineContextKey = [...queryKeys.issues.list("company-1"), "mine-context", "viewer"] as const;
+    const inboxMineRead = vi.fn(async () => {
+      const snapshot = { userId: "viewer", issues: [], contextIssues: [], failureRuns: [], failureIssueIds: [] };
+      client.setQueryData(mineContextKey, snapshot);
+      return snapshot.issues;
+    });
     const summariesRead = vi.fn(async () => []);
     const agentsRead = vi.fn(async () => [{ id: "agent-1", name: "Agent 1", status: "running" }]);
     const liveRunsRead = vi.fn(async () => [{ id: "run-1", status: "running", agentId: "agent-1", issueId: "task-1" }]);
@@ -698,7 +703,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     const detailRead = vi.fn(async () => ({ id: "task-1", title: "Task 1" }));
 
     function WarmReloadPage() {
-      useQuery({ queryKey: [...queryKeys.issues.listMineByMe("company-1"), "mine-context", "viewer"], queryFn: inboxMineRead });
+      useQuery({ queryKey: [...queryKeys.issues.listMineByMe("company-1"), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"], queryFn: inboxMineRead });
       useQuery({ queryKey: queryKeys.issues.summaryBatch("company-1", "viewer", ["task-1"]), queryFn: summariesRead });
       useQuery({ queryKey: queryKeys.agents.list("company-1"), queryFn: agentsRead });
       useQuery({ queryKey: queryKeys.liveRuns("company-1"), queryFn: liveRunsRead });

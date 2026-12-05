@@ -252,7 +252,7 @@ export function startTracingSdk(
     // the request span, and its duration already covers them.
     ignoreNetworkEvents: true,
     applyCustomAttributesOnSpan: (span, _request, result) => {
-      if (!("headers" in result) || typeof result.headers?.get !== "function") return;
+      if (!result || typeof result !== "object" || !("headers" in result) || typeof result.headers?.get !== "function") return;
       const serverMs = serverTimingMsFromHeader(result.headers.get("server-timing"));
       if (serverMs !== null) span.setAttribute("paperclip.api.server_ms", serverMs);
     },
