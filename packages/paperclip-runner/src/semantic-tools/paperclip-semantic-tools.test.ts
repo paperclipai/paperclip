@@ -40,13 +40,20 @@ describe("run-scoped semantic tool authority", () => {
   it("redacts and detects JSON-escaped query secret values without corrupting surrounding JSON", () => {
     const escapedStart = '{"url":"https://example.com/files?token=\\/opaque-secret-0123456789"}';
     const escapedMid = '{"url":"https://example.com/files?token=opaque\\/secret-0123456789"}';
+    const escapedQuoteMid = '{"url":"https://example.com/files?token=opaque\\"secret-0123456789"}';
+    const escapedQuoteStart = '{"url":"https://example.com/files?token=\\"opaque-secret-0123456789"}';
     const escapedAmp = '{"url":"https://example.com/files?token=opaque-secret-0123456789\\u0026keep=1"}';
-    for (const sample of [escapedStart, escapedMid, escapedAmp]) {
+    for (const sample of [escapedStart, escapedMid, escapedQuoteMid, escapedQuoteStart, escapedAmp]) {
       expect(inspectPaperclipSemanticValue({ body: sample }).containsProtectedData).toBe(true);
-      const redacted = redactPaperclipSemanticValue({ body: sample }) as { body: string };
-      expect(redacted.body).not.toContain("opaque");
-      expect(redacted.body).not.toContain("secret-0123456789");
-      expect(() => JSON.parse(redacted.body)).not.toThrow();
+      for (const preserveTransferCapabilities of [false, true]) {
+        const redacted = redactPaperclipSemanticValue(
+          { body: sample },
+          { preserveTransferCapabilities },
+        ) as { body: string };
+        expect(redacted.body).not.toContain("opaque");
+        expect(redacted.body).not.toContain("secret-0123456789");
+        expect(() => JSON.parse(redacted.body)).not.toThrow();
+      }
     }
     const ampParsed = JSON.parse((redactPaperclipSemanticValue({ body: escapedAmp }) as { body: string }).body) as { url: string };
     expect(ampParsed.url).toBe("https://example.com/files?token=[REDACTED]&keep=1");
