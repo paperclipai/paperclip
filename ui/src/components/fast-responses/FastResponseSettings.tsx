@@ -154,6 +154,24 @@ export function FastResponseSettingsView({
           Manage connections
         </Link>
       </div>
+      {settings.usingCloudTrialDefault && !draft.connectionId && (
+        <fieldset disabled={saving || testing} className="space-y-4">
+          <p role="status" className="text-sm text-muted-foreground">
+            Using Paperclip starter inference ({settings.model ?? FAST_RESPONSE_DEFAULT_MODEL}) by default. Disable fast responses below or select your own shared API connection.
+          </p>
+          <ToggleField
+            label="Enable fast responses"
+            checked={draft.enabled}
+            onChange={(enabled) =>
+              setDraft((d) => ({
+                ...d,
+                enabled,
+                model: enabled ? settings.model : null,
+              }))
+            }
+          />
+        </fieldset>
+      )}
       {draft.connectionId && (
         <fieldset disabled={saving || testing} className="space-y-4">
           {!selected && (
