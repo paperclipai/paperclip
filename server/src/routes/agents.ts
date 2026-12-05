@@ -3170,11 +3170,10 @@ export function agentRoutes(
       .safeParse(selection.connection.config.ai).data?.routing;
     if (!routing) return null;
     const harness = aiRoutingHarness(adapterType, config.provider, config.acpxAgent);
-    const declared: AdapterModel[] = (routing.models ?? []).map((model) => ({
-      id: routing.kind === "openrouter" ? normalizeOpenRouterModelId(harness, model.id) : model.id,
-      label: model.label ?? model.id,
-      provider: routing.kind,
-    }));
+    const declared: AdapterModel[] = (routing.models ?? []).map((model) => {
+      const id = routing.kind === "openrouter" ? normalizeOpenRouterModelId(harness, model.id) : model.id;
+      return { id, label: model.label ?? id, provider: routing.kind };
+    });
     if (routing.kind === "openrouter") {
       const catalog = (await listOpenRouterModels(refresh)).map((model) => ({
         ...model,
