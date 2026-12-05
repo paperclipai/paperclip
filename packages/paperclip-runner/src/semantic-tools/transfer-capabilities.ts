@@ -30,6 +30,8 @@ const AUTH_OR_ADMIN_PATH_RE =
 
 const LONG_LIVED_PROVIDER_SECRET_RE =
   /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
+const LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
 const STANDALONE_SECRET_TOKEN_RE =
   /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,})\b/;
 const COMMAND_JWT_RE =
@@ -263,7 +265,14 @@ function isKeptSigV4Parameter(part: string): boolean {
     ? SIGV4_CREDENTIAL_DECODED_VALUE_RE.test(finalDecoded)
     : SIGV4_SECURITY_TOKEN_DECODED_VALUE_RE.test(finalDecoded);
   if (!decodedShapeOk) return false;
-  return !variants.some(containsStandaloneSecretToken);
+  return !variants.some(
+    (variant) =>
+      containsStandaloneSecretToken(variant) ||
+      looksLikeCredentialJwt(variant) ||
+      (isCredential
+        ? LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE.test(variant)
+        : LONG_LIVED_PROVIDER_SECRET_RE.test(variant)),
+  );
 }
 
 function isKeptGcsV4Parameter(part: string): boolean {
@@ -493,6 +502,8 @@ export function getSemanticPreservedSigV4PostKeys(
     !credentialValue ||
     !SIGV4_CREDENTIAL_DECODED_VALUE_RE.test(credentialValue) ||
     containsStandaloneSecretToken(credentialValue) ||
+    LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE.test(credentialValue) ||
+    looksLikeCredentialJwt(credentialValue) ||
     !date ||
     !/^\d{8}T\d{6}Z$/i.test(date) ||
     !isValidSigV4PostPolicy(policy) ||
@@ -508,7 +519,9 @@ export function getSemanticPreservedSigV4PostKeys(
       !securityTokenKey ||
       !securityTokenValue ||
       !SIGV4_SECURITY_TOKEN_DECODED_VALUE_RE.test(securityTokenValue) ||
-      containsStandaloneSecretToken(securityTokenValue)
+      containsStandaloneSecretToken(securityTokenValue) ||
+      LONG_LIVED_PROVIDER_SECRET_RE.test(securityTokenValue) ||
+      looksLikeCredentialJwt(securityTokenValue)
     ) {
       return null;
     }

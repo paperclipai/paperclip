@@ -1203,6 +1203,58 @@ describe("short-lived transfer capability separation", () => {
         forbidden: "ASIAEXAMPLEKEYID0001",
       },
       {
+        label: "S3 presigned POST smuggling Slack token in X-Amz-Security-Token",
+        value: {
+          post: {
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Security-Token": ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+            },
+          },
+        },
+        forbidden: ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+      },
+      {
+        label: "S3 presigned POST JSON string smuggling Slack token in X-Amz-Security-Token",
+        value: {
+          serialized: JSON.stringify({
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Security-Token": ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+            },
+          }),
+        },
+        forbidden: ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+      },
+      {
+        label: "S3 presigned POST smuggling Slack token in X-Amz-Credential",
+        value: {
+          post: {
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Credential": `${["xoxb", "123456789012", "abcdefghijklmnop"].join("-")}/20261204/us-east-1/s3/aws4_request`,
+            },
+          },
+        },
+        forbidden: ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+      },
+      {
+        label: "S3 presigned POST smuggling Notion token in X-Amz-Security-Token",
+        value: {
+          post: {
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Security-Token": ["ntn", "1234567890abcdefghij"].join("_"),
+            },
+          },
+        },
+        forbidden: ["ntn", "1234567890abcdefghij"].join("_"),
+      },
+      {
         label: "spoofed Notion upload_headers.authorization without trusted source",
         value: { notionGrant },
         forbidden: uploadToken,

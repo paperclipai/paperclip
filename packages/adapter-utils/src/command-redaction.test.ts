@@ -521,6 +521,35 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
     for (const url of blockedUrls) {
       expect(redactCommandText(url, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).toContain(REDACTED_COMMAND_TEXT_VALUE);
     }
+
+    const slackToken = ["xoxb", "123456789012", "abcdefghijklmnop"].join("-");
+    const sigV4WithSlackSecurityToken =
+      "https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?" +
+      [
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        "X-Amz-Credential=ASIAEXAMPLEKEYID0001%2F20261205%2Fus-east-1%2Fs3%2Faws4_request",
+        "X-Amz-Date=20261205T140000Z",
+        "X-Amz-Expires=900",
+        `X-Amz-Security-Token=${slackToken}`,
+        "X-Amz-SignedHeaders=host",
+        `X-Amz-Signature=${"0123456789abcdef".repeat(4)}`,
+      ].join("&");
+    const sigV4WithSlackCredential =
+      "https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?" +
+      [
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        `X-Amz-Credential=${slackToken}%2F20261205%2Fus-east-1%2Fs3%2Faws4_request`,
+        "X-Amz-Date=20261205T140000Z",
+        "X-Amz-Expires=900",
+        "X-Amz-SignedHeaders=host",
+        `X-Amz-Signature=${"0123456789abcdef".repeat(4)}`,
+      ].join("&");
+    expect(redactCommandText(sigV4WithSlackSecurityToken, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(
+      slackToken,
+    );
+    expect(redactCommandText(sigV4WithSlackCredential, REDACTED_COMMAND_TEXT_VALUE, liveOpts)).not.toContain(
+      slackToken,
+    );
   });
 
   it("keeps redactCommandTextForLogs and default redactDiagnosticText fail-closed for signed URLs and upload grants", () => {

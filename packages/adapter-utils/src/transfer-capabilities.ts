@@ -39,6 +39,10 @@ const AUTH_OR_ADMIN_PATH_RE =
 
 const LONG_LIVED_PROVIDER_SECRET_RE =
   /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
+// Same provider token guard without AWS Access Key IDs (`AKIA`/`ASIA`), which
+// legitimately appear as the public access key ID segment of `X-Amz-Credential`.
+const LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
 const COMPACT_JWS_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
 const MAX_TRANSFER_JWT_TTL_SECONDS = 24 * 60 * 60;
 const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
@@ -273,7 +277,14 @@ function isKeptSigV4Parameter(
     : SIGV4_SECURITY_TOKEN_DECODED_VALUE_RE.test(finalDecoded);
   if (!decodedShapeOk) return false;
 
-  return !variants.some(containsSecretToken);
+  return !variants.some(
+    (variant) =>
+      containsSecretToken(variant) ||
+      looksLikeJwtToken(variant) ||
+      (isCredential
+        ? LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE.test(variant)
+        : containsLongLivedProviderSecret(variant)),
+  );
 }
 
 function isKeptGcsV4Parameter(
@@ -611,6 +622,8 @@ export function getPreservedSigV4PostKeys(
     !credentialValue ||
     !SIGV4_CREDENTIAL_DECODED_VALUE_RE.test(credentialValue) ||
     containsSecretToken(credentialValue) ||
+    LONG_LIVED_NON_AWS_KEY_ID_SECRET_RE.test(credentialValue) ||
+    looksLikeJwtToken(credentialValue) ||
     !date ||
     !/^\d{8}T\d{6}Z$/i.test(date) ||
     !isValidSigV4PostPolicy(policy) ||
@@ -626,7 +639,9 @@ export function getPreservedSigV4PostKeys(
       !securityTokenKey ||
       !securityTokenValue ||
       !SIGV4_SECURITY_TOKEN_DECODED_VALUE_RE.test(securityTokenValue) ||
-      containsSecretToken(securityTokenValue)
+      containsSecretToken(securityTokenValue) ||
+      containsLongLivedProviderSecret(securityTokenValue) ||
+      looksLikeJwtToken(securityTokenValue)
     ) {
       return null;
     }
