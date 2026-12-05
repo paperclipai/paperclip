@@ -182,12 +182,13 @@ export function resolveClaudeAcpBillingIdentity(
 ): { provider: string; biller: string; billingType: AdapterBillingType; preferRequestedModel?: true } {
   const connection = resolveManagedApiKeyBilling(ctx.config);
   if (connection) return connection;
-  const envConfig = parseObject(parseObject(ctx.config).env);
+  const config = parseObject(ctx.config);
+  const envConfig = parseObject(config.env);
   const target = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
     legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
   });
-  const considerHostEnv = target?.kind !== "remote";
+  const considerHostEnv = target?.kind !== "remote" && !config.managedAiConnection;
   const readEnvValue = (key: string): string => {
     const fromConfig = envConfig[key];
     if (typeof fromConfig === "string" && fromConfig.trim()) return fromConfig.trim();
@@ -382,11 +383,19 @@ export function classifyClaudeTerminalSessionFailure(
   };
 }
 
+const classifyClaudeOutputSafetyNotice: NonNullable<AcpxEngineExecutorOptions["classifyOutputSafetyNotice"]> = (event) => {
+  if (event.tag !== "agent_message_chunk" || event.messageId) return null;
+  const safeguardRetry = /^\*\*Notice:\*\* [^\r\n]+['’]s safeguards stopped the response above · continuing once with that noted$/;
+  if (!safeguardRetry.test(event.text.trim())) return null;
+  return { eventType: "claude_safeguard_retry", title: "Claude safeguard retry" };
+};
+
 function withClaudeAcpDefaults(options: ClaudeAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     resolveBillingIdentity: resolveClaudeAcpBillingIdentity,
     prepareRemoteManagedHome: prepareClaudeRemoteManagedHome,
     classifyTerminalSessionFailure: classifyClaudeTerminalSessionFailure,
+    classifyOutputSafetyNotice: classifyClaudeOutputSafetyNotice,
     ...options,
     adapterType: "claude_local",
     moduleDir,

@@ -4268,14 +4268,17 @@ async function readIssueBlockerAttentionBatch(
       return out;
     })(),
     (async () => {
-      const out: Array<{ issueId: string }> = [];
+      const out: Array<{ issueId: string; continuationPolicy: string }> = [];
       for (const chunk of chunkList(
         explicitWaitCandidateIds,
         ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
       )) {
         out.push(
           ...(await dbOrTx
-            .select({ issueId: issueThreadInteractions.issueId })
+            .select({
+              issueId: issueThreadInteractions.issueId,
+              continuationPolicy: issueThreadInteractions.continuationPolicy,
+            })
             .from(issueThreadInteractions)
             .where(
               and(
@@ -4391,7 +4394,20 @@ async function readIssueBlockerAttentionBatch(
   for (const row of activeWakeRows) {
     if (row.issueId) activeIssueIds.add(row.issueId);
   }
-  for (const row of explicitInteractionRows) explicitWaitingIssueIds.add(row.issueId);
+  for (const row of explicitInteractionRows) {
+    const interactionHost = evidenceNodes.get(row.issueId);
+    const policyCanWake =
+      row.continuationPolicy === "wake_assignee" ||
+      row.continuationPolicy === "wake_assignee_on_accept";
+    if (
+      policyCanWake &&
+      interactionHost?.assigneeAgentId &&
+      interactionHost.status !== "done" &&
+      interactionHost.status !== "cancelled"
+    ) {
+      explicitWaitingIssueIds.add(row.issueId);
+    }
+  }
   for (const row of explicitApprovalRows) explicitWaitingIssueIds.add(row.issueId);
   for (const row of recoveryRows) {
     const parsed = parseIssueGraphLivenessIncidentKey(row.originId);
