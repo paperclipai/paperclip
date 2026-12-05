@@ -352,6 +352,7 @@ const support = await getEmbeddedPostgresTestSupport();
       nextRun: async () => {
         const [next] = await db.insert(heartbeatRuns).values({ companyId: org!.id, agentId: agent!.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue!.id } }).returning();
         session = await gateway.createSession({ companyId: org!.id, agentId: agent!.id, runId: next!.id });
+        return next!.id;
       },
       /** A new process: only the database survives. */
       restart: async () => {
@@ -547,6 +548,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(other).not.toMatchObject({ status: "completed" });
     expect(server.calls()).toHaveLength(1);
     expect((await ctx.rounds())[0]).toMatchObject({ status: "waiting" });
+  });
+
+  it("records the later run that retries a keyed call as the run executing it", async () => {
+    const server = askingServer();
+    const ctx = await setup(server.handle);
+    await ctx.call("create_ticket", { ref: "keyed" }, { idempotencyKey: "keyed-ticket" }).catch(() => undefined);
+    const [card] = await ctx.cards();
+    await ctx.answer(card!.id, [{ questionId: "title", optionIds: ["paperclip_text_answer"], otherText: "Later run" }, { questionId: "priority", optionIds: ["choice_1"] }]);
+    const retryRunId = await ctx.nextRun();
+    expect(await ctx.call("create_ticket", { ref: "keyed" }, { idempotencyKey: "keyed-ticket" })).toMatchObject({ status: "completed" });
+    const [round] = await ctx.rounds();
+    const [retried] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, round!.invocationId));
+    expect(retried).toMatchObject({ runId: ctx.run.id, executionRunId: retryRunId, status: "succeeded" });
   });
 
   it("keeps an older server's answer when the server refuses the reply", async () => {

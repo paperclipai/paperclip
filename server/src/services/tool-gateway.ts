@@ -14249,6 +14249,7 @@ export function createToolGatewayService(
           .set({
             status: "executing",
             ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
+            executionRunId: session.runId ?? null,
             startedAt: new Date(),
             updatedAt: new Date(),
           })

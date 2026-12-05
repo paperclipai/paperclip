@@ -164,15 +164,10 @@ export function settledRunSql(runId: SQL | typeof toolInvocations.runId): SQL {
 
 function invocationWorkLiveSql(companyId: string): SQL {
   return sql`((${toolInvocations.runId} is not null and not ${settledRunSql(sql`${toolInvocations.runId}`)})
-    or (${toolInvocations.runId} is null and ${toolInvocations.updatedAt} > now() - interval '10 minutes')
-    or (${toolInvocations.status} = 'executing' and ${toolInvocations.agentId} is not null and exists (
-      select 1 from ${heartbeatRuns} retry where retry.company_id = ${companyId}
-        and retry.agent_id = ${toolInvocations.agentId}
-        and retry.id is distinct from ${toolInvocations.runId}
-        and (${toolInvocations.issueId} is null or retry.issue_id = ${toolInvocations.issueId})
-        and retry.started_at is not null
-        and retry.started_at <= coalesce(${toolInvocations.startedAt}, ${toolInvocations.updatedAt})
-        and not ${settledRunSql(sql`retry.id`)}))
+    or (${toolInvocations.runId} is null and ${toolInvocations.executionRunId} is null and ${toolInvocations.updatedAt} > now() - interval '10 minutes')
+    or (${toolInvocations.executionRunId} is not null
+      and exists (select 1 from ${heartbeatRuns} retry where retry.id = ${toolInvocations.executionRunId} and retry.company_id = ${companyId})
+      and not ${settledRunSql(sql`${toolInvocations.executionRunId}`)})
     or exists (select 1 from ${toolActionRequests} request where request.company_id = ${companyId}
       and request.invocation_id = ${toolInvocations.id}
       and request.status in (${listSql(UNSETTLED_ACTION_REQUEST_STATUSES)})))`;
@@ -373,7 +368,11 @@ export function createConnectionContentDeletion(db: Db, deps: {
   async function invocationsStep(tx: Db, scope: Scope, progress: Progress, deletedAt: string) {
     const cursor = progress.cursor;
     const page = await tx
-      .select({ id: toolInvocations.id, createdAt: toolInvocations.createdAt, runId: toolInvocations.runId, open: sql<boolean>`${openInvocationSql(scope.companyId)}` })
+      .select({
+        id: toolInvocations.id,
+        createdAt: toolInvocations.createdAt,
+        eligible: sql<boolean>`((${toolInvocations.runId} is null or ${settledRunSql(sql`${toolInvocations.runId}`)}) and not ${openInvocationSql(scope.companyId)})`,
+      })
       .from(toolInvocations)
       .where(and(
         eq(toolInvocations.companyId, scope.companyId),
@@ -384,8 +383,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .orderBy(asc(toolInvocations.createdAt), asc(toolInvocations.id))
       .limit(BATCH_SIZE);
     if (page.length === 0) return true;
-    const settledRuns = await settledRunIds(tx, [...new Set(page.flatMap((row) => row.runId ? [row.runId] : []))]);
-    const eligible = page.filter((row) => !row.open && (!row.runId || settledRuns.has(row.runId)));
+    const eligible = page.filter((row) => row.eligible);
     progress.counts.itemsInProgress += page.length - eligible.length;
     const ids = eligible.map((row) => row.id);
     if (ids.length > 0) {

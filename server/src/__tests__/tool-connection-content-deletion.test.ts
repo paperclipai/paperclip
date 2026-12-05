@@ -743,7 +743,7 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
       companyId: seed.company.id, agentId: seed.agent.id, status: "running", startedAt: new Date(Date.now() - 10_000),
     }).returning();
     const [retried] = await db.insert(toolInvocations).values({
-      companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, agentId: seed.agent.id,
+      companyId: seed.company.id, connectionId: seed.connection.id, runId: seed.settledRun.id, executionRunId: retryRun!.id, agentId: seed.agent.id,
       toolName: "search_threads", status: "executing", startedAt: new Date(),
       argumentsSummary: { summary: SECRET, sizeBytes: 42, sha256: "hash-42", redactedFields: [] },
       createdAt: new Date(Date.now() - 26 * 60 * 60_000),
