@@ -134,6 +134,27 @@ describe("PaperclipRunnerToolAuthority assigned-tool gateway error boundary", ()
     }
   });
 
+  it("normalizes single-token 4xx reasonCode for ACPX and preserves the original error stack", async () => {
+    const singleToken = new ToolGatewayHttpError(403, "Forbidden by policy", "forbidden");
+    const originalStack = singleToken.stack;
+    const executeTool = vi.fn().mockRejectedValueOnce(singleToken);
+    const { authority, toolName, cleanup } = await buildAuthority(executeTool);
+    try {
+      const caught = await authority
+        .execute({ tool: toolName, callId: "call-single", arguments: {} })
+        .catch((err) => err);
+      expect(caught).toBeInstanceOf(ToolGatewayHttpError);
+      expect(caught).toMatchObject({
+        status: 403,
+        reasonCode: "forbidden",
+        message: "gateway_forbidden: Forbidden by policy",
+      });
+      expect((caught as Error).stack).toBe(originalStack);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("does not prefix 5xx ToolGatewayHttpError responses and preserves tool_error formatting", async () => {
     const serverError = new ToolGatewayHttpError(502, "Internal upstream failure", "upstream_failure");
     const toolError = new ToolGatewayHttpError(502, "Bad arg", "tool_error", {

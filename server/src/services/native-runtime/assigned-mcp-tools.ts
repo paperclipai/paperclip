@@ -275,10 +275,11 @@ export function toolReportedError(details: { toolCode?: string; retryable?: bool
 }
 
 /**
- * Ensures 4xx Paperclip gateway refusals carry their stable reasonCode prefix
- * on the error message so runner sidecars (such as ACPX) surface the refusal
- * code instead of collapsing it to a generic failure. Leaves 5xx errors and
- * already-formatted tool_error responses unchanged.
+ * Ensures 4xx Paperclip gateway refusals carry a stable code prefix on the
+ * error message so runner sidecars (such as ACPX, which require a separator
+ * in accepted error codes) surface the refusal code instead of collapsing it
+ * to a generic failure. Leaves 5xx errors and already-formatted tool_error
+ * responses unchanged, and preserves the original error stack.
  */
 export function formatAssignedToolGatewayError(error: unknown): unknown {
   if (
@@ -286,20 +287,22 @@ export function formatAssignedToolGatewayError(error: unknown): unknown {
     error.status < 400 ||
     error.status >= 500 ||
     error.reasonCode === "tool_error" ||
-    !STABLE_GATEWAY_REASON_CODE.test(error.reasonCode) ||
-    !/[_.-]/.test(error.reasonCode)
+    !STABLE_GATEWAY_REASON_CODE.test(error.reasonCode)
   ) {
     return error;
   }
-  if (error.message === error.reasonCode || error.message.startsWith(`${error.reasonCode}:`)) {
+  const code = /[_.-]/.test(error.reasonCode) ? error.reasonCode : `gateway_${error.reasonCode}`;
+  if (error.message === code || error.message.startsWith(`${code}:`)) {
     return error;
   }
-  return new ToolGatewayHttpError(
+  const formatted = new ToolGatewayHttpError(
     error.status,
-    `${error.reasonCode}: ${error.message}`,
+    `${code}: ${error.message}`,
     error.reasonCode,
     error.details,
   );
+  if (error.stack) formatted.stack = error.stack;
+  return formatted;
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {

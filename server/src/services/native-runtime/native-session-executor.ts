@@ -314,6 +314,7 @@ import {
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
 import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { deterministicRunAttachFailure } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -9651,56 +9652,6 @@ function classifyNativeSessionFailure(
   }
   if (runnerIngressConnectionFailure(error)) return "runner_ingress_startup_failed";
   return "native_session_interrupted";
-}
-
-function extractJsonObjectPrefix(text: string): string | null {
-  if (!text.startsWith("{")) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === "\"") inString = false;
-      continue;
-    }
-    if (ch === "\"") inString = true;
-    else if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return text.slice(0, i + 1);
-    }
-  }
-  return null;
-}
-
-function deterministicRunAttachFailure(
-  message: string,
-): typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING | null {
-  const match = /\bPRP command run\.attach (?:failed|rejected): /.exec(message);
-  if (!match) return null;
-  const jsonText = extractJsonObjectPrefix(message.slice(match.index + match[0].length));
-  if (!jsonText) return null;
-  let envelope: Record<string, unknown>;
-  try {
-    envelope = record(JSON.parse(jsonText));
-  } catch {
-    return null;
-  }
-  if (envelope.commandType !== "run.attach" || envelope.status !== "failed") return null;
-  const result = record(envelope.result);
-  if (result.code !== "command_execution_failed" && result.code !== "invalid_request") return null;
-  const detail = typeof result.message === "string" ? result.message : "";
-  if (
-    /could not settle tool calls left by a closed turn|requires an idle session with no pending work|requires a settled Codex provider session/.test(
-      detail,
-    )
-  ) {
-    return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
-  }
-  return NATIVE_PROVIDER_STATE_INCOMPATIBLE;
 }
 
 function runnerIngressConnectionFailure(error: unknown, depth = 0): boolean {

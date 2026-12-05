@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { deterministicRunAttachFailure } from "./native-run-attach-failure.js";
 import {
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
@@ -8,7 +9,7 @@ import {
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
 } from "./native-session-resume.js";
 
-function runAttachFailure(message: string): Error {
+function runAttachFailure(message: string, classification?: string): Error {
   return new Error(
     `native_session_recovery_failed: Error: PRP command run.attach failed: ${JSON.stringify({
       commandId: "command_prp_00000001",
@@ -17,6 +18,7 @@ function runAttachFailure(message: string): Error {
       result: {
         code: "command_execution_failed",
         message,
+        ...(classification ? { classification } : {}),
       },
       status: "failed",
     })}`,
@@ -53,6 +55,33 @@ describe("deterministic run.attach failure classification", () => {
       phase: "terminal_failure",
       failureCode: NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
       nextAttemptAt: null,
+    });
+  });
+
+  it("classifies typed runner classifications even when message text changes", () => {
+    expect(
+      deterministicRunAttachFailure(runAttachFailure("reworded attach mismatch", "provider_state_incompatible").message),
+    ).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+    expect(
+      deterministicRunAttachFailure(runAttachFailure("reworded attach refusal", "provider_attach_refused").message),
+    ).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+    expect(
+      deterministicRunAttachFailure(runAttachFailure("reworded pending tool", "provider_side_effect_pending").message),
+    ).toBe(NATIVE_PROVIDER_SIDE_EFFECT_PENDING);
+  });
+
+  it.each([
+    "ACPX provider restore failed: connection reset by peer",
+    "failed to reopen provider transport: temporary network error",
+    "unexpected transient error during attach",
+  ])("keeps unrecognized/transient run.attach command_execution_failed errors retryable: %s", (message) => {
+    const err = runAttachFailure(message);
+    expect(deterministicRunAttachFailure(err.message)).toBeNull();
+    const code = nativeSessionFailureSourceCode(err);
+    expect(code).toBe("native_session_interrupted");
+    expect(nativeSessionFailureDisposition(1, new Date("2026-12-05T14:25:24Z"), code)).toMatchObject({
+      phase: "retryable_failure",
+      failureCode: "native_session_interrupted",
     });
   });
 
