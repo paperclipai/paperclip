@@ -193,6 +193,7 @@ import {
   type IssueReviewPolicy,
   type IssueThreadInteractionCanonicalResolverPolicy,
   type IssueComment,
+  type IssueCommentMetadata,
   type IssueCommentPresentation,
   type IssueWatchdogDiscoveryKind,
   type ProjectWorkspace,
@@ -919,12 +920,26 @@ function isOnboardingFirstTaskConflict(error: unknown): boolean {
 
 function issueWriteAuthorizationReason(
   req: Request,
-  decision: true | { reason?: string | null },
+  decision: true | { allowed: boolean; reason?: string | null },
 ) {
-  if (decision !== true && decision.reason) return decision.reason;
+  if (
+    decision !== true &&
+    decision.allowed &&
+    decision.reason?.startsWith("allow_")
+  ) {
+    return decision.reason;
+  }
   return req.actor.type === "agent"
     ? "allow_scoped_agent_write"
     : "allow_board_actor";
+}
+
+function stripClientAuthorizationReason(
+  metadata: IssueCommentMetadata | null | undefined,
+): IssueCommentMetadata | null {
+  if (!metadata) return null;
+  const { authorizationReason: _authorizationReason, ...serverOwnedMetadata } = metadata;
+  return serverOwnedMetadata;
 }
 
 function readPlanConfirmationTargetForIssue(payload: unknown, issueId: string) {
@@ -6045,7 +6060,10 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: {
+      allowVisibleIssueWrite?: boolean;
+      returnAuthorizationDecision?: boolean;
+    } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6103,8 +6121,10 @@ export function issueRoutes(
         issueWriteDenialCodeForDecision(boundaryDecision),
       );
     }
+    const allowMutation = () =>
+      options.returnAuthorizationDecision ? boundaryDecision : true;
     if (issue.assigneeAgentId === null) {
-      return true;
+      return allowMutation();
     }
     if (issue.assigneeAgentId !== actorAgentId) {
       if (
@@ -6114,7 +6134,7 @@ export function issueRoutes(
           issue.assigneeAgentId,
         )
       ) {
-        return true;
+        return allowMutation();
       }
       if (issue.status === "in_progress") {
         // Run/checkout ownership stays assignee-scoped even though writes are
@@ -6150,10 +6170,10 @@ export function issueRoutes(
         });
         return false;
       }
-      return true;
+      return allowMutation();
     }
     if (issue.status !== "in_progress") {
-      return true;
+      return allowMutation();
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
@@ -6181,7 +6201,7 @@ export function issueRoutes(
         },
       });
     }
-    return true;
+    return allowMutation();
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -15181,7 +15201,10 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        {
+          allowVisibleIssueWrite: true,
+          returnAuthorizationDecision: true,
+        },
       );
       if (!issueMutationAccess) return;
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -15189,7 +15212,9 @@ export function issueRoutes(
         req.actor.type === "agent"
           ? issueWriteAuthorizationReason(
               req,
-              await decideIssueAccess(req, existing, commentOnlyUpdate ? "issue:comment" : "issue:mutate"),
+              typeof issueMutationAccess === "object"
+                ? issueMutationAccess
+                : await decideIssueAccess(req, existing, commentOnlyUpdate ? "issue:comment" : "issue:mutate"),
             )
           : issueWriteAuthorizationReason(req, true);
 
@@ -20188,6 +20213,10 @@ export function issueRoutes(
         })
       )
         return;
+      const commentMetadata =
+        req.actor.type === "board"
+          ? stripClientAuthorizationReason(req.body.metadata)
+          : (req.body.metadata ?? null);
       if (req.actor.type === "board" && req.actor.userId && req.body.clientRequestId) {
         const [accepted] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
           eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
@@ -20570,7 +20599,7 @@ export function issueRoutes(
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
           presentation: commentPresentation,
-          metadata: req.body.metadata ?? null,
+          metadata: commentMetadata,
           attachmentIds: req.body.attachmentIds,
           ...(validatedCommentKvLabels !== undefined
             ? { kvLabels: validatedCommentKvLabels }
@@ -20696,7 +20725,7 @@ export function issueRoutes(
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
           presentation: commentPresentation,
-          metadata: req.body.metadata ?? null,
+          metadata: commentMetadata,
           attachmentIds: req.body.attachmentIds,
           ...(validatedCommentKvLabels !== undefined
             ? { kvLabels: validatedCommentKvLabels }
