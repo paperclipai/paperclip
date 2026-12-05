@@ -1,12 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
+import { entityKind } from "drizzle-orm";
 import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@paperclipai/shared";
 import {
   applyExperimentalSettingsPatch,
   applyCloudCatalogDefaults,
   applyManagedExperimentalOverlay,
+  instanceSettingsService,
   normalizeExperimentalSettings,
   resolveWorktreeRunExecutionActivationState,
 } from "../services/instance-settings.js";
+import {
+  getResolvedCloudTrialInferenceEnabled,
+  resetResolvedCloudTrialInferenceEnabledForTests,
+} from "../services/cloud-posthog-cohort.js";
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
@@ -528,6 +534,52 @@ describe("instance settings service", () => {
       reason: "not_worktree_runtime",
     });
     expect(getExperimental).not.toHaveBeenCalled();
+  });
+
+  it("reuses an active PgTransaction in updateExperimental without opening another transaction", async () => {
+    resetResolvedCloudTrialInferenceEnabledForTests();
+    const update = vi.fn(() => ({
+      set: (values: { experimental: Record<string, unknown> }) => ({
+        where: () => ({
+          returning: async () => [{
+            id: "instance-settings-1",
+            defaultEnvironmentId: null,
+            general: {},
+            experimental: values.experimental,
+            createdAt: new Date("2026-06-20T00:00:00.000Z"),
+            updatedAt: new Date("2026-06-20T01:00:00.000Z"),
+          }],
+        }),
+      }),
+    }));
+    const transaction = vi.fn();
+    class FakePgTransaction {
+      static [entityKind] = "PgTransaction";
+      select = () => ({
+        from: () => ({
+          where: async () => [{ id: "instance-settings-1", experimental: { enableStatusCards: false } }],
+        }),
+      });
+      insert = () => ({
+        values: () => ({
+          onConflictDoUpdate: () => ({
+            returning: async () => [],
+          }),
+        }),
+      });
+      update = update;
+      transaction = transaction;
+    }
+    const fakeTx = new FakePgTransaction();
+
+    const updated = await instanceSettingsService(
+      fakeTx as unknown as Parameters<typeof instanceSettingsService>[0],
+    ).updateExperimental({ enableStatusCards: true, enableCloudTrialInference: true });
+
+    expect(updated.experimental.enableStatusCards).toBe(true);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(getResolvedCloudTrialInferenceEnabled()).toBeNull();
   });
 
 });
