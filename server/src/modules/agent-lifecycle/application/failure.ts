@@ -31,6 +31,31 @@ const configurationFailures = new Set([
   "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
 ]);
 
+const stopPendingReasons = {
+  run_not_terminal: "a run to reach a terminal state",
+  run_executing_here: "the local executor to finish stopping and cleaning up",
+  run_controller_lease_held: "the run controller to release its lease",
+  environment_lease_release_deferred: "a deferred environment release to complete",
+  environment_lease_unreleased: "the execution environment to finish cleanup",
+  native_finalization_owned: "the native finalization owner to finish",
+  native_controller_alive: "the native controller process to stop",
+  native_finalization_release_raced: "the native finalization owner to be reconciled",
+  remote_stop_unconfirmed: "confirmation that the remote execution stopped",
+  run_process_alive: "the run process or process group to stop",
+  native_stop_unproven: "native execution stop proof",
+  legacy_stop_unproven: "legacy execution stop proof",
+  host_step_pending: "the host Stop step to complete",
+  plugin_step_pending: "a required plugin Stop step to complete",
+} as const;
+
+export function lifecyclePendingMessage(context: Pick<LifecycleFailure, "phase">, pendingReason: string): string | null {
+  if (!["pausing", "terminating", "cleaning_up"].includes(context.phase ?? "")) return null;
+  const code = pendingReason.split(":", 1)[0];
+  const reason = Object.hasOwn(stopPendingReasons, code)
+    ? stopPendingReasons[code as keyof typeof stopPendingReasons] : "execution cleanup to be confirmed";
+  return `Agent Stop is waiting for ${reason}. Paperclip will check again automatically. New work remains blocked until this step finishes.`;
+}
+
 export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error: unknown): boolean {
   const code = lifecycleFailureCode(error) ?? "";
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
