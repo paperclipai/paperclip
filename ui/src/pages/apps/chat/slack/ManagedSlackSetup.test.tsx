@@ -1,0 +1,147 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatEndpoint } from "@/api/chatEndpoints";
+import { ManagedSlackSetup } from "./ManagedSlackSetup";
+
+const authWindowMock = {
+  reserve: vi.fn(),
+  open: vi.fn(async () => ({ kind: "authorization" as const, url: "https://slack.com/oauth/v2/authorize" })),
+  cancel: vi.fn(),
+  fallback: null,
+  fallbackUrl: null,
+  windowRef: { current: null },
+};
+
+const apiMock = {
+  slackSetupOptions: vi.fn(),
+  provisionManagedSlack: vi.fn(),
+  authorizeSlackManager: vi.fn(),
+  get: vi.fn(),
+};
+
+vi.mock("@/hooks/useAuthorizationWindow", () => ({
+  useAuthorizationWindow: () => authWindowMock,
+}));
+
+vi.mock("@/api/chatEndpoints", () => ({
+  chatEndpointsApi: {
+    slackSetupOptions: (...args: unknown[]) => apiMock.slackSetupOptions(...args),
+    provisionManagedSlack: (...args: unknown[]) => apiMock.provisionManagedSlack(...args),
+    authorizeSlackManager: (...args: unknown[]) => apiMock.authorizeSlackManager(...args),
+    get: (...args: unknown[]) => apiMock.get(...args),
+  },
+}));
+
+const GRANT_ID = "bf3b346f-30d1-4152-9f85-748144c92a23";
+
+function makeEndpoint(overrides: Partial<ChatEndpoint["setup"]> = {}): ChatEndpoint {
+  return {
+    id: "7e8e41da-6db0-4d7d-9101-71d3a59f0668",
+    companyId: "8b395da5-5593-58fb-8d9d-e2726a827b53",
+    connectionId: "86a4a1cd-91c6-4e04-afea-9358cc13fa33",
+    provider: "slack",
+    assignedAgentId: "1cd0145a-6159-42b1-943c-33be025d2aec",
+    assignedAgentName: "Codie",
+    status: "verifying",
+    setup: {
+      slackSetupMethod: "managed",
+      ...overrides,
+    },
+  } as unknown as ChatEndpoint;
+}
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+
+beforeEach(() => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.clearAllMocks();
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  apiMock.slackSetupOptions.mockResolvedValue({
+    defaultMethod: "managed",
+    managedAvailable: true,
+    workspaces: [{ grantId: GRANT_ID, workspaceId: "T0AJCURFA5D", workspaceName: "Dotta", userId: "U0AKNLJ4BNU" }],
+  });
+  apiMock.provisionManagedSlack.mockResolvedValue({});
+  apiMock.authorizeSlackManager.mockResolvedValue({
+    authorizationUrl: "https://slack.com/oauth/v2/authorize?state=1",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+  });
+  apiMock.get.mockResolvedValue(makeEndpoint());
+});
+
+afterEach(() => {
+  act(() => { root.unmount(); });
+  container.remove();
+});
+
+async function renderSetup(endpoint: ChatEndpoint) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <ManagedSlackSetup
+          endpoint={endpoint}
+          stage="credentials"
+          disabled={false}
+          saveDetails={vi.fn(async () => {})}
+          onSaved={vi.fn()}
+          onBusy={vi.fn()}
+          onManual={vi.fn()}
+          onContinue={vi.fn()}
+          onSaveExit={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+}
+
+describe("ManagedSlackSetup popup handling", () => {
+  it("does not reserve a blank popup window when provisioning with an existing workspace grant", async () => {
+    await renderSetup(makeEndpoint());
+    const button = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Continue"));
+    expect(button).toBeTruthy();
+
+    await act(async () => { button!.click(); });
+
+    expect(apiMock.provisionManagedSlack).toHaveBeenCalledTimes(1);
+    expect(authWindowMock.reserve).not.toHaveBeenCalled();
+  });
+
+  it("labels incomplete saved-installation retry as 'Retry connecting' without opening a blank popup", async () => {
+    await renderSetup(makeEndpoint({
+      slackRegistration: {
+        status: "credentials_saved",
+        appId: "A0CPNB2JTA9",
+        managerGrantId: GRANT_ID,
+        errorCode: "slack_configuration_incomplete",
+        managementUrl: "https://api.slack.com/apps/A0CPNB2JTA9",
+      },
+    }));
+    const button = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Retry connecting"));
+    expect(button).toBeTruthy();
+
+    await act(async () => { button!.click(); });
+
+    expect(apiMock.provisionManagedSlack).toHaveBeenCalledTimes(1);
+    expect(authWindowMock.reserve).not.toHaveBeenCalled();
+  });
+
+  it("still reserves an authorization window when explicitly authorizing a new Slack workspace", async () => {
+    await renderSetup(makeEndpoint());
+    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Connect another Slack workspace"));
+    expect(connectAnother).toBeTruthy();
+
+    await act(async () => { connectAnother!.click(); });
+
+    expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
+    expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
+  });
+});
