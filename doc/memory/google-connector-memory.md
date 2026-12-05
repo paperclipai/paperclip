@@ -144,11 +144,31 @@ They apply only while a service is on the REST fallback.
 
 ## Still open
 
-- **Reviewer sign-in with the real review code.** The login is switched on
-  and the review code exists, but the code has not been given to Google's
-  reviewers and nobody has signed in with it yet. Only the owner holds it.
-  This test also decides whether the reviewer's `member` role can add a
-  Google connection or must be raised.
+- **Reviewer journey passed on the staging tester (December 5), with four
+  findings to fix before the link goes to Google.** The owner signed in with
+  the real review code; the coordinator then worked as the reviewer. The
+  `member` role is enough: the reviewer added a Google connection (picker,
+  then Google sign-in with a test account), an agent created, wrote and read
+  back a Google Doc through it, "Delete data" cleared the run's Google
+  results and transcript within a minute, and "Remove connection" archived
+  it without touching the owner's connection. Findings:
+  1. The reviewer sees the owner's Google connection. Remove it from the
+     tester before handing over (needs the owner's OK).
+  2. The first two agent runs failed (a session transport drop, then
+     `provider_identity_incomplete (identity_binding)` on recovery, then
+     `opencode_server_exited`); the third succeeded. The task shows "The
+     OpenCode run failed before it completed." The tester is pinned to
+     `a336e29`; check whether current master fixes this, then move the pin.
+  3. A new connection reused an archived connection's ID, so it is listed
+     under the owner's name ("Dotta B", the old creator) and "Delete data"
+     says "Last deleted 10d ago". Same root cause as the open "reconnect
+     reuses the removed connection's ID" nit.
+  4. The Google Sign-in window is a pop-up; a pop-up blocker shows "Paperclip
+     couldn't open the sign-in window", and "Open sign-in in a new tab"
+     recovers. Mention it in the reviewer instructions.
+  Revocation at Google for this removal was not checked on the test
+  account's Google connections page. The test left a Google Doc named
+  "Paperclip QA 1205 reviewer" in the test account.
 - **Live test on Google's MCP servers.** The switch back (Nov 24) is tested
   with fakes only. On the staging tester: mark the client as an agent client,
   enable the six MCP APIs, then run all 36 actions, one Google confirmation
@@ -226,8 +246,8 @@ Staging tester state (November 23):
 - **Reviewer login is switched on, not yet handed over.** The deploy owns
   the switch (`CLOUD_HARNESS_REVIEWER_LOGIN_ENABLED` in the GitHub
   Environment). The reviewer account is a `member` of the workspace. A
-  wrong review code is refused. Sign-in with the real review code is not
-  tested (see "Still open").
+  wrong review code is refused. Sign-in with the real review code works
+  (December 5; see "Still open").
 
 Passed live on the tester, on the REST build against real Google (November 23;
 the MCP build is not tested live yet):
