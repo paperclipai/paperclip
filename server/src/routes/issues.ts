@@ -5362,13 +5362,12 @@ export function issueRoutes(
     let scopeIssueIdentifier: string | null = null;
     const parent = input.parent
       ?? (input.effectiveParentId ? await svc.getById(input.effectiveParentId) : null);
-    if (parent && parent.companyId === input.companyId) {
+    if (parent) {
+      if (parent.companyId !== input.companyId) return;
       scopeProjectId = parent.projectId ?? null;
       scopeIssueId = parent.id;
       scopeIssueIdentifier = parent.identifier ?? null;
-    }
-    if (
-      !scopeProjectId &&
+    } else if (
       input.req.actor.runId &&
       isUuidLike(input.req.actor.runId)
     ) {

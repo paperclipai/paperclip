@@ -25,6 +25,7 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
   const conversationId = randomUUID();
   const privateSourceId = randomUUID();
   const protectedSourceId = randomUUID();
+  const projectlessParentId = randomUUID();
   const foreignSourceId = randomUUID();
   const runOnSource = randomUUID();
   const runOnConversation = randomUUID();
@@ -54,6 +55,7 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
       { id: conversationId, companyId, title: "Chat with QA", identifier: "PAP-170", issueNumber: 170, status: "in_review", assigneeAgentId: qaAgentId, conversationAgentId: qaAgentId, conversationUserId: "board-user", conversationState: "waiting" },
       { id: privateSourceId, companyId, title: "Private finding", identifier: "PAP-171", issueNumber: 171, status: "in_progress", visibility: "private", privacyRootIssueId: privateSourceId, assigneeAgentId: qaAgentId },
       { id: protectedSourceId, companyId, title: "Protected task", identifier: "PAP-172", issueNumber: 172, status: "in_progress", assigneeAgentId: qaAgentId, executionPolicy: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } },
+      { id: projectlessParentId, companyId, title: "Projectless parent", identifier: "PAP-173", issueNumber: 173, status: "todo" },
       { id: foreignSourceId, companyId: otherCompanyId, title: "Foreign source", identifier: "OTH-1", issueNumber: 1 },
     ]);
     await db.insert(heartbeatRuns).values([
@@ -274,6 +276,24 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.parentId).toBe(otherParent!.id);
     expect(created.body.projectId).toBe(otherProjectId);
+  });
+
+  it("keeps a child under a projectless task projectless when created from the company route", async () => {
+    const created = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Projectless child", parentId: projectlessParentId });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.parentId).toBe(projectlessParentId);
+    expect(created.body.projectId).toBeNull();
+  });
+
+  it("keeps a child under a projectless task projectless when created from the children route", async () => {
+    const created = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/issues/${projectlessParentId}/children`)
+      .send({ title: "Projectless child from children route" });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.parentId).toBe(projectlessParentId);
+    expect(created.body.projectId).toBeNull();
   });
 
   it("does not constrain board users to the source task's project", async () => {
