@@ -12299,6 +12299,7 @@ export function issueService(db: Db) {
         if (explicitWorkspaceFieldsChanged) {
           Object.assign(patch, await executionWorkspaceService(db).prepareTaskWorkspaceUpdate({
             companyId: receiptExisting.companyId, issueId: receiptExisting.id, patch,
+            ...(actorRunId && actorRunStopId ? { stoppedRun: { runId: actorRunId, stopId: actorRunStopId } } : {}),
           }, tx));
         }
         if (expectedExecutionPolicy !== undefined && !isDeepStrictEqual(
