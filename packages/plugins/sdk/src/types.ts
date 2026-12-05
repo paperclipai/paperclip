@@ -935,6 +935,8 @@ export interface PluginProjectSnapshot {
   instanceSecrets: Record<string, string>;
 }
 
+export type PluginProjectRoutingIdentity = Pick<Project, "id" | "companyId" | "leadAgentId">;
+
 export interface PluginProjectsClient {
   /** Transient GitHub credential for a stored repository in the current host-issued
    * lifecycle/workspace invocation. Requires projects.git-credentials. Never persist or log. */
@@ -960,6 +962,8 @@ export interface PluginProjectsClient {
    * Requires the `projects.read` capability.
    */
   get(projectId: string, companyId: string): Promise<Project | null>;
+  /** Read the project lead with the same access rules as `get`. Requires `projects.read`. */
+  getRoutingIdentity(projectId: string, companyId: string): Promise<PluginProjectRoutingIdentity | null>;
 
   /**
    * List all workspaces attached to a project.
@@ -1842,12 +1846,16 @@ export type PluginAgentRuntimeIdentity = Pick<PluginAgentRuntimeState, "revision
   agent: Pick<Agent, "id" | "companyId" | "status" | "lifecycleState" | "lifecycleVersion">;
 };
 
+export type PluginAgentRoutingIdentity = Pick<Agent, "id" | "companyId" | "reportsTo">;
+
 export interface PluginAgentsClient {
   getRuntimeIdentity(agentId: string, companyId: string): Promise<PluginAgentRuntimeIdentity | null>;
   /** Lifecycle reconciliation can install missing environment skills; task and recovery reads leave this false. */
   getRuntime(agentId: string, companyId: string, environmentId?: string, installEnvironmentSkills?: boolean): Promise<PluginAgentRuntimeState | null>;
   list(input: { companyId: string; status?: Agent["status"]; limit?: number; offset?: number }): Promise<Agent[]>;
   get(agentId: string, companyId: string): Promise<Agent | null>;
+  /** Read the reporting relationship with the same access rules as `get`. Requires `agents.read`. */
+  getRoutingIdentity(agentId: string, companyId: string): Promise<PluginAgentRoutingIdentity | null>;
   /** Pause an agent. Throws if agent is terminated or not found. Requires `agents.pause`. */
   pause(agentId: string, companyId: string): Promise<Agent>;
   /** Resume a paused agent (sets status to idle). Throws if terminated, pending_approval, or not found. Requires `agents.resume`. */

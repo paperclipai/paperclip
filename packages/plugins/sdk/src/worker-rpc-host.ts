@@ -770,6 +770,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         async get(projectId: string, companyId: string) {
           return callHost("projects.get", { projectId, companyId });
         },
+        async getRoutingIdentity(projectId, companyId) {
+          return callHost("projects.getRoutingIdentity", { projectId, companyId });
+        },
         async getInstanceSecrets(projectId, companyId) {
           return callHost("projects.getInstanceSecrets", { projectId, companyId });
         },
@@ -1227,6 +1230,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
         async get(agentId: string, companyId: string) {
           return callHost("agents.get", { agentId, companyId });
+        },
+        async getRoutingIdentity(agentId, companyId) {
+          return callHost("agents.getRoutingIdentity", { agentId, companyId });
         },
 
         async pause(agentId: string, companyId: string) {

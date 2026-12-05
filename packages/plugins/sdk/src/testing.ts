@@ -1100,6 +1100,10 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         const project = projects.get(projectId);
         return isInCompany(project, companyId) ? project : null;
       },
+      async getRoutingIdentity(projectId, companyId) {
+        const project = await ctx.projects.get(projectId, companyId);
+        return project && { id: project.id, companyId: project.companyId, leadAgentId: project.leadAgentId };
+      },
       async listWorkspaces(projectId, companyId) {
         requireCapability(manifest, capabilitySet, "project.workspaces.read");
         if (!isInCompany(projects.get(projectId), companyId)) return [];
@@ -2165,6 +2169,10 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         requireCapability(manifest, capabilitySet, "agents.read");
         const agent = agents.get(agentId);
         return isInCompany(agent, companyId) ? agent : null;
+      },
+      async getRoutingIdentity(agentId, companyId) {
+        const agent = await ctx.agents.get(agentId, companyId);
+        return agent && { id: agent.id, companyId: agent.companyId, reportsTo: agent.reportsTo };
       },
       async pause(agentId, companyId) {
         requireCapability(manifest, capabilitySet, "agents.pause");
