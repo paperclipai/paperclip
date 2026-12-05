@@ -500,13 +500,15 @@ export function decisionHistoryService(db: Db) {
         const isBudgetOwner = company.budgetOwnerUserId === userId;
 
         // Cursor timestamps use the JSON/Date millisecond precision. Normalize SQL
-        // ordering to that same precision; the canonical source key breaks ties.
+        // ordering to that same precision in UTC (`date_trunc(text, timestamptz, text)`
+        // is IMMUTABLE so PostgreSQL can satisfy ORDER BY, `since`, cutoff, and cursor
+        // bounds directly from the resolved-history indexes without sorting).
         const rawInteractionTime = issueThreadInteractions.resolvedAt;
         const rawDecisionTime = sql<Date>`coalesce(${decisions.decidedAt}, ${decisions.updatedAt})`;
         const rawApprovalTime = sql<Date>`coalesce(${approvals.decidedAt}, ${approvals.updatedAt})`;
-        const interactionTime = sql<Date>`date_trunc('milliseconds', ${rawInteractionTime})`;
-        const decisionTime = sql<Date>`date_trunc('milliseconds', ${rawDecisionTime})`;
-        const approvalTime = sql<Date>`date_trunc('milliseconds', ${rawApprovalTime})`;
+        const interactionTime = sql<Date>`date_trunc('milliseconds', ${rawInteractionTime}, 'UTC')`;
+        const decisionTime = sql<Date>`date_trunc('milliseconds', ${rawDecisionTime}, 'UTC')`;
+        const approvalTime = sql<Date>`date_trunc('milliseconds', ${rawApprovalTime}, 'UTC')`;
         const interactionKey = sql<string>`'issue_thread_interaction:' || ${issueThreadInteractions.id}`;
         const decisionKey = sql<string>`'decision:' || ${decisions.id}`;
         const approvalKey = sql<string>`'approval:' || ${approvals.id}`;
@@ -583,7 +585,6 @@ export function decisionHistoryService(db: Db) {
 
         const searchPattern = options.search ? `%${options.search.replace(/[\\%_]/g, "\\$&")}%` : null;
         const sharedConditions = (
-          rawTime: SQL | typeof issueThreadInteractions.resolvedAt,
           truncatedTime: SQL,
           key: SQL,
           title: SQL | typeof decisions.title | typeof issueThreadInteractions.title,
@@ -592,9 +593,8 @@ export function decisionHistoryService(db: Db) {
           options.issueIds ? inArray(issues.id, options.issueIds) : undefined,
           options.projectId ? eq(issues.projectId, options.projectId) : undefined,
           searchPattern ? or(ilike(title, searchPattern), ilike(issues.identifier, searchPattern), ilike(issues.title, searchPattern)) : undefined,
-          // `since` has millisecond precision, so `t >= since` is equivalent to
-          // `date_trunc('milliseconds', t) >= since` while staying index-friendly.
-          since ? sql`${rawTime} >= ${since.toISOString()}::timestamptz` : undefined,
+          // `since` has millisecond precision and matches the indexed UTC-truncated timestamp expression.
+          since ? sql`${truncatedTime} >= ${since.toISOString()}::timestamptz` : undefined,
           batchCursor ? sql`(${truncatedTime}, ${key}) ${sql.raw(sort === "oldest" ? ">" : "<")} (${batchCursor.at}::timestamptz, ${batchCursor.id})` : undefined,
         ];
         const order = sort === "oldest" ? asc : desc;
@@ -645,14 +645,14 @@ export function decisionHistoryService(db: Db) {
                     eq(issueThreadInteractions.companyId, companyId),
                     readable,
                     isNotNull(issueThreadInteractions.resolvedAt),
-                    notInArray(issueThreadInteractions.status, ["pending"]),
+                    sql`${issueThreadInteractions.status} <> 'pending'`,
                     interactionOutcome,
                     interactionScope,
                     handledForMe ? interactionReceiptFilter : undefined,
                     options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
-                    ...sharedConditions(rawInteractionTime, interactionTime, interactionKey, issueThreadInteractions.title, cursor),
+                    ...sharedConditions(interactionTime, interactionKey, issueThreadInteractions.title, cursor),
                   ))
-                  .orderBy(order(interactionTime), order(interactionKey))
+                  .orderBy(order(interactionTime), order(issueThreadInteractions.id))
                   .limit(limit + 1),
               ),
           skipDecisions
@@ -688,7 +688,7 @@ export function decisionHistoryService(db: Db) {
                     decisionScope,
                     handledForMe ? decisionReceiptFilter : undefined,
                     options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
-                    ...sharedConditions(rawDecisionTime, decisionTime, decisionKey, decisions.title, cursor),
+                    ...sharedConditions(decisionTime, decisionKey, decisions.title, cursor),
                   ))
                   .orderBy(order(decisionTime), order(decisionKey))
                   .limit(limit + 1),
@@ -701,77 +701,15 @@ export function decisionHistoryService(db: Db) {
         const approvalCutoffCondition = approvalCutoffMs === null
           ? undefined
           : sort === "oldest"
-            // Any microsecond timestamp in millisecond `approvalCutoffMs`
-            // truncates to `<= approvalCutoffMs`; the next millisecond does not.
-            ? sql`${rawApprovalTime} < ${new Date(approvalCutoffMs + 1).toISOString()}::timestamptz`
-            : sql`${rawApprovalTime} >= ${new Date(approvalCutoffMs).toISOString()}::timestamptz`;
+            ? sql`${approvalTime} <= ${new Date(approvalCutoffMs).toISOString()}::timestamptz`
+            : sql`${approvalTime} >= ${new Date(approvalCutoffMs).toISOString()}::timestamptz`;
 
         const approvalRows = skipApprovals
           ? []
-          : await timing.time("approvals", () => {
-              // Filter cheap approval scope, outcome, cutoff, and linked-issue
-              // readability inside an `OFFSET 0` optimization fence so
-              // PostgreSQL does not push `approvalReadable` below `approvalScope`
-              // on unrelated approvals. Ordering is enforced explicitly on
-              // `authorizedApprovals` before `LIMIT` so pagination never depends
-              // on the fence preserving row order.
-              const candidateApprovals = db
+          : await timing.time("approvals", () =>
+              db
                 .select({
-                  id: approvals.id,
-                  companyId: approvals.companyId,
-                  type: approvals.type,
-                  requestedByAgentId: approvals.requestedByAgentId,
-                  requestedByUserId: approvals.requestedByUserId,
-                  status: approvals.status,
-                  payload: approvals.payload,
-                  decisionNote: approvals.decisionNote,
-                  decidedByUserId: approvals.decidedByUserId,
-                  decidedAt: approvals.decidedAt,
-                  createdAt: approvals.createdAt,
-                  updatedAt: approvals.updatedAt,
-                  linkedIssueId: sql<string | null>`${firstApprovalLink.issueId}`.as("linked_issue_id"),
-                  resolvedAt: sql<Date>`${approvalTime}`.as("resolved_at"),
-                  sortKey: sql<string>`${approvalKey}`.as("sort_key"),
-                })
-                .from(approvals)
-                .leftJoinLateral(firstApprovalLink, sql`true`)
-                .leftJoin(issues, and(eq(issues.id, firstApprovalLink.issueId), eq(issues.companyId, companyId)))
-                .where(and(
-                  eq(approvals.companyId, companyId),
-                  notInArray(approvals.status, ["pending"]),
-                  or(isNull(firstApprovalLink.issueId), and(isNotNull(issues.id), readable)),
-                  approvalOutcome,
-                  approvalScope,
-                  handledForMe ? approvalReceiptFilter : undefined,
-                  options.agentId ? eq(approvals.requestedByAgentId, options.agentId) : undefined,
-                  approvalCutoffCondition,
-                  ...sharedConditions(rawApprovalTime, approvalTime, approvalKey, approvalTitleSql, cursor),
-                ))
-                .offset(0)
-                .as("approvals");
-
-              const authorizedApprovals = db
-                .select({
-                  id: candidateApprovals.id,
-                  type: candidateApprovals.type,
-                  payload: candidateApprovals.payload,
-                  status: candidateApprovals.status,
-                  decidedByUserId: candidateApprovals.decidedByUserId,
-                  decisionNote: candidateApprovals.decisionNote,
-                  requestedByAgentId: candidateApprovals.requestedByAgentId,
-                  linkedIssueId: candidateApprovals.linkedIssueId,
-                  resolvedAt: candidateApprovals.resolvedAt,
-                  sortKey: candidateApprovals.sortKey,
-                })
-                .from(candidateApprovals)
-                .where(approvalReadable!)
-                .orderBy(order(candidateApprovals.resolvedAt), order(candidateApprovals.sortKey))
-                .limit(limit + 1)
-                .as("authorized_approvals");
-
-              return db
-                .select({
-                  sourceId: authorizedApprovals.id,
+                  sourceId: approvals.id,
                   issueId: issues.id,
                   issueIdentifier: issues.identifier,
                   issueTitle: issues.title,
@@ -779,19 +717,33 @@ export function decisionHistoryService(db: Db) {
                   agentName: agents.name,
                   projectId: projects.id,
                   projectName: projects.name,
-                  type: authorizedApprovals.type,
-                  payload: authorizedApprovals.payload,
-                  outcome: authorizedApprovals.status,
-                  resolvedAt: authorizedApprovals.resolvedAt,
-                  resolvedByUserId: authorizedApprovals.decidedByUserId,
-                  decisionNote: authorizedApprovals.decisionNote,
+                  type: approvals.type,
+                  payload: approvals.payload,
+                  outcome: approvals.status,
+                  resolvedAt: approvalTime,
+                  resolvedByUserId: approvals.decidedByUserId,
+                  decisionNote: approvals.decisionNote,
                 })
-                .from(authorizedApprovals)
-                .leftJoin(issues, and(eq(issues.id, authorizedApprovals.linkedIssueId), eq(issues.companyId, companyId)))
-                .leftJoin(agents, and(eq(agents.id, authorizedApprovals.requestedByAgentId), eq(agents.companyId, companyId)))
+                .from(approvals)
+                .leftJoinLateral(firstApprovalLink, sql`true`)
+                .leftJoin(issues, and(eq(issues.id, firstApprovalLink.issueId), eq(issues.companyId, companyId)))
+                .leftJoin(agents, and(eq(agents.id, approvals.requestedByAgentId), eq(agents.companyId, companyId)))
                 .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-                .orderBy(order(authorizedApprovals.resolvedAt), order(authorizedApprovals.sortKey));
-            });
+                .where(and(
+                  eq(approvals.companyId, companyId),
+                  sql`${approvals.status} <> 'pending'`,
+                  or(isNull(firstApprovalLink.issueId), and(isNotNull(issues.id), readable)),
+                  approvalOutcome,
+                  approvalScope,
+                  handledForMe ? approvalReceiptFilter : undefined,
+                  options.agentId ? eq(approvals.requestedByAgentId, options.agentId) : undefined,
+                  approvalCutoffCondition,
+                  ...sharedConditions(approvalTime, approvalKey, approvalTitleSql, cursor),
+                  approvalReadable!,
+                ))
+                .orderBy(order(approvalTime), order(approvals.id))
+                .limit(limit + 1),
+            );
 
         const interactionItems: DecisionHistoryItem[] = interactionRows.map(({ kind, payload, result, ...row }) => {
           const target = decisionHistoryTarget(payload);

@@ -988,7 +988,7 @@ export function documentAnnotationService(db: Db) {
             .where(and(
               eq(agentWakeupRequests.companyId, thread.companyId),
               eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
-              inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
+              sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`,
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
             ))

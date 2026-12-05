@@ -7,6 +7,16 @@ import { logActivity } from "./activity-log.js";
 export const SUCCESSFUL_RUN_HANDOFF_LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 export const SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
 
+/**
+ * Literal SQL status predicate matching the `agent_wakeup_requests` active-wake
+ * partial indexes (`status IN ('queued', 'deferred_issue_execution', 'claimed')`).
+ * Emitting literals instead of `inArray` parameters lets PostgreSQL prove
+ * partial-index eligibility even under generic prepared plans.
+ */
+export function activeWakeupRequestStatusCondition() {
+  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`;
+}
+
 const heartbeatRunIssueId = sql<string>`coalesce(
   ${heartbeatRuns.contextSnapshot} ->> 'issueId',
   ${heartbeatRuns.contextSnapshot} ->> 'taskId'
@@ -49,7 +59,7 @@ export async function hydrateSuccessfulRunHandoffLiveness(
       .from(agentWakeupRequests)
       .where(and(
         eq(agentWakeupRequests.companyId, companyId),
-        inArray(agentWakeupRequests.status, [...SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES]),
+        activeWakeupRequestStatusCondition(),
         or(
           inArray(sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`, unresolvedIssueIds),
           and(
