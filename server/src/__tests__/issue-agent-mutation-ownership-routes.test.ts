@@ -3573,7 +3573,15 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "cancelled" });
-      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+        ownerRunId,
+        "Cancelled because the issue was set to cancelled",
+        {
+          errorCode: "issue_cancelled",
+          eventMessage: "run cancelled because the issue was set to cancelled",
+          eventPayload: { issueId },
+        },
+      );
     });
 
     it.each(["succeeded", "failed", "cancelled"])("allows the change when the lock holder already %s", async (runStatus) => {
