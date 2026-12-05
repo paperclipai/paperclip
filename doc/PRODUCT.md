@@ -153,6 +153,9 @@ Tasks waiting between automatic checks show **Monitoring** with a blue clock.
 Task lists, board columns, filters, search, recent navigation and task properties
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
+While a task-linked run is queued or running, hide its monitor banner and
+composer notice. Restore them after the run ends if a monitor is still scheduled.
+The saved schedule remains in place while work runs.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.

@@ -8949,7 +8949,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
-                      {hasVisibleMonitorSurface(issue) ? (
+                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
                         <IssueMonitorComposerStrip
                           issue={issue}
                           hasActiveRun={hasLiveRuns}
