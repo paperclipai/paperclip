@@ -7,6 +7,7 @@ import { oauthConfig, normalizeOauthScopes, resolveGrantedOauthScopes } from "./
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
+import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, companySecrets, toolConnections } from "@paperclipai/db";
@@ -17,7 +18,7 @@ import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type P
 
 import { actorForSecret, type OAuthCredentialStore } from "./credential-store.js";
 import { withoutOAuthRefreshLease, type OAuthRefreshLeases } from "./refresh-leases.js";
-import { managedConnectorProfile, managedConnectorSubject, oauthGrantConfig, oauthGrantExpiresAtMs } from "./client-settings.js";
+import { managedConnectorProfile, managedConnectorSubject, oauthGrantConfig, oauthGrantExpiresAtMs, oauthSecretRef } from "./client-settings.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { singleFlight } from "../single-flight.js";
 import { usesClientCredentials } from "./client-credentials.js";
@@ -325,6 +326,13 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           (ref) => ref.configPath === "oauth.refresh_token",
         );
         if (!machineSignIn && !refreshRef) {
+          if (!connectionHasOAuthCredential(connection, [grant])) {
+            throw unprocessable("This app needs you to sign in.", {
+              code: "oauth_challenge",
+              setupUrl: connectionSetupUrl(connection),
+              reconnectUrl: connectionReconnectUrl(connection),
+            });
+          }
           throw unprocessable(
             "OAuth credentials have expired and no refresh token is available",
             {

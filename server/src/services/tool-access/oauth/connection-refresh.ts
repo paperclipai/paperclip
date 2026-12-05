@@ -2,6 +2,7 @@ import { writeToolConnectionHealthChange } from "../../tool-connection-health-no
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
+import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
 import { oauthConfig, normalizeOauthScopes } from "./metadata.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -138,6 +139,13 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         : ("refresh_token" as const);
     const refreshRef = oauthSecretRef(connection, "oauth.refresh_token");
     if (grantType !== "client_credentials" && !refreshRef) {
+      if (!connectionHasOAuthCredential(connection, [])) {
+        throw unprocessable("This app needs you to sign in.", {
+          code: "oauth_challenge",
+          setupUrl: connectionSetupUrl(connection),
+          reconnectUrl: connectionReconnectUrl(connection),
+        });
+      }
       throw new HttpError(
         422,
         "OAuth credentials have expired and no refresh token is available",
