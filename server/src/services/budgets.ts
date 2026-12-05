@@ -489,9 +489,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .orderBy(desc(budgetPolicies.updatedAt));
   }
 
-  async function buildPolicySummary(policy: PolicyRow): Promise<BudgetPolicySummary> {
+  async function buildPolicySummary(policy: PolicyRow, precomputedSpend?: ObservedSpend): Promise<BudgetPolicySummary> {
     const scope = await resolveSummaryScopeRecord(db, policy.companyId, policy.scopeType as BudgetScopeType, policy.scopeId);
-    const observed = await computeObservedSpend(db, policy, now);
+    const observed = precomputedSpend ?? await computeObservedSpend(db, policy, now);
     const { total: observedAmount, totalExact: observedAmountExact, unpricedEventCount, pendingRunCount } = observed;
     const { windowStart: start, windowEnd: end } = observed;
     const amount = policy.isActive ? policy.amount : 0;
@@ -996,7 +996,15 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     overview: async (companyId: string): Promise<BudgetOverview> => {
       const rows = await listPolicyRows(companyId);
-      const policies = await mapBudgetReads(rows, buildPolicySummary);
+      const policies: BudgetPolicySummary[] = [];
+      // Share each set of aggregate scans across policies. Keep reports with
+      // many scopes from producing extremely wide aggregate statements.
+      const batchSize = 16;
+      for (let start = 0; start < rows.length; start += batchSize) {
+        const batch = rows.slice(start, start + batchSize);
+        const spend = await computeObservedSpends(db, batch, now);
+        policies.push(...await mapBudgetReads([...batch.entries()], ([index, policy]) => buildPolicySummary(policy, spend[index])));
+      }
       const activeIncidents = await listOpenIncidents(companyId);
       return {
         companyId,
