@@ -116,6 +116,37 @@ response then includes `configurationWarnings` entries with code
 that names those environments. Agents that run there may see the environment's
 value instead.
 
+### Delete Project
+
+```http
+DELETE /api/projects/{projectId}
+DELETE /api/projects/{projectId}?deleteFiles=true
+```
+
+The request requires company access and `project:read`. Managed-file cleanup
+also requires a board actor with `project:write_workspace` permission.
+
+By default, project deletion leaves files on disk. Pass `deleteFiles=true` or
+`deleteFiles=1` to request cleanup. Omitting the parameter or using `false` or
+`0` leaves files on disk. Cleanup is limited to the project's directory at
+`projects/{companyId}/{projectId}` under the Paperclip instance root. Paperclip
+refuses cleanup through redirected directories. External workspace folders
+and remote repositories are outside the cleanup scope.
+
+Deletion can return `409 Conflict` while the project still has linked tasks,
+retained task workspaces, unsettled execution charges, or a deletion already
+in progress. Cost and finance records are retained with their project references
+cleared when deletion succeeds.
+
+A successful deletion returns `200 OK` with the deleted project's record and
+a `fileCleanup` field:
+
+| `fileCleanup` | Meaning |
+| --- | --- |
+| `not_requested` | File cleanup was not requested. |
+| `succeeded` | The managed directory was removed or was already absent. |
+| `failed` | The project was deleted from the database, but managed-file cleanup failed. Files may remain. |
+
 ## Project Workspaces
 
 Workspaces link a project to a repository and directory:
