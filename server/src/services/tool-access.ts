@@ -2305,6 +2305,26 @@ export function toolAccessService(
             : {}),
         }
       : {};
+    const retainedCustomMcpHasSavedProfile = Boolean(
+      !galleryEntry
+      && retainedConnection
+      && retainedConnection.status !== "archived"
+      && (
+        retainedConnection.status === "active"
+        || asRecord(retainedConnection.config).mcpPreserveAccess === true
+        || (retainedConnection.status === "draft" && connectionHasOAuthCredential(retainedConnection, []))
+      )
+      && (await db
+        .select({ id: toolProfiles.id })
+        .from(toolProfiles)
+        .where(
+          and(
+            eq(toolProfiles.companyId, companyId),
+            eq(toolProfiles.profileKey, `app:${retainedConnection.id}`),
+          ),
+        )
+        .limit(1))[0],
+    );
     let config: Record<string, unknown> = galleryEntry
       ? {
           ...baseConfig,
@@ -2353,15 +2373,7 @@ export function toolAccessService(
           ...preservedAccessMarkers,
           quarantineNewEntries: false,
           unverifiedServer: true,
-          ...(retainedConnection
-            && retainedConnection.status !== "archived"
-            && (
-              retainedConnection.status === "active"
-              || asRecord(retainedConnection.config).mcpPreserveAccess === true
-              || (retainedConnection.status === "draft" && connectionHasOAuthCredential(retainedConnection, []))
-            )
-            ? { mcpPreserveAccess: true }
-            : {}),
+          ...(retainedCustomMcpHasSavedProfile ? { mcpPreserveAccess: true } : {}),
           // Peer tool prefix, fixed when the identity is created. A retained
           // identity keeps whatever it had, so tool names that saved rules and
           // approvals refer to never change on reconnect or rename.
@@ -3850,8 +3862,8 @@ export function toolAccessService(
               ? '{"agentAccessConfigured":true,"mcpAgentAccessConfigured":true}'
               : '{"agentAccessConfigured":true}';
             return {
-              config: sql`${toolConnections.config} || ${accessMarker}::jsonb`,
-              transportConfig: sql`${toolConnections.transportConfig} || ${accessMarker}::jsonb`,
+              config: sql`(${toolConnections.config} - 'mcpPreserveAccess') || ${accessMarker}::jsonb`,
+              transportConfig: sql`(${toolConnections.transportConfig} - 'mcpPreserveAccess') || ${accessMarker}::jsonb`,
             };
           })() : {}),
           ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
