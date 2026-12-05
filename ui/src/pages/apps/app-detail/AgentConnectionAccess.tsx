@@ -4,6 +4,7 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
 import { describeError } from "@/api/errors";
 import { actionLabel } from "./action-permissions";
+import { activeConnectionIntentProfiles } from "./saved-permissions";
 
 export function AgentConnectionAccess({ connectionId, profiles, policies, catalog, agents, canManage, onRemove }: {
   connectionId: string;
@@ -16,15 +17,7 @@ export function AgentConnectionAccess({ connectionId, profiles, policies, catalo
 }) {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const grants = useMemo(() => profiles.filter(profile => {
-    const agentId = profile.metadata?.agentId;
-    return profile.status === "active"
-      && profile.metadata?.source === "connection_intent"
-      && profile.metadata.connectionId === connectionId
-      && typeof agentId === "string"
-      && profile.profileKey === `connection-intent:${connectionId}:${agentId}`
-      && profile.bindings.some(binding => binding.targetType === "agent" && binding.targetId === agentId);
-  }), [profiles, connectionId]);
+  const grants = useMemo(() => activeConnectionIntentProfiles(profiles, connectionId), [profiles, connectionId]);
   const agentsById = useMemo(() => new Map(agents.map(agent => [agent.id, agent])), [agents]);
   const approvalKeys = useMemo(() => {
     const keys = new Set<string>();

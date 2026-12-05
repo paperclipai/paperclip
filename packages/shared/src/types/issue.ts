@@ -915,6 +915,11 @@ export type IssueSummary = Pick<
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
   isParticipantForMe?: boolean;
+  /**
+   * Viewer participates, opened the task, or started the manual routine run
+   * that created it. Gates Recents without adding the task to Mine. Navigation only.
+   */
+  isRecentEligibleForMe?: boolean;
   isArchivedForMe?: boolean;
   isUnreadForMe?: boolean;
   subtaskCount?: number;
@@ -1158,6 +1163,8 @@ export interface IssueComment {
   /** Server-generated receipt provenance; not writable by comment callers. */
   origin?: "comment" | "fast_response";
   fastResponseRequestId?: string | null;
+  /** Server-derived source comment that triggered this fast-response receipt, if any. */
+  fastResponseSourceCommentId?: string | null;
   authorAgentId: string | null;
   authorUserId: string | null;
   /** Responsible user attribution. Legacy and plugin-provided comment values may omit it. */

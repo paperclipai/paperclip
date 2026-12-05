@@ -1253,8 +1253,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   useEffect(() => {
     if (accountModelScope && selectedCompanyId && cloudHarnessAllowed && !isExternalRunner && !connectionModels) void refreshConnectionModels();
   }, [accountModelScope, selectedCompanyId, cloudHarnessAllowed, isExternalRunner, connectionModels, refreshConnectionModels]);
-  const [refreshModelsError, setRefreshModelsError] = useState<string | null>(null);
-  const [refreshingModels, setRefreshingModels] = useState(false);
+  const modelRefreshScope = hashKey(modelQueryKey);
+  const pendingModelRefreshes = useRef(new Set<string>());
+  const [modelRefreshes, setModelRefreshes] = useState<Record<string,
+    { status: "pending" } | { status: "error"; message: string }
+  >>({});
+  const modelRefresh = modelRefreshes[modelRefreshScope];
+  const refreshingModels = modelRefresh?.status === "pending";
+  const refreshModelsError = !connectionModels && modelRefresh?.status === "error" ? modelRefresh.message : null;
   const models = connectionModels?.models ?? fetchedModels ?? externalModels ?? [];
   // `useConnectionModels` owns its own query and exposes only `error`; the
   // adapter-models read is gated on its view below, so a transient refetch
@@ -1633,16 +1639,28 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const currentModelId = typeof currentModelValue === "string" ? currentModelValue : "";
 
   async function handleRefreshModels() {
-    if (!selectedCompanyId) return;
-    setRefreshingModels(true);
-    setRefreshModelsError(null);
+    const pending = pendingModelRefreshes.current;
+    if (!selectedCompanyId || pending.has(modelRefreshScope)) return;
+    pending.add(modelRefreshScope);
+    setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "pending" } }));
     try {
-      const refreshed = await agentsApi.adapterModels(selectedCompanyId, modelAdapterType, { refresh: true, environmentId: currentDefaultEnvironmentId || null, provider: modelProvider, ...(runnerAcpxAgent ? { acpxAgent: runnerAcpxAgent } : {}), ...(accountBoundCatalog ? { aiConnection: modelAiBinding, agentId: !isCreate ? props.agent.id : undefined } : {}) });
+      const refreshed = await agentsApi.adapterModels(selectedCompanyId, modelAdapterType, {
+        refresh: true,
+        environmentId: currentDefaultEnvironmentId || null,
+        provider: modelProvider,
+        ...(runnerAcpxAgent ? { acpxAgent: runnerAcpxAgent } : {}),
+        ...(accountBoundCatalog ? { aiConnection: modelAiBinding, agentId: isCreate ? undefined : props.agent.id } : {}),
+      });
       queryClient.setQueryData(modelQueryKey, refreshed);
+      setModelRefreshes(previous => {
+        const { [modelRefreshScope]: _completed, ...remaining } = previous;
+        return remaining;
+      });
     } catch (error) {
-      setRefreshModelsError(describeError(error).body);
+      const message = describeError(error).body;
+      setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "error", message } }));
     } finally {
-      setRefreshingModels(false);
+      pending.delete(modelRefreshScope);
     }
   }
 

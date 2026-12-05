@@ -189,6 +189,7 @@ import type { DecisionServiceOptions } from "./services/decisions.js";
 import { userProfileRoutes } from "./routes/user-profiles.js";
 import { sidebarBadgeRoutes } from "./routes/sidebar-badges.js";
 import { sidebarPreferenceRoutes } from "./routes/sidebar-preferences.js";
+import { recentTaskRoutes } from "./routes/recent-tasks.js";
 import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
@@ -671,6 +672,18 @@ export async function createApp(
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
   app.use(voiceWebhookRoutes(db, chatChannels.voice));
+  // Internal OpenRouter trial inference proxy (authenticated strictly by
+  // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
+  // keys). Mount before actorMiddleware so its per-run Bearer token is not
+  // rejected as an invalid agent token.
+  const cloudTrialInferenceController = createCloudTrialInferenceController();
+  setDefaultCloudTrialInferenceController(cloudTrialInferenceController);
+  // Warm resolved experimental settings at startup so staging overrides sync
+  // into PostHog cohort properties before the first request or event.
+  void instanceSettingsService(db)
+    .getExperimental()
+    .catch(() => {});
+  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
   app.use(
     actorMiddleware(db, {
       deploymentMode: opts.deploymentMode,
@@ -763,17 +776,6 @@ export async function createApp(
           getLoader: () => runtimePluginLoader,
         })
       : undefined;
-
-  // Internal OpenRouter trial inference proxy (authenticated strictly by
-  // ephemeral per-run bearer token; never requires board session cookies).
-  const cloudTrialInferenceController = createCloudTrialInferenceController();
-  setDefaultCloudTrialInferenceController(cloudTrialInferenceController);
-  // Warm resolved experimental settings at startup so staging overrides sync
-  // into PostHog cohort properties before the first request or event.
-  void instanceSettingsService(db)
-    .getExperimental()
-    .catch(() => {});
-  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController));
 
   // Mount API routes
   const api = Router();
@@ -927,13 +929,13 @@ export async function createApp(
   api.use(executionWorkspaceRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(emailRoutes(db, emailChannels));
   api.use(goalRoutes(db));
-  api.use(responsibilityRoutes(db));
+  api.use(responsibilityRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilityAreaRoutes(db));
-  api.use(responsibilityBarRoutes(db));
-  api.use(responsibilityDashboardRoutes(db));
+  api.use(responsibilityBarRoutes(db, { heartbeat: connectionIntentHeartbeat }));
+  api.use(responsibilityDashboardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilitySummaryRoutes(db));
-  api.use(responsibilityAutomationRoutes(db, { pluginWorkerManager: workerManager }));
-  api.use(responsibilityStatusReportRoutes(db));
+  api.use(responsibilityAutomationRoutes(db, { heartbeat: connectionIntentHeartbeat, pluginWorkerManager: workerManager }));
+  api.use(responsibilityStatusReportRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilityMetricRoutes(db));
   api.use(responsibilityRunRoutes(db));
   api.use(onboardingSeedRoutes(db));
@@ -969,6 +971,7 @@ export async function createApp(
   api.use(userProfileRoutes(db));
   api.use(sidebarBadgeRoutes(db));
   api.use(sidebarPreferenceRoutes(db));
+  api.use(recentTaskRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db));

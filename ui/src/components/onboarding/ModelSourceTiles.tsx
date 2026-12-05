@@ -1,6 +1,7 @@
 import { useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
+import { Cpu } from "lucide-react";
 import { cn } from "../../lib/utils";
 import {
   SOURCE_EXIT_FADE,
@@ -31,6 +32,22 @@ export type ModelSource = {
   /** Override the row's credential mode; null leaves the tag slot empty. */
   credentialMode?: ModelConnectionMode | null;
 };
+
+export const otherModelsTile: ModelSource = {
+  id: "other",
+  label: "Other Models",
+  icon: <Cpu className="size-5" />,
+};
+
+export function AccountProviderTiles({ source, mode, onOtherModels }: {
+  source: ModelSource;
+  mode: ModelConnectionMode;
+  onOtherModels: () => void;
+}) {
+  return <ModelSourceTiles label="Connect your model provider" sources={[source, otherModelsTile]}
+    selectedId={source.id} mode={mode} collapsed={false} animateLayout={false}
+    onSelect={id => { if (id === otherModelsTile.id) onOtherModels(); }} />;
+}
 
 const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {
   subscription: "Subscription",

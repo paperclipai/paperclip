@@ -270,5 +270,9 @@ export const issues = pgTable(
     companyIssueNumberIdx: index("issues_company_issue_number_idx")
       .on(table.companyId, table.issueNumber)
       .concurrently(),
+    companyExecutionRunIdx: index("issues_company_execution_run_idx")
+      .on(table.companyId, table.executionRunId)
+      .where(sql`${table.executionRunId} IS NOT NULL`)
+      .concurrently(),
   }),
 );

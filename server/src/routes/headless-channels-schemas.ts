@@ -101,6 +101,7 @@ import {
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
   mutateIssueKvLabels,
@@ -812,6 +813,14 @@ export function headlessChannelsSchemasRoutes(
           .update(issues)
           .set({ updatedAt: now })
           .where(eq(issues.id, targetIssue.id));
+
+        if (inserted && !actor.agentId) {
+          await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
+            issueId: targetIssue.id,
+            actor: { userId: authorUserId },
+            commentIds: [inserted.id],
+          });
+        }
 
         await touchChannelsLastActivity(tx, [targetIssue.channelId], now);
 

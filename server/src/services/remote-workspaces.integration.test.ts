@@ -300,6 +300,56 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       if (remoteRoot) expect(await fs.readFile(path.join(remoteRoot, "saved.txt"), "utf8")).toBe("keep prior files\n");
     });
 
+  it.each(["archived", "cleanup_failed"] as const)("refuses a task workspace in %s status with a stable conflict code", async status => {
+    const reserved = await reserve({ kind: "empty" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+    await db.update(executionWorkspaces).set({ status }).where(eq(executionWorkspaces.id, reserved.id));
+    const nextRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRun, companyId: ids.company, agentId: ids.agent,
+      nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    await expect(reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: nextRun, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } })).rejects.toMatchObject({
+      status: 409, message: "Workspace ownership changed.", details: { code: "remote_workspace_retired" } });
+  });
+
+  it("refuses to move a writer's unsaved workspace to another sandbox with a stable conflict code", async () => {
+    const reserved = await reserve({ kind: "empty" });
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: await target("unsaved-first-sandbox") });
+    expect(readRemoteWorkspaceAuthority(prepared.workspace.metadata)).toMatchObject({ dirty: true, writerRunId: ids.run,
+      location: { providerLeaseId: `allocation-${ids.lease}` } });
+    const nextLeaseId = randomUUID();
+    const [nextLease] = await db.insert(environmentLeases).values({ id: nextLeaseId, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: ids.run, issueId: ids.issue,
+      provider: "daytona", providerLeaseId: `allocation-${nextLeaseId}`, status: "active" }).returning();
+    await expect(prepareRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: nextLease as EnvironmentLease, target: { ...await target("unsaved-second-sandbox"), leaseId: nextLeaseId } }))
+      .rejects.toMatchObject({ status: 409, message: "The prior workspace has unsaved work; recover it before replacing its allocation.",
+        details: { code: "remote_workspace_prior_allocation_unsaved" } });
+  });
+
+  it.each(["archived", "cleanup_failed"] as const)("replaces a task's binding to its own %s workspace when no workspace is requested", async status => {
+    const reserved = await reserve({ kind: "empty" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+    const [retired] = await db.update(executionWorkspaces).set({ status }).where(eq(executionWorkspaces.id, reserved.id)).returning();
+    const [before] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(before.executionWorkspaceId).toBe(retired.id);
+    const nextRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRun, companyId: ids.company, agentId: ids.agent,
+      nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    const replacement = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: nextRun, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: null, source: { kind: "empty" } });
+    expect(replacement.id).not.toBe(retired.id);
+    expect(replacement).toMatchObject({ status: "active", sourceIssueId: ids.issue,
+      metadata: { remoteWorkspace: { epoch: 1, snapshotId: null, writerRunId: nextRun } } });
+    const [after] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(after).toMatchObject({ executionWorkspaceId: replacement.id, workspaceBindingRevision: before.workspaceBindingRevision + 1 });
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retired.id));
+    expect(unchanged).toMatchObject({ status, metadata: retired.metadata });
+  });
+
   it.each(["initial", "follow-up"] as const)("edits and cold-restores both an anchor and a referenced project's task copy (%s attachment)", async attachment => {
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC", "true");
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC_REMOTE", "true");
