@@ -273,9 +273,10 @@ describe("Supabase deployment and configuration", () => {
   });
 
   it("preserves short-lived Supabase Storage signed URLs in live responses while stripping the connector token", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
     const expiringJwt = [
       Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
-      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", exp: 1893456000 })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
       "signed_payload_signature_value_012345",
     ].join(".");
     const signedUrl = `https://${projectRef}.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;

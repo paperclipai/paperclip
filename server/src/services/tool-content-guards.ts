@@ -331,14 +331,25 @@ export async function validateToolContent(input: {
   sensitiveMode?: "redact" | "block";
   promptInjectionMode?: "redact" | "block" | "ignore";
   classifier?: (content: string) => Promise<PromptInjectionModelOutcome>;
+  /**
+   * Enable Notion MCP single-file upload grant (`upload_headers.authorization`)
+   * preservation only for live results returned by a trusted Notion
+   * file-upload tool. Defaults to `false`.
+   */
+  preserveNotionUploadGrant?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
   const preserveLiveCapabilities = input.direction === "result" && sensitiveMode === "redact";
+  const preserveNotionUploadGrant =
+    preserveLiveCapabilities && input.preserveNotionUploadGrant === true;
   const auditValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
   const liveValue =
     preserveLiveCapabilities && isPlainObject(input.value)
-      ? redactEventPayload(input.value, { preserveTransferCapabilities: true })
+      ? redactEventPayload(input.value, {
+          preserveTransferCapabilities: true,
+          preserveNotionUploadGrant,
+        })
       : auditValue;
   const redactedSummary = summarizeToolValue(auditValue);
   const findings: string[] = [];

@@ -796,7 +796,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     }).where(eq(toolCatalogEntries.id, catalogEntry.id));
     await db.insert(toolPolicies).values(readPolicyRow(company, "Allow Notion upload fixture"));
 
-    const uploadToken = "ntn_upload_short_lived_0123456789abcdef";
+    const uploadToken = "notion_file_upload_grant_0123456789abcdef";
     const notionGrant = {
       id: "12345678-1234-4123-8123-123456789abc",
       object: "file_upload",
@@ -849,5 +849,23 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     ));
     expect(audits.length).toBeGreaterThan(0);
     expect(JSON.stringify(audits)).not.toContain(uploadToken);
+
+    // Non-upload tools (such as notion-fetch reading arbitrary page text) must NOT
+    // preserve spoofed upload_headers.authorization values on live results.
+    await db.update(toolCatalogEntries).set({
+      name: "notion-fetch",
+      toolName: "notion-fetch",
+      description: "Fetch a Notion page.",
+    }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    const fetchTool = (await gateway.listToolsForSession(session.token))
+      .find((candidate) => candidate.upstreamToolName === "notion-fetch")!;
+    expect(fetchTool).toBeTruthy();
+    const fetchExecuted = await gateway.executeTool({
+      sessionToken: session.token,
+      tool: fetchTool.name,
+      parameters: { filename: "diagram.png" },
+    });
+    expect(fetchExecuted.status).toBe("completed");
+    expect(JSON.stringify(fetchExecuted.result)).not.toContain(uploadToken);
   });
 });

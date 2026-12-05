@@ -14,12 +14,19 @@ import { looksLikeCredentialToken } from "@paperclipai/shared";
 
 export interface RedactionOptions {
   /**
-   * Preserve strictly validated short-lived transfer capabilities (Notion
-   * upload grants, S3/R2/MinIO presigned POST fields, AWS SigV4 / GCS V4 /
-   * scoped signed upload & download URLs). Defaults to `false` so durable
-   * audit logs, summaries, transcripts, and stored state stay fail-closed.
+   * Preserve strictly validated short-lived transfer capabilities (S3/R2/MinIO
+   * presigned POST fields, AWS SigV4 / GCS V4 / scoped signed upload &
+   * download URLs). Defaults to `false` so durable audit logs, summaries,
+   * transcripts, and stored state stay fail-closed.
    */
   preserveTransferCapabilities?: boolean;
+  /**
+   * Additionally preserve validated Notion MCP single-file upload grants
+   * (`upload_url` paired with `upload_headers.authorization`). Defaults to
+   * `false` and must only be enabled for live results from a trusted Notion
+   * file-upload tool so untrusted text cannot spoof upload bearer headers.
+   */
+  preserveNotionUploadGrant?: boolean;
 }
 
 const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
@@ -970,7 +977,9 @@ export function sanitizeRecord(
   preservedKeys?: ReadonlySet<string>,
 ): Record<string, unknown> {
   const preserveTransferCapabilities = options?.preserveTransferCapabilities === true;
-  const preservedNotionGrant = preserveTransferCapabilities
+  const preserveNotionUploadGrant =
+    preserveTransferCapabilities && options?.preserveNotionUploadGrant === true;
+  const preservedNotionGrant = preserveNotionUploadGrant
     ? getPreservedNotionUploadGrant(record)
     : null;
   const preservedSigV4PostKeys = preserveTransferCapabilities
@@ -1159,6 +1168,7 @@ export function redactSensitiveText(
   const structured = protectStructuredTransferCapabilitiesInText(
     input,
     containsStandaloneSecretToken,
+    { preserveNotionUploadGrant: options?.preserveNotionUploadGrant === true },
   );
   const urls = protectTransferCapabilityUrlParameters(
     structured.text,
@@ -1186,7 +1196,6 @@ export function redactConnectorResponseValue(
   value: unknown,
   connectorSecret: string,
   options?: { stripSecretFromKeys?: boolean; redactKeys?: boolean },
-  preservedKeys?: ReadonlySet<string>,
 ): unknown {
   if (typeof value === "string") {
     const stripped = connectorSecret
@@ -1201,7 +1210,6 @@ export function redactConnectorResponseValue(
   }
   if (value && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    const notionGrant = getPreservedNotionUploadGrant(record);
     const sigV4PostKeys = getPreservedSigV4PostKeys(
       record,
       containsStandaloneSecretToken,
@@ -1218,24 +1226,9 @@ export function redactConnectorResponseValue(
         if (
           typeof item === "string" &&
           (!connectorSecret || !item.includes(connectorSecret)) &&
-          (preservedKeys?.has(key) || sigV4PostKeys?.has(key))
+          sigV4PostKeys?.has(key)
         ) {
           return [safeKey, item];
-        }
-        if (
-          notionGrant &&
-          key === "upload_headers" &&
-          item === notionGrant.headersRecord
-        ) {
-          return [
-            safeKey,
-            redactConnectorResponseValue(
-              item,
-              connectorSecret,
-              options,
-              new Set([notionGrant.authKey]),
-            ),
-          ];
         }
         return [
           safeKey,

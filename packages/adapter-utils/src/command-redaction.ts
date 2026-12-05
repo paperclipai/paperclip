@@ -12,8 +12,8 @@ export interface RedactCommandTextOptions {
   /**
    * Preserve validated short-lived transfer capability URL parameters
    * (AWS SigV4, GCS V4, and scoped signed upload/download URLs). Defaults to
-   * `true` for command/live text; durable audit callers pass `false` to fail
-   * closed.
+   * `false` so durable command logs, failure diagnostics, and UI log views
+   * fail closed unless a live-delivery caller opts in explicitly.
    */
   preserveTransferCapabilities?: boolean;
 }
@@ -138,7 +138,7 @@ export function redactCommandText(
   options?: RedactCommandTextOptions,
 ): string {
   if (!maybeContainsSecretText(command)) return command;
-  if (options?.preserveTransferCapabilities === false) {
+  if (options?.preserveTransferCapabilities !== true) {
     return redactSetAsideCommandText(command, redactedValue);
   }
   const { text, restore } = protectTransferCapabilityUrlParameters(

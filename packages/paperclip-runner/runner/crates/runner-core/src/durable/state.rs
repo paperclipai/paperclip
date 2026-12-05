@@ -2368,6 +2368,9 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             return false;
         };
         let after = start + marker_len;
+        if after == bytes.len() {
+            return true;
+        }
         match quote {
             Some((delimiter, backslashes)) => {
                 let quote_pos = after.saturating_add(backslashes);
@@ -2378,13 +2381,25 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                         .get(quote_pos + 1)
                         .is_none_or(|value| is_value_end(*value))
             }
-            None => bytes.get(after).is_none_or(|value| {
-                is_value_end(*value)
-                    || (*value == b'.'
+            None => {
+                if is_value_end(bytes[after])
+                    || (bytes[after] == b'.'
                         && bytes
                             .get(after + 1)
                             .is_none_or(|next| next.is_ascii_whitespace()))
-            }),
+                {
+                    return true;
+                }
+                let mut quote_pos = after;
+                while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
+                    quote_pos += 1;
+                }
+                quote_pos < bytes.len()
+                    && matches!(bytes[quote_pos], b'\'' | b'"')
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
         }
     };
 
@@ -4589,7 +4604,7 @@ mod tests {
 
     #[test]
     fn durable_sanitization_keeps_short_lived_upload_grants_redacted() {
-        let upload_token = "ntn_upload_short_lived_0123456789abcdef";
+        let upload_token = "notion_file_upload_grant_0123456789abcdef";
         let payload = json!({
             "upload_url": "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
             "upload_headers": { "authorization": format!("Bearer {upload_token}") },

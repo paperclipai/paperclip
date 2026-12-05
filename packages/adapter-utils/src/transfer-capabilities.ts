@@ -38,8 +38,43 @@ const AUTH_OR_ADMIN_PATH_RE =
   /(?:^|\/)(?:auth|oauth|oauth2|login|signin|sign-in|sso|callback|authorize|session|magic|reset-password|verify-email|invite|admin)(?:\/|$)/i;
 
 const LONG_LIVED_PROVIDER_SECRET_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,})\b/;
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pcgw_[A-Za-z0-9_-]{8,}|(?:secret|ntn)_[A-Za-z0-9]{16,})\b/;
 const COMPACT_JWS_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const MAX_TRANSFER_JWT_TTL_SECONDS = 24 * 60 * 60;
+const FORBIDDEN_TRANSFER_JWT_CLAIMS = new Set([
+  "sub",
+  "role",
+  "scope",
+  "scp",
+  "permissions",
+  "email",
+  "phone",
+  "session_id",
+  "sid",
+  "amr",
+  "aal",
+  "azp",
+  "client_id",
+  "aud",
+  "iss",
+  "org_id",
+  "tenant_id",
+  "user_id",
+]);
+const REQUIRED_TRANSFER_JWT_FILE_CLAIMS = [
+  "url",
+  "path",
+  "file_id",
+  "fileId",
+  "object",
+  "bucket",
+  "upload_id",
+  "uploadId",
+  "download_id",
+  "downloadId",
+  "attachment_id",
+  "attachmentId",
+] as const;
 
 // Private-use placeholders. Text that already contains them fails closed.
 // URL and structured-JSON protection use distinct pairs so a string carrying
@@ -101,7 +136,32 @@ export function containsLongLivedProviderSecret(value: string): boolean {
   return LONG_LIVED_PROVIDER_SECRET_RE.test(value);
 }
 
-export function isShortLivedExpiringJwt(value: string): boolean {
+function looksLikeJwtToken(value: string): boolean {
+  const segments = value.split(".");
+  if (![3, 5].includes(segments.length)) return false;
+  if (
+    segments.some((part, index) => {
+      if (segments.length === 5 && index === 1 && part === "") return false;
+      return !/^[A-Za-z0-9_-]+$/.test(part);
+    })
+  ) {
+    return false;
+  }
+  if (segments[0]!.startsWith("eyJ")) return true;
+  const headerText = decodeBase64Utf8(segments[0]!, true);
+  if (!headerText) return false;
+  try {
+    const header: unknown = JSON.parse(headerText);
+    return isPlainRecord(header) && typeof header.alg === "string";
+  } catch {
+    return false;
+  }
+}
+
+export function isShortLivedExpiringJwt(
+  value: string,
+  options?: { requireUrlClaim?: boolean; nowSeconds?: number },
+): boolean {
   if (!COMPACT_JWS_RE.test(value) || containsLongLivedProviderSecret(value)) return false;
   const [headerPart, payloadPart] = value.split(".");
   if (!headerPart || !payloadPart) return false;
@@ -114,13 +174,47 @@ export function isShortLivedExpiringJwt(value: string): boolean {
   try {
     const header: unknown = JSON.parse(headerText);
     const payload: unknown = JSON.parse(payloadText);
-    return (
-      isPlainRecord(header) &&
-      typeof header.alg === "string" &&
-      header.alg.length > 0 &&
-      isPlainRecord(payload) &&
-      typeof payload.exp === "number" &&
-      Number.isFinite(payload.exp)
+    if (
+      !isPlainRecord(header) ||
+      typeof header.alg !== "string" ||
+      header.alg.length === 0 ||
+      header.alg.toLowerCase() === "none" ||
+      !isPlainRecord(payload) ||
+      typeof payload.exp !== "number" ||
+      !Number.isFinite(payload.exp) ||
+      payload.exp <= 0
+    ) {
+      return false;
+    }
+    const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+    if (payload.exp > nowSeconds + MAX_TRANSFER_JWT_TTL_SECONDS) {
+      return false;
+    }
+    if (payload.iat !== undefined) {
+      if (
+        typeof payload.iat !== "number" ||
+        !Number.isFinite(payload.iat) ||
+        payload.exp <= payload.iat ||
+        payload.exp - payload.iat > MAX_TRANSFER_JWT_TTL_SECONDS
+      ) {
+        return false;
+      }
+    }
+    for (const claim of Object.keys(payload)) {
+      if (FORBIDDEN_TRANSFER_JWT_CLAIMS.has(claim)) return false;
+    }
+    if (options?.requireUrlClaim) {
+      return (
+        typeof payload.url === "string" &&
+        payload.url.length > 0 &&
+        payload.url.length <= 2048
+      );
+    }
+    return REQUIRED_TRANSFER_JWT_FILE_CLAIMS.some(
+      (claim) =>
+        typeof payload[claim] === "string" &&
+        (payload[claim] as string).length > 0 &&
+        (payload[claim] as string).length <= 2048,
     );
   } catch {
     return false;
@@ -217,7 +311,7 @@ function isKeptScopedQueryParam(
 
   // 1. Supabase Storage signed download/upload/render URLs (`?token=<expiring-jwt>`)
   if (key === "token" && SUPABASE_SIGNED_STORAGE_PATH_RE.test(path)) {
-    return isShortLivedExpiringJwt(decoded);
+    return isShortLivedExpiringJwt(decoded, { requireUrlClaim: true });
   }
 
   // 2. Firebase Storage download URLs (`?alt=media&token=<opaque>`)
@@ -262,14 +356,14 @@ function isKeptScopedQueryParam(
   }
 
   // 6. Generic signed object-storage transfer URLs (explicit transfer path,
-  //    never auth/login/admin paths, and either an expiring JWT or an explicit
-  //    expiry + signature pair alongside the scoped token/ticket/key).
+  //    never auth/login/admin paths, and explicit expiry + signature pair
+  //    alongside the scoped opaque token/ticket/key — never bare JWTs on
+  //    arbitrary hosts).
   if (
     (key === "token" || key === "ticket" || key === "key") &&
     GENERIC_TRANSFER_PATH_RE.test(path) &&
     !AUTH_OR_ADMIN_PATH_RE.test(path)
   ) {
-    if (key === "token" && isShortLivedExpiringJwt(decoded)) return true;
     const hasExpiry = parameters.some((param) => /^(?:expires|exp|expiry)=\d+$/i.test(param));
     const hasSignature = parameters.some((param) =>
       /^(?:sig|signature|hmac)=[A-Za-z0-9._~+\/-]{16,512}=*$/i.test(param),
@@ -428,6 +522,8 @@ export function getPreservedNotionUploadGrant(
     if (!match) return null;
     const token = match[1]!;
     if (containsLongLivedProviderSecret(token)) return null;
+    // General OAuth/login JWTs must never pass as single-file upload tokens.
+    if (looksLikeJwtToken(token) && !isShortLivedExpiringJwt(token)) return null;
     matchedKey = key;
   }
   return matchedKey ? { headersRecord: record.upload_headers, authKey: matchedKey } : null;
@@ -513,12 +609,15 @@ export function getPreservedSigV4PostKeys(
   }
 
   const keptKeys = new Set<string>([credentialKey]);
-  if (
-    securityTokenKey &&
-    securityTokenValue &&
-    SIGV4_SECURITY_TOKEN_DECODED_VALUE_RE.test(securityTokenValue) &&
-    !containsSecretToken(securityTokenValue)
-  ) {
+  if (seen.has("x-amz-security-token")) {
+    if (
+      !securityTokenKey ||
+      !securityTokenValue ||
+      !SIGV4_SECURITY_TOKEN_DECODED_VALUE_RE.test(securityTokenValue) ||
+      containsSecretToken(securityTokenValue)
+    ) {
+      return null;
+    }
     keptKeys.add(securityTokenKey);
   }
   return keptKeys;
@@ -684,22 +783,30 @@ function collectPreservedJsonPropertySpans(
   node: JsonNode,
   containsSecretToken: (value: string) => boolean,
   spans: Array<{ start: number; end: number }>,
+  preserveNotionUploadGrant: boolean,
 ): void {
   if (node.kind === "array") {
     for (const item of node.items) {
-      collectPreservedJsonPropertySpans(item, containsSecretToken, spans);
+      collectPreservedJsonPropertySpans(
+        item,
+        containsSecretToken,
+        spans,
+        preserveNotionUploadGrant,
+      );
     }
     return;
   }
   if (node.kind !== "object") return;
 
-  const notionGrant = getPreservedNotionUploadGrant(node.value);
-  if (notionGrant) {
-    const headersProp = node.properties.get("upload_headers");
-    if (headersProp && headersProp.node.kind === "object") {
-      const authProp = headersProp.node.properties.get(notionGrant.authKey);
-      if (authProp) {
-        spans.push({ start: authProp.start, end: authProp.end });
+  if (preserveNotionUploadGrant) {
+    const notionGrant = getPreservedNotionUploadGrant(node.value);
+    if (notionGrant) {
+      const headersProp = node.properties.get("upload_headers");
+      if (headersProp && headersProp.node.kind === "object") {
+        const authProp = headersProp.node.properties.get(notionGrant.authKey);
+        if (authProp) {
+          spans.push({ start: authProp.start, end: authProp.end });
+        }
       }
     }
   }
@@ -713,24 +820,33 @@ function collectPreservedJsonPropertySpans(
   }
 
   for (const prop of node.properties.values()) {
-    collectPreservedJsonPropertySpans(prop.node, containsSecretToken, spans);
+    collectPreservedJsonPropertySpans(
+      prop.node,
+      containsSecretToken,
+      spans,
+      preserveNotionUploadGrant,
+    );
   }
 }
 
 /**
  * Temporarily replace validated structured short-lived transfer-grant JSON
- * properties (Notion `upload_headers.authorization` paired with `upload_url`,
- * S3/R2/MinIO Presigned POST `X-Amz-Credential` and `X-Amz-Security-Token`)
- * inside serialized JSON text before running text redactors, then restore them.
+ * properties (S3/R2/MinIO Presigned POST `X-Amz-Credential` and
+ * `X-Amz-Security-Token`, plus Notion `upload_headers.authorization` paired
+ * with `upload_url` only when `preserveNotionUploadGrant` is explicitly enabled
+ * for a trusted Notion file-upload tool result) inside serialized JSON text
+ * before running text redactors, then restore them.
  */
 export function protectStructuredTransferCapabilitiesInText(
   text: string,
   containsSecretToken: (value: string) => boolean,
+  options?: { preserveNotionUploadGrant?: boolean },
 ): { text: string; restore: (redacted: string) => string } {
+  const preserveNotionUploadGrant = options?.preserveNotionUploadGrant === true;
   if (
     text.includes(JSON_KEPT_START) ||
     text.includes(JSON_KEPT_END) ||
-    (!text.includes("upload_headers") && !/x-amz-signature/i.test(text))
+    (!(preserveNotionUploadGrant && text.includes("upload_headers")) && !/x-amz-signature/i.test(text))
   ) {
     return { text, restore: (redacted) => redacted };
   }
@@ -743,7 +859,12 @@ export function protectStructuredTransferCapabilitiesInText(
     if (nextObject < 0) break;
     const parsed = parseJsonNodeAt(text, nextObject, budget);
     if (parsed) {
-      collectPreservedJsonPropertySpans(parsed.node, containsSecretToken, spans);
+      collectPreservedJsonPropertySpans(
+        parsed.node,
+        containsSecretToken,
+        spans,
+        preserveNotionUploadGrant,
+      );
       searchFrom = parsed.endIndex;
     } else {
       searchFrom = nextObject + 1;

@@ -1,7 +1,6 @@
 import type { CapabilityJsonValue } from "../mock-core/capability-control-plane-types.js";
 import type { PaperclipJsonValue } from "../catalog/semantic-action-types.js";
 import {
-  getSemanticPreservedNotionUploadGrant,
   getSemanticPreservedSigV4PostKeys,
   protectSemanticStructuredTransferCapabilitiesInText,
   protectSemanticTransferCapabilityUrls,
@@ -39,9 +38,13 @@ const PAPERCLIP_SENSITIVE_KEY =
 const PAPERCLIP_SECRET_VALUE =
   /(?:\bBearer\s+(?!(?:tokens?|authentication|authorization|credentials?|schemes?|flows?)[.,;:!?]?(?:\s|$))[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|pk|pcgw|ghp|github_pat)_[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/gi;
 const PAPERCLIP_SECRET_QUERY =
-  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token)=)[^&#\s]+/gi;
+  /([?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=)[^&#\s"'`<>\\]+/gi;
 const PAPERCLIP_PAPERCLIP_SECRET_QUERY_DETECT =
-  /[?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token)=[^&#\s]+/i;
+  /[?&](?:code|key|secret|state|token|api[_-]?key|access[_-]?token|x-amz-credential|x-amz-security-token|x-goog-credential)=[^&#\s"'`<>\\]+/i;
+const PAPERCLIP_JSON_CREDENTIAL_FIELD =
+  /("(?:x-amz-credential|x-amz-security-token|x-goog-credential)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
+const PAPERCLIP_JSON_CREDENTIAL_FIELD_DETECT =
+  /"(?:x-amz-credential|x-amz-security-token|x-goog-credential)"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*"/i;
 
 const PAPERCLIP_MAX_DEPTH = 16;
 const PAPERCLIP_MAX_NODES = 10_000;
@@ -120,7 +123,9 @@ function inspect(
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
     if (
       state.detectCredentials &&
-      (PAPERCLIP_SECRET_VALUE.test(value) || PAPERCLIP_PAPERCLIP_SECRET_QUERY_DETECT.test(value))
+      (PAPERCLIP_SECRET_VALUE.test(value) ||
+        PAPERCLIP_PAPERCLIP_SECRET_QUERY_DETECT.test(value) ||
+        PAPERCLIP_JSON_CREDENTIAL_FIELD_DETECT.test(value))
     ) {
       state.protected = true;
     }
@@ -172,7 +177,8 @@ function redactString(
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
     const redacted = value
       .replace(PAPERCLIP_SECRET_VALUE, PAPERCLIP_SEMANTIC_REDACTED)
-      .replace(PAPERCLIP_SECRET_QUERY, `$1${PAPERCLIP_SEMANTIC_REDACTED}`);
+      .replace(PAPERCLIP_SECRET_QUERY, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
+      .replace(PAPERCLIP_JSON_CREDENTIAL_FIELD, `$1${PAPERCLIP_SEMANTIC_REDACTED}$3`);
     PAPERCLIP_SECRET_VALUE.lastIndex = 0;
     return redacted;
   }
@@ -181,7 +187,8 @@ function redactString(
   PAPERCLIP_SECRET_VALUE.lastIndex = 0;
   const redacted = urls.text
     .replace(PAPERCLIP_SECRET_VALUE, PAPERCLIP_SEMANTIC_REDACTED)
-    .replace(PAPERCLIP_SECRET_QUERY, `$1${PAPERCLIP_SEMANTIC_REDACTED}`);
+    .replace(PAPERCLIP_SECRET_QUERY, `$1${PAPERCLIP_SEMANTIC_REDACTED}`)
+    .replace(PAPERCLIP_JSON_CREDENTIAL_FIELD, `$1${PAPERCLIP_SEMANTIC_REDACTED}$3`);
   PAPERCLIP_SECRET_VALUE.lastIndex = 0;
   return structured.restore(urls.restore(redacted));
 }
@@ -193,7 +200,6 @@ function redact(
   state: { nodes: number },
   ancestors: Set<object>,
   preserveTransferCapabilities: boolean,
-  preservedChildKeys?: ReadonlySet<string>,
 ): PaperclipJsonValue {
   state.nodes += 1;
   if (state.nodes > PAPERCLIP_MAX_NODES || depth > PAPERCLIP_MAX_DEPTH) {
@@ -223,9 +229,6 @@ function redact(
   if (typeof value === "object" && value !== null) {
     if (ancestors.has(value)) return PAPERCLIP_SEMANTIC_TRUNCATED;
     const record = value as Record<string, unknown>;
-    const notionGrant = preserveTransferCapabilities
-      ? getSemanticPreservedNotionUploadGrant(record)
-      : null;
     const sigV4PostKeys = preserveTransferCapabilities
       ? getSemanticPreservedSigV4PostKeys(record)
       : null;
@@ -237,7 +240,7 @@ function redact(
         if (
           preserveTransferCapabilities &&
           typeof child === "string" &&
-          (preservedChildKeys?.has(childKey) || sigV4PostKeys?.has(childKey))
+          sigV4PostKeys?.has(childKey)
         ) {
           state.nodes += 1;
           const bounded =
@@ -247,24 +250,6 @@ function redact(
                 ? child
                 : `${child.slice(0, PAPERCLIP_MAX_STRING_LENGTH)}${PAPERCLIP_SEMANTIC_TRUNCATED}`;
           return [childKey, bounded] as const;
-        }
-        if (
-          notionGrant &&
-          childKey === "upload_headers" &&
-          child === notionGrant.headersRecord
-        ) {
-          return [
-            childKey,
-            redact(
-              child,
-              childKey,
-              depth + 1,
-              state,
-              ancestors,
-              preserveTransferCapabilities,
-              new Set([notionGrant.authKey]),
-            ),
-          ] as const;
         }
         return [
           childKey,

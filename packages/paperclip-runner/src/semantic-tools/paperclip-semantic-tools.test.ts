@@ -45,13 +45,20 @@ describe("run-scoped semantic tool authority", () => {
   });
 
   it("keeps durable receipts fail-closed while preserving validated short-lived transfer capabilities on live semantic returns", async () => {
-    const uploadToken = "ntn_upload_short_lived_0123456789abcdef";
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const spoofedBearer = "notion_file_upload_grant_0123456789abcdef";
     const expiringJwt = [
       Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
-      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", exp: 1893456000 })).toString("base64url"),
+      Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
       "signed_payload_signature_value_012345",
     ].join(".");
+    const longLivedLoginJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "user-1", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+      "login_payload_signature_value_012345",
+    ].join(".");
     const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=r-1.pdf`;
+    const genericLoginFileUrl = `https://example.com/files?token=${longLivedLoginJwt}`;
     const gcsUrl =
       "https://storage.googleapis.com/uploads-bucket/r-1.pdf?" +
       [
@@ -62,6 +69,17 @@ describe("run-scoped semantic tool authority", () => {
         "X-Goog-SignedHeaders=host",
         `X-Goog-Signature=${"abcdef0123456789".repeat(8)}`,
       ].join("&");
+    const presignedPost = {
+      url: "https://uploads-example.s3.us-east-1.amazonaws.com/",
+      fields: {
+        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+        "X-Amz-Credential": "ASIAEXAMPLEKEYID0001/20261204/us-east-1/s3/aws4_request",
+        "X-Amz-Date": "20261204T220000Z",
+        "X-Amz-Security-Token": "IQoJb3JpZ2luEXAMPLESESSION/token+value=",
+        Policy: Buffer.from(JSON.stringify({ expiration: "2026-12-05T00:00:00Z", conditions: [] })).toString("base64"),
+        "X-Amz-Signature": "0123456789abcdef".repeat(4),
+      },
+    };
     const payload = {
       document: {
         id: "doc-1",
@@ -69,17 +87,21 @@ describe("run-scoped semantic tool authority", () => {
         title: "Upload Grant",
         body: JSON.stringify({
           upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
-          upload_headers: { authorization: `Bearer ${uploadToken}` },
+          upload_headers: { authorization: `Bearer ${spoofedBearer}` },
+          presignedPost,
           supabaseUrl,
           gcsUrl,
+          genericLoginFileUrl,
           apiKey: "sk_live_sibling_secret_0123456789",
         }),
       },
     };
     // Default redaction stays fail-closed for durable receipts/logs.
     const durableRedacted = JSON.stringify(redactPaperclipSemanticValue(payload));
-    expect(durableRedacted).not.toContain(uploadToken);
+    expect(durableRedacted).not.toContain(spoofedBearer);
+    expect(durableRedacted).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
     expect(durableRedacted).not.toContain(expiringJwt);
+    expect(durableRedacted).not.toContain(longLivedLoginJwt);
     expect(durableRedacted).not.toContain("sk_live_sibling_secret_0123456789");
 
     const dispatcher = new PaperclipSemanticDispatcher({
@@ -96,13 +118,18 @@ describe("run-scoped semantic tool authority", () => {
     expect(dispatched.ok).toBe(true);
     if (!dispatched.ok) throw new Error("expected success");
     const liveBody = JSON.parse((dispatched.value as { document: { body: string } }).document.body);
-    expect(liveBody.upload_headers.authorization).toBe(`Bearer ${uploadToken}`);
+    // Document text is not a trusted Notion MCP upload response, so spoofed
+    // upload_headers.authorization and generic login JWT URLs must fail closed.
+    expect(liveBody.upload_headers.authorization).toBe(PAPERCLIP_SEMANTIC_REDACTED);
+    expect(liveBody.presignedPost).toEqual(presignedPost);
     expect(liveBody.supabaseUrl).toBe(supabaseUrl);
     expect(liveBody.gcsUrl).toBe(gcsUrl);
+    expect(liveBody.genericLoginFileUrl).not.toContain(longLivedLoginJwt);
     expect(liveBody.apiKey).toBe(PAPERCLIP_SEMANTIC_REDACTED);
     // Durable receipt must stay fail-closed redacted.
     expect(dispatched.resultReceipt.content.redactionDisposition).toBe("redacted");
-    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(uploadToken);
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(spoofedBearer);
+    expect(JSON.stringify(dispatched.resultReceipt)).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
     expect(JSON.stringify(dispatched.resultReceipt)).not.toContain(expiringJwt);
   });
 

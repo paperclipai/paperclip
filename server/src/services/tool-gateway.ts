@@ -1122,6 +1122,22 @@ function sessionTtlMs(value: number | undefined) {
   );
 }
 
+function isNotionFileUploadTool(tool: {
+  name?: string | null;
+  upstreamToolName?: string | null;
+}): boolean {
+  const candidate = (tool.upstreamToolName ?? tool.name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[:._]+/g, "-");
+  return (
+    candidate === "notion-create-file-upload" ||
+    candidate.endsWith("-notion-create-file-upload") ||
+    candidate === "notion-create-attachment" ||
+    candidate.endsWith("-notion-create-attachment")
+  );
+}
+
 function summarizeResult(result: unknown): Record<string, unknown> {
   const record = asRecord(result);
   if (!record) return { type: typeof result };
@@ -10403,6 +10419,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(args.session, args.tool, args.invocationId, { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) }),
+        preserveNotionUploadGrant: isNotionFileUploadTool(args.tool),
       });
       const providerResult = asRecord(resultValidation.value);
       if (providerResult?.error) {
@@ -11291,6 +11308,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
+        preserveNotionUploadGrant: isNotionFileUploadTool(tool),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -14325,6 +14343,7 @@ export function createToolGatewayService(
           direction: "result",
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
+          preserveNotionUploadGrant: isNotionFileUploadTool(tool),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"

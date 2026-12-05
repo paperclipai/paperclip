@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { redactPaperclipSemanticValue } from "@paperclipai/paperclip-runner";
 
 describe("explicit diagnostic credential forms", () => {
   it("masks qualified credential fields while preserving metadata", () => {
@@ -1038,7 +1039,7 @@ describe("secret-shaped env var names and tokens", () => {
 });
 
 describe("short-lived transfer capability separation", () => {
-  const uploadToken = "ntn_upload_short_lived_0123456789abcdef";
+  const uploadToken = "notion_file_upload_grant_0123456789abcdef";
   const notionGrant = {
     id: "12345678-1234-4123-8123-123456789abc",
     upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
@@ -1059,9 +1060,10 @@ describe("short-lived transfer capability separation", () => {
       "X-Amz-Signature": "0123456789abcdef".repeat(4),
     },
   };
+  const nowSeconds = Math.floor(Date.now() / 1000);
   const expiringJwt = [
     Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
-    Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", exp: 1893456000 })).toString("base64url"),
+    Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
     "signed_payload_signature_value_012345",
   ].join(".");
   const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=1`;
@@ -1082,8 +1084,10 @@ describe("short-lived transfer capability separation", () => {
     expect(redactSensitiveText(supabaseUrl)).not.toContain(expiringJwt);
   });
 
-  it("preserves validated short-lived transfer capabilities only when explicitly opted in", () => {
-    const liveObj = redactEventPayload(
+  it("preserves validated short-lived transfer capabilities only when explicitly opted in and gates Notion upload grants", () => {
+    // Generic live transfer preservation preserves self-proving signed grants
+    // while keeping Notion upload_headers.authorization redacted unless opted in.
+    const genericLiveObj = redactEventPayload(
       {
         notionGrant,
         presignedPost,
@@ -1092,13 +1096,31 @@ describe("short-lived transfer capability separation", () => {
       },
       { preserveTransferCapabilities: true },
     );
-    expect(liveObj?.notionGrant).toEqual(notionGrant);
-    expect(liveObj?.presignedPost).toEqual(presignedPost);
-    expect(liveObj?.supabaseUrl).toBe(supabaseUrl);
-    expect(liveObj?.siblingData).toEqual({ apiKey: REDACTED_EVENT_VALUE });
+    expect((genericLiveObj?.notionGrant as typeof notionGrant).upload_headers.authorization).toBe(REDACTED_EVENT_VALUE);
+    expect(genericLiveObj?.presignedPost).toEqual(presignedPost);
+    expect(genericLiveObj?.supabaseUrl).toBe(supabaseUrl);
+    expect(genericLiveObj?.siblingData).toEqual({ apiKey: REDACTED_EVENT_VALUE });
+    expect(
+      redactSensitiveText(JSON.stringify(notionGrant), { preserveTransferCapabilities: true }),
+    ).not.toContain(uploadToken);
+
+    const trustedNotionObj = redactEventPayload(
+      {
+        notionGrant,
+        presignedPost,
+        supabaseUrl,
+        siblingData: { apiKey: "sk-sibling-secret-123456" },
+      },
+      { preserveTransferCapabilities: true, preserveNotionUploadGrant: true },
+    );
+    expect(trustedNotionObj?.notionGrant).toEqual(notionGrant);
+    expect(trustedNotionObj?.presignedPost).toEqual(presignedPost);
+    expect(trustedNotionObj?.supabaseUrl).toBe(supabaseUrl);
+    expect(trustedNotionObj?.siblingData).toEqual({ apiKey: REDACTED_EVENT_VALUE });
 
     const liveNotionText = redactSensitiveText(JSON.stringify(notionGrant), {
       preserveTransferCapabilities: true,
+      preserveNotionUploadGrant: true,
     });
     expect(liveNotionText).toBe(JSON.stringify(notionGrant));
     const livePostText = redactSensitiveText(JSON.stringify(presignedPost), {
@@ -1106,5 +1128,91 @@ describe("short-lived transfer capability separation", () => {
     });
     expect(livePostText).toBe(JSON.stringify(presignedPost));
     expect(redactSensitiveText(supabaseUrl, { preserveTransferCapabilities: true })).toBe(supabaseUrl);
+  });
+
+  it("maintains strict parity between server/adapter-utils and standalone runner transfer-capability validators", () => {
+    const gcsUrl =
+      "https://storage.googleapis.com/uploads-bucket/r-1.pdf?" +
+      [
+        "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+        "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+        "X-Goog-Date=20261204T220000Z",
+        "X-Goog-Expires=900",
+        "X-Goog-SignedHeaders=host",
+        `X-Goog-Signature=${"abcdef0123456789".repeat(8)}`,
+      ].join("&");
+    const sigV4Url =
+      "https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?" +
+      [
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        "X-Amz-Credential=ASIAEXAMPLEKEYID0001%2F20261118%2Fus-east-1%2Fs3%2Faws4_request",
+        "X-Amz-Date=20261118T063600Z",
+        "X-Amz-Expires=900",
+        "X-Amz-Security-Token=IQoJb3JpZ2luEXAMPLESESSION%2Ftoken%2Bvalue%3D",
+        "X-Amz-SignedHeaders=host",
+        `X-Amz-Signature=${"0123456789abcdef".repeat(4)}`,
+      ].join("&");
+    const longLivedServiceRoleJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ role: "service_role", url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+      "service_role_signature_value_0123456",
+    ].join(".");
+    const loginJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "user-123", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "login_payload_signature_value_012345",
+    ].join(".");
+    const nonEyjJwt = [
+      Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url"),
+      "payloadsegment1234",
+      "signaturesegment12",
+    ].join(".");
+    const partialInvalidPost = {
+      url: presignedPost.url,
+      fields: {
+        ...presignedPost.fields,
+        "X-Amz-Security-Token": nonEyjJwt,
+      },
+    };
+
+    const positivePayload = {
+      sigV4Url,
+      gcsUrl,
+      supabaseUrl,
+      presignedPost,
+    };
+    const serverPositive = redactEventPayload(positivePayload, { preserveTransferCapabilities: true });
+    const runnerPositive = redactPaperclipSemanticValue(positivePayload, { preserveTransferCapabilities: true });
+    expect(serverPositive).toEqual(positivePayload);
+    expect(runnerPositive).toEqual(positivePayload);
+
+    const negativeCases: Array<{ label: string; value: Record<string, unknown>; forbidden: string }> = [
+      {
+        label: "long-lived Supabase service_role JWT",
+        value: { url: `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${longLivedServiceRoleJwt}` },
+        forbidden: longLivedServiceRoleJwt,
+      },
+      {
+        label: "generic /files?token= login JWT",
+        value: { url: `https://example.com/files?token=${loginJwt}` },
+        forbidden: loginJwt,
+      },
+      {
+        label: "partial S3 presigned POST with non-eyJ JWT in X-Amz-Security-Token",
+        value: { post: partialInvalidPost },
+        forbidden: "ASIAEXAMPLEKEYID0001",
+      },
+      {
+        label: "spoofed Notion upload_headers.authorization without trusted source",
+        value: { notionGrant },
+        forbidden: uploadToken,
+      },
+    ];
+    for (const testCase of negativeCases) {
+      const serverOut = JSON.stringify(redactEventPayload(testCase.value, { preserveTransferCapabilities: true }));
+      const runnerOut = JSON.stringify(redactPaperclipSemanticValue(testCase.value, { preserveTransferCapabilities: true }));
+      expect(serverOut, `server: ${testCase.label}`).not.toContain(testCase.forbidden);
+      expect(runnerOut, `runner: ${testCase.label}`).not.toContain(testCase.forbidden);
+    }
   });
 });
