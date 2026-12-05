@@ -38,6 +38,7 @@ import type { PrpEvent } from "../../protocol/replay-contract.js";
 import {
   OpenCodeServerDriver,
   openCodeServerDriverInternals,
+  openCodeSessionNewestTurnPage,
   resolvePinnedOpenCodeCommand,
 } from "./opencode-server-driver.js";
 import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
@@ -2861,6 +2862,47 @@ describe("OpenCodeServerDriver", () => {
     expect(submittedPrompt).not.toHaveProperty("tools");
     expect(submittedPrompt).toHaveProperty("system", "large original system context");
     await recovered!.session!.close({ reason: "recovery-test" });
+  });
+
+  it("proves from a resumed session's stored messages whether a cut-off prompt reached OpenCode", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-workspace-"));
+    roots.push(root, workspace);
+    const prompts: Array<Record<string, unknown>> = [];
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      runtimeDirectory: root,
+      command: fixture,
+      systemInstructions: "system context",
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+      fetch: async (input, init) => {
+        if (String(input).endsWith("/prompt_async")) prompts.push(JSON.parse(String(init?.body)));
+        return fetch(input, init);
+      },
+    });
+    // The first prompt of a session timed out before OpenCode stored it, and
+    // the provider process was lost. The resumed session holds no message.
+    const seed = await driver.openSession({
+      runId: "run-history-probe", normalizedSessionId: "history-probe", workingDirectory: workspace,
+    });
+    const snapshot = await seed.snapshot();
+    await seed.close({ reason: "provider lost" });
+    const recovered = (await driver.recoverSession?.(snapshot))!.session!;
+    await expect(openCodeSessionNewestTurnPage(recovered)).resolves.toEqual({ data: [], nextCursor: null });
+    // The prompt OpenCode never saw is the session's first: it carries the task context.
+    await recovered.startTurn({ message: { role: "user", text: "Write the brief." } });
+    for await (const event of recovered.events()) {
+      if (event.eventType === "turn.completed") break;
+    }
+    expect(JSON.parse(String((prompts.at(-1)!.parts as Array<{ text: string }>)[0]!.text))).toMatchObject({
+      message: "Write the brief.",
+    });
+    // Once OpenCode stored a prompt, the history never proves a start absent.
+    await expect(openCodeSessionNewestTurnPage(recovered)).resolves.toEqual({
+      data: [{ id: "msg-user-1", status: "unsettled" }], nextCursor: null,
+    });
+    await recovered.close({ reason: "history-probe-test" });
   });
 
   it("preserves omitted native custom defaults and replies with ordered OpenCode answer arrays", async () => {

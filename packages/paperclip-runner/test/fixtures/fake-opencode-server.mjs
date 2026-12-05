@@ -396,6 +396,16 @@ const server = createServer(async (request, response) => {
   }
   if (
     request.method === "GET" &&
+    request.url === `/session/${session.id}/message?limit=1`
+  ) {
+    // Like OpenCode, a prompt is stored as a user message before it runs.
+    const prompts = (await readFile(join(process.env.XDG_DATA_HOME, "fake-prompt-requests.ndjson"), "utf8").catch(() => ""))
+      .split("\n").filter(Boolean);
+    return json(response, 200, prompts.length === 0 ? []
+      : [{ info: { id: `msg-user-${prompts.length}`, sessionID: session.id, role: "user" }, parts: [] }]);
+  }
+  if (
+    request.method === "GET" &&
     request.url === `/session/${session.id}/message`
   ) {
     // A long-lived session can hold many megabytes of retained message parts.

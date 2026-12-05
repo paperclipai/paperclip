@@ -1198,6 +1198,31 @@ class OpenCodeHarnessSession implements HarnessSession {
     return { sessionId: this.#providerSessionId, messages };
   }
 
+  /**
+   * The newest stored message of this OpenCode session, as one page of turn
+   * history for runnerd's ambiguous turn-start proof. OpenCode stores the
+   * user message of a prompt before it runs the prompt. A session with no
+   * stored message therefore never received a prompt: the page is empty and
+   * the next prompt is the session's first, so it carries the full task
+   * context again. Any stored message is reported under its OpenCode id,
+   * which never equals a settled Paperclip turn id, so runnerd keeps that
+   * start ambiguous.
+   */
+  async newestTurnPage(): Promise<{ data: Array<{ id: string; status: string }>; nextCursor: null }> {
+    const messages = await api(
+      this.#fetch,
+      this.#runtime,
+      `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=1`,
+    );
+    if (!Array.isArray(messages)) throw new Error("OpenCode message history is malformed");
+    if (messages.length === 0) {
+      this.#sendFullContext = this.#conversationMode !== "prepared";
+      return { data: [], nextCursor: null };
+    }
+    const newest = record(record(messages.at(-1)).info);
+    return { data: [{ id: text(newest.id, "opencode-stored-message"), status: "unsettled" }], nextCursor: null };
+  }
+
   async reconcile(): Promise<Record<string, unknown>> {
     const status = await api(this.#fetch, this.#runtime, "/session/status");
     return {
@@ -3404,6 +3429,12 @@ function sanitizedEnvironmentKeys(): string[] {
 }
 
 export const OPENCODE_ISOLATED_HOMES_DIRECTORY = "homes";
+
+/** The newest-turn history page runnerd reads to settle an ambiguous turn start. */
+export function openCodeSessionNewestTurnPage(session: HarnessSession) {
+  if (!(session instanceof OpenCodeHarnessSession)) throw new Error("OpenCode turn history is unavailable");
+  return session.newestTurnPage();
+}
 
 export function opencodeRuntimeSessionDirectoryName(
   normalizedSessionId: string,
