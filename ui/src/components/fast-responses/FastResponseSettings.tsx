@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   FAST_RESPONSE_DEFAULT_MODEL,
+  hidesCompanySection,
   type FastResponseSettings,
   type AiManagedConnectionSummary,
   type FastResponseTestResult,
@@ -9,6 +10,8 @@ import {
   type AiProvider,
 } from "@paperclipai/shared";
 import { fastResponsesApi } from "@/api/fast-responses";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleField } from "@/components/agent-config-primitives";
@@ -154,6 +157,24 @@ export function FastResponseSettingsView({
           Manage connections
         </Link>
       </div>
+      {settings.usingCloudTrialDefault && !draft.connectionId && (
+        <fieldset disabled={saving || testing} className="space-y-4">
+          <p role="status" className="text-sm text-muted-foreground">
+            Using Paperclip starter inference ({settings.model ?? FAST_RESPONSE_DEFAULT_MODEL}) by default. Disable fast responses below or select your own shared API connection.
+          </p>
+          <ToggleField
+            label="Enable fast responses"
+            checked={draft.enabled}
+            onChange={(enabled) =>
+              setDraft((d) => ({
+                ...d,
+                enabled,
+                model: enabled ? settings.model : null,
+              }))
+            }
+          />
+        </fieldset>
+      )}
       {draft.connectionId && (
         <fieldset disabled={saving || testing} className="space-y-4">
           {!selected && (
@@ -268,11 +289,17 @@ export function FastResponseSettingsSection({
 }: {
   companyId: string;
 }) {
+  const cloudInstance = useCloudInstance();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const hiddenByOperator =
+    cloudInstance?.managed === true ||
+    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
   const client = useQueryClient(),
     key = ["fast-response", companyId];
   const query = useQuery({
     queryKey: key,
     queryFn: () => fastResponsesApi.settings(companyId),
+    enabled: !hiddenByOperator,
   });
   const [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -281,7 +308,7 @@ export function FastResponseSettingsSection({
   const models = useQuery({
     queryKey: ["fast-response-models", companyId, connectionId],
     queryFn: () => fastResponsesApi.models(companyId, connectionId!),
-    enabled: Boolean(connectionId),
+    enabled: Boolean(connectionId) && !hiddenByOperator,
   });
   const settingsRevision = JSON.stringify(
     query.data?.settings ?? { companyId },
@@ -309,6 +336,7 @@ export function FastResponseSettingsSection({
       client.setQueryData(key, { ...query.data, settings });
     },
   });
+  if (hiddenByOperator) return null;
   if (query.isPending)
     return (
       <p className="text-sm text-muted-foreground">Loading fast response…</p>
@@ -324,7 +352,8 @@ export function FastResponseSettingsSection({
         </Button>
       </div>
     );
-  if (!query.data?.canManage || !query.data.settings) return null;
+  if (query.data?.managedByCloud || !query.data?.canManage || !query.data.settings)
+    return null;
   return (
     <>
       <FastResponseSettingsView
