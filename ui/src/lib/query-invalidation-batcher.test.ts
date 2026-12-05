@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { QueryClient, QueryObserver, type InvalidateQueryFilters } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
+  OFF_SURFACE_ATTENTION_SPACING_MS,
   createCoalescingQueryClient,
   createInvalidationBatcher,
   createLaneRoutingBatcher,
+  createMultiLaneBatcher,
   excludingQueryKeys,
 } from "./query-invalidation-batcher";
 
@@ -262,6 +264,58 @@ describe("createLaneRoutingBatcher", () => {
     batcher.dispose();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(calls).toHaveLength(4);
+  });
+
+  it("defers the first spaced-lane flush after markBaseline while keeping the fast lane responsive", async () => {
+    const calls: InvalidateQueryFilters[] = [];
+    const invalidateQueries = vi.fn((filters: InvalidateQueryFilters) => {
+      calls.push(filters);
+      return Promise.resolve();
+    });
+    const client = { invalidateQueries } as unknown as QueryClient;
+    const fast = createInvalidationBatcher(client, 300);
+    const ambient = createInvalidationBatcher(client, 300, { minSpacingMs: 10_000 });
+    const calmAttention = createInvalidationBatcher(client, 300, { minSpacingMs: OFF_SURFACE_ATTENTION_SPACING_MS });
+    const batcher = createMultiLaneBatcher(
+      { fast, ambient, calmAttention },
+      (filters) => {
+        const root = filters.queryKey?.[0];
+        if (root === "attention") return "calmAttention";
+        if (root === "issues") return "ambient";
+        return "fast";
+      },
+    );
+
+    // Seed baseline at boot / initial healthy socket open.
+    batcher.markBaseline(Date.now());
+    void batcher.schedule({ queryKey: ["issues", "c1"] });
+    void batcher.schedule({ queryKey: ["attention", "c1"] });
+    void batcher.schedule({ queryKey: ["issue", "t-1"] });
+
+    // 1 second later: only the fast lane flushed; ambient & calmAttention wait for their spacing.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toEqual([{ queryKey: ["issue", "t-1"] }]);
+
+    // At 10s: ambient flushes, calmAttention still waits for 45s.
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(calls).toEqual([{ queryKey: ["issue", "t-1"] }, { queryKey: ["issues", "c1"] }]);
+
+    // Navigating onto /decisions flushes the calmAttention lane immediately.
+    await batcher.flushLane("calmAttention");
+    expect(calls).toEqual([
+      { queryKey: ["issue", "t-1"] },
+      { queryKey: ["issues", "c1"] },
+      { queryKey: ["attention", "c1"] },
+    ]);
+
+    // clearPending cancels queued entries and resolves awaiters cleanly.
+    const pendingPromise = calmAttention.schedule({ queryKey: ["attention", "c1"] });
+    calmAttention.clearPending?.();
+    await pendingPromise;
+    await vi.advanceTimersByTimeAsync(OFF_SURFACE_ATTENTION_SPACING_MS);
+    expect(calls).toHaveLength(3);
+    expect(OFF_SURFACE_ATTENTION_SPACING_MS).toBe(45_000);
+    batcher.dispose();
   });
 });
 

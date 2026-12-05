@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { attentionApi } from "@/api/attention";
+import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
@@ -17,7 +18,8 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
   const attention = useQuery({ queryKey: coordinatorAttentionQueryKey(companyId!, userId, "mine"),
     queryFn: () => attentionApi.list(companyId!, { all: true, view: "mine" }), enabled: false });
   const summary = useQuery({ queryKey: coordinatorAttentionSummaryQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !feedPage && !taskPage });
+    queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !feedPage && !taskPage,
+    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS });
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });
   // These are three projections of the same company/person count. Keep the
