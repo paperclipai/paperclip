@@ -31,6 +31,8 @@ import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
+import { markGrantNeedsReauthorization } from "./connection-grant-reauthorization.js";
+import { publishActivity, type ActivityPublication } from "./activity-log.js";
 
 type MembershipRow = typeof companyMemberships.$inferSelect;
 type GrantInput = {
@@ -48,10 +50,21 @@ type MemberArchiveInput = {
 export function accessService(db: Db) {
   const authorization = authorizationService(db);
 
-  async function memberAccessTransaction<T>(operation: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>): Promise<T> {
+  async function memberAccessTransaction<T>(
+    operation: (
+      tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      postCommitPublications: ActivityPublication[],
+    ) => Promise<T>,
+  ): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      try { return await db.transaction(operation); }
-      catch (error) {
+      const postCommitPublications: ActivityPublication[] = [];
+      try {
+        const result = await db.transaction((tx) => operation(tx, postCommitPublications));
+        for (const publication of postCommitPublications) {
+          publishActivity(publication);
+        }
+        return result;
+      } catch (error) {
         const failure = error as { code?: string; cause?: { code?: string } };
         if ((failure?.cause?.code ?? failure?.code) !== "55P03") throw error;
         if (attempt >= 2) throw conflict("Member access changed during cleanup. Try again.", { retryable: true });
@@ -64,6 +77,7 @@ export function accessService(db: Db) {
     companyId: string,
     userId: string,
     now: Date,
+    postCommitPublications: ActivityPublication[],
   ) {
     const departingAudienceRows = await tx.select({
       grantId: connectionGrantMembers.grantId,
@@ -313,18 +327,36 @@ export function accessService(db: Db) {
           (ref) => !refsToRemove.has(ref.secretId),
         );
         if (credentialSecretRefs.length !== grant.credentialSecretRefs.length) {
-          await tx.update(connectionGrants).set({
-            credentialSecretRefs,
-            ...(ownedGrantIds.has(grant.id) || grant.status === "revoked" ? {
+          if (ownedGrantIds.has(grant.id) || grant.status === "revoked") {
+            await tx.update(connectionGrants).set({
+              credentialSecretRefs,
               status: "revoked" as const,
               isDefault: false,
-            } : {
-              status: "needs_reauthorization" as const,
-              isDefault: false,
-            }),
-            updatedAt: now,
-          })
-            .where(eq(connectionGrants.id, grant.id));
+              updatedAt: now,
+            })
+              .where(eq(connectionGrants.id, grant.id));
+          } else {
+            const marked = await markGrantNeedsReauthorization(tx, {
+              companyId,
+              grantId: grant.id,
+              reason: "credential_owner_membership_removed",
+              updatedAt: now,
+              inTransaction: true,
+              postCommitPublications,
+              set: {
+                credentialSecretRefs,
+                isDefault: false,
+              },
+            });
+            if (!marked) {
+              await tx.update(connectionGrants).set({
+                credentialSecretRefs,
+                isDefault: false,
+                updatedAt: now,
+              })
+                .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, companyId)));
+            }
+          }
         }
       }
       for (const connection of connectionRefs) {
@@ -549,7 +581,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
-    return memberAccessTransaction(async (tx) => {
+    return memberAccessTransaction(async (tx, postCommitPublications) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -606,7 +638,7 @@ export function accessService(db: Db) {
 
       const now = new Date();
       if (existing.status === "active" && nextStatus !== "active" && existing.principalType === "user") {
-        await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
+        await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now, postCommitPublications);
       }
       const updated = await tx
         .update(companyMemberships)
@@ -711,7 +743,7 @@ export function accessService(db: Db) {
   }
 
   async function archiveMember(companyId: string, memberId: string, input: MemberArchiveInput = {}) {
-    return memberAccessTransaction(async (tx) => {
+    return memberAccessTransaction(async (tx, postCommitPublications) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -749,7 +781,7 @@ export function accessService(db: Db) {
       await assertAssignableArchiveTarget(companyId, input.reassignment, tx);
 
       const now = new Date();
-      await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
+      await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now, postCommitPublications);
       const assignmentPatch = {
         assigneeAgentId: input.reassignment?.assigneeAgentId ?? null,
         assigneeUserId: input.reassignment?.assigneeUserId ?? null,
@@ -851,7 +883,7 @@ export function accessService(db: Db) {
   ) {
     const target = new Set(companyIds);
 
-    await memberAccessTransaction(async (tx) => {
+    await memberAccessTransaction(async (tx, postCommitPublications) => {
       // Serialize every company-access removal/reactivation with personal OAuth
       // completion, which locks the same membership row before writing secrets.
       const existing = await tx
@@ -898,7 +930,7 @@ export function accessService(db: Db) {
       if (toArchive.length > 0) {
         const now = new Date();
         for (const membership of toArchive) {
-          await sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now);
+          await sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now, postCommitPublications);
         }
         await tx
           .update(companyMemberships)
@@ -1154,7 +1186,7 @@ export function accessService(db: Db) {
       status?: "pending" | "active" | "suspended";
     },
   ) {
-    return memberAccessTransaction(async (tx) => {
+    return memberAccessTransaction(async (tx, postCommitPublications) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -1215,7 +1247,7 @@ export function accessService(db: Db) {
         existing.status !== "suspended" &&
         nextStatus === "suspended"
       ) {
-        await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
+        await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now, postCommitPublications);
       }
 
       return tx

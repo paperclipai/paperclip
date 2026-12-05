@@ -1,4 +1,5 @@
 import { connectionActorUserId } from "./actor.js";
+import { markGrantNeedsReauthorization } from "../connection-grant-reauthorization.js";
 import type { ActorInfo } from "./types.js";
 import { remoteEndpoint } from "./connection-methods.js";
 import { and, eq } from "drizzle-orm";
@@ -119,18 +120,12 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
         error instanceof VercelConnectClientError &&
         error.code === "vercel_connect_authorization_required"
       ) {
-        await db
-          .update(connectionGrants)
-          .set({
-            status: "needs_reauthorization",
-            updatedAt: now(),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.companyId, connection.companyId),
-            ),
-          );
+        await markGrantNeedsReauthorization(db, {
+          companyId: connection.companyId,
+          grantId: grant.id,
+          reason: "vercel_connect_authorization_required",
+          updatedAt: now(),
+        });
       }
       throw vercelConnectHttpError(error);
     }
