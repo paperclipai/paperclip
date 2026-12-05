@@ -454,7 +454,7 @@
     "packages/shared/src/types/feedback.ts": "c5eb31545c7f67c04ad9afd9db45a6b4774bcb35",
     "packages/shared/src/types/finance.ts": "5c2208c7950020f1005aa0dd86a1680c54dd4354",
     "packages/shared/src/types/folder.ts": "451856a6720f91525b846d91ec25f7eff110dba5",
-    "packages/shared/src/types/github-app-setup.ts": "15789f107e578910ca5459364c937e13809a7b0b",
+    "packages/shared/src/types/github-app-setup.ts": "8235e3eec2d2c88e4f113f0a487aae786937620b",
     "packages/shared/src/types/goal.ts": "29100192bcc3e0c4c4904e59b5d84874952e67a2",
     "packages/shared/src/types/heartbeat.ts": "68fed072e37ad155b22e3ddf03b6af60411aba24",
     "packages/shared/src/types/inbox-agent-policy.ts": "cb9d41d9681e80b834889268ad96015a39df92f6",
