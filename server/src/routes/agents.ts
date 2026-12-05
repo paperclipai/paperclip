@@ -3186,17 +3186,27 @@ export function agentRoutes(
     }
   });
 
+  function requestedDraftBinding(req: Request): AiConnectionBinding | undefined {
+    if (typeof req.query.aiConnection !== "string" || req.query.aiConnection.length > 4096) return undefined;
+    try {
+      return aiConnectionBindingSchema.safeParse(JSON.parse(req.query.aiConnection)).data;
+    } catch {
+      return undefined;
+    }
+  }
+
   async function managedConnectionModels(
     req: Request,
     companyId: string,
     adapterType: string,
     agentId: string,
     refresh: boolean,
+    draftBinding?: AiConnectionBinding,
   ): Promise<AdapterModel[] | null> {
     const agent = await svc.getById(agentId);
     if (!agent || agent.companyId !== companyId) return null;
     await assertCanReadAgent(req, agent);
-    const binding = aiRuntimeConnectionBindingSchema
+    const binding = draftBinding ?? aiRuntimeConnectionBindingSchema
       .safeParse(asRecord(agent.runtimeConfig)?.aiConnection).data;
     if (!binding || binding.mode === "router") return null;
     const config = asRecord(agent.adapterConfig) ?? {};
@@ -3335,13 +3345,14 @@ export function agentRoutes(
       res.json(await listOpenRouterModels(refresh));
       return;
     }
-    // A draft binding in the request is the caller's unsaved choice: it wins over
-    // the saved connection, so the settings form shows the models of what it is
-    // about to save rather than the models it currently has.
+    // A binding in the request is the caller's unsaved choice, so it wins over the
+    // saved connection: the settings form then lists the models of what it is about
+    // to save, not the models it currently has. Without one, the saved connection
+    // answers for the agent.
     const catalogAgentId = asNonEmptyString(req.query.agentId);
-    const draftBinding = asNonEmptyString(req.query.aiConnection);
-    if (catalogAgentId && !draftBinding) {
-      const routed = await managedConnectionModels(req, companyId, type, catalogAgentId, refresh);
+    if (catalogAgentId) {
+      const routed = await managedConnectionModels(
+        req, companyId, type, catalogAgentId, refresh, requestedDraftBinding(req));
       if (routed) {
         res.setHeader("Cache-Control", "no-store");
         res.json(routed);
