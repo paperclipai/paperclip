@@ -4,6 +4,7 @@ import { resolve, isAbsolute, join, dirname, delimiter, relative, sep } from "no
 import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { QUALIFIED_ACPX_PROFILES } from "../acpx/qualified-profiles.js";
+import { codexNpmCacheRoot } from "./codex-tool-cache.js";
 
 import {
   githubCredentialEnvironmentKeys,
@@ -286,6 +287,10 @@ export function createIsolatedCodexAppServerArgs(
   // Selected task values are inherited, never serialized into configuration argv.
   for (const key of configuredEnvironmentKeys(explicitSource)) delete commandEnvironment[key];
   if (instructionWorkingCopyRoot && source.AGENT_HOME === instructionWorkingCopyRoot) commandEnvironment.AGENT_HOME = instructionWorkingCopyRoot;
+  const npmCacheRoot = usesPreconfiguredHome(source) || externalRunnerSandbox
+    || configuredEnvironmentKeys(explicitSource).some(key => key.toLowerCase() === "npm_config_cache")
+    ? undefined : codexNpmCacheRoot(source);
+  if (npmCacheRoot) commandEnvironment.npm_config_cache = npmCacheRoot;
   const shellEnvironmentKeys = [...new Set([...inheritedEnvironmentKeys, ...Object.keys(commandEnvironment)])].sort();
   if (source.PAPERCLIP_GITHUB_LAUNCHER_DIR) readOnlyRoots = [...readOnlyRoots, source.PAPERCLIP_GITHUB_LAUNCHER_DIR];
   const deniedHostRoots = usesPreconfiguredHome(source) ? [] : [
@@ -322,6 +327,7 @@ export function createIsolatedCodexAppServerArgs(
     ...(instructionWorkingCopyRoot ? [`${tomlString(resolve(instructionWorkingCopyRoot))}="write"`] : []),
     ...(source.PAPERCLIP_GITHUB_BROKER_TOKEN && source.GH_CONFIG_DIR
       ? [`${tomlString(resolve(source.GH_CONFIG_DIR))}="write"`] : []),
+    ...(npmCacheRoot ? [`${tomlString(npmCacheRoot)}="write"`] : []),
     `":workspace_roots"={"."="write"}`,
   ].join(",");
   const planningFilesystemRules = externalRunnerSandbox ? [
@@ -341,6 +347,7 @@ export function createIsolatedCodexAppServerArgs(
     ...(instructionWorkingCopyRoot ? [`${tomlString(resolve(instructionWorkingCopyRoot))}="read"`] : []),
     ...(source.PAPERCLIP_GITHUB_BROKER_TOKEN && source.GH_CONFIG_DIR
       ? [`${tomlString(resolve(source.GH_CONFIG_DIR))}="write"`] : []),
+    ...(npmCacheRoot ? [`${tomlString(npmCacheRoot)}="write"`] : []),
     `":workspace_roots"={"."="read"}`,
   ].join(",");
   const commandEnv = Object.entries(commandEnvironment)
