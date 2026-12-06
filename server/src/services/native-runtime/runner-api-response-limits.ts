@@ -47,8 +47,6 @@ function tryAcquireSlot(companyId: string): (() => void) | undefined {
     const remaining = activeByCompany.get(companyId)! - 1;
     if (remaining) activeByCompany.set(companyId, remaining);
     else activeByCompany.delete(companyId);
-    // Hand the released capacity to the oldest eligible read. A company at
-    // its own limit must not hold up reads from other companies.
     for (const waiter of waiters) {
       if (waiter.admit()) break;
     }
@@ -68,8 +66,6 @@ export async function waitForRunnerApiResponseSlot(companyId: string, signal: Ab
   if (waiters.size >= PROCESS_CAPTURE_WAITERS
     || [...waiters].filter(waiter => waiter.companyId === companyId).length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
 
-  // A waiting response retains a stream and its buffered prefix. Bound both the
-  // number of such responses and how long they can wait, without retry polling.
   const expiresAt = performance.now() + RUNNER_API_CAPTURE_WAIT_MS;
   return new Promise((resolve, reject) => {
     const finish = () => {

@@ -1079,8 +1079,6 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       });
       pending = read(reader);
       await Promise.race([responded.promise, pending]);
-      // Keep both slots occupied long enough for the baseline's fail-fast path
-      // to return, then release exactly one while the new path is waiting.
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([pending, new Promise<void>(resolve => { timer = setTimeout(resolve, 150); })]);

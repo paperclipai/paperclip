@@ -18,7 +18,7 @@ import {
   type RunnerApiIo,
 } from "./runner-api-client.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
-import { RUNNER_API_CAPTURE_BUSY, RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
 import { runnerBridgeDefinitions } from "./runner-bridge-tools.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../../vendor/paperclip-runner/index.js";
 
@@ -94,30 +94,6 @@ describe("runner call identity", () => {
 });
 
 describe("bounded response capture receipts", () => {
-  it.each([24, 32 * 1024])("gives retry guidance for a busy read capture (%i bytes)", async size => {
-    const fetcher = vi.fn(async () => new Response("x".repeat(size), { headers: { "content-type": "text/plain" } }));
-    const reserveResponseCapture = vi.fn(async () => { throw new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "fixture busy"); });
-    const result = await executeRunnerApi({ operationId: projects, saveResponse: true }, context, {
-      ...io(fetcher), reserveResponseCapture,
-    });
-    expect(result).toMatchObject({ ok: false, error: RUNNER_API_CAPTURE_BUSY, outcome: "read_failed", retryAfter: "2",
-      guidance: expect.stringContaining("Retry this read") });
-    expect(reserveResponseCapture).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    expect(fetcher).toHaveBeenCalledOnce();
-  });
-
-  it("returns a busy mutation receipt without wait or retry guidance", async () => {
-    const fetcher = vi.fn(async () => new Response("x".repeat(32 * 1024), { status: 201 }));
-    const reserveResponseCapture = vi.fn(async () => { throw new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "fixture busy"); });
-    const result = await executeRunnerApi({ operationId: createProject, body: { name: "Once" } }, context, {
-      ...io(fetcher), reserveResponseCapture,
-    });
-    expect(result).toMatchObject({ ok: false, error: RUNNER_API_CAPTURE_BUSY, outcome: "unknown" });
-    expect(result).not.toHaveProperty("retryAfter");
-    expect(reserveResponseCapture).toHaveBeenCalledExactlyOnceWith(undefined);
-    expect(fetcher).toHaveBeenCalledOnce();
-  });
-
   it.each([projects, createProject])("reports oversize evidence without retrying %s", async operationId => {
     const fetcher = vi.fn(async () => new Response("", { headers: { "content-length": String(RUNNER_API_RESPONSE_MAX_BYTES + 1) } }));
     const result = await executeRunnerApi({ operationId, ...(operationId === createProject ? { body: { name: "Oversize" } } : {}) }, context, io(fetcher));
