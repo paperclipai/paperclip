@@ -2877,9 +2877,11 @@ export function createToolGatewayService(
     tool?: ToolGatewayDescriptor | null;
     errorCode?: string | null;
     errorMessage?: string | null;
+    /** Writes inside the caller's transaction. A failure there aborts the transaction, so it is not retried. */
+    executor?: Db;
   }) {
     const metadata = input.tool ? toolAuditMetadata(input.tool) : {};
-    await retryTransientLockContention(() => db.insert(toolCallEvents).values({
+    const insertEvent = () => (input.executor ?? db).insert(toolCallEvents).values({
       companyId: input.session.companyId,
       invocationId: input.invocationId ?? null,
       actionRequestId: input.actionRequestId ?? null,
@@ -2924,7 +2926,82 @@ export function createToolGatewayService(
               ...(input.detectorMetadata ? { promptInjection: input.detectorMetadata } : {}),
             }
           : null,
-    }));
+    });
+    if (input.executor) await insertEvent();
+    else await retryTransientLockContention(insertEvent);
+  }
+
+  /**
+   * When an agent asks again for the same action on the same task from a newer
+   * run, its earlier unanswered requests for that action no longer apply: the
+   * run that asked has ended and the reader may already have redirected it
+   * (a comment never cancels an approval, by design). Left pending, they stay
+   * in the decisions list and would still execute if approved. Withdraw them,
+   * and close their cards as stale. Requests from a run still in progress, and
+   * formal board approvals, are left alone.
+   */
+  async function supersedeEarlierToolActionRequests(input: {
+    session: ToolGatewaySession;
+    toolName: string;
+    keepActionRequestId: string;
+  }): Promise<void> {
+    const { issueId, runId, agentId, companyId } = input.session;
+    if (!issueId || !runId || !agentId) return;
+    // A request that a run repeated is reused, so it stays linked to the run
+    // that first asked. Its approval_requested events record every run that
+    // asked for it. Keep it while any of those runs is this run or is still
+    // in progress.
+    const notAskedForByLiveRun = sql`not exists (
+      select 1 from ${toolCallEvents} asked
+      join ${heartbeatRuns} asking_run on asking_run.id = asked.run_id
+      where asked.company_id = ${companyId}
+        and asked.action_request_id = ${toolActionRequests.id}
+        and asked.event_type = 'approval_requested'
+        and (asked.run_id = ${runId} or asking_run.status in ('queued', 'running'))
+    )`;
+    const stale = await db
+      .select({ id: toolActionRequests.id, invocationId: toolActionRequests.invocationId })
+      .from(toolActionRequests)
+      .innerJoin(toolInvocations, eq(toolInvocations.id, toolActionRequests.invocationId))
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, toolInvocations.runId))
+      .where(and(
+        eq(toolActionRequests.companyId, companyId),
+        eq(toolActionRequests.issueId, issueId),
+        eq(toolActionRequests.status, "pending"),
+        ne(toolActionRequests.id, input.keepActionRequestId),
+        isNull(toolActionRequests.approvalId),
+        eq(toolInvocations.agentId, agentId),
+        eq(toolInvocations.toolName, input.toolName),
+        ne(toolInvocations.runId, runId),
+        sql`${heartbeatRuns.status} not in ('queued', 'running')`,
+        notAskedForByLiveRun,
+      ));
+    for (const request of stale) {
+      const now = new Date();
+      // A repeat of this request in another call holds its row while it
+      // records that its run asked for it. Wait for that, then check again
+      // with what has committed since the search above.
+      const withdrawn = await writeToolReviewChange(db, companyId, async tx => {
+        await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
+          .where(eq(toolActionRequests.id, request.id)).for("update");
+        return tx
+          .update(toolActionRequests)
+          .set({ status: "cancelled", resolvedAt: now, updatedAt: now })
+          .where(and(eq(toolActionRequests.id, request.id), eq(toolActionRequests.status, "pending"), notAskedForByLiveRun))
+          .returning({ id: toolActionRequests.id });
+      });
+      if (withdrawn.length === 0) continue;
+      await db
+        .update(toolInvocations)
+        .set({ approvalState: "expired", idempotencyKey: null, updatedAt: now })
+        .where(eq(toolInvocations.id, request.invocationId));
+      await reflectToolActionInteractionLifecycle({
+        actionRequestId: request.id,
+        status: "cancelled",
+        errorCode: "superseded_by_newer_request",
+        errorMessage: "Replaced by a newer request for the same action.",
+      });
+    }
   }
 
   async function reflectToolActionInteractionLifecycle(input: {
@@ -3393,6 +3470,12 @@ export function createToolGatewayService(
         },
       );
     }
+
+    await supersedeEarlierToolActionRequests({
+      session: input.session,
+      toolName: input.tool.name,
+      keepActionRequestId: actionRequest.id,
+    });
 
     await db.transaction(async tx => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolAction);
@@ -11544,7 +11627,7 @@ export function createToolGatewayService(
     toolName: string;
     argumentsHash: string;
     parameters: unknown;
-  }) {
+  }): Promise<{ matched: true; result: unknown; invocationId: string } | null> {
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
     const { actionRequest, invocation } = match;
@@ -11557,6 +11640,40 @@ export function createToolGatewayService(
         });
     }
     if (actionRequest.status === "pending") {
+      // A later run that repeats one of an ended run's requests reuses that
+      // request. Record that this run asked for it, so later cleanup in this
+      // run keeps it. Then withdraw the ended run's other requests for this
+      // tool, as a new request would, so they cannot hold back its result.
+      // Hold the request while recording the ask, so a concurrent cleanup
+      // either sees this run's ask or has already withdrawn the request.
+      const lockedStatus = await db.transaction(async tx => {
+        const [locked] = await tx.select({ status: toolActionRequests.status }).from(toolActionRequests)
+          .where(eq(toolActionRequests.id, actionRequest.id)).for("update");
+        if (locked?.status !== "pending") return locked?.status ?? null;
+        await writeToolCallEvent({
+          invocationId: invocation.id,
+          actionRequestId: actionRequest.id,
+          session: input.session,
+          eventType: "approval_requested",
+          outcome: "pending",
+          toolName: input.toolName,
+          policyDecision: "require_approval",
+          reasonCode: "requires_approval_policy",
+          metadata: { actionRequestId: actionRequest.id, interactionId: actionRequest.interactionId, replay: true },
+          executor: tx as unknown as Db,
+        });
+        return "pending" as const;
+      });
+      // Withdrawn or expired meanwhile: ask afresh as if nothing had matched.
+      if (lockedStatus === null || lockedStatus === "cancelled" || lockedStatus === "expired") return null;
+      // Answered meanwhile (approved, declined, running or done): match again
+      // and handle its current status, so an answered action is not asked again.
+      if (lockedStatus !== "pending") return replayMatchingAgentAction(input);
+      await supersedeEarlierToolActionRequests({
+        session: input.session,
+        toolName: input.toolName,
+        keepActionRequestId: actionRequest.id,
+      });
       await throwApprovalRequired({
         invocationId: invocation.id,
         actionRequestId: actionRequest.id,
