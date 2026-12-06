@@ -6,7 +6,7 @@ import { conflict, forbidden, unprocessable } from "../errors.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
 
 export const gitlabOrigin = "https://gitlab.com";
-export const gitlabOAuthCallback = "/companies/gitlab-oauth/callback";
+const gitlabOAuthCallback = "/companies/gitlab-oauth/callback";
 const scopes = ["read_api", "read_repository"];
 const pendingLifetimeMs = 10 * 60_000;
 

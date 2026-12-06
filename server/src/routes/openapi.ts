@@ -1565,6 +1565,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   "GET /api/companies/{companyId}/project-repositories",
+  "GET /api/companies/{companyId}/gitlab-project-repositories",
   "PUT /api/projects/{id}/repositories",
   "GET /api/projects/{id}/git-authorization",
   "PUT /api/projects/{id}/git-authorization",
@@ -1686,7 +1687,13 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PATCH /api/companies/{companyId}/agent-identity-policy",
 ]);
 
+const GITLAB_OAUTH_SESSION_OPERATIONS = new Set([
+  "POST /api/companies/{companyId}/gitlab-oauth/start",
+  "GET /api/companies/gitlab-oauth/callback",
+]);
+
 const INSTANCE_ADMIN_OPERATIONS = new Set([
+  ...GITLAB_OAUTH_SESSION_OPERATIONS,
   "GET /api/companies/{companyId}/tailscale-connections",
   "POST /api/companies/{companyId}/tailscale-connections",
   "POST /api/companies/{companyId}/tailscale-connections/{connectionId}/device-login",
@@ -1925,6 +1932,10 @@ function applyDocumentFixups(document: any): any {
       }
 
       const key = operationKey(method, path);
+      if (GITLAB_OAUTH_SESSION_OPERATIONS.has(key)) {
+        operation.security = [securityRequirement(BOARD_SESSION_AUTH_SCHEME)];
+        operation["x-paperclip-authorization"] = { actor: "board", instanceAdmin: true, sessionBound: true };
+      }
       // The setup token is only ever valid or not (401); it has no permissions to be refused.
       if (authLevel !== "public" && authLevel !== "agent_setup_token") {
         const responses = (operation.responses ??= {}) as Record<
@@ -5484,6 +5495,62 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/gitlab-project-repositories",
+  tags: ["projects"],
+  summary: "Discover GitLab repositories in the configured group",
+  description: "Instance administrators can browse the GitLab.com catalog. For OAuth, a signed-in board user needs a personal grant. An unavailable grant returns connectRequired.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ search: z.string().max(100).optional(), page: z.coerce.number().int().min(1).max(1000).optional() }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      enabled: z.boolean(),
+      connectRequired: z.boolean().optional(),
+      oauthEnabled: z.boolean().optional(),
+      repositories: z.array(z.object({
+        id: z.string(),
+        fullName: z.string(),
+        defaultBranch: z.string(),
+        private: z.boolean(),
+      })),
+      hasNextPage: z.boolean(),
+    })),
+    401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/gitlab-oauth/start",
+  tags: ["projects"],
+  summary: "Start GitLab OAuth for the signed-in instance administrator",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(z.object({ url: z.string().url() })), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/gitlab-oauth/callback",
+  tags: ["projects"],
+  summary: "Complete GitLab OAuth for the initiating board user",
+  request: {
+    query: z.object({
+      state: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+      code: z.string().min(1).max(2048).optional(),
+      error: z.string().max(256).optional(),
+    }),
+  },
+  responses: {
+    200: { description: "Authorization completed or was cancelled", content: { "text/plain": { schema: z.string() } } },
+    403: { description: "GitLab OAuth is unavailable" },
+    404: { description: "The authorization attempt is unavailable" },
+    422: { description: "The authorization exchange failed" },
+  },
+});
+
 const projectGitAuthorizationResponse = z.object({
   grantId: z.string().uuid().nullable(),
   authorizedByUserId: z.string().nullable(),
@@ -5507,13 +5574,15 @@ registry.registerPath({
   method: "put",
   path: "/api/projects/{id}/repositories",
   tags: ["projects"],
-  summary: "Replace selected GitHub source repositories",
+  summary: "Replace selected GitHub sources and add GitLab sources",
   description:
-    "Saves provider IDs transactionally, refreshes canonical names and URLs, and preserves legacy workspace URLs. Unavailable existing selections can remain; new selections must be available to the caller.",
+    "Saves provider IDs transactionally, refreshes canonical names and URLs, and preserves legacy workspace URLs. A private project with local workspace storage can also add GitLab checkouts. New selections must be available to the caller.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
-      createProjectSchema.pick({ repositoryIds: true }).required(),
+      createProjectSchema.pick({ repositoryIds: true }).required().extend({
+        addGitlabRepositoryIds: createProjectSchema.shape.gitlabRepositoryIds,
+      }),
     ),
   },
   responses: {
@@ -5541,7 +5610,7 @@ registry.registerPath({
   tags: ["projects"],
   summary: "Create a project",
   description:
-    "The optional repositoryIds field selects GitHub source repositories and requires a board caller. It cannot be combined with workspace. All selections are validated before the project and repository workspaces are created atomically.",
+    "A board user can select GitHub repositories with repositoryIds and GitLab repositories with gitlabRepositoryIds. Repository selection cannot be combined with workspace. Projects with GitLab sources are private and use local workspace storage.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(createProjectSchema),

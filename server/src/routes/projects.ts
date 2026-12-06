@@ -3,9 +3,9 @@ import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } f
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
-import { cloneGitlabProjects, discardGitlabCheckouts, gitlabProjectConfig, listGitlabProjects } from "../services/gitlab-project-repositories.js";
+import { cloneGitlabProjects, discardGitlabCheckouts, GitLabRepositoryAuthorizationError, gitlabProjectConfig, listGitlabProjects } from "../services/gitlab-project-repositories.js";
 import { parseProjectExecutionWorkspacePolicy } from "../services/execution-workspace-policy.js";
-import { gitlabOAuthCallback, gitlabProjectOAuth } from "../services/gitlab-project-oauth.js";
+import { gitlabProjectOAuth } from "../services/gitlab-project-oauth.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -41,7 +41,7 @@ import { accessService, projectService, logActivity, workspaceOperationService }
 import { HttpError, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { ensureProjectAccessMember, lockProjectRootMutation } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -346,7 +346,7 @@ export function projectRoutes(db: Db) {
     res.set("Cache-Control", "no-store").json({ url: gitlabOAuth.start(config.oauth, { companyId, userId }) });
   });
 
-  router.get(gitlabOAuthCallback, async (req, res) => {
+  router.get("/companies/gitlab-oauth/callback", async (req, res) => {
     res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
     const userId = gitlabOAuthUser(req);
     const callback = z.object({
@@ -355,8 +355,8 @@ export function projectRoutes(db: Db) {
       error: z.string().max(256).optional(),
     }).safeParse(req.query);
     const owner = userId && callback.success ? gitlabOAuth.owner(callback.data.state, userId) : null;
-    if (!owner || !callback.success) {
-      res.status(403).type("text").send("This GitLab authorization expired or belongs to another session. Start again from Paperclip.");
+    if (!owner || !callback.success || !hasCompanyAccess(req, owner.companyId)) {
+      res.status(404).type("text").send("This GitLab authorization expired or belongs to another session. Start again from Paperclip.");
       return;
     }
     assertCompanyAccess(req, owner.companyId);
@@ -402,7 +402,12 @@ export function projectRoutes(db: Db) {
       res.json({ enabled: true, connectRequired: true, repositories: [], hasNextPage: false });
       return;
     }
-    res.json({ enabled: true, oauthEnabled: Boolean(config.oauth), ...await listGitlabProjects(credential, query.data.search, query.data.page) });
+    try {
+      res.json({ enabled: true, oauthEnabled: Boolean(config.oauth), ...await listGitlabProjects(credential, query.data.search, query.data.page) });
+    } catch (error) {
+      if (!config.oauth || !(error instanceof GitLabRepositoryAuthorizationError)) throw error;
+      res.json({ enabled: true, connectRequired: true, repositories: [], hasNextPage: false });
+    }
   });
 
   router.get("/projects/:id/git-authorization", async (req, res) => {
@@ -592,9 +597,16 @@ export function projectRoutes(db: Db) {
       if (!project) throw conflict("Previously created project is no longer available");
       return project;
     };
+    async function finalizeProjectEnv(project: Pick<NonNullable<Awaited<ReturnType<typeof svc.getById>>>, "id" | "env">) {
+      if (project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: project.id }, project.env);
+    }
     if (gitlab && receiptKey) {
       const project = await findProjectReceipt(db);
-      if (project) { res.status(200).json(project); return; }
+      if (project) {
+        await finalizeProjectEnv(project);
+        res.status(200).json(project);
+        return;
+      }
     }
     const gitlabCredential = gitlab && !receiptOnly ? await gitlabCatalogCredential(req, companyId, gitlab) : null;
     if (gitlab && !receiptOnly && !gitlabCredential) throw forbidden("Connect GitLab before creating a project.");
@@ -685,9 +697,9 @@ export function projectRoutes(db: Db) {
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
-    if (result.project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: result.project.id }, result.project.env);
+    if (result.duplicate) await discardGitlabCheckouts(checkouts);
+    await finalizeProjectEnv(result.project);
     if (result.duplicate) {
-      await discardGitlabCheckouts(checkouts);
       res.status(200).json(result.project);
       return;
     }

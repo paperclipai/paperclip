@@ -65,7 +65,7 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled, a
             <div className="flex gap-2">
               <input type="search" aria-label="Search GitLab repositories" maxLength={100} value={input} onChange={event => setInput(event.target.value)}
                 onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); setPage(1); setSearch(input.trim()); } }}
-                className="min-w-0 flex-1 rounded-md border border-input px-2 text-sm" />
+                className="min-w-0 flex-1 rounded-md border border-input px-2 text-base md:text-sm" />
               <Button type="button" variant="outline" onClick={() => { setPage(1); setSearch(input.trim()); }}>Search</Button>
             </div>
             <NativeSelect aria-label="GitLab repository" disabled={limitReached} value="" onChange={event => {

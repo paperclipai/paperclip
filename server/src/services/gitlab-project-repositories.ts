@@ -3,10 +3,11 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { forbidden, unprocessable } from "../errors.js";
+import { HttpError, forbidden, unprocessable } from "../errors.js";
+
+import { gitlabOAuthConfig, gitlabOrigin } from "./gitlab-project-oauth.js";
 
 const exec = promisify(execFile);
-import { gitlabOAuthConfig, gitlabOrigin } from "./gitlab-project-oauth.js";
 const namespacePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 const projectSchema = z.object({
   id: z.number().int().positive().safe(),
@@ -47,12 +48,19 @@ async function readToken(tokenFile: string) {
   return token;
 }
 
+export class GitLabRepositoryAuthorizationError extends HttpError {
+  constructor() {
+    super(422, "GitLab rejected repository access. Check the connection and group permissions.");
+  }
+}
+
 async function request(headers: HeadersInit, pathname: string) {
   const response = await fetch(new URL("/api/v4/" + pathname, gitlabOrigin), {
     headers,
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   }).catch(() => null);
+  if (response?.status === 401 || response?.status === 403) throw new GitLabRepositoryAuthorizationError();
   if (!response?.ok) throw unprocessable("Could not read GitLab repositories with the configured credential.");
   return response.json();
 }

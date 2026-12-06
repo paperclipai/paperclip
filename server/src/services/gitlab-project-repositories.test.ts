@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const git = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: git }));
 
-import { cloneGitlabProject, cloneGitlabProjects, discardGitlabCheckouts, listGitlabProjects } from "./gitlab-project-repositories.js";
+import { cloneGitlabProject, cloneGitlabProjects, discardGitlabCheckouts, GitLabRepositoryAuthorizationError, listGitlabProjects } from "./gitlab-project-repositories.js";
 
 const repository = {
   id: 42, path_with_namespace: "example/platform/collection",
@@ -45,6 +45,16 @@ describe("GitLab project repositories", () => {
     await listGitlabProjects({ group: config.group, root: directory, oauthToken: "fixture-oauth" }, "", 1);
     const options = fetchMock.mock.calls[0]![1];
     expect(options.headers).toEqual({ Authorization: "Bearer fixture-oauth" });
+  });
+
+  it.each([401, 403])("reports GitLab authorization denial (%s) without provider details", async status => {
+    fetchMock.mockResolvedValue(new Response("provider error details", { status }));
+    await expect(listGitlabProjects(config, "", 1)).rejects.toBeInstanceOf(GitLabRepositoryAuthorizationError);
+  });
+
+  it("keeps an upstream outage separate from authorization denial", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 503 }));
+    await expect(listGitlabProjects(config, "", 1)).rejects.not.toBeInstanceOf(GitLabRepositoryAuthorizationError);
   });
 
   it("rechecks the namespace before cloning", async () => {
