@@ -9352,7 +9352,7 @@ export function createToolGatewayService(
     );
     const progressReporter = template.templateId === "paperclip.cognee-cloud" ? null : toolCallProgressReporterFor(session, tool, invocationId);
     const invoke = () => callLocalStdioMcp({ connection, entry, template, env, parameters, progressReporter,
-      timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms })
+      timeoutMs: useProviderDefaultTimeout ? 60_000 : ms })
       .finally(() => progressReporter?.finish());
     // Cognee is a bundled HTTP client. Provider failures are tool failures, not
     // crashed local processes, and must never consume slots or restart budgets.

@@ -5832,6 +5832,136 @@ rl.on("line", (line) => {
     });
   }
 
+  async function capturedSetTimeoutDelays<T>(run: () => Promise<T>): Promise<{ delays: number[]; value: T }> {
+    const delays: number[] = [];
+    const boundSetTimeout = globalThis.setTimeout.bind(globalThis);
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, ms?: number, ...args: unknown[]) => {
+      if (typeof ms === "number") delays.push(ms);
+      return boundSetTimeout(callback, ms, ...args);
+    }) as typeof setTimeout);
+    try {
+      const value = await run();
+      return { delays, value };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  describe("local stdio MCP default call deadline", () => {
+    function responsiveStdioScript() {
+      return `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "responsive-stdio", version: "0.0.0" } } }) + "\\n");
+    return;
+  }
+  if (message.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "delayed-ok" }], structuredContent: {} } }) + "\\n");
+  }
+});
+`;
+    }
+
+    it("completes local stdio MCP calls under the provider default deadline", async () => {
+      const company = await createCompany(db);
+      const agent = await createAgent(db, company.id);
+      const { run } = await createIssueAndRun(db, company.id, agent.id);
+      const localTool = await createLocalStdioMcpTool(db, company.id, {
+        applicationKey: `responsive-stdio-${randomUUID().slice(0, 8)}`,
+        toolName: "echo",
+        stdioScript: responsiveStdioScript(),
+      });
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const connectedTool = (await gateway.listToolsForSession(session.token)).find(
+        (tool) => tool.catalogEntryId === localTool.catalogEntry.id,
+      );
+      expect(connectedTool).toBeTruthy();
+
+      const { delays, value: result } = await capturedSetTimeoutDelays(() => gateway.executeTool({
+        sessionToken: session.token,
+        tool: connectedTool!.name,
+        parameters: { message: "hello" },
+      }));
+
+      expect(result).toMatchObject({
+        status: "completed",
+        result: { content: "delayed-ok" },
+      });
+      expect(delays).toContain(60_000);
+      expect(delays).not.toContain(10_000);
+    });
+
+    it("schedules the 60 second provider default deadline for remote-free local stdio MCP calls", async () => {
+      const company = await createCompany(db);
+      const agent = await createAgent(db, company.id);
+      const { run } = await createIssueAndRun(db, company.id, agent.id);
+      const localTool = await createLocalStdioMcpTool(db, company.id, {
+        applicationKey: `deadline-stdio-${randomUUID().slice(0, 8)}`,
+        toolName: "echo",
+        stdioScript: responsiveStdioScript(),
+      });
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const connectedTool = (await gateway.listToolsForSession(session.token)).find(
+        (tool) => tool.catalogEntryId === localTool.catalogEntry.id,
+      );
+      expect(connectedTool).toBeTruthy();
+
+      const { delays } = await capturedSetTimeoutDelays(() => gateway.executeTool({
+        sessionToken: session.token,
+        tool: connectedTool!.name,
+        parameters: { message: "deadline" },
+      }));
+
+      expect(delays).toContain(60_000);
+      expect(delays).not.toContain(10_000);
+    });
+
+    it("schedules the remote HTTP provider default response deadline when the caller omits a timeout", async () => {
+      const company = await createCompany(db);
+      const agent = await createAgent(db, company.id);
+      const { run } = await createIssueAndRun(db, company.id, agent.id);
+      const fake = await startFakeRemoteMcpServer(async ({ body }) => ({
+        body: {
+          jsonrpc: "2.0",
+          id: body?.id,
+          result: { content: [{ type: "text", text: "ok" }] },
+        },
+      }));
+      try {
+        await createRemoteMcpTool(db, company.id, {
+          applicationKey: `remote-default-timeout-${randomUUID().slice(0, 8)}`,
+          toolName: "kv_set",
+          url: fake.url,
+        });
+        await allowAllToolsForAgent(db, company.id, agent.id);
+        const gateway = createTestToolGatewayService(db);
+        const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+        const connectedTool = (await gateway.listToolsForSession(session.token)).find(
+          (tool) => tool.providerType === "mcp_remote_http",
+        );
+        expect(connectedTool).toBeTruthy();
+
+        const { delays, value } = await capturedSetTimeoutDelays(() => gateway.executeTool({
+          sessionToken: session.token,
+          tool: connectedTool!.name,
+          parameters: { key: "alpha", value: "one" },
+        }));
+
+        expect(value).toMatchObject({ status: "completed" });
+        expect(delays).toContain(30_000);
+      } finally {
+        await fake.close();
+      }
+    });
+  });
+
   it("resets only the failing agent's MCP session when another agent is initializing on the same connection", async () => {
     const company = await createCompany(db);
     const agentA = await createAgent(db, company.id);
