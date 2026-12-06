@@ -8,9 +8,11 @@ const canonicalQuestionSchema = {
     ...questionSetSchema.$defs.question.properties,
     options: { ...questionSetSchema.$defs.question.properties.options, items: questionSetSchema.$defs.option },
     // Paperclip adds a written "Other" answer to new choice questions by
-    // default; this creation input also accepts enabled:false to omit it.
+    // default; this creation input also accepts enabled:false to omit it, and
+    // a label or placeholder alone to name it (Paperclip fills in enabled).
     customAnswer: {
       ...questionSetSchema.$defs.customAnswer,
+      required: [],
       properties: {
         ...questionSetSchema.$defs.customAnswer.properties,
         enabled: { type: "boolean" },
