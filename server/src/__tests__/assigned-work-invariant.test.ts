@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, sql as sqlTag } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
@@ -8,7 +10,10 @@ import {
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
+import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE, STALLED_REPLACEMENT_ACTIVITY_ACTION } from "../services/recovery/assigned-work-sweep.js";
+import { activityRoutes } from "../routes/activity.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { OLDEST_DISPATCH_SHARE } from "../services/heartbeat/queued-run-dispatch-order.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -73,6 +78,77 @@ describePostgres("assigned-work invariant sweep", () => {
     }
     return { companyId, agentId, issue, run };
   }
+
+  it("records a stalled replacement once across controllers and retries a failed write without waking work", async () => {
+    const f = await seedCompany();
+    const issueId = await f.issue();
+    const otherIssueId = await f.issue();
+    const now = new Date();
+    const original = randomUUID();
+    const replacement = await f.run(issueId, {
+      status: "queued", invocationSource: "automation", triggerDetail: "system", errorCode: null, livenessState: null,
+      startedAt: null, finishedAt: null, createdAt: new Date(now.getTime() - 2 * HOUR),
+      contextSnapshot: { issueId, wakeReason: "issue_continuation_needed", replacesStalledRunId: original },
+    });
+    const scope = { companyId: f.companyId, issueId };
+    const enqueueWakeup = vi.fn(async () => null);
+    const cancelStalledQueuedRun = vi.fn(async () => true);
+    const sweep = (database = db) => assignedWorkSweep(database, { enqueueWakeup, cancelStalledQueuedRun, now: () => now });
+    const reports = () => db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, STALLED_REPLACEMENT_ACTIVITY_ACTION)));
+
+    const controller = sweep();
+    expect(await controller.checkIssue(scope)).toMatchObject({ outcome: "ok" });
+    expect(await reports()).toHaveLength(0);
+    const startedAt = new Date(now.getTime() - HOUR / 2);
+    await db.insert(heartbeatRuns).values(Array.from({ length: OLDEST_DISPATCH_SHARE + 1 }, () => ({
+      companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment", triggerDetail: "system",
+      status: "succeeded", createdAt: startedAt, startedAt, finishedAt: startedAt,
+      contextSnapshot: { issueId: otherIssueId },
+    })));
+
+    await db.execute(sqlTag`alter table activity_log add constraint fixture_refuse_stalled_replacement
+      check (action <> 'issue.stalled_queued_replacement') not valid`);
+    try {
+      expect(await controller.checkIssue(scope)).toMatchObject({ outcome: "left_stalled_replacement", retryAt: expect.any(Date) });
+      expect(await reports()).toHaveLength(0);
+    } finally {
+      await db.execute(sqlTag`alter table activity_log drop constraint fixture_refuse_stalled_replacement`);
+    }
+
+    const peer = createDb(temporary.connectionString);
+    try {
+      const results = await Promise.all([controller.checkIssue(scope), sweep(peer).checkIssue(scope)]);
+      expect(results.map(result => result?.outcome)).toEqual(["left_stalled_replacement", "left_stalled_replacement"]);
+    } finally {
+      await peer.$client.end();
+    }
+    await sweep().checkIssue(scope);
+    const receipts = await reports();
+    expect(receipts).toMatchObject([{ runId: replacement.id, details: { reason: "queued_run_stalled",
+      mode: "report_only", replacedRunId: original } }]);
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      sqlTag`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)))
+      .toMatchObject([{ id: replacement.id, status: "queued" }]);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)))).toHaveLength(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(cancelStalledQueuedRun).not.toHaveBeenCalled();
+
+    const app = (actor: Express.Request["actor"]) => {
+      const instance = express();
+      instance.use((req, _res, next) => { req.actor = actor; next(); });
+      instance.use("/api", activityRoutes(db));
+      instance.use(errorHandler);
+      return instance;
+    };
+    const path = `/api/issues/${issueId}/activity`;
+    const allowed = await request(app({ type: "board", source: "local_implicit", userId: "operator" })).get(path).expect(200);
+    expect(allowed.body).toMatchObject([{ id: receipts[0]!.id, action: STALLED_REPLACEMENT_ACTIVITY_ACTION }]);
+    const denied = await request(app({ type: "board", source: "session", userId: "outsider", companyIds: [] })).get(path);
+    expect([403, 404]).toContain(denied.status);
+    expect(denied.text).not.toContain(replacement.id);
+  }, 60_000);
 
   it("a deploy-interrupted in_progress task with nothing pending gets exactly one continuation; the stranded sweep leaves it", async () => {
     const f = await seedCompany();

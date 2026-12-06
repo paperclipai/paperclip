@@ -73,6 +73,7 @@ import {
 /** Activity action recorded for every automatic continuation. It is also the
  * durable claim two servers serialize on, and the per-task rate-limit ledger. */
 export { ASSIGNED_WORK_CONTINUED_ACTION };
+export const STALLED_REPLACEMENT_ACTIVITY_ACTION = "issue.stalled_queued_replacement";
 export const ASSIGNED_WORK_CONTINUATION_SOURCE = "issue.assigned_work_invariant";
 export const STRANDED_TRANSIENT_CONTINUED_OUTCOME = "stranded_transient_continued";
 /** Repairs per process per minute, so a deploy with many violations does not
@@ -696,6 +697,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const stall = facts.activeRuns.find(run => run.id === verdict.runId)?.queuedStall ?? null;
       if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun) {
         reportStalledRun(issue, verdict.runId!, stall, at);
+        if (stall?.replacement && !stall.personWork) {
+          await recordStalledReplacement(issue, verdict.runId!, at).catch(err => {
+            logger.warn({ err, companyId: issue.companyId, issueId: issue.id, runId: verdict.runId },
+              "could not record the stalled queued replacement; the assigned-work recheck will try again");
+          });
+        }
         return { verdict, outcome: stall?.personWork ? "left_person_work" : "left_stalled_replacement",
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
@@ -805,6 +812,41 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       agentId: issue.assigneeAgentId, queuedForMs: stall ? at.getTime() - stall.queuedSince.getTime() : null,
       personWork: stall?.personWork ?? null, replacement: stall?.replacement ?? null },
     "queued run its agent keeps passing over was left in place");
+  }
+
+  async function recordStalledReplacement(issue: IssueRow, runId: string, at: Date) {
+    const publications: ActivityPublication[] = [];
+    await db.transaction(async tx => {
+      const [current] = await tx.select(issueColumns).from(issues)
+        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+      if (!current) return;
+
+      const [recorded] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issue.id), eq(activityLog.runId, runId),
+        eq(activityLog.action, STALLED_REPLACEMENT_ACTIVITY_ACTION))).limit(1);
+      if (recorded) return;
+
+      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(issue.id)!;
+      const verdict = evaluateAssignedWork(fresh, at);
+      const stall = fresh.activeRuns.find(run => run.id === runId)?.queuedStall;
+      if (verdict.kind !== "violation" || verdict.reason !== "queued_run_stalled" || verdict.runId !== runId
+        || !stall?.replacement || stall.personWork) return;
+
+      const [replacement] = await tx.select({
+        replacedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
+      }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "queued"))).for("update");
+      if (!replacement?.replacedRunId) return;
+
+      await logActivity(tx as unknown as Db, {
+        companyId: issue.companyId, actorType: "system", actorId: "system", agentId: current.assigneeAgentId, runId,
+        action: STALLED_REPLACEMENT_ACTIVITY_ACTION, entityType: "issue", entityId: issue.id,
+        details: { reason: verdict.reason, mode: "report_only", replacedRunId: replacement.replacedRunId,
+          message: "The replacement run is still queued after its agent started other work." },
+      }, publications);
+    });
+    for (const publication of publications) publishActivity(publication);
   }
 
   async function replaceStalledRun(issue: IssueRow, claimed: Claimed, runId: string, refusal: Record<string, string>): Promise<AssignedWorkCheck> {
