@@ -68,8 +68,8 @@ Full list responses (when `view` is omitted) also include `channelPath` (`string
 
 ## Navigation summaries
 
-`GET /api/companies/{companyId}/issues/summaries?ids={comma-separated UUIDs}`
-returns a bounded title/status projection. Missing, hidden, and unreadable tasks
+`GET /api/companies/{companyId}/issues/summaries?ids={comma-separated task UUIDs or identifiers}`
+returns a bounded title/status projection for up to 50 tasks. Missing, hidden, and unreadable tasks
 are omitted. The response does not include task bodies or mark tasks read.
 
 Board callers can add `navigation=true` to receive `parentId`, `isUnreadForMe`,

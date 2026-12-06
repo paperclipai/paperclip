@@ -18,16 +18,17 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
-import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
+import { recognizeLinkPreview, type Issue, type IssueSummary, type LinkPreviewState } from "@paperclipai/shared";
 import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
-import { issuesApi } from "../api/issues";
-import { ApiError } from "../api/client";
 import { LockedIssueChip } from "./LockedIssueChip";
 import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
+import { loadIssueLinkSummary } from "../lib/issue-link-summaries";
+import { extractCompanyPrefixFromPath } from "../lib/company-routes";
+import { useAccountIdentity } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
 import { remarkLinkCaseReferences } from "../lib/case-reference";
@@ -48,7 +49,7 @@ import {
 } from "../lib/remark-workspace-file-refs";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
 import { StatusIcon } from "./StatusIcon";
-import { taskStatusIconProps } from "../lib/task-status-presentation";
+import { taskStatusIconProps, type TaskStatusPresentationInput } from "../lib/task-status-presentation";
 import { WorkspaceFileLink } from "./WorkspaceFileLink";
 import { ExternalObjectStatusIcon } from "./ExternalObjectStatusIcon";
 import {
@@ -160,6 +161,8 @@ interface MarkdownBodyProps {
   replayContent?: "customer" | "work";
 }
 
+type IssueMention = Pick<IssueSummary, "identifier" | "title" | "status"> & TaskStatusPresentationInput;
+
 let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
 
 function MarkdownIssueLink({
@@ -175,19 +178,34 @@ function MarkdownIssueLink({
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
+  const company = useOptionalCompany();
+  const identifierPrefix = issuePathId.match(/^([A-Za-z][A-Za-z0-9]*)-\d+$/)?.[1]?.toUpperCase();
+  const prefix = identifierPrefix ?? extractCompanyPrefixFromPath(href.split(/[?#]/, 1)[0]!)?.toUpperCase();
+  const prefixCompanyId = company?.companies.find((candidate) => candidate.issuePrefix.toUpperCase() === prefix)?.id;
+  const companyId = prefixCompanyId ?? company?.selectedCompanyId ?? null;
+  const { userId } = useAccountIdentity();
   const [engaged, setEngaged] = useState(false);
-  const { data, error } = useQuery({
-    queryKey: queryKeys.issues.detail(issuePathId),
-    // A transcript can mention dozens of tasks. Their full detail projections
-    // are hover information, not prerequisites for reading this conversation.
-    enabled: engaged && (!chatReference || documentLink),
-    placeholderData: getCachedIssueDetail(queryClient, issuePathId),
-    queryFn: () => issuesApi.get(issuePathId),
+  const [linkNode, setLinkNode] = useState<HTMLAnchorElement | null>(null);
+  useEffect(() => {
+    if (engaged || !linkNode || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setEngaged(true);
+    }, { rootMargin: "200px" });
+    observer.observe(linkNode);
+    return () => observer.disconnect();
+  }, [engaged, linkNode]);
+  const cachedIssue = queryClient.getQueryData<Issue>(queryKeys.issues.detail(issuePathId))
+    ?? getCachedIssueDetail(queryClient, issuePathId);
+  const { data } = useQuery<IssueMention[], Error, IssueMention | null>({
+    queryKey: [...queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, [issuePathId.toLowerCase()]), "mention"],
+    enabled: engaged && !!companyId && (!chatReference || documentLink),
+    placeholderData: cachedIssue ? [cachedIssue] : undefined,
+    queryFn: async ({ signal }) => {
+      const summary = await loadIssueLinkSummary(companyId!, issuePathId, signal);
+      return summary ? [summary] : [];
+    },
+    select: (rows) => rows[0] ?? null,
     staleTime: 60_000,
-    // A private issue 404s on direct fetch (indistinguishable from deleted, by
-    // design). Don't burn retries on it — settle straight to the locked chip.
-    retry: (failureCount, err) =>
-      !(err instanceof ApiError && err.status === 404) && failureCount < 3,
   });
 
   if (chatReference && !documentLink) {
@@ -199,7 +217,7 @@ function MarkdownIssueLink({
   }
   // Mention of an issue this viewer can't read → existence-only locked chip
   // (never a title or a link), matching the locked-stub treatment on edges.
-  if (error instanceof ApiError && error.status === 404) {
+  if (data === null && (identifierPrefix || prefixCompanyId)) {
     return <LockedIssueChip identifier={issuePathId} unavailable />;
   }
 
@@ -232,6 +250,7 @@ function MarkdownIssueLink({
 
   return (
     <Link
+      ref={setLinkNode}
       to={href}
       data-mention-kind="issue"
       disableIssueQuicklook={pending}
