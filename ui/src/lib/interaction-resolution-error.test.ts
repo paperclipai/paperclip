@@ -187,4 +187,23 @@ describe("describeInteractionResolutionFailure", () => {
       interactionResolutionErrorMessage(denial(403, "interaction_human_only", "Agents cannot resolve this."), null),
     ).toBe("Agents cannot resolve this.");
   });
+
+  it("treats formal_approval_required as settled without telling the user to try again", () => {
+    const error = new ApiError(
+      "Tool action request requires formal board approval before execution",
+      409,
+      {
+        error: "Tool action request requires formal board approval before execution",
+        code: "formal_approval_required",
+        details: { approvalId: "apr-123", code: "formal_approval_required" },
+      },
+    );
+    const failure = describeInteractionResolutionFailure(error, null);
+    expect(failure).toMatchObject({
+      kind: "settled",
+      code: "formal_approval_required",
+      message: "Tool action request requires formal board approval before execution.",
+    });
+    expect(failure.message).not.toMatch(/try again/i);
+  });
 });

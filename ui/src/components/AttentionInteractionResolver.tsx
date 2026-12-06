@@ -96,12 +96,13 @@ export function AttentionInteractionResolver({
     enabled: !!issueId && !hydratedInitialInteraction,
     refetchInterval: (query) => interactionReadinessRefetchInterval(query.state.data),
   });
+  const cacheInvalidated = queryClient.getQueryState(queryKeys.issues.interactions(issueId))?.isInvalidated === true;
 
   const interaction = useMemo<IssueThreadInteraction | null>(() => {
     const match = (interactions ?? []).find((entry) => entry.id === interactionId);
-    if (match && isIssueThreadInteraction(match)) return match;
-    return hydratedInitialInteraction;
-  }, [interactions, interactionId, hydratedInitialInteraction]);
+    if (match && isIssueThreadInteraction(match) && !(hydratedInitialInteraction && cacheInvalidated)) return match;
+    return hydratedInitialInteraction ?? (match && isIssueThreadInteraction(match) ? match : null);
+  }, [interactions, interactionId, hydratedInitialInteraction, cacheInvalidated]);
 
   const invalidate = (resolvedInteraction?: IssueThreadInteraction) => {
     // Cancel old reads before publishing the write's canonical response.

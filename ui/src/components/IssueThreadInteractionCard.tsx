@@ -5,7 +5,11 @@ import { Link } from "@/lib/router";
 import { appTabHref } from "@/pages/apps/app-tabs";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import { describeInteractionAudience, type InteractionAudienceDescription } from "../lib/interaction-audience";
-import { interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
+import {
+  interactionResolutionApprovalId,
+  interactionResolutionErrorCode,
+  interactionResolutionErrorMessage,
+} from "../lib/interaction-resolution-error";
 import { buildDocumentAnnotationHash } from "../lib/document-annotation-hash";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import {
@@ -2053,9 +2057,15 @@ function RequestToolActionCard({
   const payload = interaction.payload.toolAction!;
   const [working, setWorking] = useState<"accept" | "always" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [requiredApprovalId, setRequiredApprovalId] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
   const isPending = state === "pending";
   const variant = payload.risk === "destructive" ? "destructive" : "cta";
+  const linkedApprovalId = requiredApprovalId ?? payload.approvalId ?? null;
+  const formalApprovalBlocked = Boolean(
+    requiredApprovalId
+    || (payload.approvalId && payload.formalApprovalStatus !== "approved"),
+  );
   // This server projection is already redacted and bounded by the interaction schema.
   const inspectableArguments = typeof payload.argumentsSummaryJson === "string"
     && payload.argumentsSummaryJson.length <= 20_000 && payload.argumentsSummaryJson.trim().length > 0
@@ -2064,8 +2074,18 @@ function RequestToolActionCard({
 
 
   useEffect(() => {
-    if (!isPending) setWorking(null);
+    if (!isPending) {
+      setWorking(null);
+      setRequiredApprovalId(null);
+    }
   }, [interaction.id, isPending]);
+
+  useEffect(() => {
+    if (payload.formalApprovalStatus === "approved") {
+      setRequiredApprovalId(null);
+      setActionError(null);
+    }
+  }, [payload.formalApprovalStatus]);
 
   async function decide(decision: "accept" | "always" | "reject") {
     setWorking(decision);
@@ -2074,6 +2094,9 @@ function RequestToolActionCard({
       if (decision === "reject") await onRejectInteraction?.(interaction);
       else await onAcceptInteraction?.(interaction, undefined, undefined, decision === "always");
     } catch (error) {
+      if (interactionResolutionErrorCode(error) === "formal_approval_required") {
+        setRequiredApprovalId(interactionResolutionApprovalId(error));
+      }
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -2113,25 +2136,31 @@ function RequestToolActionCard({
             <Button size="sm" variant="ghost" disabled={!onRejectInteraction || working !== null} onClick={() => void decide("reject")}>
               {working === "reject" ? "Denying…" : "Deny"}
             </Button>
-            <div className="inline-flex" role="group" aria-label="Approve request">
-              <Button size="sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
-                {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Allowing…"}</> : "Allow once"}
+            {formalApprovalBlocked && linkedApprovalId ? (
+              <Button asChild size="sm" variant={payload.risk === "destructive" ? "destructive" : "default"}>
+                <Link to={`/approvals/${linkedApprovalId}`}>Review request</Link>
               </Button>
-              {payload.rememberActionScope ? (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button size="icon-sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
-                      <ChevronDown className="h-4 w-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem onSelect={() => void decide("always")} title={payload.rememberActionScope} aria-description={payload.rememberActionScope}>
-                      Always allow
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              ) : null}
-            </div>
+            ) : (
+              <div className="inline-flex" role="group" aria-label="Approve request">
+                <Button size="sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+                  {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Allowing…"}</> : "Allow once"}
+                </Button>
+                {payload.rememberActionScope ? (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="icon-sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
+                        <ChevronDown className="h-4 w-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={() => void decide("always")} title={payload.rememberActionScope} aria-description={payload.rememberActionScope}>
+                        Always allow
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                ) : null}
+              </div>
+            )}
           </DecisionCardFooter>
         ) : <ToolActionResolution state={state} interaction={interaction} />}
         <InteractionActionError message={actionError} />
@@ -2167,25 +2196,31 @@ function RequestToolActionCard({
           <Button size="sm" variant="ghost" disabled={!onRejectInteraction || working !== null} onClick={() => void decide("reject")}>
             {working === "reject" ? "Declining…" : "Decline"}
           </Button>
-          <div className="inline-flex" role="group" aria-label="Approve request">
-            <Button size="sm" variant={variant} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
-              {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Approving…"}</> : "Approve & run"}
+          {formalApprovalBlocked && linkedApprovalId ? (
+            <Button asChild size="sm" variant={variant}>
+              <Link to={`/approvals/${linkedApprovalId}`}>Review request</Link>
             </Button>
-            {payload.rememberActionScope ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button size="icon-sm" variant={variant} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
-                    <ChevronDown className="h-4 w-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => void decide("always")} title={payload.rememberActionScope} aria-description={payload.rememberActionScope}>
-                    Always allow
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : null}
-          </div>
+          ) : (
+            <div className="inline-flex" role="group" aria-label="Approve request">
+              <Button size="sm" variant={variant} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+                {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Approving…"}</> : "Approve & run"}
+              </Button>
+              {payload.rememberActionScope ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="icon-sm" variant={variant} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
+                      <ChevronDown className="h-4 w-4" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem onSelect={() => void decide("always")} title={payload.rememberActionScope} aria-description={payload.rememberActionScope}>
+                      Always allow
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : null}
+            </div>
+          )}
           </div>
         </DecisionCardFooter>
       ) : <DecisionCardFooter leading={footerSlot} className="mt-3" />}

@@ -42,6 +42,7 @@ const INTERACTION_SETTLED_CODES = [
   "interaction_issue_closed",
   "approved_tool_target_changed",
   "approved_tool_managed_arguments_changed",
+  "formal_approval_required",
 ] as const;
 
 export type InteractionResolutionFailureKind = "audience_denied" | "settled" | "transient";
@@ -67,6 +68,14 @@ export function interactionResolutionErrorCode(error: unknown): string | null {
   if (typeof body.code === "string" && body.code) return body.code;
   const details = record(body.details);
   return typeof details?.code === "string" && details.code ? details.code : null;
+}
+
+export function interactionResolutionApprovalId(error: unknown): string | null {
+  const body = record(record(error)?.body);
+  if (!body) return null;
+  if (typeof body.approvalId === "string" && body.approvalId) return body.approvalId;
+  const details = record(body.details);
+  return typeof details?.approvalId === "string" && details.approvalId ? details.approvalId : null;
 }
 
 function errorStatus(error: unknown): number | null {
