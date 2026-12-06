@@ -213,6 +213,7 @@ import {
   buildReferencedProjectRunObservability,
   assertGitSensitiveAdapterWorkspaceValid,
   createHeartbeatWorkspaceResolver,
+  resolveRunRequestedWorkspace,
 } from "./heartbeat/workspaces.js";
 export {
   WorkspaceValidationFailure,
@@ -2896,11 +2897,12 @@ export function heartbeatService(
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
       });
       const workspaceInputs = () => {
-        const requestedExecutionWorkspaceMode = freshWorkspace?.mode === "fresh_isolated_workspace"
-          ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
-          resolvedExecutionWorkspaceMode === "shared_workspace"
-            ? "isolated_workspace"
-            : resolvedExecutionWorkspaceMode;
+        const { mode: requestedExecutionWorkspaceMode, freshIsolation } = resolveRunRequestedWorkspace({
+          freshIsolatedWorkspace: freshWorkspace?.mode === "fresh_isolated_workspace",
+          lowTrustReview: trustPreset.kind === "low_trust_review",
+          resolvedMode: resolvedExecutionWorkspaceMode,
+          issue: issueContext,
+        });
         const issueRef = issueContext
           ? {
               id: issueContext.id,
@@ -2915,8 +2917,8 @@ export function heartbeatService(
               description: issueContext.description,
               projectId: issueContext.projectId,
               projectWorkspaceId: issueContext.projectWorkspaceId,
-              executionWorkspaceId: freshWorkspace?.mode === "fresh_isolated_workspace" ? null : issueContext.executionWorkspaceId,
-              executionWorkspacePreference: freshWorkspace?.mode === "fresh_isolated_workspace" ? "create_new" : issueContext.executionWorkspacePreference,
+              executionWorkspaceId: freshIsolation ? null : issueContext.executionWorkspaceId,
+              executionWorkspacePreference: freshIsolation ? "create_new" : issueContext.executionWorkspacePreference,
             }
           : null;
         return { requestedExecutionWorkspaceMode, issueRef };

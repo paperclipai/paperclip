@@ -925,6 +925,32 @@ async function hasGitPushRemote(cwd: string | null | undefined) {
   return false;
 }
 
+/**
+ * The workspace a run asks for once task recovery has decided whether the
+ * next run needs a fresh isolated workspace.
+ *
+ * A conversation with no project runs in the agent's own directory, not in a
+ * task workspace, so there is nothing to isolate it from. Forcing it into an
+ * isolated workspace fails at validation on every later run (a git worktree
+ * needs a project checkout), and the chat can never answer again. Such a
+ * conversation keeps the workspace mode it was created with.
+ */
+export function resolveRunRequestedWorkspace(input: {
+  freshIsolatedWorkspace: boolean;
+  lowTrustReview: boolean;
+  resolvedMode: ReturnType<typeof resolveExecutionWorkspaceMode>;
+  issue: { conversationAgentId: string | null; projectId: string | null; projectWorkspaceId: string | null } | null;
+}): { mode: ReturnType<typeof resolveExecutionWorkspaceMode>; freshIsolation: boolean } {
+  const projectlessConversation = Boolean(input.issue?.conversationAgentId)
+    && !input.issue?.projectId && !input.issue?.projectWorkspaceId;
+  const freshIsolation = input.freshIsolatedWorkspace && !projectlessConversation;
+  if (freshIsolation) return { mode: "isolated_workspace", freshIsolation };
+  return {
+    mode: input.lowTrustReview && input.resolvedMode === "shared_workspace" ? "isolated_workspace" : input.resolvedMode,
+    freshIsolation,
+  };
+}
+
 export async function assertGitWorktreeBaseWorkspaceReady(input: {
   requestedExecutionWorkspaceMode: ReturnType<
     typeof resolveExecutionWorkspaceMode

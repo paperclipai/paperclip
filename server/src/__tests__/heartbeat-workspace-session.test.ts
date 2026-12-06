@@ -48,7 +48,7 @@ import {
   buildAnchorFallbackWorkspaceNotes,
   type ResolvedWorkspaceForRun,
 } from "../services/heartbeat.ts";
-import { stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
+import { resolveRunRequestedWorkspace, stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
 import type { TrustPresetResolution } from "../services/trust-preset-resolver.ts";
 
 const execFile = promisify(execFileCallback);
@@ -553,6 +553,45 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
           workspaceStrategyType: "git_worktree",
         }),
       },
+    });
+  });
+
+  describe("fresh isolated workspace after task recovery", () => {
+    const projectlessChat = { conversationAgentId: "agent-1", projectId: null, projectWorkspaceId: null };
+
+    it("keeps a projectless conversation in its own workspace mode so the next run can start", async () => {
+      const requested = resolveRunRequestedWorkspace({
+        freshIsolatedWorkspace: true, lowTrustReview: false, resolvedMode: "shared_workspace", issue: projectlessChat,
+      });
+      expect(requested).toEqual({ mode: "shared_workspace", freshIsolation: false });
+
+      await expect(assertGitWorktreeBaseWorkspaceReady({
+        requestedExecutionWorkspaceMode: requested.mode,
+        config: { workspaceStrategy: { type: "git_worktree" } },
+        issue: { id: "chat-1", identifier: "DEV-47", projectId: null, projectWorkspaceId: null, executionWorkspaceId: null },
+        base: { baseCwd: resolveDefaultAgentWorkspaceDir("agent-1"), source: "agent_home", projectId: null,
+          workspaceId: null, repoUrl: null, repoRef: null },
+      })).resolves.toBeUndefined();
+    });
+
+    it("still isolates a conversation that works in a project", () => {
+      expect(resolveRunRequestedWorkspace({
+        freshIsolatedWorkspace: true, lowTrustReview: false, resolvedMode: "shared_workspace",
+        issue: { ...projectlessChat, projectId: "project-1", projectWorkspaceId: "workspace-1" },
+      })).toEqual({ mode: "isolated_workspace", freshIsolation: true });
+    });
+
+    it("still isolates an ordinary task", () => {
+      expect(resolveRunRequestedWorkspace({
+        freshIsolatedWorkspace: true, lowTrustReview: false, resolvedMode: "shared_workspace",
+        issue: { conversationAgentId: null, projectId: null, projectWorkspaceId: null },
+      })).toEqual({ mode: "isolated_workspace", freshIsolation: true });
+    });
+
+    it("keeps low-trust review isolation for a projectless conversation", () => {
+      expect(resolveRunRequestedWorkspace({
+        freshIsolatedWorkspace: true, lowTrustReview: true, resolvedMode: "shared_workspace", issue: projectlessChat,
+      })).toEqual({ mode: "isolated_workspace", freshIsolation: false });
     });
   });
 
