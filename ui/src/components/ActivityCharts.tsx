@@ -69,6 +69,36 @@ function ChartLegend({ items }: { items: { color: string; label: string }[] }) {
   );
 }
 
+function ChartDataTable({ title, columns, rows }: {
+  title: string;
+  columns: string[];
+  rows: { date: string; values: (string | number)[] }[];
+}) {
+  return (
+    <details className="mt-2 text-xs">
+      <summary className="cursor-pointer text-muted-foreground">
+        View data<span className="sr-only"> for {title}</span>
+      </summary>
+      <div className="mt-2 overflow-x-auto" role="region" aria-label={`${title} data`} tabIndex={0}>
+        <table className="w-full text-left tabular-nums">
+          <caption className="sr-only">{title}</caption>
+          <thead>
+            <tr>{["Date", ...columns].map(column => <th key={column} scope="col" className="p-1">{column}</th>)}</tr>
+          </thead>
+          <tbody>
+            {rows.map(({ date, values }) => (
+              <tr key={date}>
+                <th scope="row" className="whitespace-nowrap p-1 font-normal">{date}</th>
+                {values.map((value, index) => <td key={columns[index]} className="p-1">{value}</td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
 export function ChartCard({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
   return (
     <div className="border border-border rounded-lg p-4 space-y-3">
@@ -161,6 +191,17 @@ export function RunActivityChart(props: RunChartProps) {
       </div>
       <DateLabels days={days} />
       <ChartLegend items={legendItems} />
+      <ChartDataTable
+        title="Run Activity (runs)"
+        columns={["Succeeded", ...(hasRecovered ? ["Recovered"] : []), "Failed", "Other", "Total", "Failure details"]}
+        rows={activity.map(day => ({
+          date: day.date,
+          values: [
+            day.succeeded, ...(hasRecovered ? [day.recovered] : []), day.failed, day.other, day.total,
+            Object.entries(day.failedByErrorCode ?? {}).map(([code, count]) => `${code}: ${count}`).join(", ") || "—",
+          ],
+        }))}
+      />
     </div>
   );
 }
@@ -214,6 +255,11 @@ export function PriorityChart({ issues }: { issues: { priority: string; createdA
       </div>
       <DateLabels days={days} />
       <ChartLegend items={priorityOrder.map(p => ({ color: priorityColors[p], label: p.charAt(0).toUpperCase() + p.slice(1) }))} />
+      <ChartDataTable
+        title="Tasks by Priority (tasks)"
+        columns={priorityOrder.map(p => p.charAt(0).toUpperCase() + p.slice(1))}
+        rows={Array.from(grouped, ([date, counts]) => ({ date, values: priorityOrder.map(p => counts[p]) }))}
+      />
     </div>
   );
 }
@@ -289,30 +335,33 @@ export function IssueStatusChart({ issues }: { issues: { status: string; created
       </div>
       <DateLabels days={days} />
       <ChartLegend items={statusOrder.map(s => ({ color: statusColors[s] ?? "var(--hex-6b7280)", label: statusLabels[s] ?? s }))} />
+      <ChartDataTable
+        title="Tasks by Status (tasks)"
+        columns={statusOrder.map(s => statusLabels[s] ?? s)}
+        rows={Array.from(grouped, ([date, counts]) => ({ date, values: statusOrder.map(s => counts[s] ?? 0) }))}
+      />
     </div>
   );
 }
 
 export function SuccessRateChart(props: RunChartProps) {
   const activity = resolveRunActivity(props);
-  const days = activity.length > 0 ? activity.map((day) => day.date) : getLast14Days();
-  const grouped = new Map(activity.map((day) => [day.date, day]));
+  if (!activity.some(day => day.total > 0)) return <p className="text-xs text-muted-foreground">No runs yet</p>;
 
-  const hasData = activity.some(v => v.total > 0);
-  if (!hasData) return <p className="text-xs text-muted-foreground">No runs yet</p>;
+  const entries = activity.map(day => {
+    const succeeded = day.succeeded + day.recovered;
+    const rate = day.total > 0 ? succeeded / day.total : 0;
+    return { ...day, succeeded, rate };
+  });
 
   return (
     <div>
       <div className="flex items-end gap-(--sz-3px) h-20">
-        {days.map(day => {
-          const entry = grouped.get(day) ?? emptyRunDay(day);
-          // Recovered runs ultimately succeeded, so they count toward the rate
-          // rather than dragging it down as failures.
-          const effectiveSucceeded = entry.succeeded + entry.recovered;
-          const rate = entry.total > 0 ? effectiveSucceeded / entry.total : 0;
+        {entries.map(entry => {
+          const { date, succeeded, rate } = entry;
           const color = entry.total === 0 ? undefined : rate >= 0.8 ? "var(--status-task-icon-done)" : rate >= 0.5 ? "var(--hex-eab308)" : "var(--status-task-icon-blocked)";
           return (
-            <div key={day} className="flex-1 h-full flex flex-col justify-end" title={`${day}: ${entry.total > 0 ? Math.round(rate * 100) : 0}% (${effectiveSucceeded}/${entry.total})`}>
+            <div key={date} className="flex-1 h-full flex flex-col justify-end" title={`${date}: ${Math.round(rate * 100)}% (${succeeded}/${entry.total})`}>
               {entry.total > 0 ? (
                 <div style={{ height: `${rate * 100}%`, minHeight: 2, backgroundColor: color }} />
               ) : (
@@ -322,7 +371,14 @@ export function SuccessRateChart(props: RunChartProps) {
           );
         })}
       </div>
-      <DateLabels days={days} />
+      <DateLabels days={entries.map(day => day.date)} />
+      <ChartDataTable
+        title="Success Rate"
+        columns={["Successful runs (including recovered)", "Total runs", "Success rate"]}
+        rows={entries.map(({ date, succeeded, total, rate }) => ({
+          date, values: [succeeded, total, total ? `${Math.round(rate * 100)}%` : "No runs"],
+        }))}
+      />
     </div>
   );
 }
