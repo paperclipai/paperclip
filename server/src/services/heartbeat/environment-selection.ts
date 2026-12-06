@@ -133,7 +133,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // This retained name covers both external bridges; neither adopts task files.
   const isDotRun = heartbeatExternalProvider({ run, agent }) !== null;
   const providerApiPlacement = resolveProviderApiPlacement({ run, agent });
-  // Shared with assignment admission, which must skip the same file-access gate.
   const controllerOnly = heartbeatRunIsControllerOnly({ run, agent });
   const persistedNativeExecutionWorkspaceId =
     providerApiPlacement ? null : persistedNativeExecutionInput?.binding.executionWorkspaceId ?? null;

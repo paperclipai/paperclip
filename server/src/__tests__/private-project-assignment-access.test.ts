@@ -27,8 +27,6 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
-// Spy on the wake boundaries only. Project selection, privacy, assignment and
-// execution-stage transitions run for real.
 const wakeups = vi.hoisted(() => ({ queueIssueAssignmentWakeup: vi.fn() }));
 vi.mock("../services/issue-assignment-wakeup.js", () => wakeups);
 const heartbeatWakeup = vi.hoisted(() => vi.fn(async () => null));
@@ -146,7 +144,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
       assigneeAgentId: fixture.outsiderAgent.id,
     });
     expect(response.body.error).toContain("project access member");
-    // The answer must not disclose the private project to a caller that cannot read it.
     const body = JSON.stringify(response.body);
     expect(body).not.toContain(PROJECT_NAME);
     expect(body).not.toContain(fixture.privateProject.id);
@@ -327,12 +324,10 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
       title: "Open work", status: "todo", projectId: fixture.openProject.id, assigneeAgentId: fixture.outsiderAgent.id,
     });
     expect(open.status, JSON.stringify(open.body)).toBe(201);
-    // Run setup only checks project access when the project supplies workspace files.
     const fileless = await request(fixture.app).post(`/api/companies/${fixture.companyId}/issues`).send({
       title: "Notes work", status: "todo", projectId: fixture.filelessPrivateProject.id, assigneeAgentId: fixture.outsiderAgent.id,
     });
     expect(fileless.status, JSON.stringify(fileless.body)).toBe(201);
-    // A private task with no project is parked in the responsible person's file-less personal project.
     const personal = await request(fixture.app).post(`/api/companies/${fixture.companyId}/issues`).send({
       title: "Personal work", status: "todo", visibility: "private", assigneeAgentId: fixture.outsiderAgent.id,
     });
@@ -356,7 +351,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
         title: `Work via ${provider}`, status: "todo", projectId: fixture.privateProject.id, assigneeAgentId: fixture.outsiderAgent.id,
       });
     };
-    // Run setup skips project workspace access for these placements, so admission does too.
     const { heartbeatRunIsControllerOnly } = await import("../services/heartbeat/external-provider.js");
     for (const provider of ["muse", "openai_dot", "grok_bot"]) {
       expect(heartbeatRunIsControllerOnly({ run: { runtimeMode: null, runnerProfileJson: null },
@@ -367,7 +361,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     }
     expect(wakeups.queueIssueAssignmentWakeup).toHaveBeenCalledTimes(3);
 
-    // A runner provider that works in the task's files is still refused.
     wakeups.queueIssueAssignmentWakeup.mockClear();
     const before = (await db.select().from(issues)).length;
     expectAssignmentRejected(await assignAs("codex"), fixture);
@@ -377,7 +370,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
 
   it("rejects reassignment when a bound execution workspace belongs to a private project", async () => {
     const fixture = await seedFixture();
-    // The task project supplies no files itself, but its retained workspace does.
     const [workspace] = await db.insert(executionWorkspaces).values({
       companyId: fixture.companyId, projectId: fixture.filelessPrivateProject.id, name: "Retained task workspace",
       mode: "shared_workspace", strategyType: "project_primary", cwd: "/srv/example/retained-workspace",
@@ -395,8 +387,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
       statusVersion: task.statusVersion });
     await expectNoRunSideEffects(fixture);
 
-    // Run setup refuses the same outsider for this binding once it holds the
-    // task, as it would have on the base, and admits the member.
     const { assertTaskWorkspaceExecutionAccess } = await import("../services/task-workspace-access.js");
     const runtimeCheck = (agentId: string) => assertTaskWorkspaceExecutionAccess(db,
       { type: "agent", agentId, companyId: fixture.companyId }, fixture.companyId, { issueId: task.id, workspaceId: workspace!.id });
@@ -405,7 +395,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
     await expect(runtimeCheck(fixture.outsiderAgent.id)).rejects.toThrow("Project is private and the actor is not an access member.");
     await db.update(issues).set({ assigneeAgentId: fixture.memberAgent.id }).where(eq(issues.id, task.id));
 
-    // An access member of the bound project can still take the task.
     const unassigned = await request(fixture.app).patch(`/api/issues/${task.id}`).send({ assigneeAgentId: null });
     expect(unassigned.status, JSON.stringify(unassigned.body)).toBe(200);
     const member = await request(fixture.app).patch(`/api/issues/${task.id}`).send({ assigneeAgentId: fixture.memberAgent.id });
@@ -472,7 +461,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
         .send({ status: "in_progress", comment: "Please add the missing test." });
       await expectTransitionRolledBack(response, fixture, task);
 
-      // The same decision returns the work when the executor is an access member.
       await db.update(issues).set({ executionState: pendingState(review, 0, fixture.memberAgent.id) }).where(eq(issues.id, task.id));
       const member = await request(fixture.app).patch(`/api/issues/${task.id}`)
         .send({ status: "in_progress", comment: "Please add the missing test." });
@@ -490,7 +478,6 @@ describeEmbeddedPostgres("private project assignment admission", { concurrent: f
       const response = await request(fixture.app).patch(`/api/issues/${task.id}`).send({ status: "done", comment: "Looks right." });
       await expectTransitionRolledBack(response, fixture, task);
 
-      // The same approval advances when the next participant is an access member.
       const memberApproval = stage("approval", agentPrincipal(fixture.memberAgent.id));
       const executor = (await db.insert(agents).values({ companyId: fixture.companyId, name: "Executor agent", role: "engineer",
         status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning())[0]!;

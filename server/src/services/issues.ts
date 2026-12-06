@@ -11602,7 +11602,6 @@ export function issueService(db: Db) {
           }),
         );
 
-        // The project is final here: explicit, inherited, or a personal project.
         await assertAssigneeCanAccessTaskProject(tx, values as Parameters<typeof assertAssigneeCanAccessTaskProject>[1], workspaceSelectionActor);
         if (values.parentId || values.executionWorkspaceId || values.status === "done" || values.status === "cancelled") {
           await notifyTerminalWorkspaceWork(tx, values.executionWorkspaceId ? `workspace:${values.executionWorkspaceId}`
@@ -12630,8 +12629,6 @@ export function issueService(db: Db) {
             ),
           );
         }
-        // The patch now holds its final project, so check the assignee before
-        // this update cancels handoffs or wakes, or writes the task.
         const nextAssignment = { ...receiptExisting, ...patch } as typeof issues.$inferSelect;
         if (nextAssignment.assigneeAgentId && (nextAssignment.assigneeAgentId !== receiptExisting.assigneeAgentId
           || nextAssignment.projectId !== receiptExisting.projectId

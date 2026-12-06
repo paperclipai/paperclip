@@ -801,7 +801,6 @@ describe("durable same-task case handoffs", () => {
     const q = queue(() => new Date(Date.now() + 60_000));
     const first = await f.service.handoff(f.companyId, board, f.input);
     await q.worker.sweepPending();
-    // The project supplies no files itself; the task is bound to a workspace of it.
     const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Restricted research",
       visibility: "private", status: "planned" }).returning();
     await db.insert(projectAccessMembers).values([f.triage, f.verifier].map(subjectId => ({
@@ -824,7 +823,6 @@ describe("durable same-task case handoffs", () => {
       .toMatchObject({ assigneeAgentId: f.triage, executionRunId: runId, statusVersion: before!.statusVersion });
     expect((await db.select().from(cases).where(eq(cases.id, first.caseId)))[0]).toMatchObject({ handoffVersion: 1, phase: "triage" });
 
-    // An access member of the bound project is admitted normally.
     await expect(handoffTo(f.verifier)).resolves.toMatchObject({ state: "awaiting_release", callerMustYield: true });
   });
 
