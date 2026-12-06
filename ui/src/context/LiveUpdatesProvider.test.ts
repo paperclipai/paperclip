@@ -2473,11 +2473,16 @@ describe("activity toast attribution", () => {
   it.each([
     ["issue.created", {}, "Alex Example created the task"],
     ["issue.updated", { status: "in_review", statusFrom: "in_progress" }, "Alex Example changed status from in progress to in review"],
-    ["issue.comment_added", { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." }, "Alex Example: Ready for review See the plan."],
   ])("shows the task title and useful content for %s with an empty cache", (action, notificationDetails, body) => {
     const toast = build(new QueryClient(), "company", { ...payload, action, notificationDetails }, viewer);
     expect(toast?.title).toBe("Fix task notifications");
     expect(toast?.body).toBe(body);
+    expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
+  });
+  it("shows the commenter as the title and the comment text as the body", () => {
+    const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
+    expect(toast?.title).toBe("Alex Example");
+    expect(toast?.body).toBe("Ready for review See the plan.");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {
@@ -2513,31 +2518,33 @@ describe("activity toast attribution", () => {
   });
   it("combines a comment with its status change without repeating the task title", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "Finished the fix", status: "done", statusFrom: "in_progress" } }, viewer);
-    expect(toast?.title).toBe("Fix task notifications");
-    expect(toast?.body).toBe("Alex Example changed status from in progress to done: Finished the fix");
+    expect(toast?.title).toBe("Alex Example");
+    expect(toast?.body).toBe("Changed status from in progress to done: Finished the fix");
   });
   it("reports a projected reopen once and retains other changes and the comment", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: {
       commentId: "reopen-comment", bodySnippet: "One more fix", reopened: true, reopenedFrom: "done",
       status: "todo", statusFrom: "done", priority: "high", descriptionChanged: true,
     } }, viewer);
-    expect(toast?.body).toBe("Alex Example reopened from done to to do, set priority to high, changed the description: One more fix");
+    expect(toast?.body).toBe("Reopened from done to to do, set priority to high, changed the description: One more fix");
     expect(toast?.body).not.toContain("changed status");
   });
   it("includes reopen context and uses a clear fallback when the comment is unavailable", () => {
     expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { reopened: true, reopenedFrom: "done", bodySnippet: "One more fix" } }, viewer)?.body)
-      .toBe("Alex Example reopened from done: One more fix");
-    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer)?.body).toBe("Alex Example added a comment");
+      .toBe("Reopened from done: One more fix");
+    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer)?.body).toBe("Commented on Fix task notifications");
+    expect(build(new QueryClient(), "company", { ...payload, issueTitle: undefined, issueIdentifier: undefined, action: "issue.comment_added" }, viewer)?.body).toBe("Added a comment");
   });
   it("retains legacy comment snippets and change details", () => {
-    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", details: { bodySnippet: "Ready" } }, viewer)?.body).toBe("Alex Example: Ready");
+    expect(build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", details: { bodySnippet: "Ready" } }, viewer)?.body).toBe("Ready");
     expect(build(new QueryClient(), "company", { ...payload, action: "issue.updated", details: { status: "blocked" } }, viewer)?.body).toBe("Alex Example changed status to blocked");
   });
-  it("bounds long titles and comments while retaining the actor", () => {
-    const toast = build(new QueryClient(), "company", { ...payload, issueTitle: "Title ".repeat(100), action: "issue.comment_added", notificationDetails: { bodySnippet: "Comment ".repeat(100) } }, viewer);
+  it("bounds long names and comments while retaining the actor", () => {
+    const toast = build(new QueryClient(), "company", { ...payload, actorName: "Alex ".repeat(50), action: "issue.comment_added", notificationDetails: { bodySnippet: "Comment ".repeat(100) } }, viewer);
     expect(toast?.title.length).toBeLessThanOrEqual(120);
+    expect(toast?.title).toMatch(/^Alex Alex/);
     expect(toast?.body?.length).toBeLessThanOrEqual(240);
-    expect(toast?.body).toMatch(/^Alex Example: Comment/);
+    expect(toast?.body).toMatch(/^Comment/);
     expect(toast?.body).toMatch(/…$/);
   });
   it("deduplicates by comment ID rather than the task", () => {
