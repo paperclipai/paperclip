@@ -14,6 +14,7 @@ import {
   type AttentionTransferResult,
 } from "@paperclipai/shared";
 import { attentionService } from "../services/attention.js";
+import { createAttentionHistoryTiming, createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { createCompanySearchRateLimiter } from "../services/company-search-rate-limit.js";
 import {
   attentionHandledDetails,
@@ -74,7 +75,10 @@ export function attentionRoutes(
     assertCompanyAccess(req, companyId);
     assertBoard(req);
     if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
-    res.json(await svc.summary(companyId, { userId: req.actor.userId, actor: req.actor }));
+    const timing = createAttentionReadTiming();
+    const summary = await svc.summary(companyId, { userId: req.actor.userId, actor: req.actor, timing });
+    res.setHeader("Server-Timing", timing.header());
+    res.json(summary);
   });
 
   router.get("/companies/:companyId/attention/tasks", async (req, res) => {
@@ -82,7 +86,10 @@ export function attentionRoutes(
     assertCompanyAccess(req, companyId);
     assertBoard(req);
     if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
-    res.json(await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor }));
+    const timing = createAttentionReadTiming();
+    const taskIndex = await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor, timing });
+    res.setHeader("Server-Timing", timing.header());
+    res.json(taskIndex);
   });
 
   router.get("/companies/:companyId/attention/run-history", async (req, res) => {
@@ -121,12 +128,16 @@ export function attentionRoutes(
     }).strict().safeParse(req.query);
     if (!query.success) throw badRequest("Invalid decision history filters");
     const { handledForMe, ...filters } = query.data;
-    res.json(await decisionHistoryService(db).list(companyId, {
+    const timing = createAttentionHistoryTiming();
+    const history = await decisionHistoryService(db).list(companyId, {
       ...filters,
       handledForMe: handledForMe === "true",
       actor: req.actor,
       userId: req.actor.userId,
-    }));
+      timing,
+    });
+    res.setHeader("Server-Timing", timing.header());
+    res.json(history);
   });
 
   router.get("/companies/:companyId/attention", async (req, res) => {
@@ -157,25 +168,41 @@ export function attentionRoutes(
     const limitValue = optionalQueryString(req.query.limit, "limit");
     const limit = limitValue === undefined ? undefined : Number(limitValue);
     if (limit !== undefined && !Number.isInteger(limit)) throw badRequest("limit must be an integer");
-    const feed = await svc.list(companyId, {
-      userId: req.actor.userId,
-      includeDismissed,
-      actor: req.actor,
-      archived,
-      view,
-      all,
-      allowUnscopedAll: all,
-      activitySince,
-      activityUntil,
-      queue,
-      cursor,
-      sort: sortValue as AttentionSortMode | undefined,
-      limit,
-    });
-    // Receipts sit at the top of For you only (PAP-749 plan §6, Rule 12).
-    if (view === "mine") {
-      feed.receipts = await attentionReceiptService(db).list(companyId, { userId: req.actor.userId, actor: req.actor });
-    }
+    const timing = createAttentionReadTiming();
+    const userId = req.actor.userId;
+    const feed = await timing.run(
+      { "attention.read.mode": "feed", "attention.read.all": all },
+      async () => {
+        const feedPromise = svc.list(companyId, {
+          userId,
+          includeDismissed,
+          actor: req.actor,
+          archived,
+          view,
+          all,
+          allowUnscopedAll: all,
+          activitySince,
+          activityUntil,
+          queue,
+          cursor,
+          sort: sortValue as AttentionSortMode | undefined,
+          limit,
+          timing,
+        });
+        // Receipts sit at the top of For you only; load them in parallel with
+        // the feed inside the same `attention.read` root span so they stay off
+        // the critical path while folding cleanly under `attention.read`.
+        const receiptsPromise = view === "mine"
+          ? timing.time("receipts", () => attentionReceiptService(db).list(companyId, { userId, actor: req.actor }))
+          : Promise.resolve(undefined);
+        const [result, receipts] = await Promise.all([feedPromise, receiptsPromise]);
+        if (receipts !== undefined) {
+          result.receipts = receipts;
+        }
+        return result;
+      },
+    );
+    res.setHeader("Server-Timing", timing.header());
     res.json(feed);
   });
 

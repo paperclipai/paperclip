@@ -636,4 +636,57 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(detailsText).not.toContain("adapterConfig");
     expect(detailsText).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
   });
+
+  it("treats OpenCode Google alias keys as one credential and permits child direct provider secret refs", async () => {
+    const companyId = await seedCompany();
+    const parentSecret = await createCompanySecret(companyId, "parent-google-genai-key");
+    const childSecret = await createCompanySecret(companyId, "child-gemini-key");
+    const parent = await seedParentAgent(companyId, "opencode_local", {
+      GOOGLE_GENERATIVE_AI_API_KEY: secretRef(parentSecret.id),
+    });
+
+    const res = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "OpenCode Google Child",
+      role: "engineer",
+      adapterType: "opencode_local",
+      adapterConfig: {
+        model: "google/gemini-2.5-flash",
+        env: { GEMINI_API_KEY: secretRef(childSecret.id) },
+      },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(childEnvOf(res).GEMINI_API_KEY).toMatchObject({ type: "secret_ref", secretId: childSecret.id });
+    expect(childEnvOf(res).GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+  });
+
+  it("inherits only the matching OpenCode provider credential from a multi-provider parent", async () => {
+    const companyId = await seedCompany();
+    const geminiSecret = await createCompanySecret(companyId, "parent-gemini-key");
+    const openaiSecret = await createCompanySecret(companyId, "parent-openai-key");
+    const parent = await seedParentAgent(companyId, "opencode_local", {
+      GEMINI_API_KEY: secretRef(geminiSecret.id),
+      OPENAI_API_KEY: secretRef(openaiSecret.id),
+    });
+
+    const googleRes = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "OpenCode Matching Google Child",
+      role: "engineer",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "google/gemini-2.5-flash" },
+    });
+    expect(googleRes.status, JSON.stringify(googleRes.body)).toBe(201);
+    expect(childEnvOf(googleRes).GEMINI_API_KEY).toMatchObject({ type: "secret_ref", secretId: geminiSecret.id });
+    expect(childEnvOf(googleRes).OPENAI_API_KEY).toBeUndefined();
+
+    const unrelatedRes = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "OpenCode Unrelated Provider Child",
+      role: "engineer",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "anthropic/claude-sonnet-4-5" },
+    });
+    expect(unrelatedRes.status, JSON.stringify(unrelatedRes.body)).toBe(201);
+    expect(childEnvOf(unrelatedRes).GEMINI_API_KEY).toBeUndefined();
+    expect(childEnvOf(unrelatedRes).OPENAI_API_KEY).toBeUndefined();
+  });
 });

@@ -6,6 +6,13 @@ import {
   type TelemetryEvent,
 } from "@paperclipai/shared/telemetry";
 import {
+  DEFAULT_ONBOARDING_VARIANT,
+  FREE_INFERENCE_ONBOARDING_VARIANT,
+  ONBOARDING_FLOW_FLAG_KEY,
+  normalizeOnboardingVariant,
+  type OnboardingVariant,
+} from "@paperclipai/shared";
+import {
   CLOUD_TRIAL_INFERENCE_FLAG_KEY,
   cloudTrialInferenceCohort,
   type CloudPostHogConfig,
@@ -21,8 +28,8 @@ import type { PostHogEventContext } from "./request-context.js";
  * existing insights keep working: same event names, metadata keys,
  * deterministic uuid, and enum fallback normalization. The intended Cloud
  * differences are real identifiers (distinct_id, agent_id, private refs) and
- * the added workspace properties (stack_id, company_id, user_id, environment,
- * $groups, $session_id, $window_id).
+ * the added workspace properties (stack_id, company_id, user_id, task_id,
+ * environment, $groups, $session_id, $window_id).
  */
 
 export const POSTHOG_WORKSPACE_GROUP_TYPE = "workspace";
@@ -55,15 +62,44 @@ export type PostHogDirectBatchMeta = {
 
 type IdentityConfig = Pick<CloudPostHogConfig, "stackId" | "environment"> & {
   cloudTrialInferenceEnabled?: boolean;
+  onboardingVariant?: OnboardingVariant;
 };
+
+export function resolveEventOnboardingVariant(config: IdentityConfig): OnboardingVariant | undefined {
+  if (typeof config.onboardingVariant === "string" && config.onboardingVariant.trim()) {
+    return normalizeOnboardingVariant(config.onboardingVariant);
+  }
+  if (typeof config.cloudTrialInferenceEnabled === "boolean") {
+    return config.cloudTrialInferenceEnabled
+      ? FREE_INFERENCE_ONBOARDING_VARIANT
+      : DEFAULT_ONBOARDING_VARIANT;
+  }
+  return undefined;
+}
 
 export function cloudExperimentProperties(
   cloudTrialInferenceEnabled: boolean | undefined,
+  onboardingVariant?: OnboardingVariant,
 ): Record<string, unknown> {
-  if (typeof cloudTrialInferenceEnabled !== "boolean") return {};
+  const variant =
+    typeof onboardingVariant === "string" && onboardingVariant.trim()
+      ? normalizeOnboardingVariant(onboardingVariant)
+      : typeof cloudTrialInferenceEnabled === "boolean"
+        ? (cloudTrialInferenceEnabled ? FREE_INFERENCE_ONBOARDING_VARIANT : DEFAULT_ONBOARDING_VARIANT)
+        : undefined;
   return {
-    cloud_trial_inference_enabled: cloudTrialInferenceEnabled,
-    [`$feature/${CLOUD_TRIAL_INFERENCE_FLAG_KEY}`]: cloudTrialInferenceCohort(cloudTrialInferenceEnabled),
+    ...(typeof cloudTrialInferenceEnabled === "boolean"
+      ? {
+          cloud_trial_inference_enabled: cloudTrialInferenceEnabled,
+          [`$feature/${CLOUD_TRIAL_INFERENCE_FLAG_KEY}`]: cloudTrialInferenceCohort(cloudTrialInferenceEnabled),
+        }
+      : {}),
+    ...(variant
+      ? {
+          onboarding_variant: variant,
+          [`$feature/${ONBOARDING_FLOW_FLAG_KEY}`]: variant,
+        }
+      : {}),
   };
 }
 
@@ -95,6 +131,21 @@ export function deterministicEventId(input: {
     .update(String(input.event.occurredAt))
     .update("\0")
     .update(stableJson(input.event.dimensions ?? {}))
+    .digest("hex");
+}
+
+/**
+ * Cloud-only: `task_id` is a direct property, not a dimension, so
+ * `deterministicEventId` does not cover it. Fold it into the id so two
+ * same-name events for different tasks in the same millisecond do not share a
+ * PostHog uuid (and get deduplicated). Without a task the id is unchanged.
+ */
+export function directEventId(baseEventId: string, taskId: string | undefined): string {
+  if (!taskId) return baseEventId;
+  return createHash("sha256")
+    .update(baseEventId)
+    .update("\0task_id\0")
+    .update(taskId)
     .digest("hex");
 }
 
@@ -166,13 +217,14 @@ export function buildPostHogDirectEvent(
 ): PostHogDirectEvent | null {
   const normalized = normalizeDimensions(event.name, event.dimensions ?? {});
   if (!normalized) return null;
-  const eventId = deterministicEventId({
+  const eventId = directEventId(deterministicEventId({
     app: meta.app,
     installId: meta.installId,
     event: { name: event.name, occurredAt: event.occurredAt, dimensions: normalized.dimensions },
-  });
+  }), context?.taskId);
   const distinctId = resolveDistinctId(config, context);
   const hasPerson = Boolean(context?.userId);
+  const resolvedVariant = resolveEventOnboardingVariant(config);
   return {
     event: event.name,
     distinct_id: distinctId,
@@ -195,13 +247,17 @@ export function buildPostHogDirectEvent(
       stack_id: config.stackId,
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
+      ...(context?.taskId ? { task_id: context.taskId } : {}),
       attributed_via: context?.userId ? (context.attributedVia ?? "request") : "none",
       ...(config.environment ? { environment: config.environment } : {}),
-      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled),
+      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       ...(context?.sessionId ? { $session_id: context.sessionId } : {}),
       ...(context?.windowId ? { $window_id: context.windowId } : {}),
       $groups: { [POSTHOG_WORKSPACE_GROUP_TYPE]: config.stackId },
       distinct_id: distinctId,
+      ...(hasPerson && resolvedVariant
+        ? { $set_once: { initial_onboarding_variant: resolvedVariant } }
+        : {}),
       // A workspace id must never become a person profile.
       ...(hasPerson ? {} : { $process_person_profile: false }),
     },
@@ -244,7 +300,7 @@ export function buildWorkspaceStartedEvent(
       install_hash: input.installHash,
       attributed_via: "none",
       ...(config.environment ? { environment: config.environment } : {}),
-      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled),
+      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       $groups: { [POSTHOG_WORKSPACE_GROUP_TYPE]: config.stackId },
       distinct_id: distinctId,
       $process_person_profile: false,
@@ -269,10 +325,12 @@ export function buildCloudDirectEvent(
 ): PostHogDirectEvent {
   const distinctId = resolveDistinctId(config, context);
   const hasPerson = Boolean(context?.userId);
+  const resolvedVariant = resolveEventOnboardingVariant(config);
   const setOnce: Record<string, unknown> = {
     ...(typeof config.cloudTrialInferenceEnabled === "boolean"
       ? { cloud_trial_inference_cohort: cloudTrialInferenceCohort(config.cloudTrialInferenceEnabled) }
       : {}),
+    ...(resolvedVariant ? { initial_onboarding_variant: resolvedVariant } : {}),
     ...(input.setOncePersonProperties ?? {}),
   };
   return {
@@ -288,7 +346,7 @@ export function buildCloudDirectEvent(
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
       ...(config.environment ? { environment: config.environment } : {}),
-      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled),
+      ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),
       ...(input.properties ?? {}),
       ...(context?.sessionId ? { $session_id: context.sessionId } : {}),
       ...(context?.windowId ? { $window_id: context.windowId } : {}),

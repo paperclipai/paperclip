@@ -74,8 +74,12 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(COMPANY_NAME);
+    const organizationName = page.getByRole("textbox", { name: "Name", exact: true });
+    await organizationName.fill(COMPANY_NAME);
     delayCompanyListRefetch = true;
+    const firstSetupResponse = page.waitForResponse(response =>
+      response.request().method() === "POST" && /^\/api\/companies\/[^/]+\/agents$/.test(new URL(response.url()).pathname),
+      { timeout: 30_000 });
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     // Step 1's "Next" now creates the company and goes straight to the agent.
@@ -95,6 +99,17 @@ test.describe("Onboarding wizard", () => {
     );
     expect(company, `company ${COMPANY_NAME} should exist`).toBeTruthy();
 
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(organizationName).toHaveValue(COMPANY_NAME);
+    await organizationName.fill("");
+    await expect(organizationName).toHaveValue("");
+    await expect(page.getByPlaceholder("e.g. Acme Co., Marketing department, Bob's team")
+      .and(page.locator(":placeholder-shown"))).toBeVisible();
+    const continueButton = page.getByRole("button", { name: "Continue", exact: true });
+    await expect(continueButton).toBeDisabled();
+    await organizationName.fill(COMPANY_NAME);
+    await continueButton.click();
+
     // And no company-level goal, which is the point rather than an omission.
     // Onboarding no longer asks for a mission, so writing one here would mean
     // inventing a goal the customer never chose. The mission is collected later
@@ -112,13 +127,12 @@ test.describe("Onboarding wizard", () => {
       "onboarding must not invent a mission the customer never gave",
     ).toBeFalsy();
 
-    // Name submission persists an inactive record before the provider question.
-    await page.locator("#onboarding-agent-name").fill("Ada");
-    const firstSetupResponse = page.waitForResponse(response =>
-      response.request().method() === "POST" && response.url().endsWith(`/api/companies/${company.id}/agents`));
-    await page.getByRole("button", { name: "Next", exact: true }).click();
     const firstSetup = await (await firstSetupResponse).json();
-    expect(firstSetup).toMatchObject({ name: "Ada", pauseReason: "setup", metadata: { setupAdapterPending: true } });
+    expect(firstSetup).toMatchObject({ companyId: company.id, pauseReason: "setup", metadata: { setupAdapterPending: true } });
+    await page.locator("#onboarding-agent-name").fill("Ada");
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect.poll(async () => (await (await page.request.get(`/api/agents/${firstSetup.id}?companyId=${company.id}`)).json()).name)
+      .toBe("Ada");
     await expect(page.getByRole("radio").first()).toBeVisible();
     await expect(page.locator('[role="radio"][aria-checked="true"]')).toHaveCount(0);
 
@@ -166,7 +180,7 @@ test.describe("Onboarding wizard", () => {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.clock.install();
     await page.goto("/onboarding");
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`E2E-Picker-${Date.now()}`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`E2E-Picker-${Date.now()}`);
     await page.getByRole("button", { name: /^Continue/ }).click();
     await page.locator("#onboarding-agent-name").fill("Ada");
     await page.locator("#onboarding-agent-name").press("Enter");
@@ -374,7 +388,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`${COMPANY_NAME}-auth-signal`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`${COMPANY_NAME}-auth-signal`);
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     await page.waitForSelector("#onboarding-agent-name", { timeout: 30_000 });

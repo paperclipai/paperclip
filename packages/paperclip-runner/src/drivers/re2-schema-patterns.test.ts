@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
-import { re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
+import { compactToolDescription, re2Incompatibility, re2PortableSchema } from "./re2-schema-patterns.js";
 import { startRunnerToolBridge, type RunnerToolBridge } from "./runner-tool-bridge.js";
 
 const bridges: RunnerToolBridge[] = [];
@@ -113,4 +113,140 @@ it("tells the model in plain words which rule a value broke when the CLI never s
   expect(text).toMatch(/^Invalid tool input: \/key /);
   // The rule the served schema no longer carried, as the schema's own words.
   expect(text).toContain("key: Stable document identifier, not a filename or path");
+});
+
+it("compacts tools/list schemas below agy's MCP budget while preserving property names, enum/const literals, and full call validation", async () => {
+  const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../catalog/semantic-action-catalog.js");
+  const tools = PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+    name: action.operationId,
+    description: action.description,
+    inputSchema: action.inputSchema as Record<string, unknown>,
+  }));
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools,
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(bridge);
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+
+  // Exact set of admitted tool names must be served (nothing silently dropped).
+  const expectedNames = new Set([
+    ...PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => action.operationId),
+    "paperclip_finish",
+    "paperclip_block",
+  ]);
+  expect(new Set(listed.map(tool => tool.name))).toEqual(expectedNames);
+
+  // Measure both inputSchema UTF-8 bytes and full tool declaration UTF-8 bytes (name + description + inputSchema).
+  const totalSchemaBytes = listed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool.inputSchema), "utf8"), 0);
+  const totalDeclarationBytes = listed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
+  expect(totalSchemaBytes).toBeLessThan(25_000);
+  expect(totalDeclarationBytes).toBeLessThan(35_000);
+  for (const tool of listed as Array<{ name: string; description?: string }>) {
+    expect(Buffer.byteLength(tool.description ?? "", "utf8")).toBeLessThanOrEqual(120);
+  }
+
+  // Property names that match JSON Schema metadata keywords must never be stripped.
+  const createTask = listed.find(tool => tool.name === "create_task");
+  const createTaskProps = (createTask?.inputSchema as { properties?: Record<string, unknown> })?.properties;
+  expect(createTaskProps).toHaveProperty("title");
+  expect(createTaskProps).toHaveProperty("description");
+
+  // Nullable fields like set_task_monitor.monitor must keep null allowed so clearing works.
+  const setTaskMonitor = listed.find(tool => tool.name === "set_task_monitor");
+  expect(JSON.stringify(setTaskMonitor?.inputSchema)).toContain('"null"');
+
+  // paperclip_finish and paperclip_block must be present, compacted, and have complete sentences.
+  const finish = listed.find(tool => tool.name === "paperclip_finish") as { description?: string; inputSchema: unknown } | undefined;
+  const block = listed.find(tool => tool.name === "paperclip_block") as { description?: string; inputSchema: unknown } | undefined;
+  expect(finish).toBeDefined();
+  expect(block).toBeDefined();
+  expect(finish!.description).toBe("Report completed work, work requiring review, or an explicit wait.");
+  expect(block!.description?.endsWith(".")).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(finish), "utf8")).toBeLessThan(3_000);
+  expect(Buffer.byteLength(JSON.stringify(block), "utf8")).toBeLessThan(3_000);
+
+  // Original full Ajv validation still enforces stripped keywords (additionalProperties: false, minimum: 1, and pattern).
+  const rejectedExtraProp = await rpc(bridge, {
+    id: 2,
+    method: "tools/call",
+    params: { name: "get_task_context", arguments: { unexpectedField: true } },
+  });
+  expect(rejectedExtraProp.result.isError).toBe(true);
+
+  const rejectedRange = await rpc(bridge, {
+    id: 3,
+    method: "tools/call",
+    params: { name: "get_task_history", arguments: { limit: 0 } },
+  });
+  expect(rejectedRange.result.isError).toBe(true);
+
+  const rejectedPattern = await rpc(bridge, {
+    id: 4,
+    method: "tools/call",
+    params: { name: "read_document", arguments: { key: "notes.md" } },
+  });
+  expect(rejectedPattern.result.isError).toBe(true);
+});
+
+it("preserves literal objects inside enum and const verbatim while still transforming properties named enum or const", async () => {
+  const literalEnum = [{ title: "Deploy", description: "Run deploy", minimum: 1, additionalProperties: false }];
+  const literalConst = { title: "Exact", description: "Exact value", pattern: "\\u212a" };
+  const schema = {
+    type: "object",
+    properties: {
+      choice: { enum: literalEnum, description: "Stripped schema description" },
+      fixed: { const: literalConst, title: "Stripped schema title" },
+      enum: { type: "string", pattern: "^\\u212a$", description: "Property literally named enum" },
+      const: { anyOf: [{ type: "string", format: "uuid", pattern: "^\\u212a$" }, { type: "null" }], title: "Property literally named const" },
+      nullableType: { type: ["string", "null"] },
+    },
+    required: ["choice", "fixed"],
+    additionalProperties: false,
+  };
+
+  // re2PortableSchema rewrites patterns inside properties named enum/const while leaving literal enum/const untouched.
+  const re2Only = re2PortableSchema(schema) as {
+    properties: Record<string, Record<string, unknown>>;
+  };
+  expect(re2Only.properties.choice.enum).toEqual(literalEnum);
+  expect(re2Only.properties.fixed.const).toEqual(literalConst);
+  expect(re2Only.properties.enum.pattern).toBe(String.raw`^\x{212a}$`);
+  expect((re2Only.properties.const.anyOf as Array<{ pattern?: string }>)[0]?.pattern).toBe(String.raw`^\x{212a}$`);
+
+  // compactToolSchemas strips metadata/format/pattern and collapses nullable unions while preserving literals.
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: [{
+      name: "choose_action",
+      description: "Pick an action. This second sentence is intentionally very long so that description compaction trims it back to the first sentence.",
+      inputSchema: schema,
+    }],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(bridge);
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  const choose = listed.find(tool => tool.name === "choose_action");
+  expect(choose?.description).toBe("Pick an action.");
+  expect(choose?.inputSchema).toEqual({
+    type: "object",
+    properties: {
+      choice: { enum: literalEnum },
+      fixed: { const: literalConst },
+      enum: { type: "string" },
+      const: { anyOf: [{ type: "string" }, { type: "null" }] },
+      nullableType: { type: ["string", "null"] },
+    },
+    required: ["choice", "fixed"],
+  });
+  expect(compactToolDescription("word ".repeat(30), 40)).toBe("word word word word word word word...");
 });

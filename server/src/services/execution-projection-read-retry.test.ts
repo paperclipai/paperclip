@@ -97,8 +97,15 @@ describe("execution projection read retries", () => {
     const errors = [disconnected(), disconnected(), disconnected()];
     const test = fixture({ failures: { [table]: errors } });
     await expect(executionProjectionsForRuns(test.db, companyId, [runId], now, { retryDatabaseReads: true })).rejects.toBe(errors[2]);
-    for (const [index, name] of tables.entries()) {
-      expect(test.count(name)).toBe(index < tables.indexOf(table) ? 1 : name === table ? 3 : 0);
+    // Wave 0 reads heartbeat_runs; Wave 1 dispatches finalizations, pending interactions,
+    // and recovery actions in parallel once runs are loaded.
+    for (const name of tables) {
+      const expected = name === table
+        ? 3
+        : table === "heartbeat_runs"
+          ? 0
+          : 1;
+      expect(test.count(name)).toBe(expected);
     }
   });
 
@@ -115,7 +122,8 @@ describe("execution projection read retries", () => {
       const test = fixture({ failures: { issue_thread_interactions: [error] } });
       await expect(executionProjectionsForRuns(test.db, companyId, [runId], now, { retryDatabaseReads: true })).rejects.toBe(error);
       expect(test.count("issue_thread_interactions")).toBe(1);
-      expect(test.count("issue_recovery_actions")).toBe(0);
+      // Sibling Wave 1 queries run concurrently with issue_thread_interactions and are not retried.
+      expect(test.count("issue_recovery_actions")).toBe(1);
     },
   );
 
@@ -126,7 +134,9 @@ describe("execution projection read retries", () => {
     for (const options of [{ missing: true }, { noIssue: true }]) {
       const test = fixture(options);
       const result = await executionProjectionsForRuns(test.db, companyId, [runId], now, { retryDatabaseReads: true });
-      expect(test.select).toHaveBeenCalledTimes(2);
+      // Missing runs short-circuit after heartbeat_runs (1 select); taskless runs read
+      // heartbeat_runs + native_run_finalizations (2 selects) and skip issue-scoped tables.
+      expect(test.select).toHaveBeenCalledTimes(options.missing ? 1 : 2);
       expect(options.missing ? result.size : result.get(runId)?.phase).toBe(options.missing ? 0 : "completed");
     }
   });

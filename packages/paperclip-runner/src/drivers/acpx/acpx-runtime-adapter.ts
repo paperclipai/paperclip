@@ -51,9 +51,8 @@ import { createAcpxEffectiveModelGate, type AcpxEffectiveModelGate, type AcpxMod
 import { AcpxApprovalRequiredError, decideAcpxPermission } from "./permission-policy.js";
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
 import { createCursorInstructionAdmission } from "./cursor-instructions.js";
-import { antigravitySavedStateIncompatible, createAntigravityAdmission } from "./antigravity-admission.js";
-import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
+import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { openAntigravitySwarmRuntime } from "./antigravity-swarm-runtime.js";
 import { isAntigravitySwarmRoute } from "./antigravity-swarm-route.js";
 import { isAcpPromptRequest, type AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
@@ -226,9 +225,11 @@ export async function openQualifiedAcpxRuntime(
   // tree when Node cannot safely signal a verified provider process group.
   assertVerifiedAcpxProviderPlatform(dependencies.platform ?? process.platform);
   options.signal?.throwIfAborted();
-  // A trusted /swarm turn runs the pinned Antigravity CLI through its own
-  // verified ACP client (antigravity-swarm-runtime.ts), never through ACPX.
+  // Antigravity runs Google's pinned `agy acp` CLI directly (never through ACPX):
+  // trusted `/swarm` turns use `antigravity-swarm-runtime.ts`, and ordinary turns
+  // use `antigravity-acp-runtime.ts`.
   if (isAntigravitySwarmRoute(options.profile.agent, options.mode)) return openAntigravitySwarmRuntime(options);
+  if (options.profile.agent === "antigravity") return openAntigravityAcpRuntime(options);
   const credentialFenceFds = options.credentialFenceFds;
   if (
     !Array.isArray(credentialFenceFds) ||
@@ -364,10 +365,6 @@ export async function openQualifiedAcpxRuntime(
       .filter((server) => server.runnerOwned)
       .map((server) => server.name),
   );
-  const antigravityPlanPolicy = {
-    paperclipServerOwned: options.mcpServers.some(server => server.runnerOwned && server.name === ANTIGRAVITY_PAPERCLIP_MCP_SERVER),
-    paperclipTools: new Set(options.paperclipTools ?? []),
-  };
   const permissionBoundary: {
     active: AbortController | null;
     hasAdmittedTurn: boolean;
@@ -434,10 +431,7 @@ export async function openQualifiedAcpxRuntime(
     : options.profile.agent === "cursor"
     ? createCursorInstructionAdmission(options.systemInstructions)
     : null;
-  const antigravityAdmission = options.profile.agent === "antigravity"
-    ? createAntigravityAdmission(options.systemInstructions, options.profile.reportedModelId)
-    : null;
-  const contextAdmission = instructionAdmission ?? antigravityAdmission;
+  const contextAdmission = instructionAdmission;
   const mcpBearerVariable = (index: number): string | undefined =>
     options.profile.agent === "claude" ? `PAPERCLIP_ACPX_MCP_BEARER_${index}` : undefined;
   const mcpBearerEnvironment = Object.fromEntries(options.mcpServers.flatMap((server, index) => {
@@ -481,7 +475,6 @@ export async function openQualifiedAcpxRuntime(
       const effort = effortAdmission?.createGuard();
       return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); };
     } } : effortAdmission ? { protocolGuardFactory: () => effortAdmission.createGuard() } : {}),
-    ...(antigravityAdmission ? { protocolGuardFactory: () => antigravityAdmission.createGuard() } : {}),
     sessionStore,
     agentRegistry: createRegistry({
       // Preserve Claude's ACP capability identity. This is metadata only: the
@@ -571,8 +564,6 @@ export async function openQualifiedAcpxRuntime(
       }
       if (options.profile.agent === "kimi" && options.readOnly === true
         && !kimiReadOnlyPermissionAllowed(request, runnerOwnedMcpServerNames)) return { outcome: "reject_once" };
-      if (options.profile.agent === "antigravity" && options.readOnly === true
-        && !antigravityPlanModeAllows(request, antigravityPlanPolicy)) return { outcome: "reject_once" };
       const disposition = decideAcpxPermission(
         options.profile.agent,
         options.permissionMode,
@@ -769,10 +760,6 @@ export async function openQualifiedAcpxRuntime(
         return ensuredHandle;
       }) : ensuredSession)
     .catch((error: unknown) => {
-      // A refused Antigravity reload is saved state this build cannot reopen,
-      // not ACPX's retryable "resume required"; the Runner names its class.
-      const savedState = options.profile.agent === "antigravity" ? antigravitySavedStateIncompatible(error) : null;
-      if (savedState) throw savedState;
       // The closed code below cannot say why the provider session did not
       // start, so every ensure rejection keeps its redacted explanation. An
       // abort reason is Runner cancellation, not a provider explanation.
