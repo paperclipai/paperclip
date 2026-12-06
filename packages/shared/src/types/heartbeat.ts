@@ -4,6 +4,7 @@ import type {
   HeartbeatInvocationSource,
   HeartbeatRunStatus,
   RunLivenessState,
+  RunStartupStage,
   WakeupTriggerDetail,
   WakeupRequestStatus,
 } from "../constants.js";
@@ -18,12 +19,7 @@ export type ProviderTraceDisposition =
   "mapped" | "generic" | "ignored" | "rejected" | "operator_only";
 
 export type ProviderTraceFieldMappingAction =
-  | "copied"
-  | "renamed"
-  | "normalized"
-  | "derived"
-  | "dropped"
-  | "redacted";
+  "copied" | "renamed" | "normalized" | "derived" | "dropped" | "redacted";
 
 export interface ProviderTraceFieldMapping {
   inputPath?: string;
@@ -159,18 +155,37 @@ export interface GitWorktreeBranchIncoherenceEvidence {
 }
 
 export interface HeartbeatRun {
+  /** Persisted native driver identity; older servers may omit this field. */
+  driverKind?: string | null;
+  execution?: import("./execution-projection.js").ExecutionProjection | null;
   id: string;
   companyId: string;
   agentId: string;
+  scopeKind: "company" | "issue";
+  issueId: string | null;
   invocationSource: HeartbeatInvocationSource;
   triggerDetail: WakeupTriggerDetail | null;
   status: HeartbeatRunStatus;
   responsibleUserId: string | null;
   activeIdentityContextId?: string | null;
   identityHistory?: Array<{
-    id: string; revision: number; responsibleUserId: string | null; messageId: string | null;
-    parentContextId: string | null; cause: string; status: string; acceptedAt: Date | string | null;
-    github: { status: "available" | "absent" | "unavailable"; login?: string; source?: "personal" | "dedicated"; reason?: string } | null;
+    id: string;
+    revision: number;
+    responsibleUserId: string | null;
+    messageId: string | null;
+    parentContextId: string | null;
+    cause: string;
+    status: string;
+    acceptedAt: Date | string | null;
+    github: {
+      status: "available" | "absent" | "unavailable";
+      login?: string;
+      source?: "personal" | "dedicated";
+      reason?: string;
+      connectionId?: string;
+      grantId?: string;
+      authenticationMode?: "managed" | "host" | "anonymous";
+    } | null;
   }>;
   startedAt: Date | null;
   finishedAt: Date | null;
@@ -212,6 +227,10 @@ export interface HeartbeatRun {
   contextSnapshot: Record<string, unknown> | null;
   createdAt: Date;
   updatedAt: Date;
+  /** Metadata-only company-list row for a run bound to an unreadable private issue. */
+  redacted?: boolean;
+  durationMs?: number | null;
+  costUsd?: number | null;
   outputSilence?: HeartbeatRunOutputSilence;
   /**
    * Ephemeral, process-local current status message for an active run. Resolved
@@ -224,6 +243,25 @@ export interface HeartbeatRun {
   currentToolName?: string | null;
   lastAssistantSnippet?: string | null;
   lastEventAt?: Date | string | null;
+  /**
+   * Ephemeral, process-local startup step of an active run that has not yet
+   * started its agent turn. Like `currentStatusMessage`, it is never persisted
+   * and is null once the turn starts, the run ends, or the server restarts.
+   */
+  startupStage?: RunStartupStage | null;
+  /** True once the provider confirmed it resumed a saved session for this run. */
+  startupSessionResumed?: boolean;
+}
+
+/** Payload of the `heartbeat.run.startup_stage` live event. */
+export interface HeartbeatRunStartupStageEvent {
+  runId: string;
+  agentId: string;
+  issueId: string | null;
+  /** Null once the agent's turn has started or the run ended. */
+  stage: RunStartupStage | null;
+  sessionResumed: boolean;
+  updatedAt: string;
 }
 
 /**
@@ -238,6 +276,7 @@ export type HeartbeatRunStatusPhase =
   | "restore"
   | "export"
   | "finalize"
+  | "waiting_for_storage"
   | "run_activity";
 
 export type HeartbeatRunOutputSilenceLevel =
@@ -269,6 +308,15 @@ export interface AgentWakeupSkipped {
 }
 
 export type AgentWakeupResponse = HeartbeatRun | AgentWakeupSkipped;
+
+/** A durable chat retry can be accepted before a scheduler run exists. */
+export interface ChatFailedRunRetryResponse {
+  actionId: string;
+  issueId: string;
+  runId: string | null;
+  status:
+    "queued" | "deferred" | "running" | "succeeded" | "failed" | "cancelled";
+}
 
 export interface HeartbeatRunEvent {
   id: number;

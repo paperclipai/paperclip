@@ -1,13 +1,17 @@
+import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { useState } from "react";
 import { Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FoldCurtain } from "@/components/FoldCurtain";
 import { InlineEditor } from "@/components/InlineEditor";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "@/components/MarkdownBody";
+import { StandaloneSchemaBlockList } from "@/components/SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { AgentIcon } from "@/components/AgentIconPicker";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
+import { useCoordinatorPresentation } from "../coordinator/CoordinatorPresentation";
+import { CoordinatorRelativeTime } from "../coordinator/CoordinatorRelativeTime";
 
 /**
  * Host binding for the description-as-first-bubble (PAP-375): the LIVE issue
@@ -23,11 +27,13 @@ export interface TaskChatIssueBrief {
   authorName?: string;
   /** Creating agent's assigned icon (AgentIconName) for the avatar header. */
   agentIcon?: string | null;
+  agent?: AvatarAgent;
   /** issue.createdAt — rendered like the other bubbles' footer timestamps. */
   createdAt?: string | Date;
   onSave: (description: string) => void | Promise<unknown>;
   mentions?: MentionOption[];
   externalReferences?: MarkdownExternalReferenceMap;
+  schemaBlocks?: readonly SchemaBlock[] | null;
   imageUploadHandler?: (file: File) => Promise<string>;
   onDropFile?: (file: File) => Promise<void>;
 }
@@ -58,9 +64,11 @@ function initialsForName(name: string) {
  * an empty bubble.
  */
 export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubbleProps) {
+  const coordinator = useCoordinatorPresentation();
   const [editing, setEditing] = useState(false);
   const isHuman = brief.author === "human";
-  const hasDescription = brief.description.trim().length > 0;
+  const hasDescription =
+    brief.description.trim().length > 0 || Boolean(brief.schemaBlocks?.length);
 
   if (editing) {
     return (
@@ -103,7 +111,9 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
     );
   }
 
-  const timestamp = formatTaskChatTimestamp(brief.createdAt);
+  const timestamp = coordinator && brief.createdAt
+    ? <CoordinatorRelativeTime value={brief.createdAt} />
+    : formatTaskChatTimestamp(brief.createdAt);
   return (
     <div
       className={cn(
@@ -115,15 +125,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
     >
       {!isHuman && brief.authorName ? (
         <span className="flex items-center gap-2 px-1">
-          <Avatar size="sm" className="shrink-0" data-testid="task-chat-agent-avatar">
-            {brief.agentIcon ? (
-              <AvatarFallback>
-                <AgentIcon icon={brief.agentIcon} className="h-3.5 w-3.5" />
-              </AvatarFallback>
-            ) : (
-              <AvatarFallback>{initialsForName(brief.authorName)}</AvatarFallback>
-            )}
-          </Avatar>
+          <AgentAvatar agent={brief.agent} name={brief.authorName} size={24} />
           <span className="text-sm font-semibold text-foreground">{brief.authorName}</span>
         </span>
       ) : null}
@@ -154,9 +156,14 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
               softBreaks
               linkIssueReferences
               externalReferences={brief.externalReferences}
+              replayContent="work"
             >
               {brief.description}
             </MarkdownBody>
+            <StandaloneSchemaBlockList
+              markdown={brief.description}
+              schemaBlocks={brief.schemaBlocks}
+            />
           </FoldCurtain>
         </div>
         {!isHuman ? (

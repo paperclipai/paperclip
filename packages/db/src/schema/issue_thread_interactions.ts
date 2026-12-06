@@ -39,6 +39,7 @@ export const issueThreadInteractions = pgTable(
       .notNull()
       .default("requested"),
     idempotencyKey: text("idempotency_key"),
+    originCommentIds: jsonb("origin_comment_ids").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
     sourceCommentId: uuid("source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
     sourceIdentityContextId: uuid("source_identity_context_id"),
     sourceRunId: uuid("source_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
@@ -54,6 +55,8 @@ export const issueThreadInteractions = pgTable(
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),
     result: jsonb("result").$type<IssueThreadInteractionResult>(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    dismissedAt: timestamp("dismissed_at", { withTimezone: true }),
+    dismissedByUserId: text("dismissed_by_user_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -75,5 +78,13 @@ export const issueThreadInteractions = pgTable(
     sourceCommentIdx: index("issue_thread_interactions_source_comment_idx").on(table.sourceCommentId),
     addresseeAgentIdx: index("issue_thread_interactions_addressee_agent_idx").on(table.addresseeAgentId),
     addresseeUserIdx: index("issue_thread_interactions_addressee_user_idx").on(table.addresseeUserId),
+    companyResolvedAtIdx: index("issue_thread_interactions_company_resolved_at_idx")
+      .on(
+        table.companyId,
+        sql`date_trunc('milliseconds', ${table.resolvedAt}, 'UTC') desc`,
+        sql`${table.id} desc`,
+      )
+      .where(sql`${table.status} <> 'pending' AND ${table.resolvedAt} IS NOT NULL`)
+      .concurrently(),
   }),
 );

@@ -3,8 +3,9 @@
  *
  * By default a curated set of image/document/text/media types are allowed. Set the
  * `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` environment variable to a
- * comma-separated list of MIME types or wildcard patterns to expand the
- * allowed set for routes that use this allowlist.
+ * comma-separated list of MIME types or wildcard patterns to replace the
+ * allowed set for routes that use this allowlist. The value replaces the
+ * defaults rather than adding to them, so include every type you still need.
  *
  * Examples:
  *   PAPERCLIP_ALLOWED_ATTACHMENT_TYPES=image/*,application/pdf
@@ -20,6 +21,15 @@ export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
   "image/jpg",
   "image/webp",
   "image/gif",
+  "image/heic",
+  "image/heif",
+  "image/heic-sequence",
+  "image/heif-sequence",
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/wav",
+  "audio/webm",
   "application/pdf",
   "application/zip",
   "text/markdown",
@@ -33,6 +43,9 @@ export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.oasis.opendocument.text",
+  "application/vnd.oasis.opendocument.spreadsheet",
+  "application/vnd.oasis.opendocument.presentation",
   "video/mp4",
   "video/webm",
   "video/quicktime",
@@ -90,7 +103,13 @@ export function matchesContentType(contentType: string, allowedPatterns: string[
 }
 
 export function normalizeContentType(contentType: string | null | undefined): string {
-  const normalized = (contentType ?? "").trim().toLowerCase();
+  // Provider APIs commonly return a complete Content-Type header value (for
+  // example Discord uses `text/plain; charset=utf-8`) while Paperclip's
+  // allowlist and persisted asset metadata operate on the MIME essence. MIME
+  // parameters do not change the media type, so normalize them away before
+  // enforcing the allowlist. Invalid/empty essences still fail closed to the
+  // generic binary type.
+  const normalized = (contentType ?? "").split(";", 1)[0]!.trim().toLowerCase();
   return normalized || DEFAULT_ATTACHMENT_CONTENT_TYPE;
 }
 
@@ -110,6 +129,9 @@ export function inferOfficeAttachmentContentTypeFromFilename(
   if (lower.endsWith(".doc")) return "application/msword";
   if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
   if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+  if (lower.endsWith(".odt")) return "application/vnd.oasis.opendocument.text";
+  if (lower.endsWith(".ods")) return "application/vnd.oasis.opendocument.spreadsheet";
+  if (lower.endsWith(".odp")) return "application/vnd.oasis.opendocument.presentation";
   return null;
 }
 

@@ -8,6 +8,7 @@ import {
   approvals,
   companies,
   createDb,
+  applyPendingMigrations,
   heartbeatRuns,
   issueApprovals,
   issueRelations,
@@ -18,10 +19,14 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import type { Issue } from "@paperclipai/shared";
 import { issueService } from "../services/issues.js";
 import { buildIssueGraphLivenessIncidentKey } from "../services/recovery/origins.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_BLOCKER_ATTENTION_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -30,14 +35,22 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+// The inferred list() return type drops the attention fields that its rows carry at runtime.
+type IssueServiceWithListProjection = Omit<ReturnType<typeof issueService>, "list"> & {
+  list(
+    ...args: Parameters<ReturnType<typeof issueService>["list"]>
+  ): Promise<Array<Awaited<ReturnType<ReturnType<typeof issueService>["list"]>>[number] & Pick<Issue, "blockedBy" | "blockerAttention" | "blockedInboxAttention">>>;
+};
+
 describeEmbeddedPostgres("issue blocker attention", () => {
   let db!: ReturnType<typeof createDb>;
-  let svc!: ReturnType<typeof issueService>;
+  let svc!: IssueServiceWithListProjection;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-blocker-attention-");
-    db = createDb(tempDb.connectionString);
+    if (externalUrl) await applyPendingMigrations(externalUrl);
+    else tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-blocker-attention-");
+    db = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 6 });
     svc = issueService(db);
   }, 20_000);
 
@@ -55,6 +68,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
 
@@ -131,6 +145,21 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   }
 
+  async function pendingInteraction(input: {
+    companyId: string;
+    issueId: string;
+    continuationPolicy?: string;
+  }) {
+    await db.insert(issueThreadInteractions).values({
+      companyId: input.companyId,
+      issueId: input.issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: input.continuationPolicy ?? "wake_assignee",
+      payload: { version: 1, prompt: "Proceed?" },
+    });
+  }
+
   async function activeRun(input: {
     companyId: string;
     agentId: string;
@@ -180,6 +209,132 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("classifies a blocked parent as covered when its child's wake already created a queued run that has not started", async () => {
+    const { companyId, agentId } = await createCompany("PBQ");
+    const parentId = await insertIssue({ companyId, identifier: "PBQ-1", title: "Parent", status: "blocked" });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBQ-2",
+      title: "Queued child",
+      status: "todo",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    const runId = await activeRun({ companyId, agentId, issueId: childId, status: "queued", current: false });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      runId,
+      payload: { issueId: childId },
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_child",
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+    });
+  });
+
+  it("classifies a blocked parent whose children are all done as covered while its own children-completed run is queued", async () => {
+    const { companyId, agentId } = await createCompany("PBS");
+    const parentId = await insertIssue({
+      companyId,
+      identifier: "PBS-1",
+      title: "Parent",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    for (const identifier of ["PBS-2", "PBS-3"]) {
+      const childId = await insertIssue({
+        companyId,
+        identifier,
+        title: `Done child ${identifier}`,
+        status: "done",
+        parentId,
+        assigneeAgentId: agentId,
+      });
+      await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    }
+    await activeRun({ companyId, agentId, issueId: parentId, status: "queued" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: null,
+      unresolvedBlockerCount: 0,
+      attentionBlockerCount: 0,
+      blockingTreeLive: true,
+      terminalBlockerIssueId: null,
+    });
+  });
+
+  it("keeps a blocked issue with no unresolved blockers and no active run as needs_attention", async () => {
+    const { companyId, agentId } = await createCompany("PBN");
+    const parentId = await insertIssue({
+      companyId,
+      identifier: "PBN-1",
+      title: "Parent",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBN-2",
+      title: "Done child",
+      status: "done",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    await activeRun({ companyId, agentId, issueId: parentId, status: "succeeded" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      terminalBlockerIssueId: parentId,
+    });
+  });
+
+  it("does not cover a blocked parent through a wake whose created run already finished", async () => {
+    const { companyId, agentId } = await createCompany("PBF");
+    const parentId = await insertIssue({ companyId, identifier: "PBF-1", title: "Parent", status: "blocked" });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBF-2",
+      title: "Finished child run",
+      status: "todo",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    const runId = await activeRun({ companyId, agentId, issueId: childId, status: "failed", current: false });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      runId,
+      payload: { issueId: childId },
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+    });
+  });
+
   it("classifies an assigned backlog blocker leaf without a waiting path as attention-needed", async () => {
     const { companyId, agentId } = await createCompany("PBB");
     const parentId = await insertIssue({ companyId, identifier: "PBB-1", title: "Parent", status: "blocked" });
@@ -226,6 +381,105 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       coveredBlockerCount: 1,
       attentionBlockerCount: 0,
       sampleBlockerIdentifier: "PBU-2",
+    });
+  });
+
+  it("does not treat a pending interaction as a covered path when its host has no assignee", async () => {
+    const { companyId } = await createCompany("PBI");
+    const parentId = await insertIssue({ companyId, identifier: "PBI-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBI-2",
+      title: "Assignee-less blocker with a pending interaction",
+      status: "todo",
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+      sampleBlockerIdentifier: "PBI-2",
+    });
+  });
+
+  it("treats a pending interaction on an assigned, open blocker as a covered waiting path", async () => {
+    const { companyId, agentId } = await createCompany("PBW");
+    const parentId = await insertIssue({ companyId, identifier: "PBW-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBW-2",
+      title: "Assigned blocker with a pending interaction",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_dependency",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+      sampleBlockerIdentifier: "PBW-2",
+    });
+  });
+
+  it("does not treat a pending interaction as a covered path when its continuation policy cannot wake anyone", async () => {
+    const { companyId, agentId } = await createCompany("PBN");
+    const parentId = await insertIssue({ companyId, identifier: "PBN-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBN-2",
+      title: "Assigned blocker with a non-waking pending interaction",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId, continuationPolicy: "none" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+      sampleBlockerIdentifier: "PBN-2",
+    });
+  });
+
+  it("treats a pending interaction with continuation policy wake_assignee_on_accept as a covered waiting path", async () => {
+    const { companyId, agentId } = await createCompany("PBA2");
+    const parentId = await insertIssue({ companyId, identifier: "PBA2-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBA2-2",
+      title: "Assigned blocker with a wake_assignee_on_accept interaction",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId, continuationPolicy: "wake_assignee_on_accept" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_dependency",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+      sampleBlockerIdentifier: "PBA2-2",
     });
   });
 
@@ -304,6 +558,50 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       attentionBlockerCount: 0,
     });
     expect(parent?.blockerAttention?.sampleBlockerIdentifier).not.toBe("PBD-4");
+  });
+
+  it("flags a blocked issue that has no blocker edges at all", async () => {
+    const { companyId, agentId } = await createCompany("PBE");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "PBE-1",
+      title: "Blocked in prose only",
+      status: "blocked",
+      assigneeAgentId: agentId,
+      description: "Waiting on the vendor, no first-class blocker recorded.",
+    });
+
+    const issue = (await svc.list(companyId, { status: "blocked" })).find((row) => row.id === issueId);
+
+    expect(issue?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 0,
+      coveredBlockerCount: 0,
+      stalledBlockerCount: 0,
+      attentionBlockerCount: 0,
+    });
+  });
+
+  it("keeps a blocked parent attention-needed when its only child was cancelled", async () => {
+    const { companyId, agentId } = await createCompany("PBF");
+    const parentId = await insertIssue({ companyId, identifier: "PBF-1", title: "Parent", status: "blocked" });
+    await insertIssue({
+      companyId,
+      identifier: "PBF-2",
+      title: "Cancelled child",
+      status: "cancelled",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 0,
+    });
   });
 
   it("covers recursive blocker chains when the downstream leaf has active work", async () => {
@@ -1002,5 +1300,59 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await expect(
       svc.count(companyId, { attention: "blocked", assigneeAgentId: "not-a-uuid" }),
     ).rejects.toThrow(/assigneeAgentId/i);
+  });
+
+  it("maintains in_review attention via taskId fallbacks and partial-index recovery issues", async () => {
+    const { companyId, agentId } = await createCompany("RVM");
+    const strandedSourceId = await insertIssue({
+      companyId, identifier: "RVM-1", title: "Stranded review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const livenessSourceId = await insertIssue({
+      companyId, identifier: "RVM-2", title: "Liveness review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const taskIdRunReviewId = await insertIssue({
+      companyId, identifier: "RVM-3", title: "TaskId active run review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const taskIdWakeReviewId = await insertIssue({
+      companyId, identifier: "RVM-4", title: "TaskId queued wake review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const unattendedReviewId = await insertIssue({
+      companyId, identifier: "RVM-5", title: "Unattended review", status: "in_review", assigneeAgentId: agentId,
+    });
+
+    await db.insert(issues).values([
+      {
+        companyId, identifier: "RVM-6", title: "Stranded recovery", status: "todo",
+        originKind: "stranded_issue_recovery", originId: strandedSourceId,
+      },
+      {
+        companyId, identifier: "RVM-7", title: "Liveness recovery", status: "in_progress",
+        originKind: "harness_liveness_escalation",
+        originId: buildIssueGraphLivenessIncidentKey({
+          companyId, issueId: livenessSourceId, state: "needs_review_attention",
+        }),
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "running", contextSnapshot: { taskId: taskIdRunReviewId },
+    });
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", status: "queued", payload: { taskId: taskIdWakeReviewId },
+    });
+
+    const rows = await svc.list(companyId, {
+      issueIds: [strandedSourceId, livenessSourceId, taskIdRunReviewId, taskIdWakeReviewId, unattendedReviewId],
+    }) as Array<Issue>;
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    expect(byId.get(strandedSourceId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(strandedSourceId)?.reviewAttention?.paths.some((p) => p.kind === "recovery")).toBe(true);
+    expect(byId.get(livenessSourceId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(livenessSourceId)?.reviewAttention?.paths.some((p) => p.kind === "recovery")).toBe(true);
+    expect(byId.get(taskIdRunReviewId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(taskIdRunReviewId)?.reviewAttention?.paths.some((p) => p.kind === "active_run")).toBe(true);
+    expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.paths.some((p) => p.kind === "queued_wake")).toBe(true);
+    expect(byId.get(unattendedReviewId)?.reviewAttention?.state).toBe("stalled");
   });
 });

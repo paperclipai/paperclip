@@ -110,8 +110,25 @@ describe("matchesContentType", () => {
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/vnd.oasis.opendocument.text",
+      "application/vnd.oasis.opendocument.spreadsheet",
+      "application/vnd.oasis.opendocument.presentation",
     ]) {
       expect(matchesContentType(contentType, [...DEFAULT_ALLOWED_TYPES])).toBe(true);
+    }
+  });
+
+  it("allows common chat audio types by default", () => {
+    for (const contentType of [
+      "audio/mpeg",
+      "audio/mp4",
+      "audio/ogg",
+      "audio/wav",
+      "audio/webm",
+    ]) {
+      expect(matchesContentType(contentType, [...DEFAULT_ALLOWED_TYPES])).toBe(
+        true,
+      );
     }
   });
 });
@@ -119,6 +136,15 @@ describe("matchesContentType", () => {
 describe("normalizeContentType", () => {
   it("lowercases and trims explicit types", () => {
     expect(normalizeContentType(" Application/Zip ")).toBe("application/zip");
+  });
+
+  it("normalizes provider Content-Type header parameters to the MIME essence", () => {
+    expect(normalizeContentType(" Text/Plain ; charset=utf-8 ")).toBe(
+      "text/plain",
+    );
+    expect(normalizeContentType("image/svg+xml; charset=utf-8")).toBe(
+      "image/svg+xml",
+    );
   });
 
   it("falls back to octet-stream when the type is missing", () => {
@@ -141,6 +167,18 @@ describe("inferOfficeAttachmentContentTypeFromFilename", () => {
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.doc")).toBe("application/msword");
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.xls")).toBe("application/vnd.ms-excel");
     expect(inferOfficeAttachmentContentTypeFromFilename("legacy.ppt")).toBe("application/vnd.ms-powerpoint");
+  });
+
+  it("infers OpenDocument content types from filenames", () => {
+    expect(inferOfficeAttachmentContentTypeFromFilename("notes.odt")).toBe(
+      "application/vnd.oasis.opendocument.text",
+    );
+    expect(inferOfficeAttachmentContentTypeFromFilename("Budget.ODS")).toBe(
+      "application/vnd.oasis.opendocument.spreadsheet",
+    );
+    expect(inferOfficeAttachmentContentTypeFromFilename("deck.odp")).toBe(
+      "application/vnd.oasis.opendocument.presentation",
+    );
   });
 
   it("does not infer unknown extensions", () => {

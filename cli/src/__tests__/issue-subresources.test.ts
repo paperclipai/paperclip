@@ -13,6 +13,7 @@ const PRODUCT_ID = "77777777-7777-4777-8777-777777777777";
 const INTERACTION_ID = "88888888-8888-4888-8888-888888888888";
 const HOLD_ID = "99999999-9999-4999-8999-999999999999";
 const ATTACHMENT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const SECOND_ATTACHMENT_ID = "abababab-abab-4bab-8bab-abababababab";
 const LABEL_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 function createProgram(): Command {
@@ -59,6 +60,24 @@ describe("issue subresource commands", () => {
       ["PATCH", `http://localhost:3100/api/issues/${ISSUE_ID}`],
       ["DELETE", `http://localhost:3100/api/issues/${ISSUE_ID}`],
     ]);
+  });
+
+  it("binds explicit uploaded attachments when adding a comment", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await run([
+      "issue", "comment", ISSUE_ID,
+      "--body", "The requested files are ready.",
+      "--attachment-id", ATTACHMENT_ID, SECOND_ATTACHMENT_ID,
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`http://localhost:3100/api/issues/${ISSUE_ID}/comments`);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      body: "The requested files are ready.",
+      attachmentIds: [ATTACHMENT_ID, SECOND_ATTACHMENT_ID],
+    });
   });
 
   it("wraps comments, approvals, markers, and recovery action endpoints", async () => {
@@ -254,6 +273,133 @@ describe("issue subresource commands", () => {
     expect(headers.authorization).toBe("Bearer board-token");
     const file = (init.body as FormData).get("file") as File;
     expect(file.type).toBe("text/html");
+  });
+
+  it("supports structured --kv, --unset-kv, --result-schema, --channel, and --schema-block flags across create, update, comment, and list", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation((url: string) =>
+        Promise.resolve(
+          url.includes("/issues?") ? jsonResponse([]) : jsonResponse(),
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await run([
+      "issue",
+      "create",
+      "-C",
+      COMPANY_ID,
+      "--title",
+      "Audit auth cookies",
+      "--channel",
+      "#build/auth",
+      "--result-schema",
+      "finding@1",
+      "--kv",
+      "stage=triage",
+      "--kv",
+      "env=staging",
+      "--schema-block",
+      'finding@1={"severity":"high","title":"Missing SameSite"}',
+    ]);
+
+    await run([
+      "issue",
+      "update",
+      ISSUE_ID,
+      "--kv",
+      "stage=verified",
+      "--unset-kv",
+      "stale_key",
+      "--result-schema",
+      "none",
+      "--channel",
+      "",
+      "--schema-block",
+      JSON.stringify({
+        ref: "test-report@1",
+        data: { passed: true, total: 8 },
+      }),
+    ]);
+
+    await run([
+      "issue",
+      "comment",
+      ISSUE_ID,
+      "--body",
+      "Attached verification report",
+      "--kv",
+      "verdict=pass",
+      "--schema-block",
+      'test-report@1={"passed":true}',
+    ]);
+
+    await run([
+      "issue",
+      "list",
+      "-C",
+      COMPANY_ID,
+      "--channel",
+      "build/*",
+      "--kv",
+      "stage=verified",
+      "--json",
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      `http://localhost:3100/api/companies/${COMPANY_ID}/issues`,
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      title: "Audit auth cookies",
+      channel: "#build/auth",
+      resultSchemaRef: "finding@1",
+      kvLabels: { stage: "triage", env: "staging" },
+      schemaBlocks: [
+        {
+          schema: "finding",
+          version: 1,
+          data: { severity: "high", title: "Missing SameSite" },
+        },
+      ],
+    });
+
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      `http://localhost:3100/api/issues/${ISSUE_ID}`,
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      kvLabels: { stale_key: null, stage: "verified" },
+      resultSchemaRef: null,
+      channel: null,
+      schemaBlocks: [
+        {
+          schema: "test-report",
+          version: 1,
+          data: { passed: true, total: 8 },
+        },
+      ],
+    });
+
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      `http://localhost:3100/api/issues/${ISSUE_ID}/comments`,
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({
+      body: "Attached verification report",
+      kvLabels: { verdict: "pass" },
+      schemaBlocks: [
+        {
+          schema: "test-report",
+          version: 1,
+          data: { passed: true },
+        },
+      ],
+    });
+
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
+      `http://localhost:3100/api/companies/${COMPANY_ID}/issues?channel=${encodeURIComponent("build/*")}&kvLabel=${encodeURIComponent("stage=verified")}`,
+    );
   });
 });
 
