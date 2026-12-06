@@ -13,7 +13,6 @@ vi.mock("../services/connectors/onepassword/client.js", async importOriginal => 
   const actual = await importOriginal<typeof import("../services/connectors/onepassword/client.js")>();
   const callOnePassword = async (headers: Record<string, string>, tool: string, parameters: unknown, ms?: number) => {
     if (process.env.PAPERCLIP_ONEPASSWORD_LIVE === "1") return actual.callOnePassword(headers, tool, parameters, ms);
-    // A malformed token fails the real client's validation before any request.
     if (headers.Authorization === "Bearer ops_malformed") return actual.callOnePassword(headers, tool, parameters, ms);
     const { onePasswordArguments } = await import("../services/connectors/onepassword/catalog.js");
     const args = onePasswordArguments(tool, parameters);

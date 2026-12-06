@@ -55,11 +55,6 @@ export function healthFailureHttpStatus(failure: {
   return 502;
 }
 
-/**
- * 1Password refused the customer's own service account token: it is malformed,
- * expired or revoked, or lacks vault access. The person must fix the token, so
- * these are not server faults. Outages, timeouts and rate limits stay 502.
- */
 const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
   "onepassword_credential_invalid",
   "onepassword_auth_expired",
