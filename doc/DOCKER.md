@@ -240,6 +240,8 @@ docker compose -f docker/docker-compose.yml up --build
 
 PostgreSQL data persists in a named Docker volume (`pgdata`). Paperclip data persists in `paperclip-data`.
 
+PostgreSQL publishes port 5432 on `127.0.0.1` only. The server connects to it on the Compose network. To connect to the database from another machine, change the `db` port mapping in `docker/docker-compose.yml`.
+
 Both Compose files pass `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET` to the server.
 When configured, keep it independent from `BETTER_AUTH_SECRET`. When unset,
 the server derives a separate signing key from its persisted secrets master key.
