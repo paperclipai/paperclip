@@ -134,3 +134,43 @@ for (const mode of ["classic", "desktop", "mobile"] as const) {
     }
   });
 }
+
+test("keeps the save error visible when a remote lock removes the editing toolbar", async ({ page, request }) => {
+  const settings = await json(await request.get("/api/instance/settings/experimental"));
+  await page.route("**/api/instance/settings/experimental", route => route.fulfill({
+    json: { ...settings, enableClassicTaskInterface: true },
+  }));
+  await page.route("**/workspace-preferences/me", route => route.fulfill({
+    json: { userId: "local-board", coordinatorWorkspaceEnabled: false, updatedAt: null },
+  }));
+  const company = await json(await request.post("/api/companies", { data: { name: `Document lock ${randomUUID()}` } }));
+  try {
+    const issue = await json(await request.post(`/api/companies/${company.id}/issues`, {
+      data: { title: "Review the document", status: "backlog" },
+    }));
+    const url = `/api/issues/${issue.id}/documents/notes`;
+    const original = "Original document text";
+    await json(await request.put(url, { data: { format: "markdown", body: original } }));
+    await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+    const frame = page.locator("#document-notes");
+    await openEditing(frame);
+    const toolbar = frame.getByRole("group", { name: "Document editing actions" });
+    await expect(toolbar).toBeVisible();
+    await page.route(target => target.pathname === url, async route => {
+      if (route.request().method() === "PUT") await json(await request.post(`${url}/lock`));
+      await route.continue();
+    });
+    const response = page.waitForResponse(candidate =>
+      new URL(candidate.url()).pathname === url && candidate.request().method() === "PUT" && candidate.status() === 409);
+    const editor = frame.locator('[contenteditable="true"]').first();
+    await editor.press("End");
+    await page.keyboard.insertText(" Unsaved local change");
+    await page.keyboard.press("Control+s");
+    await response;
+    await expect(toolbar).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: "Document is locked. Unlock it before editing." })).toBeVisible();
+    expect((await json(await request.get(url))).body).toBe(original);
+  } finally {
+    await request.delete(`/api/companies/${company.id}`);
+  }
+});

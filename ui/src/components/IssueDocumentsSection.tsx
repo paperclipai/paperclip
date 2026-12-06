@@ -1174,6 +1174,8 @@ function AccountIssueDocumentsSection({
     });
   }, []);
 
+  const draftDocumentLocked = draft && !draft.isNew && sortedDocuments.some(doc => doc.key === draft.key && doc.lockedAt);
+
   return (
     <div className="space-y-3">
       {isEmpty && !draft?.isNew ? (
@@ -1199,7 +1201,7 @@ function AccountIssueDocumentsSection({
         </div>
       )}
 
-      {error && !draft && <p className="text-xs text-destructive">{error}</p>}
+      {error && (!draft || draftDocumentLocked) && <p role="alert" className="text-xs text-destructive">{error}</p>}
 
       {draft?.isNew && (
         <div
