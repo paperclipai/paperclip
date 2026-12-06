@@ -31,6 +31,7 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { PageTabBar } from "../components/PageTabBar";
 import { RoutineTableRow, nextRoutineStatus } from "../components/RoutineList";
+import { routineEditPath, routinePath } from "../components/routine-page/routine-routes";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
 import {
   RoutineRunVariablesDialog,
@@ -58,6 +59,7 @@ import {
   selectedFolderFromList,
   type FolderSelection,
 } from "../components/folders/FolderControls";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 
 type RoutinesTab = "routines" | "runs";
@@ -411,6 +413,7 @@ export function Routines() {
     },
   });
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
@@ -427,7 +430,8 @@ export function Routines() {
     onMutate: ({ id }) => {
       setRunningRoutineId(id);
     },
-    onSuccess: async (_, { id }) => {
+    onSuccess: async (run, { id }) => {
+      recordRoutineRunInRecents(run);
       setRunDialogRoutine(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(selectedCompanyId!) }),
@@ -555,7 +559,7 @@ export function Routines() {
   }
 
   if (!selectedCompanyId) {
-    return <EmptyState icon={Repeat} message="Select a company to view routines." />;
+    return <EmptyState placement="upper" icon={Repeat} message="Select a company to view routines." />;
   }
 
   // Keep loaded routines on screen through a failed refetch; only a real
@@ -564,8 +568,9 @@ export function Routines() {
     return <PageSkeleton variant="issues-list" />;
   }
 
+  const emptyList = activeTab === "routines" && sortedRoutines.length === 0;
   return (
-    <div className="space-y-6">
+    <div className={cn("space-y-6", emptyList && "empty-state-page")}>
       <h1 className="sr-only">Routines</h1>
       <RoutinesToolbar
         showListControls={activeTab === "routines"}
@@ -643,7 +648,7 @@ export function Routines() {
       ) : null}
 
       {activeTab === "routines" ? (
-        <div className={cn(showFolderRail && "flex gap-4")}>
+        <div className={cn(showFolderRail && "flex gap-4", emptyList && "flex flex-1")}>
           {showFolderRail ? (
             <FolderRail
               result={railFolderResult}
@@ -661,7 +666,7 @@ export function Routines() {
               onDelete={setDeleteFolderTarget}
             />
           ) : null}
-          <div className="min-w-0 flex-1">
+          <div className={cn("min-w-0 flex-1", emptyList && "flex flex-col")}>
           {routineViewState.groupBy === "folder" && hasRoutineFolders ? (
             <div className="mb-3 flex flex-wrap items-center gap-2">
               {folderSelection === "all" ? <FolderIconHeader label="All routines" count={sortedRoutines.length} /> : (
@@ -695,27 +700,13 @@ export function Routines() {
             />
           ) : null}
           {visibleRoutines.length === 0 && !routineViewState.statuses.length ? (
-            <div className="py-12">
-              <EmptyState
-                icon={Repeat}
-                message="No active routines. Use New routine to define the first recurring workflow."
-              />
-            </div>
+            <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
           ) : sortedRoutines.length === 0 ? (
-            <div className="py-12">
-              <EmptyState
-                icon={Repeat}
-                message={query.trim() ? "No routines match your search." : routineFilterKeys.some(key => routineViewState[key].length) || folderSelection === "all" ? "No routines match this view." : "This folder is empty."}
-              />
-              {folderSelection !== "all" ? (
-                <div className="mt-3 flex justify-center">
-                  <Button size="sm" onClick={openCreateRoutine}>
-                    <Plus className="mr-2 h-3.5 w-3.5" />
-                    New routine in this folder
-                  </Button>
-                </div>
-              ) : null}
-            </div>
+            <EmptyState placement="upper"
+              message={query.trim() ? "No routines match your search." : routineFilterKeys.some(key => routineViewState[key].length) || folderSelection === "all" ? "No routines match this view." : "This folder is empty."}
+              action={folderSelection !== "all" ? "New routine in this folder" : undefined}
+              onAction={openCreateRoutine}
+            />
           ) : (
             <div className="flex flex-col gap-3">
               {routineSections.map((group) => {
@@ -751,7 +742,8 @@ export function Routines() {
                           agentById={agentById}
                           runningRoutineId={runningRoutineId}
                           statusMutationRoutineId={statusMutationRoutineId}
-                          href={`/routines/${routine.id}`}
+                          href={routinePath(routine.id)}
+                          configureHref={routineEditPath(routine.id)}
                           runNowButton
                           divider={false}
                           onRunNow={handleRunNow}

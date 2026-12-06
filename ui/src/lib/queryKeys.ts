@@ -20,6 +20,8 @@ export const queryKeys = {
       ["agent-chats", companyId, userId] as const,
     detail: (companyId: string | null, userId: string | null, agentId: string | undefined) =>
       ["agent-chat", companyId, userId, agentId] as const,
+    byRef: (companyId: string | null, agentRef: string | undefined) =>
+      ["agent-chat", "by-ref", companyId, agentRef] as const,
   },
   companies: {
     /**
@@ -324,6 +326,9 @@ export const queryKeys = {
     detail: (issueId: string, viewId: string) => ["mcp-app-views", issueId, "detail", viewId] as const,
   },
   toolCallProgress: (issueId: string) => ["tool-call-progress", issueId] as const,
+  cloudInference: {
+    status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,
+  },
   issues: {
     recoveryActions: (id: string, actionId: string | null, runId: string | null) =>
       ["issues", id, "recovery-actions", actionId, runId] as const,
@@ -681,6 +686,11 @@ export const queryKeys = {
       ["sidebar-preferences", "company-order", userId] as const,
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
+  },
+  recentTasks: {
+    all: (companyId: string) => ["recent-tasks", companyId] as const,
+    list: (companyId: string, userId: string | null | undefined) =>
+      ["recent-tasks", companyId, userId ?? "__local_board__"] as const,
   },
   primaryAgent: {
     mine: (companyId: string, userId: string) => ["primary-agent", companyId, userId] as const,

@@ -29,6 +29,7 @@ function parseOAuthDcrString(
   input: { required: boolean; maxLength: number },
 ): string | null {
   const value = record[field];
+  if (field === "client_secret" && !input.required && value === "") return null;
   if (value === undefined || value === null) {
     if (input.required) throw invalidOAuthDcrResponse(field, "missing");
     return null;
@@ -412,7 +413,7 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       ) {
         throw new HttpError(
           422,
-          "OAuth authorization has expired. Reconnect this app to continue.",
+          "Access to this app ended. Reconnect to continue.",
           {
             code: "oauth_reauthorization_required",
             providerError,

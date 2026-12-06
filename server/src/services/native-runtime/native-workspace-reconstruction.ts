@@ -16,7 +16,11 @@ import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { nativeSha256 } from "./canonical.js";
 import { reconciledInterveningExecutions } from "./native-reconstruction-intervening-executions.js";
 
-const causes = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
+export const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES = [
+  "native_workspace_sync_out_unrecoverable",
+  "native_workspace_sync_out_retry_exhausted",
+] as const;
+const causes: string[] = [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const changed = () => conflict("The lost workspace recovery changed. Refresh the task before continuing.", { code: "workspace_reconstruction_stale" });
 

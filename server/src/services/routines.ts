@@ -1484,6 +1484,17 @@ export function routineService(
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
           )`,
+          sql`not (
+            ${activityLog.actorType} = 'system'
+            and exists (
+              select 1
+              from ${issues} own_source_issue
+              where own_source_issue.company_id = ${routine.companyId}
+                and own_source_issue.id::text = ${activityLog.details} ->> 'sourceIssueId'
+                and own_source_issue.origin_kind = 'routine_execution'
+                and own_source_issue.origin_id = ${routine.id}
+            )
+          )`,
           projectScopeCondition,
         ),
       )
@@ -3319,7 +3330,7 @@ export function routineService(
             appDelivery = verifyAppWebhook({
               secret: await resolveTriggerSecret(trigger, routine.companyId),
               publicId, authorization: input.authorizationHeader,
-              signature: input.firefliesSignatureHeader ?? input.hubSignatureHeader,
+              signature: input.hubSignatureHeader ?? input.firefliesSignatureHeader,
               rawBody: input.rawBody, idempotencyKey: input.idempotencyKey,
             });
           } else if (trigger.signingMode === "fireflies_hmac") {

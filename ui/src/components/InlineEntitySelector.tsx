@@ -26,7 +26,9 @@ interface InlineEntitySelectorProps {
   emptyMessage: string;
   onChange: (id: string) => void;
   onConfirm?: () => void;
+  id?: string;
   className?: string;
+  contentClassName?: string;
   renderTriggerValue?: (option: InlineEntityOption | null) => ReactNode;
   renderOption?: (option: InlineEntityOption, isSelected: boolean) => ReactNode;
   recentOptionIds?: string[];
@@ -83,7 +85,9 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       emptyMessage,
       onChange,
       onConfirm,
+      id,
       className,
+      contentClassName,
       renderTriggerValue,
       renderOption,
       recentOptionIds = EMPTY_RECENT_OPTION_IDS,
@@ -174,6 +178,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
         <PopoverTrigger asChild>
           <button
             ref={ref}
+            id={id}
             type="button"
             disabled={disabled}
             data-testid={triggerTestId}
@@ -201,7 +206,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
           align="start"
           side="bottom"
           collisionPadding={16}
-          className="w-(--sz-calc-6) p-1"
+          className={cn("w-(--sz-calc-6) p-1", contentClassName)}
           disablePortal={disablePortal && !mobileSelectorModal}
           style={{ ...mobileViewportStyle, ...contentStyle }}
           onOpenAutoFocus={(event) => {

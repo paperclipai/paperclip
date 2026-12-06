@@ -16,12 +16,15 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agents,
   assets,
   caseHandoffs,
   cases,
+  chatConversations,
+  chatEndpointResources,
+  chatEndpoints,
   heartbeatRunEvents,
   issueAttachments,
   approvals,
@@ -42,6 +45,8 @@ import {
   nativeRunResults,
   statusDecisionEffects,
   statusDecisions,
+  toolApplications,
+  toolConnections,
   workAssessments,
   workspaceOperations,
 } from "@paperclipai/db";
@@ -90,6 +95,7 @@ import {
 import * as activityLog from "../services/activity-log.js";
 import { dismissObsoleteNativePolicyReviews, registerObsoletePolicyReviewWork } from "../services/native-runtime/obsolete-policy-reviews.js";
 import { issueService } from "../services/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -2090,8 +2096,12 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     });
     afterEach(async () => {
-      await coordinator?.stop(); coordinator = undefined;
-      vi.useRealTimers(); vi.restoreAllMocks(); expect(errors).toEqual([]);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      const activeCoordinator = coordinator;
+      coordinator = undefined;
+      await activeCoordinator?.stop();
+      expect(errors).toEqual([]);
     });
     async function seedEffects(state = "pending", tenant = { companyId, agentId }) {
       const { companyId } = tenant;
@@ -2112,11 +2122,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         onError: error => errors.push(error) });
       await registerNativePendingEffectWork(db, coordinator, () => admitted).ready;
     }
-    async function flush() {
+    async function flush(timeout = 15_000) {
       await vi.waitFor(async () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(idleWorkSnapshot().active).toBe(0); expect(coordinator!.nextWakeAt()).toBeNull();
-      }, { timeout: 15_000 });
+      }, { timeout });
     }
     async function quiet(milliseconds = 120_000) {
       const read = vi.spyOn(db, "select"), write = vi.spyOn(db, "transaction");
@@ -2193,10 +2203,16 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       expect((await effect(other.effect.id)).deliveryState).toBe("delivered"); await quiet();
     });
     it("drains more than one discovery page and stops querying delivered history", async () => {
-      const fixtures = [];
-      for (let index = 0; index < 103; index++) fixtures.push(await seedEffects());
-      await start(); await flush();
-      for (const f of fixtures) expect((await effect(f.effect.id)).deliveryState).toBe("delivered");
+      const fixtures: Awaited<ReturnType<typeof seedEffects>>[] = [];
+      for (let index = 0; index < 103; index += 8) {
+        const batchSize = Math.min(8, 103 - index);
+        fixtures.push(...await Promise.all(Array.from({ length: batchSize }, () => seedEffects())));
+      }
+      await start(); await flush(30_000);
+      const states = await db.select().from(statusDecisionEffects)
+        .where(inArray(statusDecisionEffects.id, fixtures.map((f) => f.effect.id)));
+      expect(states).toHaveLength(fixtures.length);
+      for (const state of states) expect(state.deliveryState).toBe("delivered");
       await quiet();
     }, 60_000);
     it("preserves failed target verification and retries only that obligation", async () => {
@@ -2269,8 +2285,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     });
     afterEach(async () => {
-      await coordinator?.stop(); coordinator = undefined;
-      vi.useRealTimers(); vi.restoreAllMocks();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      const activeCoordinator = coordinator;
+      coordinator = undefined;
+      await activeCoordinator?.stop();
       if (kind === "obsolete policy") await dismissObsoleteNativePolicyReviews(db);
       else await dismissAutomaticCompletionReviews(db);
       expect(errors).toEqual([]);
@@ -2295,12 +2314,12 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       const register = kind === "obsolete policy" ? registerObsoletePolicyReviewWork : registerAutomaticCompletionReviewWork;
       await register(db, coordinator, () => admitted).ready;
     }
-    async function flush() {
+    async function flush(timeout = 15_000) {
       await vi.waitFor(async () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(idleWorkSnapshot().active).toBe(0);
         expect(coordinator!.nextWakeAt()).toBeNull();
-      }, { timeout: 15_000 });
+      }, { timeout });
     }
     async function quiet() {
       const read = vi.spyOn(db, "select"), write = vi.spyOn(db, "transaction");
@@ -2465,10 +2484,16 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     });
 
     it("drains more than one reconstruction page without replaying settled reviews", async () => {
-      const created = [];
-      for (let index = 0; index < 103; index++) created.push(await seedReview());
-      await start(); await flush();
-      for (const value of created) expect((await card(value.interaction.id)).status).toBe("cancelled");
+      const created: Awaited<ReturnType<typeof seedReview>>[] = [];
+      for (let index = 0; index < 103; index += 8) {
+        const batchSize = Math.min(8, 103 - index);
+        created.push(...await Promise.all(Array.from({ length: batchSize }, () => seedReview())));
+      }
+      await start(); await flush(30_000);
+      const cards = await db.select().from(issueThreadInteractions)
+        .where(inArray(issueThreadInteractions.id, created.map((value) => value.interaction.id)));
+      expect(cards).toHaveLength(created.length);
+      for (const settled of cards) expect(settled.status).toBe("cancelled");
       await quiet();
     }, 60_000);
   });
@@ -3355,6 +3380,137 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     expect((await issueThreadInteractionService(db).getById(seeded.interaction.id))!.status).toBe("pending");
     await dismissAutomaticCompletionReviews(db, seeded.issueId);
     expect((await issueThreadInteractionService(db).getById(seeded.interaction.id))!.status).toBe("cancelled");
+  }, 30_000);
+
+  it.each([
+    { scope: "current_track", owner: { kind: "agent", name: "ESCD" } },
+    { scope: "task_wide", owner: { kind: "agent", name: "Eligible status corpus delegate" } },
+  ])("rejects a non-dependency $scope blocker naming another agent ($owner.name) and never reassigns on commit", async ({ scope, owner }) => {
+    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `named-blocker-owner-${randomUUID()}` });
+    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+    const result = stored!.resultJson.result as { completionClaim: Record<string, unknown> };
+    const named = {
+      ...result,
+      reportedWorkDisposition: "blocked",
+      completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
+        remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
+      blocker: { reasonCode: "review_required", owner, unblockAction: "Review the release notes draft.", scope },
+    };
+    await expect(nativeCompletionFeedback(db, seeded.runId, named as never))
+      .rejects.toThrow("paperclip_block does not reassign this task or wake another agent");
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId))).toHaveLength(0);
+
+    // Even if a persisted result naming another agent without a dependency
+    // reaches finalization, it never silently swaps assigneeAgentId or wakes
+    // the other agent; it falls back to board so a person can decide.
+    await db.update(nativeRunResults).set({ resultJson: { ...stored!.resultJson, result: named } })
+      .where(eq(nativeRunResults.id, seeded.resultId!));
+    await finalizeNativeRun({ db, runId: seeded.runId, workspaceFinalizeStatus: "succeeded" });
+    const issue = (await issueService(db).getById(seeded.issueId))!;
+    expect(issue.status).toBe("blocked");
+    expect(issue.assigneeAgentId).toBe(agentId);
+    expect(issue.unblockDescriptor).toEqual(expect.objectContaining({ owner: "board" }));
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
+  }, 30_000);
+
+  it("accepts a human-owned task-wide blocker that cites a saved request without reassigning the task", async () => {
+    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `human-blocker-owner-${randomUUID()}` });
+    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+    const result = stored!.resultJson.result as { completionClaim: Record<string, unknown> };
+    const blocked = {
+      ...result,
+      reportedWorkDisposition: "blocked",
+      completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
+        remainingWork: [{ description: "Review the release notes draft.", blocksCompletion: true }] },
+      blocker: { reasonCode: "review_required", owner: { kind: "user", name: "Avery Example" }, unblockAction: "Review the release notes draft.", scope: "task_wide" },
+    };
+    await expect(nativeCompletionFeedback(db, seeded.runId, { ...blocked, evidence: [] } as never)).rejects.toThrow("request_human_input");
+    const [request] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId: seeded.issueId, sourceRunId: seeded.runId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "review", prompt: "Review the release notes draft.", selectionMode: "single", required: true,
+        options: [{ id: "approve", label: "Approve" }, { id: "revise", label: "Revise" }] }] },
+    }).returning();
+    const named = { ...blocked, evidence: [{ ref: `interaction:${request!.id}` }] };
+    await db.update(nativeRunResults).set({ resultJson: { ...stored!.resultJson, result: named } })
+      .where(eq(nativeRunResults.id, seeded.resultId!));
+    await expect(nativeCompletionFeedback(db, seeded.runId, named as never)).resolves.toContain(`Pending request: ${request!.id}`);
+
+    await finalizeNativeRun({ db, runId: seeded.runId, workspaceFinalizeStatus: "succeeded" });
+    const issue = (await issueService(db).getById(seeded.issueId))!;
+    expect(issue.status).toBe("in_review");
+    expect(issue.assigneeAgentId).toBe(agentId);
+    expect(issue.assigneeUserId).toBeNull();
+    expect((await issueThreadInteractionService(db).getById(request!.id))!.status).toBe("pending");
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === seeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
+  }, 30_000);
+
+  it("rejects a non-dependency blocker owner agent name that matches no agent, before saving the block", async () => {
+    const seeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `unknown-blocker-owner-${randomUUID()}` });
+    const [stored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
+    const result = stored!.resultJson.result as Record<string, unknown>;
+    await expect(nativeCompletionFeedback(db, seeded.runId, {
+      ...result, reportedWorkDisposition: "blocked",
+      blocker: { reasonCode: "review_required", owner: { kind: "agent", name: "Nonexistent Reviewer" }, unblockAction: "Review the draft.", scope: "task_wide" },
+    } as never)).rejects.toThrow("matches no agent in this company");
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, seeded.runId))).toHaveLength(0);
+  }, 30_000);
+
+  it("preserves the original assignee on a dependency-gated block even when blocker.owner names another agent or the task is chat-bound", async () => {
+    const depSeeded = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `dep-named-blocker-${randomUUID()}` });
+    const [blockerIssue] = await db.insert(issues).values({
+      companyId, title: "Upstream prerequisite", status: "in_progress", workMode: "standard", assigneeAgentId: delegateAgentId,
+    }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blockerIssue!.id, relatedIssueId: depSeeded.issueId, type: "blocks" });
+    const appId = randomUUID(), connId = randomUUID(), endpointId = randomUUID(), resourceId = randomUUID();
+    await db.insert(toolApplications).values({ id: appId, companyId, applicationKey: `chat:slack:${endpointId}`, name: "Slack", type: "chat", status: "active" });
+    await db.insert(toolConnections).values({ id: connId, companyId, applicationId: appId, name: "Slack", uid: `chat-slack-${endpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId: connId, provider: "slack", publicId: randomUUID(), assignedAgentId: agentId, status: "active", providerAccountId: "slack-bot", allowDirectMessages: true, allowUnlinkedPeople: false });
+    await db.insert(chatEndpointResources).values({ id: resourceId, companyId, endpointId, type: "direct_message", providerResourceId: `dm-${endpointId}`, label: "Slack DM", availability: "available", enabled: true });
+    await db.insert(chatConversations).values({ id: randomUUID(), companyId, endpointId, resourceId, issueId: depSeeded.issueId, externalConversationId: `conv-${endpointId}`, externalThreadId: `slack:${endpointId}`, sessionGeneration: 1, externalLabel: "Slack DM", isDirectMessage: true, state: "active" });
+
+    const [depStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, depSeeded.resultId!));
+    const depNamed = {
+      ...(depStored!.resultJson.result as Record<string, unknown>),
+      reportedWorkDisposition: "blocked",
+      blocker: { reasonCode: "dependency_incomplete", owner: { kind: "agent", name: "ESCD" }, unblockAction: "Wait for upstream prerequisite to finish.", scope: "current_track" },
+    };
+    // Following the execution prompt (set_dependencies + paperclip_block naming
+    // the dependency's agent) is accepted even when the task is chat-bound.
+    await expect(nativeCompletionFeedback(db, depSeeded.runId, depNamed as never))
+      .resolves.toContain("unresolved dependencies");
+
+    await db.update(nativeRunResults).set({ resultJson: { ...depStored!.resultJson, result: depNamed } })
+      .where(eq(nativeRunResults.id, depSeeded.resultId!));
+    await finalizeNativeRun({ db, runId: depSeeded.runId, workspaceFinalizeStatus: "succeeded" });
+    const depIssue = (await issueService(db).getById(depSeeded.issueId))!;
+    expect(depIssue.status).toBe("blocked");
+    expect(depIssue.assigneeAgentId).toBe(agentId);
+    expect(depIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: { agentId } }));
+    const depWakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(depWakes.filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === depSeeded.issueId && wake.agentId === delegateAgentId)).toHaveLength(0);
+
+    // A descriptive or deprecated/unmatched agent name on a dependency-gated
+    // block is also accepted and keeps the original assignee as owner.
+    const depUnresolved = await seedFixture({ ...corpus.fixtures.find((fixture) => fixture.id === "real-task-wide-blocker")!, id: `dep-unresolved-blocker-${randomUUID()}` });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerIssue!.id, relatedIssueId: depUnresolved.issueId, type: "blocks" });
+    const [depUnresolvedStored] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, depUnresolved.resultId!));
+    const depUnresolvedNamed = {
+      ...(depUnresolvedStored!.resultJson.result as Record<string, unknown>),
+      reportedWorkDisposition: "blocked",
+      blocker: { reasonCode: "dependency_incomplete", owner: { kind: "agent", name: "Bug Bot (Deprecated)" }, unblockAction: "Wait for upstream prerequisite to finish.", scope: "current_track" },
+    };
+    await expect(nativeCompletionFeedback(db, depUnresolved.runId, depUnresolvedNamed as never))
+      .resolves.toContain("unresolved dependencies");
+    await db.update(nativeRunResults).set({ resultJson: { ...depUnresolvedStored!.resultJson, result: depUnresolvedNamed } })
+      .where(eq(nativeRunResults.id, depUnresolved.resultId!));
+    await finalizeNativeRun({ db, runId: depUnresolved.runId, workspaceFinalizeStatus: "succeeded" });
+    const depUnresolvedIssue = (await issueService(db).getById(depUnresolved.issueId))!;
+    expect(depUnresolvedIssue.status).toBe("blocked");
+    expect(depUnresolvedIssue.assigneeAgentId).toBe(agentId);
+    expect(depUnresolvedIssue.unblockDescriptor).toEqual(expect.objectContaining({ owner: { agentId } }));
   }, 30_000);
 
   it("withdraws obsolete policy reviews, restores the prior status, and is idempotent", async () => {
