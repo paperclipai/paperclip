@@ -48,7 +48,7 @@ import {
   trustAuthorizationPolicySchema,
 } from "./trust-policy.js";
 import { objectWithoutDefaults } from "./partial.js";
-import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
+import { applyQuestionSetCreationDefaults, questionSetToAskUserQuestionsPayload } from "../question-set.js";
 import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
@@ -2263,7 +2263,9 @@ const createAskUserQuestionsPayloadSchema = z.union([
     ...askUserQuestionsPayloadFields,
     // Do not discard an explicitly supplied conflicting compatibility form.
     questions: z.never().optional(),
-    questionSet: paperclipQuestionSetPayloadSchema,
+    // A canonical-only form leaves the storage choice to Paperclip, so new
+    // choice questions get the default written "Other" answer here.
+    questionSet: z.preprocess(applyQuestionSetCreationDefaults, paperclipQuestionSetPayloadSchema),
   }).transform(({ questions: _questions, ...value }): z.input<typeof createLegacyAskUserQuestionsPayloadSchema> => ({
     ...questionSetToAskUserQuestionsPayload(value.questionSet),
     ...value,

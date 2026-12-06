@@ -7,6 +7,32 @@ function syntheticOptionId(existing: readonly string[], preferred: string): stri
   return candidate;
 }
 
+/**
+ * New choice questions offer a written "Other" answer unless the author sends
+ * `customAnswer: { enabled: false }`. This runs on untrusted creation input,
+ * before validation, so the stored form always states its choice explicitly.
+ */
+export function applyQuestionSetCreationDefaults(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const questionSet = value as Record<string, unknown>;
+  if (!Array.isArray(questionSet.questions)) return value;
+  return {
+    ...questionSet,
+    questions: questionSet.questions.map((question: unknown) => {
+      if (!question || typeof question !== "object" || Array.isArray(question)) return question;
+      const entry = question as Record<string, unknown>;
+      if (entry.answerMode !== "single_select" && entry.answerMode !== "multi_select") return question;
+      if (entry.customAnswer === undefined) return { ...entry, customAnswer: { enabled: true } };
+      const custom = entry.customAnswer;
+      if (custom && typeof custom === "object" && (custom as Record<string, unknown>).enabled === false) {
+        const { customAnswer: _off, ...rest } = entry;
+        return rest;
+      }
+      return question;
+    }),
+  };
+}
+
 /** Project a complete canonical form into the legacy storage/answer contract. */
 export function questionSetToAskUserQuestionsPayload(
   questionSet: PaperclipQuestionSetPayload,
