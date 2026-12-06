@@ -1,23 +1,30 @@
+import { FastResponseHistory } from "../components/fast-responses/FastResponseHistory";
 import { DecisionHistory } from "../components/decision-models/DecisionHistory";
+import { SubscriptionCostCard, SubscriptionTokenUsage } from "../components/SubscriptionCostCard";
+import { subscriptionsApi } from "../api/subscriptions";
 import { useSearchParams } from "@/lib/router";
 import { CostEstimateLabel } from "../components/CostEstimateLabel";
+import { CostAmount } from "../components/CostAmount";
 import { CostByUserTable } from "../components/CostByUserTable";
+import { CostDataQualityNotice } from "../components/CostDataQualityNotice";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type {
-  BudgetPolicySummary,
-  CostByAgentModel,
-  CostByBiller,
-  CostByProviderModel,
-  CostWindowSpendRow,
-  FinanceEvent,
-  QuotaWindow,
-  ProviderQuotaResult,
+import {
+  hidesCompanySection,
+  type BudgetPolicySummary,
+  type CostByAgentModel,
+  type CostByBiller,
+  type CostByProviderModel,
+  type CostWindowSpendRow,
+  type FinanceEvent,
+  type QuotaWindow,
+  type ProviderQuotaResult,
 } from "@paperclipai/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
 import { budgetsApi } from "../api/budgets";
 import { costsApi } from "../api/costs";
+import { agentsApi } from "../api/agents";
 import { BillerSpendCard } from "../components/BillerSpendCard";
 import { BudgetIncidentCard } from "../components/BudgetIncidentCard";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
@@ -32,7 +39,9 @@ import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -41,7 +50,25 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const NO_COMPANY = "__none__";
-export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions";
+export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
+
+export function resolveCostsMainTab(input: {
+  tab: string | null;
+  initialTab: CostsMainTab;
+  lockTab: boolean;
+  hideFastResponsesTab: boolean;
+}): CostsMainTab {
+  const allowedTabs: CostsMainTab[] = input.hideFastResponsesTab
+    ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
+    : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
+  const fallbackTab: CostsMainTab =
+    input.hideFastResponsesTab && input.initialTab === "fast-responses"
+      ? "overview"
+      : input.initialTab;
+  return !input.lockTab && input.tab && allowedTabs.includes(input.tab as CostsMainTab)
+    ? (input.tab as CostsMainTab)
+    : fallbackTab;
+}
 
 export interface CostsProps {
   /** Render inside Audit without a second page-level title or breadcrumb. */
@@ -173,9 +200,28 @@ export function Costs({
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const cloudInstance = useCloudInstance();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const hideFastResponsesTab =
+    cloudInstance?.managed === true ||
+    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
 
   const [searchParams, setSearchParams] = useSearchParams();
-  const [mainTab, setMainTab] = useState<CostsMainTab>(initialTab);
+  const scopedAgentId = searchParams.get("agentId");
+  const { data: scopedAgent, error: scopedAgentError } = useQuery({
+    queryKey: [...queryKeys.agents.detail(scopedAgentId ?? NO_COMPANY), selectedCompanyId],
+    queryFn: () => agentsApi.get(scopedAgentId!, selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId && scopedAgentId),
+  });
+  const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && scopedAgent.adapterConfig.provider === "muse";
+  const [mainTab, setMainTab] = useState<CostsMainTab>(() =>
+    resolveCostsMainTab({
+      tab: searchParams.get("tab"),
+      initialTab,
+      lockTab,
+      hideFastResponsesTab,
+    }),
+  );
   const [activeProvider, setActiveProvider] = useState("all");
   const [activeBiller, setActiveBiller] = useState("all");
   const showSummaryChrome = !(embedded && lockTab && initialTab === "budgets");
@@ -197,9 +243,15 @@ export function Costs({
   }, [embedded, setBreadcrumbs]);
 
   useEffect(() => {
-    const tab = searchParams.get("tab");
-    setMainTab(!lockTab && tab && ["overview", "providers", "billers", "finance", "budgets", "decisions"].includes(tab) ? tab as CostsMainTab : initialTab);
-  }, [initialTab, lockTab, searchParams]);
+    setMainTab(
+      resolveCostsMainTab({
+        tab: searchParams.get("tab"),
+        initialTab,
+        lockTab,
+        hideFastResponsesTab,
+      }),
+    );
+  }, [hideFastResponsesTab, initialTab, lockTab, searchParams]);
 
   const [today, setToday] = useState(() => new Date().toDateString());
   const todayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -227,6 +279,23 @@ export function Costs({
   // boundary. Rolling windows retain identity as their lower bound advances.
   const reportQueryFrom = ["custom", "mtd", "ytd"].includes(preset) ? from || undefined : undefined;
   const reportQueryTo = preset === "custom" ? to || undefined : preset;
+
+  const subscriptionKey = ["cost-subscriptions", companyId, reportQueryFrom, reportQueryTo];
+  const { data: subscriptions, error: subscriptionError } = useQuery({
+    queryKey: subscriptionKey,
+    queryFn: () => subscriptionsApi.report(companyId, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    refetchInterval: 30_000,
+  });
+  const invalidateSubscriptions = () => { void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", companyId] }); };
+  const discoveryCompany = useRef<string | null>(null);
+  const discoverSubscriptions = useMutation({ mutationFn: (id: string) => subscriptionsApi.refresh(id),
+    onSuccess: (_data, id) => { void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", id] }); } });
+  useEffect(() => {
+    if (!selectedCompanyId || !showSummaryChrome || !subscriptions?.canRefresh || discoveryCompany.current === selectedCompanyId) return;
+    discoveryCompany.current = selectedCompanyId;
+    discoverSubscriptions.mutate(selectedCompanyId);
+  }, [selectedCompanyId, showSummaryChrome, subscriptions?.canRefresh, discoverSubscriptions.mutate]);
 
   const { data: budgetData, isLoading: budgetLoading, error: budgetError } = useQuery({
     queryKey: queryKeys.budgets.overview(companyId),
@@ -558,12 +627,6 @@ export function Costs({
     ];
   }, [byBiller]);
 
-  const inferenceTokenTotal =
-    (spendData?.byAgent ?? []).reduce(
-      (sum, row) => sum + row.inputTokens + row.cachedInputTokens + row.outputTokens,
-      0,
-    );
-
   const topFinanceEvents = (financeData?.events ?? []) as FinanceEvent[];
   const budgetPolicies = budgetData?.policies ?? [];
   const activeBudgetIncidents = budgetData?.activeIncidents ?? [];
@@ -572,6 +635,10 @@ export function Costs({
     agent: budgetPolicies.filter((policy) => policy.scopeType === "agent"),
     project: budgetPolicies.filter((policy) => policy.scopeType === "project"),
   }), [budgetPolicies]);
+  const budgetPolicyById = useMemo(
+    () => new Map(budgetPolicies.map((policy) => [policy.policyId, policy])),
+    [budgetPolicies],
+  );
 
   if (!selectedCompanyId) {
     return <EmptyState icon={DollarSign} message="Select an organization to view costs." />;
@@ -581,7 +648,15 @@ export function Costs({
   const showOverviewLoading = spendLoading && customReady;
   const overviewError = !spendData && spendError;
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 max-w-full space-y-6">
+      {scopedAgentError && (
+        <p role="alert" className="text-sm text-destructive">Could not load agent details. Totals below show recorded organization costs.</p>
+      )}
+      {museUsageUnavailable && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {scopedAgent.name}'s Muse activity has no reported usage or cost. Totals below show recorded organization charges only. Paperclip cannot enforce a Muse spend ceiling.
+        </p>
+      )}
       {showSummaryChrome ? (
         <div className="space-y-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -593,7 +668,7 @@ export function Costs({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div data-canonical-toolbar="cost-range" role="toolbar" aria-label="Cost date range" className="flex flex-wrap items-center gap-2">
               {PRESET_KEYS.map((key) => (
                 <Button
                   key={key}
@@ -609,7 +684,7 @@ export function Costs({
           </div>
 
           {preset === "custom" ? (
-            <div className="flex flex-wrap items-center gap-2 border border-border p-3">
+            <div data-canonical-toolbar="cost-dates" className="flex flex-wrap items-center gap-2 border border-border p-3">
               <input
                 type="date"
                 value={customFrom}
@@ -631,13 +706,17 @@ export function Costs({
               Finance headline totals are USD only. Other currencies are listed separately; no exchange-rate conversion is applied.
             </p>
           )}
-          <div className="grid gap-3 lg:grid-cols-4">
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
             <MetricTile
-              label="Inference spend"
-              value={spendData ? formatCents(spendData.summary.spendCents) : "—"}
-              subtitle={`${formatTokens(inferenceTokenTotal)} tokens across request-scoped events`}
+              label="API spend"
+              value={subscriptions ? subscriptions.api.unpricedEventCount === subscriptions.api.eventCount && subscriptions.api.eventCount > 0 ? "—" : formatCents(Number(subscriptions.api.costCents)) : "—"}
+              subtitle={subscriptions ? <div className="space-y-1">
+                <CostEstimateLabel eventCount={subscriptions.api.eventCount} estimatedEventCount={subscriptions.api.estimatedEventCount} />
+                <div><SubscriptionTokenUsage usage={subscriptions.api} /></div>
+              </div> : subscriptionError ? "API usage is unavailable" : "API usage is loading"}
               icon={DollarSign}
             />
+            <SubscriptionCostCard key={companyId} companyId={companyId} report={subscriptions} error={subscriptionError} onChanged={invalidateSubscriptions} />
             <MetricTile
               label="Budget"
               value={activeBudgetIncidents.length > 0 ? String(activeBudgetIncidents.length) : (
@@ -672,19 +751,19 @@ export function Costs({
               icon={ArrowUpRight}
             />
           </div>
-          {spendData?.summary.pricingComplete === false && (
-            <div role="status" className="space-y-1 text-sm text-muted-foreground">
-              {spendData.summary.unpricedEventCount > 0 && (
-                <p>
-                  Costs are unavailable for {spendData.summary.unpricedEventCount} usage {spendData.summary.unpricedEventCount === 1 ? "entry" : "entries"} in this period. Totals include known costs only.
-                </p>
-              )}
-              {spendData.summary.pendingRunCount > 0 && (
-                <p>
-                  {spendData.summary.pendingRunCount} {spendData.summary.pendingRunCount === 1 ? "run is" : "runs are"} awaiting cost data.
-                </p>
-              )}
-            </div>
+          {subscriptions && Number(subscriptions.subscription.costCents) > 0 && <p className="text-sm text-muted-foreground">Subscription accounts also have {formatCents(Number(subscriptions.subscription.costCents))} in recorded usage charges for this period, separate from monthly fees.</p>}
+          {subscriptions && subscriptions.unknown.eventCount > 0 && <p className="text-sm text-muted-foreground">Other billing usage: {formatTokens(subscriptions.unknown.inputTokens + subscriptions.unknown.cachedInputTokens + subscriptions.unknown.outputTokens)} tokens{Number(subscriptions.unknown.costCents) > 0 ? ` · ${formatCents(Number(subscriptions.unknown.costCents))} in recorded charges` : ""}, included in the inference ledger.</p>}
+          {subscriptionError && subscriptions && <p role="status" className="text-sm text-muted-foreground">Showing the last loaded API and subscription usage. Updates will resume automatically.</p>}
+          {discoverSubscriptions.error && <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+            <p>Connected accounts could not be checked. Existing subscription estimates are still shown.</p>
+            {subscriptions?.canRefresh && <Button variant="outline" size="sm" disabled={discoverSubscriptions.isPending}
+              onClick={() => discoverSubscriptions.mutate(companyId)}>Retry account check</Button>}
+          </div>}
+          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
+            <CostDataQualityNotice key={`${companyId}:${reportQueryFrom}:${reportQueryTo}`} companyId={companyId}
+              from={from || undefined} to={to || undefined} reportKey={queryKeys.costs(companyId, reportQueryFrom, reportQueryTo)}
+              unpricedCount={spendData.summary.unpricedEventCount} pendingCount={spendData.summary.pendingRunCount}
+              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0} />
           )}
         </div>
       ) : null}
@@ -700,22 +779,25 @@ export function Costs({
         </p>
       ) : null}
 
-      {!!spendData?.summary.estimatedEventCount && <p role="status" className="text-sm text-muted-foreground">Includes {spendData.summary.estimatedEventCount} estimated {spendData.summary.estimatedEventCount === 1 ? "charge" : "charges"}. Token estimates use published rates and recorded assumptions; provider bills may differ.</p>}
       {incidentMutation.error && <p role="alert" className="text-sm text-destructive">Could not update the budget. Check any pending runs or unpriced usage shown on this page, then try again.</p>}
-      <Tabs value={mainTab} onValueChange={(value) => { setMainTab(value as typeof mainTab); setSearchParams(current => { const next = new URLSearchParams(current); next.set("tab", value); return next; }, { replace: true }); }}>
+      <Tabs className="min-w-0 max-w-full" value={mainTab} onValueChange={(value) => { setMainTab(value as typeof mainTab); setSearchParams(current => { const next = new URLSearchParams(current); next.set("tab", value); return next; }, { replace: true }); }}>
         {!lockTab ? (
-          <TabsList variant="line" className="justify-start">
-            <TabsTrigger value="overview">Overview</TabsTrigger>
-            {!hideBudgetsTab ? <TabsTrigger value="budgets">Budgets</TabsTrigger> : null}
-            <TabsTrigger value="providers">Providers</TabsTrigger>
-            <TabsTrigger value="billers">Billers</TabsTrigger>
-            <TabsTrigger value="finance">Finance</TabsTrigger>
-            <TabsTrigger value="decisions">Decisions</TabsTrigger>
-          </TabsList>
+          <div className="max-w-full overflow-x-auto pb-2">
+            <TabsList variant="line" className="justify-start">
+              <TabsTrigger value="overview">Overview</TabsTrigger>
+              {!hideBudgetsTab ? <TabsTrigger value="budgets">Budgets</TabsTrigger> : null}
+              <TabsTrigger value="providers">Providers</TabsTrigger>
+              <TabsTrigger value="billers">Billers</TabsTrigger>
+              <TabsTrigger value="finance">Finance</TabsTrigger>
+              <TabsTrigger value="decisions">Decisions</TabsTrigger>
+              {!hideFastResponsesTab ? <TabsTrigger value="fast-responses">Fast responses</TabsTrigger> : null}
+            </TabsList>
+          </div>
         ) : null}
 
-        <TabsContent value="decisions" className="mt-4">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
-        <TabsContent value="overview" className="mt-4 space-y-4">
+        {!hideFastResponsesTab ? <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent> : null}
+        <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
+        <TabsContent value="overview" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
           ) : showOverviewLoading ? (
@@ -724,8 +806,8 @@ export function Costs({
             <p className="text-sm text-destructive">Cost data could not be loaded. Please try again shortly.</p>
           ) : (
             <>
-              <div className="grid gap-4 xl:grid-cols-(--gtc-32)">
-                <div className="min-w-0 space-y-4">
+              <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-32)">
+                <div className="min-w-0 max-w-full space-y-4">
                   <Card className="gap-3 py-4">
                     <CardHeader className="gap-0 px-5">
                       <CardTitle className="text-base">By agent</CardTitle>
@@ -756,10 +838,7 @@ export function Costs({
                                   {row.agentStatus === "terminated" ? <StatusBadge status="terminated" /> : null}
                                 </div>
                                 <div className="text-right text-sm tabular-nums">
-                                  <div className="flex flex-wrap items-center justify-end gap-2 font-medium">
-                                    <span>{formatCents(row.costCents)}</span>
-                                    <CostEstimateLabel eventCount={row.eventCount} estimatedEventCount={row.estimatedEventCount} />
-                                  </div>
+                                  <CostAmount costCents={row.costCents} eventCount={row.eventCount} estimatedEventCount={row.estimatedEventCount} />
                                   <div className="text-xs text-muted-foreground">
                                     in {formatTokens(row.inputTokens + row.cachedInputTokens)} ({formatTokens(row.cachedInputTokens)} cached) · out {formatTokens(row.outputTokens)}
                                   </div>
@@ -796,13 +875,12 @@ export function Costs({
                                           </div>
                                         </div>
                                         <div className="text-right tabular-nums">
-                                          <div className="flex flex-wrap items-center justify-end gap-2 font-medium">
-                                            <span>
-                                              {formatCents(modelRow.costCents)}
-                                              <span className="ml-1 font-normal text-muted-foreground">({sharePct}%)</span>
-                                            </span>
-                                            <CostEstimateLabel eventCount={modelRow.eventCount} estimatedEventCount={modelRow.estimatedEventCount} />
-                                          </div>
+                                          <CostAmount
+                                            costCents={modelRow.costCents}
+                                            eventCount={modelRow.eventCount}
+                                            estimatedEventCount={modelRow.estimatedEventCount}
+                                            suffix={<span className="ml-1 font-normal text-muted-foreground">({sharePct}%)</span>}
+                                          />
                                           <div className="text-muted-foreground">
                                             {formatTokens(modelRow.inputTokens + modelRow.cachedInputTokens + modelRow.outputTokens)} tok
                                           </div>
@@ -826,7 +904,7 @@ export function Costs({
                   {userSpendData && <CostByUserTable report={userSpendData} />}
                 </div>
 
-                <div className="space-y-4">
+                <div className="min-w-0 max-w-full space-y-4">
                   <Card className="gap-3 py-4">
                     <CardHeader className="gap-0 px-5">
                       <CardTitle className="text-base">By project</CardTitle>
@@ -841,7 +919,7 @@ export function Costs({
                             className="flex items-center justify-between gap-3 border border-border px-3 py-2 text-sm"
                           >
                             <span className="truncate">{row.projectName ?? row.projectId ?? "Unattributed"}</span>
-                            <span className="font-medium tabular-nums">{formatCents(row.costCents)}</span>
+                            <CostAmount costCents={row.costCents} eventCount={row.eventCount} estimatedEventCount={row.estimatedEventCount} />
                           </div>
                         ))
                       )}
@@ -852,12 +930,26 @@ export function Costs({
               </div>
 
               {activeBudgetIncidents.length > 0 ? (
-                <div className="grid gap-4 xl:grid-cols-2">
-                  {activeBudgetIncidents.slice(0, 2).map((incident) => (
+                <div className="space-y-3">
+                  {policyMutation.error && (
+                    <p role="alert" className="text-sm text-destructive">
+                      Could not update the budget policy. Review your settings and try again.
+                    </p>
+                  )}
+                  <div className="grid gap-4 xl:grid-cols-2">
+                  {activeBudgetIncidents.slice(0, 2).map((incident) => {
+                    const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
+                    return (
                     <BudgetIncidentCard
                       key={incident.id}
                       incident={incident}
-                      isMutating={incidentMutation.isPending}
+                      policy={matchedPolicy}
+                      isMutating={incidentMutation.isPending || policyMutation.isPending}
+                      onAllowUnpricedUsage={matchedPolicy ? () =>
+                        policyMutation.mutate({
+                          summary: matchedPolicy,
+                          changes: { unpricedUsagePolicy: "allow" },
+                        }) : undefined}
                       onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                       onRaiseAndResume={(amount) =>
                         incidentMutation.mutate({
@@ -866,7 +958,9 @@ export function Costs({
                           amount,
                         })}
                     />
-                  ))}
+                    );
+                  })}
+                  </div>
                 </div>
               ) : null}
 
@@ -887,7 +981,7 @@ export function Costs({
           )}
         </TabsContent>
 
-        <TabsContent value="budgets" className="mt-4 space-y-4">
+        <TabsContent value="budgets" className="mt-4 min-w-0 max-w-full space-y-4">
           {policyMutation.error && <p role="alert" className="text-sm text-destructive">Could not update the budget policy. Review your settings and try again.</p>}
           {budgetLoading ? (
             <PageSkeleton variant="costs" />
@@ -933,15 +1027,23 @@ export function Costs({
                   <div>
                     <h2 className="text-lg font-semibold">Active incidents</h2>
                     <p className="text-sm text-muted-foreground">
-                      Resolve hard stops here by raising the budget or explicitly keeping the scope paused.
+                      Raise the budget or keep a hard stop paused. Dismiss a warning when no action is needed.
                     </p>
                   </div>
                   <div className="grid gap-4 xl:grid-cols-2">
-                    {activeBudgetIncidents.map((incident) => (
+                    {activeBudgetIncidents.map((incident) => {
+                      const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
+                      return (
                       <BudgetIncidentCard
                         key={incident.id}
                         incident={incident}
-                        isMutating={incidentMutation.isPending}
+                        policy={matchedPolicy}
+                        isMutating={incidentMutation.isPending || policyMutation.isPending}
+                        onAllowUnpricedUsage={matchedPolicy ? () =>
+                          policyMutation.mutate({
+                            summary: matchedPolicy,
+                            changes: { unpricedUsagePolicy: "allow" },
+                          }) : undefined}
                         onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                         onRaiseAndResume={(amount) =>
                           incidentMutation.mutate({
@@ -950,7 +1052,8 @@ export function Costs({
                             amount,
                           })}
                       />
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -1000,13 +1103,13 @@ export function Costs({
           )}
         </TabsContent>
 
-        <TabsContent value="providers" className="mt-4 space-y-4">
+        <TabsContent value="providers" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
           ) : (
             <>
-              <Tabs value={effectiveProvider} onValueChange={setActiveProvider}>
-                <PageTabBar items={providerTabItems} value={effectiveProvider} />
+              <Tabs className="min-w-0 max-w-full" value={effectiveProvider} onValueChange={setActiveProvider}>
+                <PageTabBar items={providerTabItems} value={effectiveProvider} onValueChange={setActiveProvider} />
 
                 <TabsContent value="all" className="mt-4">
                   {providers.length === 0 ? (
@@ -1061,13 +1164,13 @@ export function Costs({
           )}
         </TabsContent>
 
-        <TabsContent value="billers" className="mt-4 space-y-4">
+        <TabsContent value="billers" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
           ) : (
             <>
-              <Tabs value={effectiveBiller} onValueChange={setActiveBiller}>
-                <PageTabBar items={billerTabItems} value={effectiveBiller} />
+              <Tabs className="min-w-0 max-w-full" value={effectiveBiller} onValueChange={setActiveBiller}>
+                <PageTabBar items={billerTabItems} value={effectiveBiller} onValueChange={setActiveBiller} />
 
                 <TabsContent value="all" className="mt-4">
                   {billers.length === 0 ? (
@@ -1116,7 +1219,7 @@ export function Costs({
           )}
         </TabsContent>
 
-        <TabsContent value="finance" className="mt-4 space-y-4">
+        <TabsContent value="finance" className="mt-4 min-w-0 max-w-full space-y-4">
           {financeData?.summary.providerReportedCentsExact !== undefined && <p className="text-sm text-muted-foreground">Provider API cost reports: {formatCents(financeData.summary.providerReportedCents ?? 0)}. Report totals overlap invoices and run estimates and are shown separately from recorded charges.</p>}
 
           {showCustomPrompt ? (
@@ -1135,8 +1238,8 @@ export function Costs({
                 eventCount={financeData?.summary.eventCount ?? 0}
               />
 
-              <div className="grid gap-4 xl:grid-cols-(--gtc-33)">
-                <div className="space-y-4">
+              <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-33)">
+                <div className="min-w-0 space-y-4">
                   <Card>
                     <CardHeader className="px-5 pt-5 pb-2">
                       <CardTitle className="text-base">By biller</CardTitle>

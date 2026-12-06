@@ -1,3 +1,8 @@
+import { logActivity } from "../services/activity-log.js";
+vi.mock("../services/activity-log.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/activity-log.js")>();
+  return { ...actual, logActivity: vi.fn(actual.logActivity) };
+});
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,7 +11,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, activityLog } from "@paperclipai/db";
+import { createDb, agents, approvals, principalPermissionGrants, authUsers, companies, companyMemberships, dotAgentBindings, activityLog, mcpOauthClients, mcpOauthGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -33,12 +38,40 @@ async function fixture(requireApproval = false) {
   await db.insert(principalPermissionGrants).values({ companyId: company!.id, principalType: "user", principalId: userId, permissionKey: "agents:create" });
   return { userId, companyId: company!.id };
 }
+it.each(["openai_dot", "grok_bot"] as const)("pairs %s with a single pooled connection", async provider => {
+  const f = await fixture();
+  await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
+  const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "External agent", adapterType: "paperclip_runner",
+    status: "active", adapterConfig: { provider } }).returning();
+  const clientId = randomUUID();
+  await db.insert(mcpOauthClients).values({ id: clientId, name: "External agent", redirectUris: ["https://example.test/callback"] });
+  const [grant] = await db.insert(mcpOauthGrants).values({ companyId: f.companyId, userId: f.userId, clientId,
+    resource: "https://example.test/mcp/runner", purpose: "agent", scopes: ["paperclip:agent"] }).returning();
+  const pairing = await dotRunnerBroker(db).createPairing({ companyId: f.companyId, agentId: agent!.id, operatorId: f.userId, provider });
+  const single = createDb(temporary.connectionString, { maxConnections: 1 });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      dotRunnerBroker(single).pair({ grant: grant!, actor: { type: "none" },
+        company: { id: f.companyId, name: "Dot invitation", issuePrefix: "DI", status: "active" } }, pairing.pairingCode),
+      new Promise<never>((_resolve, reject) => { deadline = setTimeout(() => reject(new Error("Pairing did not finish with one connection")), 1000); }),
+    ]);
+    expect(result).toMatchObject({ companyId: f.companyId, agentId: agent!.id, bindingId: pairing.bindingId });
+    const [binding] = await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, pairing.bindingId));
+    expect(binding).toMatchObject({ status: "connected", grantId: grant!.id, pairingCodeHash: null });
+  } finally {
+    clearTimeout(deadline);
+    await single.$client.end({ timeout: 1 });
+    await instanceSettingsService(db).updateExperimental({ enableGrokBot: false, enableNativeRunner: false });
+  }
+});
 it("atomically resumes one pending invite across retries and never persists a pairing secret", async () => {
   const f = await fixture();
   const service = dotInvitationService(db);
   const [a, b] = await Promise.all([service.create(f.companyId, f.userId), service.create(f.companyId, f.userId)]);
   expect(a.agent.id).toBe(b.agent.id);
-  expect(a.agent.status).toBe("idle");
+  expect(a.agent.status).toBe("paused");
+  expect((await db.select().from(agents).where(eq(agents.id, a.agent.id)))[0]!.lifecycleState).toBe("preparing");
   expect(await service.resume(f.companyId, f.userId)).toMatchObject({ agent: { id: a.agent.id } });
   expect(await service.resume(f.companyId, randomUUID())).toBeNull();
   expect(await db.select().from(agents).where(eq(agents.companyId, f.companyId))).toHaveLength(1);
@@ -46,6 +79,26 @@ it("atomically resumes one pending invite across retries and never persists a pa
   const logs = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
   expect(JSON.stringify(logs)).not.toContain(code.pairingCode);
   expect(JSON.stringify(await service.resume(f.companyId, f.userId))).not.toContain(code.pairingCode);
+});
+it("reuses a committed hire when invitation completion must retry", async () => {
+  const f = await fixture(true);
+  const actual = await vi.importActual<typeof import("../services/activity-log.js")>("../services/activity-log.js");
+  vi.mocked(logActivity).mockImplementation(async (...args) => {
+    if (args[1].action === "agent.hire_created") {
+      vi.mocked(logActivity).mockImplementation(actual.logActivity);
+      throw new Error("Invitation audit unavailable");
+    }
+    return actual.logActivity(...args);
+  });
+  const service = dotInvitationService(db);
+  await expect(service.create(f.companyId, f.userId)).rejects.toThrow("Invitation audit unavailable");
+  const before = await db.select().from(agents).where(eq(agents.companyId, f.companyId));
+  expect(before).toHaveLength(1);
+  expect(await service.resume(f.companyId, f.userId)).toBeNull();
+  const retried = await service.create(f.companyId, f.userId);
+  expect(retried.agent.id).toBe(before[0]!.id);
+  expect(await db.select().from(approvals).where(eq(approvals.companyId, f.companyId))).toHaveLength(1);
+  expect(await db.select().from(agents).where(eq(agents.companyId, f.companyId))).toHaveLength(1);
 });
 it("honors hiring approval before issuing a pairing capability", async () => {
   const f = await fixture(true);
@@ -91,7 +144,7 @@ it("keeps invite routes company-scoped and denies viewers and agent actors", asy
   expect(result.status, JSON.stringify(result.body)).toBe(200);
   expect(result.body.agent.id).toBeTruthy();
   expect((await request(app).get(path)).body.agent.id).toBe(result.body.agent.id);
-  expect(await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.status, "idle")))).toHaveLength(1);
+  expect(await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.lifecycleState, "preparing")))).toHaveLength(1);
 });
 
 it("does not trust editable agent metadata as an invitation ownership receipt", async () => {
@@ -101,4 +154,32 @@ it("does not trust editable agent metadata as an invitation ownership receipt", 
   const service = dotInvitationService(db);
   expect(await service.resume(f.companyId, f.userId)).toBeNull();
   expect((await service.create(f.companyId, f.userId)).agent.id).not.toBe(spoof!.id);
+});
+
+it("reports connection setup authority separately from compatibility status", async () => {
+  const f = await fixture();
+  const invite = await dotInvitationService(db).create(f.companyId, f.userId);
+  const app = express();
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.companyId],
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] };
+    next();
+  });
+  app.use(dotRunnerRoutes(db, "https://paperclip.example/mcp/runner"));
+  const path = `/companies/${f.companyId}/agents/${invite.agent.id}/dot-binding`;
+  const cases = [
+    { lifecycleState: "preparing", status: "paused", allowed: true },
+    { lifecycleState: "verifying", status: "paused", allowed: true },
+    { lifecycleState: "ready", status: "idle", allowed: true },
+    { lifecycleState: "paused", status: "paused", allowed: false },
+    { lifecycleState: "pending_approval", status: "pending_approval", allowed: false },
+    { lifecycleState: "terminated", status: "terminated", allowed: false },
+  ] as const;
+  for (const state of cases) {
+    await db.update(agents).set({ lifecycleState: state.lifecycleState, status: state.status }).where(eq(agents.id, invite.agent.id));
+    const result = await request(app).get(path);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ agentStatus: state.status, agentLifecycleState: state.lifecycleState,
+      canConfigureConnection: state.allowed });
+  }
 });

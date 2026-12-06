@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { definePlugin } from "../src/define-plugin.js";
 import {
+  createNotification,
   createRequest,
   createErrorResponse,
   createSuccessResponse,
@@ -23,6 +24,7 @@ import {
   type PluginInvocationContext,
 } from "../src/protocol.js";
 import { isWorkerEntrypoint, startWorkerRpcHost } from "../src/worker-rpc-host.js";
+import { PluginEnvironmentStopError, readEnvironmentStopFailure } from "../src/environment-stop-error.js";
 
 describe("isWorkerEntrypoint", () => {
   const tempRoots: string[] = [];
@@ -70,6 +72,38 @@ describe("isWorkerEntrypoint", () => {
         pathToFileURL(workerPath).toString(),
       ),
     ).toBe(false);
+  });
+});
+
+describe("worker resource lifecycle delivery", () => {
+  it("advertises and dispatches the native lifecycle callback", async () => {
+    const stdin = new PassThrough(), stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({
+      async setup() {},
+      async onResourceLifecycle(event) { return { eventId: event.id, status: "retry" }; },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    async function call(method: string, params: unknown) {
+      const response = new Promise<JsonRpcResponse>(resolve => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message)) { lines.off("line", handler); resolve(message); }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, method)));
+      return response;
+    }
+    try {
+      const initialized = await call("initialize", {
+        manifest: { id: "test.lifecycle", apiVersion: 1, version: "1.0.0", displayName: "Lifecycle", description: "Test", author: "Tests", categories: ["automation"], capabilities: ["events.subscribe"], resourceLifecycle: ["project"], entrypoints: { worker: "worker.js" } },
+        config: {}, databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({ result: { supportedMethods: expect.arrayContaining(["resourceLifecycle"]) } });
+      expect(await call("resourceLifecycle", { id: "17", companyId: "company", resourceType: "project", resourceId: "project", action: "delete", createdAt: "2020-01-01T00:00:00Z" }))
+        .toMatchObject({ result: { eventId: "17", status: "retry" } });
+    } finally { worker.stop(); lines.close(); stdin.destroy(); stdout.destroy(); }
   });
 });
 
@@ -323,6 +357,7 @@ describe("worker configChanged cross-tenant guard", () => {
             reject(
               Object.assign(new Error(response.error.message), {
                 code: response.error.code,
+                data: response.error.data,
               }),
             );
             return;
@@ -369,6 +404,23 @@ describe("worker configChanged cross-tenant guard", () => {
     return { callWorker, initialize, stop };
   }
 
+  it.each([false, true])("advertises a fixed login credential read only with an explicit hook: %s", async supported => {
+    const params = { driverKey: "computer", companyId: "company", environmentId: "environment", providerLeaseId: "login", loginCommandKey: "codex" as const };
+    const worker = makeWorker(definePlugin({
+      async setup() {},
+      ...(supported ? { async onLoginPtyReadCredential(input: typeof params) {
+        expect(input).toEqual(params);
+        return { kind: "auth-file" as const, content: '{"fixture":true}' };
+      } } : {}),
+    }));
+    try {
+      const initialized = await worker.initialize() as { supportedMethods: string[] };
+      expect(initialized.supportedMethods.includes("loginPtyReadCredential")).toBe(supported);
+      if (supported) expect(await worker.callWorker("loginPtyReadCredential", params)).toEqual({ kind: "auth-file", content: '{"fixture":true}' });
+      else await expect(worker.callWorker("loginPtyReadCredential", params)).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED });
+    } finally { worker.stop(); }
+  });
+
   it.each([false, true])("advertises and dispatches stop-only only with an explicit hook: %s", async supported => {
     let releases = 0, stops = 0;
     const worker = makeWorker(definePlugin({ async setup() {},
@@ -383,6 +435,39 @@ describe("worker configChanged cross-tenant guard", () => {
       else await expect(stopped).rejects.toThrow();
       expect(stops).toBe(supported ? 1 : 0);
       expect(releases).toBe(0);
+    } finally { worker.stop(); }
+  });
+
+  it.each([true, false])("forwards only a typed stop failure to the host: %s", async typed => {
+    const worker = makeWorker(definePlugin({ async setup() {},
+      async onEnvironmentStopLease() {
+        throw typed ? new PluginEnvironmentStopError("resource_unrecoverable") : new Error("private provider detail");
+      },
+    }));
+    try {
+      await worker.initialize();
+      const error = await worker.callWorker("environmentStopLease", { driverKey: "fixture", companyId: "company",
+        environmentId: "environment", providerLeaseId: "allocation", config: {} }).catch((caught: unknown) => caught);
+      expect(readEnvironmentStopFailure(error)).toEqual(typed ? { reason: "resource_unrecoverable", terminal: true } : null);
+      expect(JSON.stringify((error as { data?: unknown }).data ?? null)).not.toContain("private");
+    } finally { worker.stop(); }
+  });
+
+  it.each([false, true])("advertises read-only inspection only when implemented: %s", async supported => {
+    let inspections = 0, mutations = 0;
+    const worker = makeWorker(definePlugin({ async setup() {},
+      async onEnvironmentReleaseLease() { mutations++; },
+      async onEnvironmentDestroyLease() { mutations++; },
+      ...(supported ? { async onEnvironmentInspectLease() { inspections++; return { providerLeaseId: "allocation", state: "destroyed" as const }; } } : {}),
+    }));
+    try {
+      const initialized = await worker.initialize() as { supportedMethods: string[] };
+      expect(initialized.supportedMethods.includes("environmentInspectLease")).toBe(supported);
+      const result = worker.callWorker("environmentInspectLease", { driverKey: "fixture", companyId: "company", environmentId: "environment", providerLeaseId: "allocation", config: {} });
+      if (supported) await expect(result).resolves.toEqual({ providerLeaseId: "allocation", state: "destroyed" });
+      else await expect(result).rejects.toThrow();
+      expect(inspections).toBe(supported ? 1 : 0);
+      expect(mutations).toBe(0);
     } finally { worker.stop(); }
   });
 
@@ -519,7 +604,7 @@ describe("worker provider tracer", () => {
   // worker→host traffic. The host injects a `traceparent` on the invocation, so
   // the worker must emit one `span.record` request that echoes the invocation id
   // and carries the span name and attributes.
-  async function runSpanProbe(invocation: PluginInvocationContext) {
+  async function runSpanProbe(invocation: PluginInvocationContext, count=1, capabilities = ["environment.drivers.register"]) {
     const hostToWorker = new PassThrough();
     const workerToHost = new PassThrough();
     const hostReadline = createInterface({ input: workerToHost });
@@ -530,11 +615,13 @@ describe("worker provider tracer", () => {
     const plugin = definePlugin({
       async setup(ctx) {
         ctx.data.register("probe", async () => {
+          for(let index=0;index<count;index++) {
           const span = ctx.tracer.startSpan("pack", {
             attributes: { "paperclip.sandbox.startup.pack.wall_ms": 12 },
           });
           span.setAttribute("paperclip.sandbox.startup.provider", "daytona");
           span.end();
+          }
           return { ok: true };
         });
       },
@@ -588,7 +675,7 @@ describe("worker provider tracer", () => {
           description: "Tracer test",
           author: "Paperclip",
           categories: ["automation"],
-          capabilities: ["environment.drivers.register"],
+          capabilities,
           entrypoints: { worker: "dist/worker.js" },
         },
         config: {},
@@ -616,7 +703,8 @@ describe("worker provider tracer", () => {
     expect(spanRecords).toHaveLength(1);
     const record = spanRecords[0]!;
     expect(record.invocationId).toBe("invocation-a");
-    expect(record.params).toMatchObject({
+    expect(record.params).toMatchObject({name:"plugin.worker"});
+    expect((record.params as {children:unknown[]}).children[0]).toMatchObject({
       name: "pack",
       attributes: {
         "paperclip.sandbox.startup.pack.wall_ms": 12,
@@ -639,6 +727,25 @@ describe("worker provider tracer", () => {
     expect(Number.isFinite(params.startTimeMs)).toBe(true);
     expect(Number.isFinite(params.endTimeMs)).toBe(true);
     expect(params.endTimeMs!).toBeGreaterThanOrEqual(params.startTimeMs!);
+  });
+
+  it("never falls back to per-span IPC after the legacy span budget is exhausted",async()=>{
+    const records=await runSpanProbe({id:"bounded",scope:{companyId:"company-a"},traceparent:"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},300);
+    expect(records).toHaveLength(1);
+    expect((records[0].params as {children:unknown[]}).children).toHaveLength(255);
+  });
+
+  it.each([{ capabilities: [] }, { capabilities: ["companies.read"] }])("does not collect automatic or legacy receipts without a permitted capability: $capabilities", async ({ capabilities }) => {
+    const records = await runSpanProbe({ id: "not-permitted", scope: { companyId: "company-a" },
+      traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" }, 1, capabilities);
+    expect(records).toEqual([]);
+  });
+
+  it("collects receipts for workspace providers without environment-driver permission", async () => {
+    const records = await runSpanProbe({ id: "workspace", scope: { companyId: "company-a" },
+      traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" }, 1, ["workspaces.manage"]);
+    expect(records).toHaveLength(1);
+    expect(records[0].params).toMatchObject({ name: "plugin.worker", children: [{ name: "pack" }] });
   });
 
   it("emits no span.record when the invocation carries no traceparent (tracing off)", async () => {
@@ -785,8 +892,8 @@ describe("worker setup-token pseudo-terminal dispatch", () => {
     let nextRequestId = 1;
 
     // The fake session the opener returns. The test drives its output and exit.
-    let emitOutput: ((chunk: string) => void) | null = null;
-    let resolveWait: ((value: { exitCode: number | null }) => void) | null = null;
+    let emitOutput = null as ((chunk: string) => void) | null;
+    let resolveWait = null as ((value: { exitCode: number | null }) => void) | null;
     const inputs: string[] = [];
     let killed = 0;
     let closed = 0;
@@ -811,6 +918,7 @@ describe("worker setup-token pseudo-terminal dispatch", () => {
         return { workerSessionId: "ws-1" };
       },
       async onLoginPtyInput(params) {
+        expect(params.inputId).toBe("input-1");
         inputs.push(params.data);
       },
       async onLoginPtyStop() {
@@ -897,7 +1005,7 @@ describe("worker setup-token pseudo-terminal dispatch", () => {
 
       // The worker streams output as a notification bound to the worker session id.
       emitOutput?.("prompt output");
-      await callWorker("loginPtyInput", { workerSessionId: "ws-1", data: "browser-code" });
+      await callWorker("loginPtyInput", { workerSessionId: "ws-1", data: "browser-code", inputId: "input-1" });
       await callWorker("loginPtyStop", { workerSessionId: "ws-1" });
       resolveWait?.({ exitCode: 0 });
       await expect(
@@ -940,16 +1048,16 @@ describe("worker duplex channel dispatch", () => {
     let stopped = 0;
     let closed = 0;
 
-    // The plugin declares the four duplex channel handlers. The open returns a
-    // worker session id. The close keys on the host route id and returns a bound
-    // acknowledgement.
+    // The plugin declares the four duplex channel handlers. The open echoes the
+    // host route id and returns a worker session id. The close keys on the host
+    // route id and returns a bound acknowledgement.
     const controllablePlugin = definePlugin({
       async setup() {},
       async onDuplexChannelOpen(params) {
         expect(params.hostRouteId).toBe("route-1");
         expect(params.command).toEqual(["paperclip-bridge"]);
         expect(params.providerLeaseId).toBe("lease-1");
-        return { workerSessionId: "ws-1" };
+        return { hostRouteId: params.hostRouteId, workerSessionId: "ws-1" };
       },
       async onDuplexChannelWrite(params) {
         writes.push(params.data);
@@ -1028,7 +1136,7 @@ describe("worker duplex channel dispatch", () => {
           providerLeaseId: "lease-1",
           command: ["paperclip-bridge"],
         }),
-      ).resolves.toEqual({ workerSessionId: "ws-1" });
+      ).resolves.toEqual({ hostRouteId: "route-1", workerSessionId: "ws-1" });
 
       await callWorker("duplexChannelWrite", { workerSessionId: "ws-1", data: "payload" });
       await callWorker("duplexChannelStop", { workerSessionId: "ws-1" });
@@ -1123,7 +1231,7 @@ describe("AI connection router RPC", () => {
     const reader = createInterface({ input: output });
     const request = { companyId: "company", taskKey: "task", candidates: [], memberOrder: [] };
     let received: unknown;
-    const plugin = definePlugin({ async setup() {}, onRouteAiConnection(params) { received = params; return { kind: "selected", memberId: "authorized-member" }; } });
+    const plugin = definePlugin({ async setup() {}, async onRouteAiConnection(params) { received = params; return { kind: "selected", memberId: "authorized-member" }; } });
     const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
     let sequence = 0;
     const pending = new Map<string, (value: unknown) => void>();
@@ -1138,6 +1246,50 @@ describe("AI connection router RPC", () => {
   });
 });
 
+describe("plugin connector RPC", () => {
+  const connectorManifest = (tools: unknown) => ({ id: "fixture.connector", apiVersion: 1, version: "1.0.0", displayName: "Connector", description: "Fixture",
+    author: "Tests", categories: ["connector"], capabilities: ["connectors.provide"], entrypoints: {},
+    apps: [{ schemaVersion: 1, slug: "records", name: "Records", description: "Records", categories: ["data"], branding: { logoUrl: "/brands/apps/api-key-generic.svg" },
+      urlPatterns: [], methods: [{ key: "default", transport: "plugin", auth: "none", ownershipModes: ["customer"], whenToUse: "Use", guidanceMd: "Use", riskTier: "S1", tools }] }] });
+  async function host(setup: Parameters<typeof definePlugin>[0]["setup"]) {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const worker = startWorkerRpcHost({ plugin: definePlugin({ setup }), stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", line => { const response = parseMessage(line); if (isJsonRpcResponse(response)) { pending.get(String(response.id))?.(response); pending.delete(String(response.id)); } });
+    const call = (method: string, params: unknown) => new Promise<JsonRpcResponse>(resolve => { const id = String(++sequence); pending.set(id, value => resolve(value as JsonRpcResponse)); input.write(serializeMessage(createRequest(method, params, id))); });
+    return { call, stop: () => { worker.stop(); reader.close(); input.destroy(); output.destroy(); } };
+  }
+  const staticTools = { kind: "static", list: [{ name: "lookup", risk: "read", parametersSchema: { type: "object" } }] };
+
+  it("refuses to start when a declared static tool has no handler", async () => {
+    const worker = await host(async () => {});
+    try {
+      const initialized = await worker.call("initialize", { manifest: connectorManifest(staticTools), config: {}, databaseNamespace: null }) as { error?: { message: string } };
+      expect(initialized.error?.message).toContain('declares tool "lookup"');
+    } finally { worker.stop(); }
+  });
+
+  it("routes connector calls and tool lists to their handlers with the connection", async () => {
+    let received: unknown;
+    const worker = await host(async (ctx) => {
+      ctx.connectors.register("records", "lookup", async (params, runCtx) => { received = { params, runCtx }; return { content: "found" }; });
+      ctx.connectors.listTools("records", async (connection) => [{ name: `for_${connection.id}`, risk: "read", parametersSchema: { type: "object" } }]);
+    });
+    try {
+      expect((await worker.call("initialize", { manifest: connectorManifest(staticTools), config: {}, databaseNamespace: null }) as { error?: unknown }).error).toBeUndefined();
+      const connection = { id: "conn", appSlug: "records", methodKey: "default", grantId: "grant", settings: { region: "eu" } };
+      const runContext = { agentId: "agent", runId: "run", companyId: "company", projectId: "", connection };
+      expect((await worker.call("executeTool", { toolName: "lookup", appSlug: "records", parameters: { id: "1" }, runContext }) as { result: unknown }).result).toEqual({ content: "found" });
+      expect(received).toEqual({ params: { id: "1" }, runCtx: runContext });
+      expect((await worker.call("executeTool", { toolName: "lookup", appSlug: "records", parameters: {}, runContext: { ...runContext, connection: undefined } }) as { error?: unknown }).error).toBeTruthy();
+      expect((await worker.call("listConnectorTools", { companyId: "company", appSlug: "records", connection }) as { result: unknown }).result)
+        .toEqual({ tools: [{ name: "for_conn", risk: "read", parametersSchema: { type: "object" } }] });
+    } finally { worker.stop(); }
+  });
+});
+
 describe("Durable lifecycle inbox RPC", () => {
   it("sends company-scoped reads and acknowledgments through the worker SDK", async () => {
     const input = new PassThrough(), output = new PassThrough();
@@ -1146,8 +1298,10 @@ describe("Durable lifecycle inbox RPC", () => {
     const event = { id: "7", companyId: "company-a", resourceType: "agent", resourceId: "agent-a", action: "pause", createdAt: new Date(0).toISOString() };
     const plugin = definePlugin({ async setup(ctx) {
       ctx.data.register("drain", async ({ companyId }) => {
-        const events = await ctx.events.listLifecycle(companyId!, 10, "6");
-        await ctx.events.acknowledgeLifecycle(companyId!, events[0].id);
+        if (typeof companyId !== "string") throw new Error("companyId is required");
+        const events = await ctx.events.listLifecycle(companyId, 10, "6");
+        await ctx.events.acknowledgeLifecycle(companyId, events[0].id);
+        await ctx.agents.getRuntime("agent-a", companyId, "environment-a", true);
         return events;
       });
     } });
@@ -1170,12 +1324,247 @@ describe("Durable lifecycle inbox RPC", () => {
       input.write(serializeMessage(createRequest(method, params, id)));
     });
     try {
-      await call("initialize", { manifest: { id: "fixture.lifecycle", apiVersion: 1, version: "1.0.0", displayName: "Lifecycle", description: "Fixture", author: "Tests", categories: ["automation"], capabilities: ["events.subscribe"], entrypoints: {} }, config: {}, databaseNamespace: null });
+      await call("initialize", { manifest: { id: "fixture.lifecycle", apiVersion: 1, version: "1.0.0", displayName: "Lifecycle", description: "Fixture", author: "Tests", categories: ["automation"], capabilities: ["events.subscribe", "agents.lifecycle.manage"], entrypoints: {} }, config: {}, databaseNamespace: null });
       expect((await call("getData", { key: "drain", companyId: "company-a", params: {} }) as { result: unknown }).result).toEqual([event]);
       expect(calls).toEqual([
         { method: "events.listLifecycle", params: { companyId: "company-a", limit: 10, afterId: "6" } },
         { method: "events.acknowledgeLifecycle", params: { companyId: "company-a", eventId: "7" } },
+        { method: "agents.getRuntime", params: { companyId: "company-a", agentId: "agent-a", environmentId: "environment-a", installEnvironmentSkills: true } },
       ]);
     } finally { worker.stop(); reader.close(); input.destroy(); output.destroy(); }
+  });
+});
+
+describe("worker invocation stamp lifetime", () => {
+  type StampedCall = { label: string; invocationId?: string };
+
+  const MANIFEST = {
+    id: "paperclip.invocation-stamp-test",
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Invocation stamp test",
+    description: "Invocation stamp test",
+    author: "Paperclip",
+    categories: ["automation"],
+    capabilities: ["events.subscribe"],
+    entrypoints: { worker: "dist/worker.js" },
+  };
+
+  function startProbe(plugin: Parameters<typeof startWorkerRpcHost>[0]["plugin"]) {
+    const hostToWorker = new PassThrough();
+    const workerToHost = new PassThrough();
+    const hostReadline = createInterface({ input: workerToHost });
+    const pending = new Map<string, (response: JsonRpcResponse) => void>();
+    const stateCalls: StampedCall[] = [];
+    const logNotifications: StampedCall[] = [];
+    let nextRequestId = 1;
+
+    const worker = startWorkerRpcHost({ plugin, stdin: hostToWorker, stdout: workerToHost });
+
+    hostReadline.on("line", (line) => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message)) {
+        pending.get(String(message.id))?.(message);
+        pending.delete(String(message.id));
+        return;
+      }
+      const invocationId = (message as { paperclipInvocationId?: string }).paperclipInvocationId;
+      if (isJsonRpcRequest(message)) {
+        if (message.method === "state.get") {
+          stateCalls.push({
+            label: String((message.params as { stateKey?: string }).stateKey),
+            invocationId,
+          });
+        }
+        hostToWorker.write(serializeMessage(createSuccessResponse(message.id, null)));
+        return;
+      }
+      if ((message as { method?: string }).method === "execute.log") {
+        logNotifications.push({
+          label: String((message as { params?: { chunk?: string } }).params?.chunk),
+          invocationId,
+        });
+      }
+    });
+
+    const callWorker = (method: string, params: unknown, inv?: PluginInvocationContext) => {
+      const id = `host-${nextRequestId++}`;
+      const result = new Promise<unknown>((resolve, reject) => {
+        pending.set(id, (response) => {
+          if ("error" in response && response.error) {
+            reject(new Error(response.error.message));
+            return;
+          }
+          resolve((response as { result?: unknown }).result);
+        });
+      });
+      hostToWorker.write(serializeMessage({
+        ...createRequest(method, params, id),
+        ...(inv ? { paperclipInvocation: inv } : {}),
+      }));
+      return result;
+    };
+
+    const notifyWorker = (method: string, params: unknown, inv?: PluginInvocationContext) => {
+      hostToWorker.write(serializeMessage({
+        ...createNotification(method, params),
+        ...(inv ? { paperclipInvocation: inv } : {}),
+      }));
+    };
+
+    const initialize = () => callWorker("initialize", {
+      manifest: MANIFEST,
+      config: {},
+      instanceInfo: { instanceId: "test", hostVersion: "0.0.0" },
+      apiVersion: 1,
+    });
+
+    const stop = () => {
+      worker.stop();
+      hostReadline.close();
+      hostToWorker.destroy();
+      workerToHost.destroy();
+    };
+
+    return { callWorker, notifyWorker, initialize, stateCalls, logNotifications, stop };
+  }
+
+  function timerArmingPlugin() {
+    let settleTimer: () => void = () => {};
+    const timerFired = new Promise<void>((resolve) => { settleTimer = resolve; });
+
+    const plugin = definePlugin({
+      async setup(ctx) {
+        const readState = (stateKey: string) => ctx.state.get({
+          scopeKind: "company",
+          scopeId: "company-a",
+          namespace: "probe",
+          stateKey,
+        });
+        const handler = async () => {
+          await readState("in-handler");
+          setTimeout(() => {
+            void readState("after-handler")
+              .catch(() => undefined)
+              .then(() => {
+                ctx.execution.log("stdout", "after-handler");
+                settleTimer();
+              });
+          }, 0);
+        };
+        ctx.data.register("probe", async () => {
+          await handler();
+          return { ok: true };
+        });
+        ctx.events.on("plugin.probe", handler);
+      },
+    });
+
+    return { plugin, timerFired };
+  }
+
+  const PROBE_EVENT = {
+    eventId: "11111111-2222-4333-8444-555555555555",
+    eventType: "plugin.probe" as const,
+    occurredAt: "2026-10-25T00:00:00.000Z",
+    companyId: "company-a",
+    payload: {},
+  };
+
+  it("stamps a host call made inside the handler and leaves the timer's call unstamped", async () => {
+    const { plugin, timerFired } = timerArmingPlugin();
+    const probe = startProbe(plugin);
+    try {
+      await probe.initialize();
+      await probe.callWorker(
+        "getData",
+        { key: "probe", companyId: "company-a", params: {} },
+        { id: "invocation-a", scope: { companyId: "company-a" } },
+      );
+      await timerFired;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(probe.stateCalls).toEqual([
+        { label: "in-handler", invocationId: "invocation-a" },
+        { label: "after-handler", invocationId: undefined },
+      ]);
+      expect(probe.logNotifications).toEqual([
+        { label: "after-handler", invocationId: undefined },
+      ]);
+    } finally {
+      probe.stop();
+    }
+  });
+
+  it("leaves the timer's call unstamped when the handler was reached by an event notification", async () => {
+    const { plugin, timerFired } = timerArmingPlugin();
+    const probe = startProbe(plugin);
+    try {
+      await probe.initialize();
+      probe.notifyWorker(
+        "onEvent",
+        { event: PROBE_EVENT },
+        { id: "invocation-b", scope: { companyId: "company-a" } },
+      );
+      await timerFired;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(probe.stateCalls).toEqual([
+        { label: "in-handler", invocationId: "invocation-b" },
+        { label: "after-handler", invocationId: undefined },
+      ]);
+    } finally {
+      probe.stop();
+    }
+  });
+
+  it("keeps the stamp on a still-running invocation after another with the same id finishes", async () => {
+    let releaseSlow: () => void = () => {};
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+
+    const plugin = definePlugin({
+      async setup(ctx) {
+        const readState = (stateKey: string) => ctx.state.get({
+          scopeKind: "company",
+          scopeId: "company-a",
+          namespace: "probe",
+          stateKey,
+        });
+        ctx.data.register("fast", async () => {
+          await readState("fast");
+          return { ok: true };
+        });
+        ctx.data.register("slow", async () => {
+          await slowGate;
+          await readState("slow-after-fast");
+          return { ok: true };
+        });
+      },
+    });
+
+    const probe = startProbe(plugin);
+    try {
+      await probe.initialize();
+      const sameId = () => ({ id: "invocation-shared", scope: { companyId: "company-a" } });
+      const slow = probe.callWorker(
+        "getData",
+        { key: "slow", companyId: "company-a", params: {} },
+        sameId(),
+      );
+      await probe.callWorker(
+        "getData",
+        { key: "fast", companyId: "company-a", params: {} },
+        sameId(),
+      );
+      releaseSlow();
+      await slow;
+
+      expect(probe.stateCalls).toEqual([
+        { label: "fast", invocationId: "invocation-shared" },
+        { label: "slow-after-fast", invocationId: "invocation-shared" },
+      ]);
+    } finally {
+      probe.stop();
+    }
   });
 });
