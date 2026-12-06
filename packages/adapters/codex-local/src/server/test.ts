@@ -38,7 +38,7 @@ import {
   resolveCodexAuthCacheEntryPath,
   selectVendCredential,
 } from "./codex-auth-cache.js";
-import { resolveCodexExecutionEngineForRun, testCodexAcpEnvironment } from "./acp.js";
+import { resolveCodexAcpBundledCliPath, resolveCodexExecutionEngineForRun, testCodexAcpEnvironment } from "./acp.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import { checkCodexCliVersionForModel, codexHelloProbeModelRejectionCheck } from "./cli-version.js";
 
@@ -342,22 +342,35 @@ export async function testEnvironment(
   for (const [key, value] of Object.entries(envConfig)) {
     if (typeof value === "string") env[key] = value;
   }
+  const codexAcpProbe = config.codexAcpProbe === true;
+  const envCodexPath = isNonEmpty(env.CODEX_PATH) ? env.CODEX_PATH.trim() : null;
+  const bundledAcpCodex = codexAcpProbe && !targetIsRemote && !envCodexPath
+    ? resolveCodexAcpBundledCliPath()
+    : null;
+  const probeTarget = codexAcpProbe
+    ? envCodexPath
+      ? { command: envCodexPath, argsPrefix: [] as string[], isCodexCli: true }
+      : bundledAcpCodex
+      ? { command: process.execPath, argsPrefix: [bundledAcpCodex], isCodexCli: true }
+      : { command, argsPrefix: [] as string[], isCodexCli: commandLooksLike(command, "codex") }
+    : { command, argsPrefix: [] as string[], isCodexCli: commandLooksLike(command, "codex") };
+  const probeCommand = probeTarget.command;
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
     adapterKey: "codex",
     installCommand: SANDBOX_INSTALL_COMMAND,
-    detectCommand: command,
+    detectCommand: probeCommand,
     env,
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(probeCommand, target, cwd, runtimeEnv);
     checks.push({
       code: "codex_command_resolvable",
       level: "info",
-      message: `Command is executable: ${command}`,
+      message: `Command is executable: ${probeCommand}`,
     });
   } catch (err) {
     checks.push({
@@ -365,7 +378,7 @@ export async function testEnvironment(
       ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Command is not executable",
-      detail: command,
+      detail: probeCommand,
     });
   }
 
@@ -416,11 +429,12 @@ export async function testEnvironment(
   // hides the real gap: the CLI (often a stale sandbox image), not the account.
   let detectedCliVersion: string | null = null;
   let configuredModelIsCompatible = true;
-  if (canRunProbe && commandLooksLike(command, "codex")) {
+  if (canRunProbe && probeTarget.isCodexCli) {
     const versionCheck = await checkCodexCliVersionForModel({
       runId,
       model: asString(config.model, ""),
-      command,
+      command: probeCommand,
+      argsPrefix: probeTarget.argsPrefix,
       target,
       cwd,
       env,
@@ -438,12 +452,12 @@ export async function testEnvironment(
       message: "Skipped hello probe because the installed Codex CLI cannot use the configured model.",
     });
   } else if (canRunProbe) {
-    if (!commandLooksLike(command, "codex")) {
+    if (!probeTarget.isCodexCli) {
       checks.push({
         code: "codex_hello_probe_skipped_custom_command",
         level: "info",
         message: "Skipped hello probe because command is not `codex`.",
-        detail: command,
+        detail: probeCommand,
         hint: "Use the `codex` CLI command to run the automatic login and installation probe.",
       });
     } else {
@@ -454,7 +468,7 @@ export async function testEnvironment(
       // A connection test needs one small response, not plugin catalog sync,
       // repository instructions, or a durable session. Keep provider/model
       // configuration intact while removing unrelated startup work.
-      const args = [...execArgs.args];
+      const args = [...probeTarget.argsPrefix, ...execArgs.args];
       args.splice(args.length - 1, 0,
         "-c", "features.plugins=false",
         "-c", "features.remote_plugin=false",
@@ -497,7 +511,7 @@ export async function testEnvironment(
         target,
         targetIsRemote,
         cwd,
-        command,
+        command: probeCommand,
         args,
         env,
         probeApiKey,

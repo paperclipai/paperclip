@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -490,6 +491,16 @@ function sandboxTargetHasProcessSessionBridge(
   target: ReturnType<typeof readAdapterExecutionTarget>,
 ): boolean {
   return target?.kind === "remote" && target.transport === "sandbox" && Boolean(target.runner);
+}
+
+export function resolveCodexAcpBundledCliPath(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const acpEntry = req.resolve("@agentclientprotocol/codex-acp");
+    return createRequire(acpEntry).resolve("@openai/codex/bin/codex.js");
+  } catch {
+    return null;
+  }
 }
 
 async function resolveCodexAcpCommandForTarget(
