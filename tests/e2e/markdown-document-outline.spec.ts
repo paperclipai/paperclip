@@ -214,3 +214,148 @@ test("mobile Classic keeps the heading and Contents button below the sticky brea
     await request.delete(`/api/companies/${company.id}`);
   }
 });
+
+async function editFixture(page: Page, request: APIRequestContext, layout: "main" | "side", mobile: boolean) {
+  const { issue, url } = await documentFixture(page, request, layout);
+  await page.goto(layout === "main" ? url : url + "#document-notes");
+  if (layout === "side") {
+    if (mobile) {
+      const drawer = page.getByTestId("mobile-task-side-panel");
+      await drawer.getByRole("button", { name: /^Switch tabs/ }).tap({ timeout: 7000 });
+      await page.getByRole("dialog", { name: "Open tabs", exact: true }).getByRole("button", { name: "Artifacts", exact: true }).tap({ timeout: 7000 });
+    } else {
+      await page.getByRole("tab", { name: "Artifacts", exact: true }).click();
+    }
+  }
+  const doc = page.locator("#document-notes");
+  await doc.getByRole("button", { name: "Document actions", exact: true }).click({ timeout: 7000 });
+  await page.getByRole("menuitem", { name: "Edit document", exact: true }).click();
+  const editor = doc.locator(".paperclip-mdxeditor-content[contenteditable=true]");
+  await expect(editor).toBeVisible();
+  return { issue, doc, editor };
+}
+
+async function selectEditorText(target: Locator, collapse = false) {
+  await target.evaluate((element, atEnd) => {
+    const editor = element.closest<HTMLElement>("[contenteditable=true]");
+    const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode();
+    if (!editor || !text) throw new Error("Missing editable heading");
+    editor.focus({ preventScroll: true });
+    const end = text.textContent?.length ?? 0;
+    getSelection()?.setBaseAndExtent(text, atEnd ? end : 0, text, end);
+  }, collapse);
+}
+
+for (const mode of ["main", "side", "mobile"] as const) {
+  test(`editing outline navigates without saving or moving the selection (${mode})`, async ({ browser, request }) => {
+    const mobile = mode === "mobile";
+    const context = await browser.newContext({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 950 },
+      isMobile: mobile, hasTouch: mobile,
+    });
+    try {
+      const page = await context.newPage();
+      const { issue, doc, editor } = await editFixture(page, request, mode === "main" ? "main" : "side", mobile);
+      const writes: string[] = [];
+      const endpoint = `/api/issues/${issue.id}/documents/notes`;
+      page.on("request", request => {
+        if (request.method() === "PUT" && new URL(request.url()).pathname === endpoint) writes.push(request.method());
+      });
+      const first = editor.getByRole("heading", { name: "Document start", exact: true });
+      await selectEditorText(first);
+      const button = doc.getByRole("button", { name: "Document contents", exact: true });
+      const dialog = popup(page);
+      const target = editor.getByRole("heading", { name: "Repeated heading", exact: true }).nth(1);
+      const scrollPosition = () => target.evaluate(el => {
+        for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+          if (parent.scrollHeight > parent.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(parent).overflowY)) {
+            return { top: el.getBoundingClientRect().top, owner: parent.scrollTop, window: window.scrollY };
+          }
+        }
+        return { top: el.getBoundingClientRect().top, owner: window.scrollY, window: window.scrollY };
+      });
+      const before = await scrollPosition();
+      if (mobile) {
+        const box = (await button.boundingBox())!;
+        expect(box.width).toBeGreaterThanOrEqual(44);
+        await button.tap({ timeout: 7000 });
+        await expect(dialog).toBeVisible();
+        const menuBox = (await dialog.boundingBox())!;
+        expect(menuBox.x).toBeGreaterThanOrEqual(0);
+        expect(menuBox.x + menuBox.width).toBeLessThanOrEqual(391);
+        const outside = await editor.evaluate((body, popupBounds) => {
+          const bounds = body.getBoundingClientRect();
+          for (const y of [innerHeight - 80, innerHeight - 140, innerHeight - 200, innerHeight - 260]) {
+            for (const x of [bounds.left + 35, bounds.right - 30]) {
+              const hit = document.elementFromPoint(x, y);
+              const outside = x < popupBounds.x - 16 || x > popupBounds.x + popupBounds.width + 16 ||
+                y > popupBounds.y + popupBounds.height + 16;
+              if (outside && hit && body.contains(hit) && !hit.closest("button, a")) return { x, y };
+            }
+          }
+          return null;
+        }, menuBox);
+        expect(outside).not.toBeNull();
+        await page.touchscreen.tap(outside!.x, outside!.y);
+        await expect(dialog).toHaveCount(0);
+        await expect(editor).toBeFocused();
+        await selectEditorText(first);
+        await button.tap({ timeout: 7000 });
+      } else if (mode === "main") {
+        await button.focus();
+        await page.keyboard.press("Enter");
+        await expect(dialog.getByRole("button", { name: "Document start", exact: true })).toBeFocused();
+      } else {
+        await button.hover();
+      }
+      await expect(dialog).toBeVisible();
+      const section = dialog.getByRole("button", { name: "Repeated heading", exact: true }).nth(1);
+      if (mobile) await section.tap({ timeout: 7000 });
+      else if (mode === "main") { await section.focus(); await page.keyboard.press("Enter"); }
+      else await section.click();
+      await expect(dialog).toHaveCount(0);
+      await expect(target).toBeInViewport();
+      const after = await scrollPosition();
+      expect(after.top).toBeLessThan(before.top - 300);
+      expect(after.owner).toBeGreaterThan(before.owner + 300);
+      if (mode !== "main") expect(after.window).toBe(before.window);
+      await expect(editor).toBeFocused();
+      expect(await page.evaluate(() => getSelection()?.toString())).toBe("Document start");
+      expect(writes).toEqual([]);
+      expect((await json(await request.get(endpoint))).body).toBe(md);
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test("editing outline tracks live headings and preserves undo", async ({ page, request }) => {
+  const { doc, editor } = await editFixture(page, request, "main", false);
+  const first = editor.getByRole("heading", { name: "Document start", exact: true });
+  const button = doc.getByRole("button", { name: "Document contents", exact: true });
+  const menu = popup(page);
+  await selectEditorText(first);
+  await page.keyboard.insertText("Renamed section");
+  await expect(editor.getByRole("heading", { name: "Renamed section", exact: true })).toBeVisible();
+  await button.hover();
+  await expect(menu.getByRole("button", { name: "Renamed section", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Document start", exact: true })).toHaveCount(0);
+  await menu.getByRole("button", { name: "Section 3", exact: true }).click();
+  await expect(editor).toBeFocused();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(first).toBeAttached();
+  await first.scrollIntoViewIfNeeded();
+  await selectEditorText(first, true);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("## ");
+  await page.keyboard.type("Additional heading");
+  const added = editor.getByRole("heading", { name: "Additional heading", exact: true });
+  await expect(added).toBeAttached();
+  await button.hover();
+  await expect(menu.getByRole("button", { name: "Additional heading", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await selectEditorText(added);
+  await page.keyboard.press("Backspace");
+  await button.hover();
+  await expect(menu.getByRole("button", { name: "Additional heading", exact: true })).toHaveCount(0);
+});
