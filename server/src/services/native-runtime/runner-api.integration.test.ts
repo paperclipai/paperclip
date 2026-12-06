@@ -1027,6 +1027,86 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     } })).toMatchObject({ ok: true });
   });
 
+  it.each([false, true])("handles a waiting authenticated comment read (cancelled: %s)", async cancelled => {
+    const fixture = await server.fixture();
+    const readRunId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({
+      id: readRunId, companyId: fixture.companyId, agentId: fixture.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: fixture.blockerId, contextSnapshot: { issueId: fixture.blockerId },
+    });
+    await server.db.update(issues).set({ executionRunId: readRunId, status: "in_progress" }).where(eq(issues.id, fixture.blockerId));
+    const reader = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, runId: readRunId, issueId: fixture.blockerId });
+    const body = "a".repeat(32_000) + "end-of-comment";
+    await fixture.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: "POST /api/issues/{id}/comments", pathParams: { id: fixture.issueId }, body: { body },
+    } });
+
+    const holds = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const occupied = Promise.withResolvers<void>();
+    const putFile = server.storage.putFile.bind(server.storage);
+    let saves = 0;
+    const storage = vi.spyOn(server.storage, "putFile").mockImplementation(async input => {
+      if (input.namespace === "runner-api" && saves < holds.length) {
+        const hold = holds[saves++];
+        if (saves === holds.length) occupied.resolve();
+        await hold.promise;
+      }
+      return putFile(input);
+    });
+    const read = (authority: PaperclipRunnerToolAuthority) => authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: "GET /api/issues/{id}/comments", pathParams: { id: fixture.issueId },
+    } });
+    const holders = [read(fixture.authority), read(fixture.authority)];
+    const fetchActual = globalThis.fetch;
+    const responded = Promise.withResolvers<void>();
+    let dispatched = 0;
+    const network = vi.spyOn(globalThis, "fetch");
+    let pending: Promise<unknown> | undefined;
+    try {
+      await Promise.race([occupied.promise, ...holders]);
+      network.mockImplementation(async (url, init) => {
+        const response = await fetchActual(url, init);
+        if (String(url) === `${fixture.apiUrl}/api/issues/${fixture.issueId}/comments` && init?.method === "GET") {
+          dispatched++;
+          responded.resolve();
+        }
+        return response;
+      });
+      pending = read(reader);
+      await Promise.race([responded.promise, pending]);
+      // Keep both slots occupied long enough for the baseline's fail-fast path
+      // to return, then release exactly one while the new path is waiting.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([pending, new Promise<void>(resolve => { timer = setTimeout(resolve, 150); })]);
+      } finally { clearTimeout(timer); }
+      if (cancelled) {
+        await server.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, readRunId));
+      }
+      holds[0].resolve();
+      const result: any = await pending;
+      expect(dispatched).toBe(1);
+      if (cancelled) {
+        expect(result).toMatchObject({ ok: false, outcome: "read_failed" });
+        const reservations = await server.db.select().from(runnerApiResponseReservations).where(eq(runnerApiResponseReservations.runId, readRunId));
+        expect(reservations).toHaveLength(0);
+        return;
+      }
+      expect(result, result.error).toMatchObject({ ok: true, status: 200, artifact: { artifactId: expect.any(String) } });
+      const [saved] = await server.db.select().from(assets).where(eq(assets.id, result.artifact.artifactId));
+      expect(saved.companyId).toBe(fixture.companyId);
+      const object = await server.storage.getObject(fixture.companyId, saved.objectKey);
+      const chunks: Buffer[] = [];
+      for await (const chunk of object.stream) chunks.push(chunk);
+      expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual([expect.objectContaining({ body })]);
+    } finally {
+      for (const hold of holds) hold.resolve();
+      await Promise.allSettled([...holders, pending]);
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
   it("reserves the run budget atomically across simultaneous captures", async () => {
     const fixture = await server.fixture();
     const used = RUNNER_API_RESPONSE_RUN_MAX_BYTES - RUNNER_API_RESPONSE_MAX_BYTES;
