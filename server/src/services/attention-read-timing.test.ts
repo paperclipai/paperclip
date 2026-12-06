@@ -276,4 +276,80 @@ describe("attention read & history timing", () => {
       expect(timing.header()).toContain("attention_enrichment;dur=");
     },
   );
+
+  it("emits foldable review-liveness OTel child spans without adding sub-phases to Server-Timing", async () => {
+    const timing = createAttentionReadTiming();
+
+    // Endpoint unset -> strict no-op, header stays compact.
+    await timing.run({ "attention.read.mode": "summary" }, async () => {
+      await timing.time("lane_review_liveness", async () => {
+        await timing.traceReviewLiveness("active_runs", async () => "ok");
+      });
+    });
+    expect(otel.getTracer).not.toHaveBeenCalled();
+    expect(timing.header()).toContain("attention_lane_review_liveness;dur=");
+    expect(timing.header()).not.toContain("active_runs");
+
+    // Endpoint configured -> foldable child spans under lane_review_liveness and external_waits.
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    const tracedTiming = createAttentionReadTiming();
+    await tracedTiming.run({ "attention.read.mode": "summary" }, async () => {
+      await tracedTiming.time("sources", async () => {
+        await tracedTiming.time("lane_review_liveness", async (setLaneAttrs) => {
+          setLaneAttrs({ "attention.read.review_liveness.input_count": 4 });
+          await tracedTiming.traceReviewLiveness(
+            "load_issues",
+            async () => undefined,
+            {
+              "attention.read.review_liveness.skipped_issue_refetch": true,
+              "attention.read.review_liveness.active_review_count": 4,
+              "attention.read.review_liveness.row_count": -5,
+            },
+          );
+          await tracedTiming.traceReviewLiveness("external_waits", async (setWaitAttrs) => {
+            await tracedTiming.traceReviewLiveness("external_waits.candidates", async (setSubAttrs) => {
+              setSubAttrs({ "attention.read.review_liveness.row_count": 2 });
+            });
+            await tracedTiming.traceReviewLiveness("external_waits.chat_authorization", async (setSubAttrs) => {
+              setSubAttrs({ "attention.read.review_liveness.row_count": 1 });
+            });
+            setWaitAttrs({ "attention.read.review_liveness.row_count": 1 });
+          }, { "attention.read.review_liveness.external_wait_candidate_count": 3 });
+        });
+      });
+    });
+
+    expect(otel.recorded.map((span) => [span.name, span.parentName, span.ended])).toEqual([
+      ["attention.read", null, true],
+      ["attention.read.sources", "attention.read", true],
+      ["attention.read.lane_review_liveness", "attention.read.sources", true],
+      ["attention.read.lane_review_liveness.load_issues", "attention.read.lane_review_liveness", true],
+      ["attention.read.lane_review_liveness.external_waits", "attention.read.lane_review_liveness", true],
+      [
+        "attention.read.lane_review_liveness.external_waits.candidates",
+        "attention.read.lane_review_liveness.external_waits",
+        true,
+      ],
+      [
+        "attention.read.lane_review_liveness.external_waits.chat_authorization",
+        "attention.read.lane_review_liveness.external_waits",
+        true,
+      ],
+    ]);
+    expect(otel.recorded[2]?.attributes).toEqual({
+      "attention.read.review_liveness.input_count": 4,
+    });
+    expect(otel.recorded[3]?.attributes).toEqual({
+      "attention.read.review_liveness.skipped_issue_refetch": true,
+      "attention.read.review_liveness.active_review_count": 4,
+    });
+    expect(otel.recorded[4]?.attributes).toEqual({
+      "attention.read.review_liveness.external_wait_candidate_count": 3,
+      "attention.read.review_liveness.row_count": 1,
+    });
+    const header = tracedTiming.header();
+    expect(header).toContain("attention_lane_review_liveness;dur=");
+    expect(header).not.toContain("load_issues");
+    expect(header).not.toContain("external_waits");
+  });
 });

@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
-import { queryKeys } from "../lib/queryKeys";
+import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
 import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
@@ -2769,6 +2769,12 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       queryKeys.agents.list(companyId),
       queryKeys.liveRuns(companyId),
       [...queryKeys.attention(companyId), "viewer", "summary"] as const,
+      queryKeys.access.currentBoardAccess,
+      [...queryKeys.access.currentBoardAccess, "viewer"] as const,
+      queryKeys.companies.list("viewer"),
+      queryKeys.primaryAgent.mine(companyId, "viewer"),
+      queryKeys.cloudInference.status(companyId),
+      queryKeys.resourceMemberships.mine(companyId),
       queryKeys.projects.list(companyId),
       queryKeys.approvals.list(companyId),
       queryKeys.access.joinRequests(companyId),
@@ -2782,13 +2788,17 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     // Per-entity queries, restored-only saved reads, stale boot reads (>10s), and on-surface /decisions feed still reconcile.
     expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: [...queryKeys.access.currentBoardAccess, "viewer"], state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.companies.list("viewer"), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.primaryAgent.mine(companyId, "viewer"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.cloudInference.status(companyId), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: { data: [], dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
     expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: false })).toBe(false);
   });
 
-  it("classifies attention surfaces and direct attention live events accurately", () => {
-    const { isAttentionSurfaceLocation, isDirectAttentionLiveEvent } = __liveUpdatesTestUtils;
+  it("classifies attention surfaces, inbox/mine locations, and direct attention live events accurately", () => {
+    const { isAttentionSurfaceLocation, isDirectAttentionLiveEvent, isInboxMineLocation } = __liveUpdatesTestUtils;
     expect(isAttentionSurfaceLocation("/DEMO/decisions", "")).toBe(true);
     expect(isAttentionSurfaceLocation("/DEMO/decisions/queues/ops", "")).toBe(true);
     expect(isAttentionSurfaceLocation("/decisions", "")).toBe(true);
@@ -2796,14 +2806,239 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(isAttentionSurfaceLocation("/DEMO/issues", "?view=mine")).toBe(false);
     expect(isAttentionSurfaceLocation("/DEMO/chats", "")).toBe(false);
 
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.created" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "join_request", action: "join_request.created" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.claimed" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_created" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "inbox", action: "inbox.dismissed" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.comment_added" } })).toBe(false);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.updated" } })).toBe(false);
-    expect(isDirectAttentionLiveEvent({ type: "heartbeat.run.status", payload: { runId: "r-1", status: "running" } })).toBe(false);
+    expect(isInboxMineLocation("/DEMO/issues", "?view=mine")).toBe(true);
+    expect(isInboxMineLocation("/DEMO/issues", "")).toBe(false);
+    expect(isInboxMineLocation("/DEMO/inbox/mine", "")).toBe(true);
+    expect(isInboxMineLocation("/DEMO/issues", "?view=all")).toBe(false);
+    expect(isInboxMineLocation("/DEMO/decisions", "")).toBe(false);
+
+    // Current user's own attention mutations (resolving/claiming/dismissing/snoozing) bypass the off-surface calm lane.
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.claimed", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.transferred", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_answered", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "company", action: "inbox.dismissed", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.decided", actorType: "system", actorId: "decision-executor", details: { decidedByUserId: "viewer" } } }, actor)).toBe(true);
+    // Authenticated sockets strip actorType/actorId on non-issue board resolution actions.
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "company", action: "inbox.dismissed" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "company", action: "inbox.snoozed" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.approved" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.decided" } }, actor)).toBe(true);
+
+    // Background agent/system/other-user attention churn stays on the 45s calm lane while off /decisions.
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.created", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.created" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "join_request", action: "join_request.created" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.created" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.effect_succeeded" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "budget_incident", action: "budget.hard_threshold_crossed" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.status_decision_recorded", actorType: "system", actorId: "native-status-committer" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_resolved", actorType: "system", actorId: "system" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_accepted", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.claimed", actorType: "user", actorId: "other-user" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.recovery_action_resolved", actorType: "system", actorId: "recovery" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.comment_added", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.updated", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "heartbeat.run.status", payload: { runId: "r-1", status: "running" } }, actor)).toBe(false);
+  });
+
+  it("classifies inbox/mine activity and heartbeat refresh urgency accurately across tracked, user-relevant, calm, and unrelated events", () => {
+    const client = new QueryClient();
+    const { classifyInboxMineActivityRefresh, classifyInboxMineHeartbeatRefresh } = __liveUpdatesTestUtils;
+    const contextKey = [...queryKeys.issues.list(companyId), "mine-context", "viewer"] as const;
+
+    // Without a cached snapshot, fall back to regular ambient refresh.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "other-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+
+    client.setQueryData(contextKey, {
+      userId: "viewer",
+      issues: [{ id: "mine-1", identifier: "DEMO-1", interruption: null }],
+      contextIssues: [{ id: "ctx-parent", identifier: "DEMO-0" }],
+      failureRuns: [{ id: "fail-1", agentId: "agent-failed", issueId: "fail-issue" }],
+      failureIssueIds: ["fail-issue"],
+    });
+
+    // Tracked Mine tasks, context issues, failure issues, Mine subtasks, own activity, toastEligible: true, and explicit viewer details refresh on ambient.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "mine-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "ctx-parent", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "child-1", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: ["mine-1"],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "new-task", action: "issue.created", actorType: "user", actorId: "viewer", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "mentioned-task", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: true })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "assigned-task", action: "issue.updated", actorType: "user", actorId: "other", details: { assigneeUserId: "viewer" }, recentSubtaskParentIds: [],
+    }, actor)).toBe("ambient");
+
+    // Provably unrelated high-frequency background company activity skips inbox/mine completely.
+    for (const action of [
+      "issue.created",
+      "issue.updated",
+      "issue.comment_added",
+      "issue.checked_out",
+      "issue.released",
+      "issue.document_updated",
+      "issue.thread_interaction_resolved",
+      "board.comment.posted",
+    ]) {
+      expect(classifyInboxMineActivityRefresh(client, companyId, {
+        entityType: "issue", entityId: "unrelated-task", action, actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+      }, actor, { toastEligible: false }), action).toBe("none");
+    }
+
+    // Untracked events that could still add a pending interaction/assignment when details are stripped
+    // (or server participation / unlisted / unknown actions) fail safe to the 60s calm lane.
+    for (const action of [
+      "issue.thread_interaction_created",
+      "issue.thread_interaction_answered",
+      "issue.thread_interaction_accepted",
+      "issue.thread_interaction_rejected",
+      "issue.thread_interaction_item_verdicts_submitted",
+      "issue.status_decision_recorded",
+      "board.task.assigned",
+      "board.task.completed",
+      "issue.reviewers_updated",
+      "issue.future_custom_action",
+    ]) {
+      expect(classifyInboxMineActivityRefresh(client, companyId, {
+        entityType: "issue", entityId: "unrelated-task", action, actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+      }, actor, { toastEligible: false }), action).toBe("calm");
+    }
+    // Missing toastEligible / recentSubtaskParentIds on untracked update falls back calmly instead of hammering every 10s.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "unrelated-task", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor)).toBe("calm");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "unrelated-task", action: "issue.comment_added", actorType: "agent", actorId: "agent-1",
+    }, actor, { toastEligible: false })).toBe("calm");
+
+    // Heartbeat urgency: unrelated failed/timed_out/scheduled_retry with toastEligible: false space calmly;
+    // cancelled/queued/interrupted skip; relevant runs stay ambient.
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "timed_out", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "scheduled_retry", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "cancelled", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "queued", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "interrupted", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: "mine-1", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: "other-assigned", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: true })).toBe("ambient");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: null, recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("ambient");
+
+    // Off-surface calm interaction activity must not cancel in-flight attention queries while still cancelling interaction views.
+    const cancelSpy = vi.spyOn(client, "cancelQueries");
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "unrelated-task", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+      actor,
+      { calmAttention: true, toastEligible: false },
+    );
+    expect(cancelSpy).not.toHaveBeenCalledWith({ queryKey: queryKeys.attention(companyId) });
+    expect(cancelSpy).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
+    client.clear();
+  });
+
+  it("tracks cached paginated older Mine pages and falls back to calm when Mine pages are truncated", () => {
+    const client = new QueryClient();
+    const { classifyInboxMineActivityRefresh, classifyInboxMineHeartbeatRefresh } = __liveUpdatesTestUtils;
+    const contextKey = [...queryKeys.issues.list(companyId), "mine-context", "viewer"] as const;
+    const baseMineKey = queryKeys.issues.listMineByMeIndex(companyId, "viewer", 100);
+
+    const fullPageOne = Array.from({ length: 100 }, (_, i) => ({
+      id: `mine-p1-${i}`,
+      identifier: `DEMO-${i + 1}`,
+      interruption: null,
+    }));
+    client.setQueryData(contextKey, {
+      userId: "viewer",
+      issues: fullPageOne,
+      contextIssues: [],
+      failureRuns: [],
+      failureIssueIds: [],
+    });
+
+    // Truncated at page 1 (100 rows, no older pages loaded yet):
+    // Non-toast actions and non-toast-covered run transitions on untracked tasks fall back to "calm"
+    // so an uncached task (#101+) jumping onto page 1 still refreshes within 60s.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "uncached-older-task", action: "issue.checked_out", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "uncached-older-task", action: "issue.thread_interaction_resolved", actorType: "user", actorId: "other-user", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "succeeded", agentId: "agent-1", issueId: "uncached-older-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "scheduled_retry", agentId: "agent-1", issueId: "uncached-older-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    // Server-DB-authoritative toastEligible: false on create/update/comment/cancelled stays "none" even when truncated.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "unrelated-task", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "cancelled", agentId: "agent-1", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+
+    // Once page 2 is loaded (partial final page of 12 rows -> entire Mine set is cached):
+    client.setQueryData(issueListOlderPageKey(baseMineKey, 100), [
+      { id: "mine-p2-0", identifier: "DEMO-101", interruption: null },
+      { id: "mine-p2-interrupted", identifier: "DEMO-102", interruption: { state: "stopped" } },
+    ]);
+
+    // Events on cached older-page tasks (and their subtasks) refresh promptly on "ambient".
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "mine-p2-0", action: "issue.checked_out", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "mine-p2-0", action: "issue.thread_interaction_resolved", actorType: "user", actorId: "other-user", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "subtask-of-p2", action: "issue.checked_out", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: ["mine-p2-0"],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "running", agentId: "agent-1", issueId: "mine-p2-interrupted", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "succeeded", agentId: "agent-1", issueId: "mine-p2-0", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("ambient");
+
+    // Because the last loaded older page has <100 rows, all Mine tasks are cached and unrelated non-participation events skip ("none").
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "truly-unrelated", action: "issue.checked_out", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "succeeded", agentId: "agent-1", issueId: "truly-unrelated", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    client.clear();
   });
 
   it("skips cascading refetches on coalesced heartbeat.run.queued and unchanged active running ticks", () => {
@@ -2968,5 +3203,118 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(check(client, companyId, { agentId: "agent-1" }, "/DEMO/agents")).toBe(true);
     expect(check(client, companyId, { agentId: "agent-unknown" }, "/DEMO/issues?view=mine")).toBe(true);
     client.clear();
+  });
+
+  it("shares a single typed older-page query-key contract between producer and parser", () => {
+    const indexKey = queryKeys.issues.listMineByMeIndex(companyId, "viewer", 100);
+    expect(parseMineOlderPageKey(companyId, issueListOlderPageKey(indexKey, 200))).toEqual({
+      userId: "viewer",
+      offset: 200,
+    });
+    // Legacy compact Mine key without trailing userId still parses with userId: null.
+    const legacyKey = [...queryKeys.issues.listMineByMe(companyId), "compact", "with-routine-executions", "live-descendant-summary", 100] as const;
+    expect(parseMineOlderPageKey(companyId, issueListOlderPageKey(legacyKey, 100))).toEqual({
+      userId: null,
+      offset: 100,
+    });
+    // Non-older keys, base keys, and other companies return null.
+    expect(parseMineOlderPageKey(companyId, indexKey)).toBeNull();
+    expect(parseMineOlderPageKey("other-company", issueListOlderPageKey(indexKey, 100))).toBeNull();
+    expect(parseMineOlderPageKey(companyId, issueListOlderPageKey(queryKeys.issues.list(companyId), 100))).toBeNull();
+  });
+
+  it("binds clientForEvent lane modes immutably with no ambient state leakage across interleaved calls", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const invalidateSpy = vi.spyOn(client, "invalidateQueries").mockResolvedValue(undefined);
+      const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, companyId);
+      const calmClient = batcher.clientForEvent({ useCalmAttention: true, useCalmInboxMine: true });
+      const promptClient = batcher.clientForEvent({ useCalmAttention: false, useCalmInboxMine: false });
+      expect(batcher.clientForEvent({ useCalmAttention: true, useCalmInboxMine: true })).toBe(calmClient);
+      expect(batcher.clientForEvent({ useCalmAttention: false, useCalmInboxMine: false })).toBe(promptClient);
+
+      batcher.markBaseline(Date.now());
+      // Obtain promptClient AFTER calmClient, then invalidate via calmClient (simulating an async/deferred call):
+      // calmClient must STILL route to the 45s/60s calm lanes instead of leaking promptClient's mode.
+      void calmClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
+      void calmClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(invalidateSpy).toHaveBeenCalledTimes(1);
+      expect(invalidateSpy).toHaveBeenCalledWith(
+        { queryKey: queryKeys.attention(companyId) },
+        { cancelRefetch: false },
+      );
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(invalidateSpy).toHaveBeenCalledTimes(2);
+      expect(invalidateSpy).toHaveBeenLastCalledWith(
+        { queryKey: queryKeys.issues.listMineByMe(companyId) },
+        { cancelRefetch: false },
+      );
+      batcher.dispose();
+      client.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares task-index and mention-pool 30s throttle clocks across distinct clientForEvent mode wrappers", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, companyId);
+      const listIndexKey = queryKeys.issues.listIndex(companyId);
+      const mentionPoolKey = queryKeys.issues.mentionPool(companyId);
+
+      // Slow 5s reads so a second event in a different mode arrives while the first read is still in flight.
+      const listIndexFetch = vi.fn(() => new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 5_000)));
+      const mentionPoolFetch = vi.fn(() => new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 5_000)));
+      const unsubIndex = new QueryObserver(client, { queryKey: listIndexKey, queryFn: listIndexFetch, staleTime: 30_000 }).subscribe(() => {});
+      const unsubPool = new QueryObserver(client, { queryKey: mentionPoolKey, queryFn: mentionPoolFetch, staleTime: 30_000 }).subscribe(() => {});
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(listIndexFetch).toHaveBeenCalledTimes(1);
+      expect(mentionPoolFetch).toHaveBeenCalledTimes(1);
+
+      // Move past the 30s window so the first event triggers an immediate trailing refresh (which takes 5s).
+      await vi.advanceTimersByTimeAsync(31_000);
+      const calmClient = batcher.clientForEvent({ useCalmAttention: true, useCalmInboxMine: true });
+      const promptClient = batcher.clientForEvent({ useCalmAttention: false, useCalmInboxMine: false });
+
+      // Event 1 via calmClient schedules the refresh for both task-index and mention-pool.
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        calmClient,
+        companyId,
+        { entityType: "issue", entityId: "outside-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+        actor,
+        { calmAttention: true, inboxMineUrgency: "none", toastEligible: false },
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Event 2 via a DIFFERENT mode wrapper arrives while the 5s refresh from Event 1 is still in flight.
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        promptClient,
+        companyId,
+        { entityType: "issue", entityId: "outside-2", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+        actor,
+        { calmAttention: false, inboxMineUrgency: "ambient", toastEligible: true },
+      );
+
+      // Over the next 20s (still within the 30s window), neither query should refetch a second time.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(listIndexFetch).toHaveBeenCalledTimes(2);
+      expect(mentionPoolFetch).toHaveBeenCalledTimes(2);
+
+      unsubIndex();
+      unsubPool();
+      batcher.dispose();
+      client.clear();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

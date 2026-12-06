@@ -371,6 +371,19 @@ export function isRestoreHoldCandidateRecoveryAction(row: {
   );
 }
 
+/**
+ * SQL superset matching `isRestoreHoldCandidateRecoveryAction` so batched
+ * recovery-action queries filter out unrelated historical rows without
+ * drifting from `restoreHoldPredicate()`.
+ */
+export function restoreHoldCandidateSql() {
+  return or(
+    inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]),
+    sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
+    sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
+  )!;
+}
+
 export function restoreHoldPredicate() {
   return or(
     unreconciledNativeExportPredicate(),

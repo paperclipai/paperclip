@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { activityLog, executionWorkspaces, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
-import { managedProjectSourceLockKey } from "../services/workspace-source-lock.js";
+import { withIndependentWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
 import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
@@ -353,13 +353,23 @@ export function projectRoutes(db: Db) {
   }
 
   async function filterProjectsForActor<T extends { id: string; companyId: string }>(req: Request, rows: T[]) {
-    const decisions = await Promise.all(rows.map((project) =>
-      access.decide({
-        actor: req.actor,
-        action: "project:read",
-        resource: { type: "project", companyId: project.companyId, projectId: project.id },
-      })
-    ));
+    if (rows.length === 0) return [];
+    const resources = rows.map((project) => ({
+      type: "project" as const,
+      companyId: project.companyId,
+      projectId: project.id,
+    }));
+    const decisions = typeof access.decideReads === "function"
+      ? await access.decideReads(req.actor, resources)
+      : await Promise.all(
+          resources.map((resource) =>
+            access.decide({
+              actor: req.actor,
+              action: "project:read",
+              resource,
+            }),
+          ),
+        );
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
@@ -1177,9 +1187,11 @@ export function projectRoutes(db: Db) {
       await svc.assertDeletionAllowed(existing);
       const claimToken = randomUUID();
       deletionClaimToken = claimToken;
-      const claimed = await db.transaction(async (tx) => {
-        const sourceKey = managedProjectSourceLockKey(existing.companyId, existing.id);
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${sourceKey}, 0))`);
+      // A starting service can need the main pool to persist its result.
+      const claimed = await withIndependentWorkspaceSourceLocks(db, {
+        companyId: existing.companyId,
+        projectIds: [existing.id],
+      }, async (tx) => {
         await tx.select({ id: projects.id }).from(projects).where(eq(projects.id, existing.id)).for("update");
         await svc.assertDeletionAllowed(existing, tx);
         return tx

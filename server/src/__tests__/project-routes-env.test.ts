@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { companies, createDb, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { withWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import request from "supertest";
@@ -71,6 +70,15 @@ vi.mock("../services/workspace-runtime.js", () => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/workspace-source-lock.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../services/workspace-source-lock.js")>();
+    return {
+      ...actual,
+      withIndependentWorkspaceSourceLocks: ((db, input, action) => db.$client
+        ? actual.withIndependentWorkspaceSourceLocks(db, input, action)
+        : db.transaction(action)) as typeof actual.withIndependentWorkspaceSourceLocks,
+    };
+  });
   vi.doMock("../services/protected-environment-keys.js", async () => ({
     ...await vi.importActual<typeof import("../services/protected-environment-keys.js")>("../services/protected-environment-keys.js"),
     listProtectedEnvironmentKeyHolders: mockProtectedKeyHolders,
@@ -412,47 +420,88 @@ describe("project env routes", () => {
     }
   });
 
-  it.skipIf(!embeddedPostgresSupport.supported)("waits for the project source lock and preserves an unexpired deletion claim", async () => {
-    const database = await startEmbeddedPostgresTestDatabase("paperclip-deletion-claim-");
-    try {
-      const db = createDb(database.connectionString);
-      const companyId = randomUUID();
-      await db.insert(companies).values({ id: companyId, name: "Deletion claim", issuePrefix: `C${companyId.slice(0, 6)}` });
-      const [project] = await db.insert(projects).values({
-        companyId, name: "Claimed project", status: "in_progress",
-        deletionClaimToken: randomUUID(), deletionClaimExpiresAt: new Date(Date.now() + 60_000),
-      }).returning();
-      mockProjectService.getById.mockResolvedValue(buildProject(project));
-      const app = await createApp(db as unknown as Record<string, any>);
-      let pendingDelete!: Promise<request.Response>;
+  it.skipIf(!embeddedPostgresSupport.supported).each([false, true])(
+    "waits for startup with a one-connection main pool (existing claim: %s)",
+    async (hasClaim) => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-deletion-claim-");
       try {
-        await withWorkspaceSourceLocks(db, { companyId, projectIds: [project.id] }, async () => {
-          pendingDelete = request(app).delete(`/api/projects/${project.id}?deleteFiles=true`).then((result) => result);
+        // Load the database factory and lock helper from the same module graph
+        // as the route so they share its dedicated connection registry.
+        const [{ createDb }, { withWorkspaceSourceLocks }] = await Promise.all([
+          import("@paperclipai/db"),
+          vi.importActual<typeof import("../services/workspace-source-lock.js")>("../services/workspace-source-lock.js"),
+        ]);
+        const db = createDb(database.connectionString, { maxConnections: 1 });
+        const observer = createDb(database.connectionString);
+        const companyId = randomUUID();
+        await db.insert(companies).values({ id: companyId, name: "Deletion claim", issuePrefix: `C${companyId.slice(0, 6)}` });
+        const [project] = await db.insert(projects).values({
+          companyId, name: "Claimed project", status: "in_progress",
+          deletionClaimToken: hasClaim ? randomUUID() : null,
+          deletionClaimExpiresAt: hasClaim ? new Date(Date.now() + 60_000) : null,
+        }).returning();
+        mockProjectService.getById.mockImplementation(async () => {
+          const [fresh] = await db.select().from(projects).where(eq(projects.id, project.id));
+          return buildProject(fresh);
+        });
+        mockProjectService.remove.mockResolvedValue(buildProject(project));
+        const app = await createApp(db as unknown as Record<string, any>);
+        const locked = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const startup = withWorkspaceSourceLocks(db, { companyId, projectIds: [project.id] }, async () => {
+          locked.resolve();
+          await release.promise;
+        });
+        let responseWhileLocked: request.Response | undefined;
+        await Promise.race([locked.promise, startup]);
+        const pendingDelete = request(app).delete(`/api/projects/${project.id}?deleteFiles=true`).then((result) => {
+          responseWhileLocked = result;
+          return result;
+        });
+        try {
           await expect.poll(async () => {
-            const [row] = await db.execute(sql`select exists (
+            if (responseWhileLocked) {
+              throw new Error(`Deletion completed early: ${responseWhileLocked.status} ${JSON.stringify(responseWhileLocked.body)}`);
+            }
+            const [row] = await observer.execute(sql`select exists (
               select from pg_locks where locktype = 'advisory' and not granted
                 and database = (select oid from pg_database where datname = current_database())
             ) as waiting`);
             return row?.waiting;
           }).toBe(true);
+          // Model the startup write that must finish before it can release its lock.
+          let persisted = false;
+          const persist = db.update(projects).set({ updatedAt: new Date() })
+            .where(eq(projects.id, project.id)).then(() => { persisted = true; });
+          void persist.catch(() => undefined);
+          await expect.poll(() => persisted).toBe(true);
           expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
           expect(mockProjectService.remove).not.toHaveBeenCalled();
-        });
+        } finally {
+          release.resolve();
+          await Promise.all([startup, pendingDelete]);
+        }
+        const response = await pendingDelete;
+        expect(response.status, JSON.stringify(response.body)).toBe(hasClaim ? 409 : 200);
+        if (hasClaim) {
+          expect(response.body.error).toContain("already in progress");
+          expect(mockProjectService.remove).not.toHaveBeenCalled();
+        } else {
+          expect(mockProjectService.remove).toHaveBeenCalledWith(project.id, {
+            deleteFiles: true, deletionClaimToken: expect.any(String),
+          });
+        }
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+        expect(await db.select().from(projects).where(eq(projects.id, project.id))).toMatchObject([{
+          status: hasClaim ? "in_progress" : "deleting",
+          deletionClaimToken: hasClaim ? project.deletionClaimToken : expect.any(String),
+        }]);
       } finally {
-        await pendingDelete;
+        await database.cleanup();
       }
-      const response = await pendingDelete;
-      expect(response.status, JSON.stringify(response.body)).toBe(409);
-      expect(response.body.error).toContain("already in progress");
-      expect(mockProjectService.remove).not.toHaveBeenCalled();
-      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
-      expect(await db.select().from(projects).where(eq(projects.id, project.id))).toMatchObject([{
-        status: "in_progress", deletionClaimToken: project.deletionClaimToken,
-      }]);
-    } finally {
-      await database.cleanup();
-    }
-  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
 
   it.each(["cancelled", "running"])("recovers a fenced project with database-only deletion after draining a %s run", async (runStatus) => {
     const expiredClaimToken = "expired-claim";

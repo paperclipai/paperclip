@@ -1,9 +1,9 @@
-import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
+import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
-import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, not, sql, type SQL } from "drizzle-orm";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
@@ -24,24 +24,29 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
-import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait, runStopPresentationJson } from "./run-cancellation.js";
+import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
 import {
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
-  liveExecutionOwnerCondition,
-  taskAttemptCondition,
 } from "./task-retry-eligibility.js";
-import { exhaustedNativeFinalizationCondition, savedResultRetryPendingCondition } from "./native-runtime/exhausted-finalization-retry.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
+import type {
+  IssueListInterruptionSubphase,
+  ObservedPhaseAttributes,
+  ObservedSubphaseRunner,
+} from "./issue-list-timing.js";
 import {
+  boundedJsonString,
   clearUnheldDecisionWaits,
   deriveRecoveryActionViews,
   filterAdmittedNativeResumes,
+  loadAdmissionWaits,
   loadAgentBlockerHandoffRunIds,
   loadBatchedRecoveryActions,
   loadDeniedProjectAccess,
   loadInterruptWaits,
+  loadLatestInterruptionRuns,
   loadPersonRequestedRunIds,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
@@ -160,10 +165,6 @@ export function taskInterruptionChangedAt(input: Pick<ProjectionState, "run" | "
     retryWait?.preparationRetryAt == null ? null : Number(retryWait.preparationRetryAt));
   const known = times.filter((time): time is number => typeof time === "number" && Number.isFinite(time));
   return known.length ? Math.max(...known) : null;
-}
-
-function boundedJsonString(value: SQL, limit: number) {
-  return sql<string | null>`case when jsonb_typeof(${value}) = 'string' then left(${value} #>> '{}', ${limit}) else null end`;
 }
 
 /** Projected reason for a budget.blocked refusal caused by unpriced usage. */
@@ -470,13 +471,17 @@ async function quarantineCleanupSettling(db: Db, companyId: string,
 async function loadInterruptionWave2(params: {
   db: Db;
   companyId: string;
-  runIssueIds: readonly string[];
+  recoveryIssueIds: readonly string[];
+  recoveryRunIds: readonly string[];
+  unfinishedRunIds: readonly string[];
+  startingIssueIdsWithoutRun: readonly string[];
+  admissionReasonSql: SQL<string | null>;
   resumeCandidates: Array<{ id: string; nativeResumeAt: Date | null }>;
   interruptQueueIds: readonly string[];
   wakeIssue: SQL<string>;
   queuedInterruptRequestedAt: SQL<string | null>;
   queuedContinuationIds: readonly string[];
-  blockedSucceededRunIds: readonly string[];
+  blockedSucceededEntries: ReadonlyArray<{ issueId: string; runId: string }>;
   decisionWaits: Array<{
     id: string;
     issueId: string;
@@ -489,11 +494,28 @@ async function loadInterruptionWave2(params: {
   parentIds: readonly string[];
   deniedIssues: ReadonlyArray<{ id: string; assigneeAgentId: string | null }>;
   cleanupEntries: Array<{ issueId: string; run: { id: string; nativeIssueId?: string | null } }>;
+  launchWaits: Array<{
+    issueId: string;
+    run: Pick<typeof heartbeatRuns.$inferSelect,
+      "id" | "companyId" | "runtimeMode" | "status" | "finishedAt" | "processPid" | "processGroupId">;
+  }>;
 }) {
   const { db, companyId } = params;
-  const recoveryRowsPromise = params.runIssueIds.length
-    ? loadBatchedRecoveryActions(db, companyId, params.runIssueIds)
+  const recoveryRowsPromise = params.recoveryIssueIds.length
+    ? loadBatchedRecoveryActions(db, companyId, {
+        issueIds: params.recoveryIssueIds,
+        runIds: params.recoveryRunIds,
+        unfinishedRunIds: params.unfinishedRunIds,
+        queuedContinuationIds: params.queuedContinuationIds,
+      })
     : Promise.resolve([]);
+  const admissionWaitsPromise = loadAdmissionWaits(
+    db,
+    companyId,
+    params.startingIssueIdsWithoutRun,
+    params.wakeIssue,
+    params.admissionReasonSql,
+  );
   // Advertise a pending resume only when the scheduler would admit it, using
   // its own check, so the task never hides Retry behind a deferred candidate
   // and never offers Retry beside a resume that will run. Rare rows only.
@@ -511,16 +533,20 @@ async function loadInterruptionWave2(params: {
     params.queuedInterruptRequestedAt,
   );
   const personRequestedRunIdsPromise = loadPersonRequestedRunIds(db, companyId, params.queuedContinuationIds);
-  const agentBlockerHandoffRunIdsPromise = loadAgentBlockerHandoffRunIds(db, companyId, params.blockedSucceededRunIds);
+  const agentBlockerHandoffRunIdsPromise = loadAgentBlockerHandoffRunIds(db, companyId, params.blockedSucceededEntries);
   const decisionWaitsPromise = clearUnheldDecisionWaits(db, companyId, params.decisionWaits);
   const retryDependencyMapPromise = loadRetryDependencyMap(db, companyId, params.retryIssueIds);
   const waitingOnBlockersPromise = loadWaitingOnBlockers(db, companyId, params.settledIssueIds);
   const waitingOnOpenSubtasksPromise = loadWaitingOnOpenSubtasks(db, companyId, params.parentIds);
   const deniedAccessPromise = loadDeniedProjectAccess(db, companyId, params.deniedIssues);
   const cleanupSettlingPromise = quarantineCleanupSettling(db, companyId, params.cleanupEntries);
+  const launchRefusalsPromise = params.launchWaits.length
+    ? unidentifiedLocalLaunchRefusals(db, params.launchWaits.map(entry => entry.run))
+    : Promise.resolve(new Map<string, { code: string; message: string } | "already_stopped" | null>());
 
   await Promise.all([
     recoveryRowsPromise,
+    admissionWaitsPromise,
     resumeAdmissionPromise,
     interruptWaitsPromise,
     personRequestedRunIdsPromise,
@@ -531,11 +557,13 @@ async function loadInterruptionWave2(params: {
     waitingOnOpenSubtasksPromise,
     deniedAccessPromise,
     cleanupSettlingPromise,
+    launchRefusalsPromise,
   ]);
 
   const { requirements, currentAccess } = await deniedAccessPromise;
   return {
     recoveryRows: await recoveryRowsPromise,
+    admissionWaits: await admissionWaitsPromise,
     interruptWaits: await interruptWaitsPromise,
     personRequestedRunIds: await personRequestedRunIdsPromise,
     agentBlockerHandoffRunIds: await agentBlockerHandoffRunIdsPromise,
@@ -545,6 +573,7 @@ async function loadInterruptionWave2(params: {
     requirements,
     currentAccess,
     cleanupSettling: await cleanupSettlingPromise,
+    launchRefusals: await launchRefusalsPromise,
   };
 }
 
@@ -552,123 +581,38 @@ async function loadInterruptionWave2(params: {
  * the predecessor it retries: the countdown keeps its reason.
  * Batch list reads rather than doing seven queries per row. Keep run logs and
  * large result bodies out of this projection. */
-export async function taskInterruptionPresentations(db: Db, companyId: string, input: ProjectionIssue[]) {
+export async function taskInterruptionPresentations(
+  db: Db,
+  companyId: string,
+  input: ProjectionIssue[],
+  options?: {
+    observePhase?: ObservedSubphaseRunner<IssueListInterruptionSubphase>;
+  },
+) {
   const selected = input.filter(issue => issue.companyId === companyId);
   const result = new Map<string, TaskInterruptionPresentation | null>();
   if (!selected.length) return result;
+  const observe = <T>(
+    phase: IssueListInterruptionSubphase,
+    read: () => Promise<T>,
+    attributes?: ObservedPhaseAttributes,
+  ): Promise<T> => (options?.observePhase ? options.observePhase(phase, read, attributes) : read());
   const ids = selected.map(issue => issue.id);
-  const requested = sql`unnest(${sql.param([...new Set(ids)])}::text[]) as requested_interruption_issues(requested_issue_id)`;
-  const requestedIssueId = sql<string>`"requested_interruption_issues"."requested_issue_id"`;
-  const requestedUuid = sql<string>`case when ${requestedIssueId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    then ${requestedIssueId}::uuid else null end`;
-  const legacyIssue = sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`;
-  const candidate = (condition: SQL | undefined, executionOwner = false) => db.select({ id: heartbeatRuns.id,
-    createdAt: heartbeatRuns.createdAt, executionOwner: sql<number>`${executionOwner ? 1 : 0}::int`.as("execution_owner") })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), condition, taskAttemptCondition()))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  const nativeRun = eq(heartbeatRuns.nativeIssueId, requestedUuid);
-  const firstClassRun = and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, requestedUuid));
-  const legacyRun = and(isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.issueId), eq(legacyIssue, requestedIssueId));
-  const candidates = unionAll(
-    candidate(and(liveExecutionOwnerCondition(companyId, requestedUuid), or(nativeRun, firstClassRun, legacyRun)), true),
-    candidate(nativeRun),
-    candidate(firstClassRun),
-    candidate(legacyRun),
-  ).as("interruption_run_candidates");
-  const latestRuns = db.select({ id: candidates.id }).from(candidates)
-    .orderBy(desc(candidates.executionOwner), desc(candidates.createdAt), desc(candidates.id)).limit(1).as("latest_interruption_runs");
+  const selectedById = new Map(selected.map(issue => [issue.id, issue]));
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
-  const agentIds = selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []);
-  const projectIds = selected.flatMap(issue => issue.projectId ? [issue.projectId] : []);
-  const startingIssueIds = selected.filter(issue => issue.status === "todo" && issue.assigneeAgentId).map(issue => issue.id);
-  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows, admissionWaits] = await Promise.all([
-    db.select({ issueId: requestedIssueId, id: heartbeatRuns.id, status: heartbeatRuns.status,
-      createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId,
-      nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode, startedAt: heartbeatRuns.startedAt,
-      processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
-      agentAdapter: agents.adapterType,
-      error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
-        and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
-        or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
-        -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
-        or ${heartbeatRuns.errorCode} = 'setup_failed'
-          and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
-        then ${heartbeatRuns.error} else null end`,
-      errorCode: heartbeatRuns.errorCode, livenessState: heartbeatRuns.livenessState, scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
-      // The model this run asked the provider for; configuration, not provider text.
-      // Saved fields only, so quarantines written by earlier releases read the same.
-      completedTurnCleanup: sql<boolean>`coalesce(${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
-        and ${heartbeatRuns.errorCode} = ${NATIVE_SESSION_CLEANUP_QUARANTINED}
-        and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,runId}' = ${heartbeatRuns.id}::text
-        and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'
-        and coalesce(jsonb_typeof(${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,activeTurnId}'), 'null') = 'null', false)`,
-      rejectedModel: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
-        then ${boundedJsonString(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->'model'`, 200)} end`,
-      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-      environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
-        then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
-      // Candidate only: the coordinator also pushes nextAttemptAt forward while
-      // it defers an ineligible run. The scheduler's own admission check below
-      // decides whether this resume is real.
-      nativeResumeAt: sql<Date | null>`(select ${nativeRunFinalizations.nextAttemptAt} from ${nativeRunFinalizations}
-        where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-          and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
-          and ${nativeRunFinalizations.resultId} is null and ${nativeRunFinalizations.phase} = 'retryable_failure'
-          and ${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null
-          and ${heartbeatRuns.runnerProfileJson}->'legacyWorkspaceRecoveryMigration' is null)`.mapWith(value => value == null ? null : new Date(value)),
-      nativeFailedAt: sql<Date | null>`(select ${nativeRunFinalizations.updatedAt} from ${nativeRunFinalizations}
-        where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-          and ${nativeRunFinalizations.phase} = 'terminal_failure')`.mapWith(value => value == null ? null : new Date(value)),
-      providerRecoveryAt: sql<Date | null>`(select ${nativeRunFinalizations.updatedAt} from ${nativeRunFinalizations}
-        where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-          and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
-          and ${nativeRunFinalizations.phase} = 'terminal_failure' and ${nativeRunFinalizations.failureCode} = 'native_provider_terminal_failed'
-          and ${nativeRunFinalizations.resultId} is null and ${nativeRunFinalizations.leaseOwner} is null
-          and coalesce(${nativeRunFinalizations.failureDetail}->>'successorRunId', '') = '')`.mapWith(value => value == null ? null : new Date(value)),
-      nativeFinalizationRetry: exhaustedNativeFinalizationCondition(),
-      nativeFinalizationRetryPending: savedResultRetryPendingCondition(),
-      // The run whose resultJson supplied providerFailure. A scheduled retry
-      // shows its predecessor's reason, so redaction must use that run's registry.
-      providerFailureRunId: sql<string>`case when ${heartbeatRuns.resultJson}->'providerFailure' is null
-        and ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
-        then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
-      // The run whose resultJson supplied setupCommandFailure (a scheduled retry shows its predecessor's).
-      setupFailureRunId: sql<string>`case when ${heartbeatRuns.resultJson}->'setupCommandFailure' is null
-        and ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
-        then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
-      resultJson: sql<Record<string, unknown>>`${runStopPresentationJson(heartbeatRuns.resultJson)} || jsonb_build_object('configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
-        'stopReason', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'stopReason'`, 80)},
-        'timeoutSource', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'timeoutSource'`, 80)},
-        'timeoutFired', coalesce(${heartbeatRuns.resultJson}->'timeoutFired' = 'true'::jsonb, false),
-        'projectAccessDenied', ${heartbeatRuns.resultJson}->'projectAccessDenied',
-        'cancelledByActorType', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'cancelledByActorType'`, 32)},
-        'cancelledByUserId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'cancelledByUserId'`, 160)},
-        'queuedCommentInterruptQueueId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'queuedCommentInterruptQueueId'`, 160)},
-        'nativeCancellation', jsonb_build_object(
-          'schema', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'schema'`, 64)},
-          'runId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'runId'`, 160)},
-          'companyId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'companyId'`, 160)},
-          'issueId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'issueId'`, 160)},
-          'scope', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'scope'`, 32)},
-          'reasonCode', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'reasonCode'`, 64)},
-          'dispatchState', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'dispatchState'`, 32)},
-          'dispatched', coalesce(${heartbeatRuns.resultJson}->'nativeCancellation'->'dispatched' = 'true'::jsonb, false),
-          'intentAuditId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'intentAuditId'`, 160)},
-          'acknowledgementAuditId', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'nativeCancellation'->'acknowledgementAuditId'`, 160)}),
-        'providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', case when ${heartbeatRuns.status} = 'scheduled_retry'
-          then (select predecessor.result_json->'providerFailure' from ${heartbeatRuns} predecessor
-            where predecessor.company_id = ${heartbeatRuns.companyId} and predecessor.id = ${heartbeatRuns.retryOfRunId}) end),
-        'setupCommandFailure', coalesce(${heartbeatRuns.resultJson}->'setupCommandFailure', case when ${heartbeatRuns.status} = 'scheduled_retry'
-          then (select predecessor.result_json->'setupCommandFailure' from ${heartbeatRuns} predecessor
-            where predecessor.company_id = ${heartbeatRuns.companyId} and predecessor.id = ${heartbeatRuns.retryOfRunId}
-              and predecessor.error_code = 'setup_failed') end))`.as("result_json"),
-    }).from(requested).innerJoinLateral(latestRuns, sql`true`).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latestRuns.id)))
-      .leftJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
-      .orderBy(requestedIssueId),
+  const agentIds = [...new Set(selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
+  const projectIds = [...new Set(selected.flatMap(issue => issue.projectId ? [issue.projectId] : []))];
+  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows] = await Promise.all([
+    observe(
+      "wave1_runs",
+      () => loadLatestInterruptionRuns(db, companyId, ids),
+      { "paperclip.issue_list.issue_count": ids.length },
+    ),
     // Keep at most two candidates per task: latest Retry and latest other input.
     // A new message must not hide an existing Retry's admission explanation.
-    db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
+    // Literal status/kind predicates keep partial indexes eligible under generic plans.
+    observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
       requestedByActorId: agentWakeupRequests.requestedByActorId,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
@@ -680,14 +624,15 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
           then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)` })
       .from(agentWakeupRequests).leftJoin(chatActions, and(eq(chatActions.companyId, agentWakeupRequests.companyId),
         eq(chatActions.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}'`)),
-        eq(chatActions.kind, "failed_run_retry"), sql`${chatActions.payload}->>'taskRetryIntentId' = ${agentWakeupRequests.id}::text`,
+        sql`${chatActions.kind} = 'failed_run_retry'`, sql`${chatActions.payload}->>'taskRetryIntentId' = ${agentWakeupRequests.id}::text`,
         sql`${chatActions.payload}->>'issueId' = ${wakeIssue}`,
         sql`${chatActions.payload}->>'agentId' = ${agentWakeupRequests.agentId}::text`,
         sql`${chatActions.payload}->>'failedRunId' = ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
-        inArray(chatActions.status, ["issued", "processing", "failed", "cancelled"])))
+        sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user")))
-      .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)),
+        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+        sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
+      .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
     agentIds.length ? db.select({ id: agents.id, status: agents.status, pauseReason: agents.pauseReason }).from(agents)
       .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
     projectIds.length ? db.select({ id: projects.id, pausedAt: projects.pausedAt, pauseReason: projects.pauseReason }).from(projects)
@@ -695,33 +640,30 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     db.select({ issueId: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers).innerJoin(issueTreeHolds, and(
       eq(issueTreeHolds.companyId, issueTreeHoldMembers.companyId), eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)))
       .where(and(eq(issueTreeHoldMembers.companyId, companyId), inArray(issueTreeHoldMembers.issueId, ids),
-        eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))),
-    unionAll(
+        sql`${issueTreeHolds.status} = 'active'`, sql`${issueTreeHolds.mode} = 'pause'`)),
+    observe("wave1_gates", () => unionAll(
       db.select({ issueId: issueApprovals.issueId, kind: sql<"approval" | "question">`'approval'` }).from(issueApprovals).innerJoin(approvals, and(
         eq(approvals.companyId, issueApprovals.companyId), eq(approvals.id, issueApprovals.approvalId)))
         .where(and(eq(issueApprovals.companyId, companyId), inArray(issueApprovals.issueId, ids),
-          inArray(approvals.status, ["pending", "revision_requested"]))),
+          sql`${approvals.status} in ('pending', 'revision_requested')`)),
       db.selectDistinct({ issueId: issueThreadInteractions.issueId, kind: sql<"approval" | "question">`'question'` }).from(issueThreadInteractions)
         .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.issueId, ids),
-          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())),
-    ),
+          sql`${issueThreadInteractions.kind} = 'ask_user_questions'`, sql`${issueThreadInteractions.status} = 'pending'`, activeIssueInteractionCondition())),
+    )),
     db.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
-    // Only consulted for tasks without a run: the latest wake says whether admission refused it.
-    startingIssueIds.length ? db.selectDistinctOn([wakeIssue], { issueId: wakeIssue, id: agentWakeupRequests.id,
-      status: agentWakeupRequests.status, reason: unpricedUsageWait(sql`${agentWakeupRequests.reason}`, sql`${agentWakeupRequests.error}`),
-      agentId: agentWakeupRequests.agentId })
-      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, startingIssueIds)))
-      .orderBy(wakeIssue, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)) : [],
   ]);
   const byIssue = <T extends { issueId: string }>(rows: T[]) => new Map(rows.map(row => [row.issueId, row]));
   const runMap = byIssue(runs), waitMap = new Map<string, typeof waits[number]>();
   const runIds = runs.map(run => run.id);
-  const runIssueIds = [...new Set(runs.map(run => run.issueId))];
   const recoveringRunIds = runs.flatMap(run => run.providerRecoveryAt ? [run.id] : []);
   const queuedContinuationIds = runs.filter(run => run.status === "queued" && run.createdAt
     && run.createdAt.getTime() <= Date.now() - WAITING_CONTINUATION_MOVE_FORWARD_MS).map(run => run.id);
-  const unfinished = runs.filter(run => ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
-    && selected.some(issue => issue.id === run.issueId && !["done", "cancelled"].includes(issue.status)));
+  const unfinished = runs.flatMap(run => {
+    const issue = selectedById.get(run.issueId);
+    if (!issue || ["done", "cancelled"].includes(issue.status)) return [];
+    if (!["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) return [];
+    return [{ issueId: run.issueId, id: run.id, agentId: run.agentId, finishedAt: run.finishedAt, assigneeAgentId: issue.assigneeAgentId }];
+  });
   // A queued-message Interrupt records its queue on the stopped run. Newer
   // input can hide that wake from the latest-wait read, so load it by id.
   // The click's recorded intent is the authority, not the wake's requester:
@@ -731,12 +673,15 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     return typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : null;
   };
   const interruptQueueIds = runs.flatMap(run => interruptQueueId(run) ?? []);
-  const blockedSucceededRunIds = runs.filter(run => run.status === "succeeded"
-    && selected.some(issue => issue.id === run.issueId && issue.status === "blocked")).map(run => run.id);
+  const blockedSucceededEntries = runs.flatMap(run => {
+    const issue = selectedById.get(run.issueId);
+    return run.status === "succeeded" && issue?.status === "blocked" ? [{ issueId: run.issueId, runId: run.id }] : [];
+  });
   // A Retry belongs to the run it observed. New conversation work supersedes
   // that authority, even before dispatch retires the old receipt. Retained
   // ordinary input is independent and must still be shown as waiting.
   const currentWaits = waits.filter(wait => !wait.sourceRunId || wait.sourceRunId === runMap.get(wait.issueId)?.id);
+  const currentWaitIssueIds = new Set(currentWaits.map(wait => wait.issueId));
   const decisionWaits = currentWaits.filter(wait => wait.executionWaitReason === "decision_pending");
   const retryWaitMap = byIssue(currentWaits.filter(wait => wait.sourceRunId));
   const retryIssueIds = [...retryWaitMap.keys()];
@@ -747,9 +692,31 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     && deniedProjectId(issue, runMap.get(issue.id)) !== undefined);
   const resumeCandidates = runs.filter(run => run.nativeResumeAt);
   const cleanupEntries = [...runMap].flatMap(([issueId, run]) => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId, run }] : []);
+  // Only tasks whose status/run state can consult recovery actions need issue_recovery_actions.
+  const recoveryRuns = runs.filter(run => {
+    const issue = selectedById.get(run.issueId);
+    if (!issue || issue.status === "done" || issue.status === "cancelled") return false;
+    if (run.status === "succeeded" && run.nativeFinalizationRetryPending) return false;
+    if (run.status === "succeeded" && !currentWaitIssueIds.has(run.issueId)
+        && !run.nativeFinalizationRetry && issue.status !== "blocked") return false;
+    return true;
+  });
+  const recoveryIssueIds = [...new Set(recoveryRuns.map(run => run.issueId))];
+  const recoveryRunIds = recoveryRuns.map(run => run.id);
+  // Only consulted for tasks without a run: skip todo issues that already have one.
+  const startingIssueIdsWithoutRun = [...new Set(
+    selected.filter(issue => issue.status === "todo" && issue.assigneeAgentId && !runMap.has(issue.id)).map(issue => issue.id),
+  )];
+  const approvalsSet = new Set(gateRows.filter(row => row.kind === "approval").map(row => row.issueId));
+  const questions = new Set(gateRows.filter(row => row.kind === "question").map(row => row.issueId));
+  const launchWaits = [...retryWaitMap].flatMap(([issueId, wait]) => {
+    const run = runMap.get(issueId);
+    return run && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing" ? [{ issueId, run }] : [];
+  });
 
   const {
     recoveryRows,
+    admissionWaits,
     interruptWaits,
     personRequestedRunIds,
     agentBlockerHandoffRunIds,
@@ -759,24 +726,37 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     requirements,
     currentAccess,
     cleanupSettling,
-  } = await loadInterruptionWave2({
-    db,
-    companyId,
-    runIssueIds,
-    resumeCandidates,
-    interruptQueueIds,
-    wakeIssue,
-    queuedInterruptRequestedAt: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{queuedCommentInterrupt,requestedAt}'`, 40),
-    queuedContinuationIds,
-    blockedSucceededRunIds,
-    decisionWaits,
-    retryIssueIds,
-    settledIssueIds,
-    parentIds,
-    deniedIssues,
-    cleanupEntries,
-  });
+    launchRefusals,
+  } = await observe(
+    "wave2",
+    () => loadInterruptionWave2({
+      db,
+      companyId,
+      recoveryIssueIds,
+      recoveryRunIds,
+      unfinishedRunIds: unfinished.map(run => run.id),
+      startingIssueIdsWithoutRun,
+      admissionReasonSql: unpricedUsageWait(sql`${agentWakeupRequests.reason}`, sql`${agentWakeupRequests.error}`),
+      resumeCandidates,
+      interruptQueueIds,
+      wakeIssue,
+      queuedInterruptRequestedAt: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{queuedCommentInterrupt,requestedAt}'`, 40),
+      queuedContinuationIds,
+      blockedSucceededEntries,
+      decisionWaits,
+      retryIssueIds,
+      settledIssueIds,
+      parentIds,
+      deniedIssues,
+      cleanupEntries,
+      launchWaits,
+    }),
+    { "paperclip.issue_list.issue_count": recoveryIssueIds.length },
+  );
 
+  const retryWaitSourceRunByIssue = new Map(
+    [...retryWaitMap].map(([issueId, wait]) => [issueId, wait.sourceRunId]),
+  );
   const {
     actionMap,
     freshRows,
@@ -792,17 +772,24 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
     recoveringRunIds,
     queuedContinuationIds,
     unfinishedRuns: unfinished,
+    approvalsSet,
+    questionsSet: questions,
+    retryWaitSourceRunByIssue,
   });
   const needsFreshModule = freshRows.some(row => row.delivery === "pending")
     || continuationCandidateRuns.length > 0
     || dispositionRows.length > 0;
   const freshMod = needsFreshModule ? await import("./fresh-continuation-fallback.js") : null;
   const awaitingSystemContinuation = continuationCandidateRuns.length && freshMod
-    ? await freshMod.runsAwaitingSystemContinuation(
-        db,
-        companyId,
-        continuationCandidateRuns.map(run => run.issueId),
-        continuationCandidateRuns.map(run => run.id),
+    ? await observe(
+        "fresh_continuation",
+        () => freshMod.runsAwaitingSystemContinuation(
+          db,
+          companyId,
+          continuationCandidateRuns.map(run => run.issueId),
+          continuationCandidateRuns.map(run => run.id),
+        ),
+        { "paperclip.issue_list.issue_count": continuationCandidateRuns.length },
       )
     : new Set<string>();
 
@@ -847,14 +834,7 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   const agentMap = new Map(agentRows.map(agent => [agent.id, agent]));
   const projectMap = new Map(projectRows.map(project => [project.id, project]));
   const pauses = new Set(pauseRows.map(row => row.issueId));
-  const approvalsSet = new Set(gateRows.filter(row => row.kind === "approval").map(row => row.issueId));
   const admissionWaitMap = byIssue(admissionWaits);
-  const questions = new Set(gateRows.filter(row => row.kind === "question").map(row => row.issueId));
-  const launchWaits = [...retryWaitMap].flatMap(([issueId, wait]) => {
-    const run = runMap.get(issueId);
-    return run && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing" ? [{ issueId, run }] : [];
-  });
-  const launchRefusals = launchWaits.length ? await unidentifiedLocalLaunchRefusals(db, launchWaits.map(entry => entry.run)) : new Map();
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
   const now = Date.now();
   for (const issue of selected) {
@@ -896,20 +876,26 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   const offered = [...result].flatMap(([issueId, presentation]) =>
     presentation?.canRetry && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
   if (offered.length) {
-    const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
-      await import("./execution-blocker.js");
-    const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
-      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate()));
-    for (const { issueId } of held) {
-      const blocker = await getExecutionBlocker(db, companyId, issueId);
-      const presentation = result.get(issueId);
-      if (!presentation || !blocker || blocker.canRetry) continue;
-      presentation.canRetry = false;
-      delete presentation.retryAction;
-      if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
-        presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
-    }
+    await observe(
+      "restore_holds",
+      async () => {
+        const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
+          await import("./execution-blocker.js");
+        const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
+          executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate()));
+        for (const { issueId } of held) {
+          const blocker = await getExecutionBlocker(db, companyId, issueId);
+          const presentation = result.get(issueId);
+          if (!presentation || !blocker || blocker.canRetry) continue;
+          presentation.canRetry = false;
+          delete presentation.retryAction;
+          if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
+            presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
+        }
+      },
+      { "paperclip.issue_list.issue_count": offered.length },
+    );
   }
   // Redact each explanation with the registry of the run that recorded it: the
   // workspace failure is the observed run's, while a scheduled retry's provider
@@ -921,51 +907,57 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
         providerFailure: presentation.providerFailure, workspaceFailure: presentation.workspaceFailure,
         setupFailure: presentation.setupFailure, presentation }] : []);
   if (disclosures.length) {
-    try {
-      const [redacted, settings] = await Promise.all([
-        createRunSecretRedactionRegistry(db).redactForRuns(companyId, disclosures.flatMap(({ id, providerFailureRunId, setupFailureRunId, providerFailure, workspaceFailure, setupFailure }) => [
-          { id: providerFailureRunId, providerFailure, workspaceFailure: undefined, setupFailure: undefined },
-          { id, providerFailure: undefined, workspaceFailure, setupFailure: undefined },
-          { id: setupFailureRunId, providerFailure: undefined, workspaceFailure: undefined, setupFailure },
-        ])),
-        instanceSettingsService(db).getGeneral(),
-      ]);
-      const safe = disclosures.map((_, index) => ({ providerFailure: redacted[3 * index]?.providerFailure,
-        workspaceFailure: redacted[3 * index + 1]?.workspaceFailure, setupFailure: redacted[3 * index + 2]?.setupFailure }));
-      const safeMessage = (value: unknown) => typeof value === "string"
-        ? [...redactCurrentUserText(value, { enabled: settings.censorUsernameInLogs })].slice(0, 4000).join("") : "";
-      disclosures.forEach(({ presentation }, index) => {
-        if (presentation.providerFailure) {
-          const value = safe[index]?.providerFailure;
-          const failure = readProviderFailure({ ...value, message: safeMessage(value?.message) });
-          if (failure) presentation.providerFailure = failure;
-          else delete presentation.providerFailure;
+    await observe(
+      "redaction",
+      async () => {
+        try {
+          const [redacted, settings] = await Promise.all([
+            createRunSecretRedactionRegistry(db).redactForRuns(companyId, disclosures.flatMap(({ id, providerFailureRunId, setupFailureRunId, providerFailure, workspaceFailure, setupFailure }) => [
+              { id: providerFailureRunId, providerFailure, workspaceFailure: undefined, setupFailure: undefined },
+              { id, providerFailure: undefined, workspaceFailure, setupFailure: undefined },
+              { id: setupFailureRunId, providerFailure: undefined, workspaceFailure: undefined, setupFailure },
+            ])),
+            instanceSettingsService(db).getGeneral(),
+          ]);
+          const safe = disclosures.map((_, index) => ({ providerFailure: redacted[3 * index]?.providerFailure,
+            workspaceFailure: redacted[3 * index + 1]?.workspaceFailure, setupFailure: redacted[3 * index + 2]?.setupFailure }));
+          const safeMessage = (value: unknown) => typeof value === "string"
+            ? [...redactCurrentUserText(value, { enabled: settings.censorUsernameInLogs })].slice(0, 4000).join("") : "";
+          disclosures.forEach(({ presentation }, index) => {
+            if (presentation.providerFailure) {
+              const value = safe[index]?.providerFailure;
+              const failure = readProviderFailure({ ...value, message: safeMessage(value?.message) });
+              if (failure) presentation.providerFailure = failure;
+              else delete presentation.providerFailure;
+            }
+            if (presentation.workspaceFailure) {
+              const message = safeMessage(safe[index]?.workspaceFailure?.message);
+              if (message.trim()) presentation.workspaceFailure = { message };
+              else delete presentation.workspaceFailure;
+            }
+            if (presentation.setupFailure) {
+              const value = safe[index]?.setupFailure;
+              // Redact the whole text, then shorten: the output keeps its final lines, not a head slice.
+              const whole = (text: unknown) => typeof text === "string" ? redactCurrentUserText(text, { enabled: settings.censorUsernameInLogs }) : "";
+              const command = whole(value?.command), message = whole(value?.message);
+              const failure = value && command.trim() && message.trim()
+                ? boundSetupCommandFailure({ ...value, command, output: value.output == null ? null : whole(value.output) || null, message })
+                : null;
+              if (failure) presentation.setupFailure = failure;
+              else delete presentation.setupFailure;
+            }
+          });
+        } catch {
+          for (const { presentation } of disclosures) {
+            delete presentation.providerFailure;
+            delete presentation.workspaceFailure;
+            delete presentation.setupFailure;
+          }
+          logger.warn({ companyId, runCount: disclosures.length }, "Could not redact run failure display; explanations omitted");
         }
-        if (presentation.workspaceFailure) {
-          const message = safeMessage(safe[index]?.workspaceFailure?.message);
-          if (message.trim()) presentation.workspaceFailure = { message };
-          else delete presentation.workspaceFailure;
-        }
-        if (presentation.setupFailure) {
-          const value = safe[index]?.setupFailure;
-          // Redact the whole text, then shorten: the output keeps its final lines, not a head slice.
-          const whole = (text: unknown) => typeof text === "string" ? redactCurrentUserText(text, { enabled: settings.censorUsernameInLogs }) : "";
-          const command = whole(value?.command), message = whole(value?.message);
-          const failure = value && command.trim() && message.trim()
-            ? boundSetupCommandFailure({ ...value, command, output: value.output == null ? null : whole(value.output) || null, message })
-            : null;
-          if (failure) presentation.setupFailure = failure;
-          else delete presentation.setupFailure;
-        }
-      });
-    } catch {
-      for (const { presentation } of disclosures) {
-        delete presentation.providerFailure;
-        delete presentation.workspaceFailure;
-        delete presentation.setupFailure;
-      }
-      logger.warn({ companyId, runCount: disclosures.length }, "Could not redact run failure display; explanations omitted");
-    }
+      },
+      { "paperclip.issue_list.issue_count": disclosures.length },
+    );
   }
   return result;
 }

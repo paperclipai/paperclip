@@ -6,11 +6,14 @@ import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
+  classifyInboxMineActivityRefresh,
+  classifyInboxMineHeartbeatRefresh,
   invalidateVisibleRowDetails,
   isAmbientCompanyQueryKey,
-  isAttentionQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
+  isInboxMineLocation,
+  isInboxMineQueryKey,
   issueListBroadcastExclusions,
   isVisibleRowDetailDirectAction,
   isVisibleRowDetailRelationAction,
@@ -22,7 +25,12 @@ import {
   shouldRefreshOnboardingFirstTask,
   shouldRefreshStarPromptDone,
   TERMINAL_OR_RETRY_RUN_STATUSES,
+  type InboxMineRefreshUrgency,
 } from "../lib/live-invalidation-policy";
+import {
+  createLiveInvalidationBatcher,
+  resolveInboxMineEventUrgency,
+} from "../lib/live-invalidation-batcher";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -45,13 +53,7 @@ import {
 } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
-  OFF_SURFACE_ATTENTION_SPACING_MS,
-  createCoalescingQueryClient,
-  createInvalidationBatcher,
-  createMultiLaneBatcher,
   excludingQueryKeys,
-  type InvalidationBatcher,
-  type MultiLaneInvalidationBatcher,
 } from "../lib/query-invalidation-batcher";
 import {
   patchRunStatusInList,
@@ -1076,7 +1078,8 @@ function refreshMentionPoolForActivity(
   }
   const pool = queryClient.getQueryData<Issue[]>(queryKey);
   if (!pool) return;
-  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  const cache = queryClient.getQueryCache();
+  const query = cache.find({ queryKey, exact: true });
   if (!query) return;
   // A pending invalidation (for example a rename while the picker was closed)
   // must survive: writing data would clear it and make the old list look fresh.
@@ -1101,10 +1104,10 @@ function refreshMentionPoolForActivity(
     }
     return;
   }
-  let refresh = mentionPoolRefreshes.get(queryClient);
+  let refresh = mentionPoolRefreshes.get(cache);
   if (!refresh) {
     refresh = new Map();
-    mentionPoolRefreshes.set(queryClient, refresh);
+    mentionPoolRefreshes.set(cache, refresh);
   }
   const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
   refresh.set(companyId, state);
@@ -1133,16 +1136,17 @@ function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string
     queryClient.invalidateQueries({ queryKey, exact: true });
     return;
   }
-  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  const cache = queryClient.getQueryCache();
+  const query = cache.find({ queryKey, exact: true });
   if (!query) return;
   if (query.getObserversCount() === 0) {
     queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
     return;
   }
-  let refresh = taskIndexRefreshes.get(queryClient);
+  let refresh = taskIndexRefreshes.get(cache);
   if (!refresh) {
     refresh = new Map();
-    taskIndexRefreshes.set(queryClient, refresh);
+    taskIndexRefreshes.set(cache, refresh);
   }
   const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
   refresh.set(companyId, state);
@@ -1537,7 +1541,12 @@ function invalidateHeartbeatQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
   payload: Record<string, unknown>,
-  options?: { pathname?: string; eventType?: "heartbeat.run.queued" | "heartbeat.run.status" },
+  options?: {
+    pathname?: string;
+    eventType?: "heartbeat.run.queued" | "heartbeat.run.status";
+    toastEligible?: boolean;
+    inboxMineUrgency?: InboxMineRefreshUrgency;
+  },
 ) {
   const parentIds = Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string") : undefined;
@@ -1546,7 +1555,12 @@ function invalidateHeartbeatQueries(
   // Note: liveRuns(companyId) is intentionally NOT invalidated here — it is
   // event-sourced via applyRunLifecycleToCompanyLiveRuns in the caller.
   queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(companyId) });
-  if (shouldRefreshInboxMineForHeartbeat(queryClient, companyId, payload, options?.eventType)) {
+  const inboxMineUrgency =
+    options?.inboxMineUrgency ??
+    classifyInboxMineHeartbeatRefresh(queryClient, companyId, payload, options?.eventType, {
+      toastEligible: options?.toastEligible,
+    });
+  if (inboxMineUrgency !== "none") {
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
   }
   if (shouldRefreshAgentsListForHeartbeat(queryClient, companyId, payload, options?.pathname)) {
@@ -1680,7 +1694,13 @@ function invalidateActivityQueries(
   companyId: string,
   payload: Record<string, unknown>,
   currentActor: { userId: string | null; agentId: string | null },
-  options?: { pathname?: string; isForegrounded?: boolean },
+  options?: {
+    pathname?: string;
+    isForegrounded?: boolean;
+    calmAttention?: boolean;
+    toastEligible?: boolean;
+    inboxMineUrgency?: InboxMineRefreshUrgency;
+  },
 ) {
   const entityType = readString(payload.entityType);
   const entityId = readString(payload.entityId);
@@ -1758,7 +1778,9 @@ function invalidateActivityQueries(
     }
   } else if (decisionProjectionChanged) {
     if (action?.startsWith("issue.thread_interaction_")) {
-      invalidateInteractionRecordViews(queryClient, companyId);
+      invalidateInteractionRecordViews(queryClient, companyId, undefined, {
+        cancelAttention: !options?.calmAttention,
+      });
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
@@ -1836,9 +1858,16 @@ function invalidateActivityQueries(
       entityId,
       activityChangesTaskIdentity(payload, action, details),
     );
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.issues.listMineByMe(companyId),
-    });
+    const inboxMineUrgency =
+      options?.inboxMineUrgency ??
+      classifyInboxMineActivityRefresh(queryClient, companyId, payload, currentActor, {
+        toastEligible: options?.toastEligible,
+      });
+    if (inboxMineUrgency !== "none") {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.issues.listMineByMe(companyId),
+      });
+    }
     queryClient.invalidateQueries({
       queryKey: queryKeys.issues.listTouchedByMe(companyId),
     });
@@ -2248,7 +2277,7 @@ function invalidateActivityQueries(
     return;
   }
 
-  if (entityType === "company") {
+  if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }
 }
@@ -2319,8 +2348,14 @@ function handleLiveEvent(
   pushToast: (toast: ToastInput) => string | null,
   gate: ToastGate,
   currentActor: { userId: string | null; agentId: string | null },
+  options?: {
+    calmAttention?: boolean;
+    inboxMineUrgency?: InboxMineRefreshUrgency;
+  },
 ) {
   if (event.companyId !== expectedCompanyId) return;
+
+  const toastEligible = typeof event.toastEligible === "boolean" ? event.toastEligible : undefined;
 
   const nameOf = (id: string) =>
     resolveAgentName(queryClient, expectedCompanyId, id);
@@ -2366,6 +2401,8 @@ function handleLiveEvent(
       invalidateHeartbeatQueries(queryClient, expectedCompanyId, payload, {
         pathname,
         eventType: event.type,
+        toastEligible,
+        inboxMineUrgency: options?.inboxMineUrgency,
       });
       if (!liveRunsPatched) {
         // A new run we couldn't reconstruct from the event — refetch once to add it.
@@ -2454,7 +2491,12 @@ function handleLiveEvent(
       expectedCompanyId,
       payload,
       currentActor,
-      { pathname },
+      {
+        pathname,
+        calmAttention: options?.calmAttention,
+        toastEligible,
+        inboxMineUrgency: options?.inboxMineUrgency,
+      },
     );
     if (
       shouldDeferVisibleIssueCommentActivity(queryClient, pathname, payload)
@@ -2480,71 +2522,6 @@ function handleLiveEvent(
       gatedPushToast(gate, pushToast, `activity:${action ?? "unknown"}`, toast);
     }
   }
-}
-
-type LiveInvalidationLane = "fast" | "ambient" | "calmAttention";
-
-interface LiveInvalidationBatcher extends MultiLaneInvalidationBatcher<LiveInvalidationLane> {
-  /**
-   * Returns a view of this batcher for one live event, routing `attention`
-   * keys either to the calm off-surface lane or directly to the fast lane
-   * (explicitly superseding any queued off-surface attention timer).
-   */
-  forEvent: (useCalmAttention: boolean) => InvalidationBatcher;
-}
-
-function createLiveInvalidationBatcher(
-  queryClient: QueryClient,
-  companyId: string | null,
-  ambientSpacingMs: number = AMBIENT_INVALIDATION_SPACING_MS,
-  options: {
-    calmAttentionSpacingMs?: number;
-  } = {},
-): LiveInvalidationBatcher {
-  const fastLane = createInvalidationBatcher(queryClient);
-  const ambientLane = createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs });
-  const calmAttentionLane = createInvalidationBatcher(queryClient, undefined, {
-    minSpacingMs: options.calmAttentionSpacingMs ?? OFF_SURFACE_ATTENTION_SPACING_MS,
-  });
-  const baseBatcher = createMultiLaneBatcher<LiveInvalidationLane>(
-    {
-      fast: fastLane,
-      ambient: ambientLane,
-      calmAttention: calmAttentionLane,
-    },
-    (filters) => (filters.queryKey && isAmbientCompanyQueryKey(companyId, filters.queryKey) ? "ambient" : "fast"),
-  );
-  const scheduleForMode = (useCalmAttention: boolean): InvalidationBatcher["schedule"] => (filters, invalidateOptions) => {
-    const queryKey = filters.queryKey;
-    if (queryKey && isAttentionQueryKey(companyId, queryKey)) {
-      if (useCalmAttention) {
-        return calmAttentionLane.schedule(filters, invalidateOptions);
-      }
-      // A direct or on-surface attention refresh supersedes any queued
-      // off-surface refresh and restarts its spacing window.
-      calmAttentionLane.clearPending?.();
-      calmAttentionLane.markBaseline?.(Date.now());
-      return fastLane.schedule(filters, invalidateOptions);
-    }
-    return baseBatcher.schedule(filters, invalidateOptions);
-  };
-  const directView: InvalidationBatcher = {
-    schedule: scheduleForMode(false),
-    flush: baseBatcher.flush,
-    markBaseline: baseBatcher.markBaseline,
-    dispose: baseBatcher.dispose,
-  };
-  const calmView: InvalidationBatcher = {
-    schedule: scheduleForMode(true),
-    flush: baseBatcher.flush,
-    markBaseline: baseBatcher.markBaseline,
-    dispose: baseBatcher.dispose,
-  };
-  return {
-    ...baseBatcher,
-    schedule: directView.schedule,
-    forEvent: (useCalmAttention) => (useCalmAttention ? calmView : directView),
-  };
 }
 
 function resolveLiveCompanyId(
@@ -2594,7 +2571,12 @@ export const __liveUpdatesTestUtils = {
   isAmbientCompanyQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
+  isInboxMineLocation,
+  isInboxMineQueryKey,
   applyAgentStatusToList,
+  classifyInboxMineActivityRefresh,
+  classifyInboxMineHeartbeatRefresh,
+  resolveInboxMineEventUrgency,
   shouldReconcileOnInitialHealthyOpen,
   shouldRefreshAgentsListForHeartbeat,
   shouldRefreshInboxMineForHeartbeat,
@@ -2665,6 +2647,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   const pathnameRef = useRef(location.pathname);
   const searchRef = useRef(location.search ?? "");
   const wasOnAttentionSurfaceRef = useRef(isAttentionSurfaceLocation(location.pathname, location.search ?? ""));
+  const wasOnInboxMineRef = useRef(isInboxMineLocation(location.pathname, location.search ?? ""));
   const { data: session, status: sessionStatus } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
@@ -2708,14 +2691,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     () => createLiveInvalidationBatcher(queryClient, liveCompanyId, AMBIENT_INVALIDATION_SPACING_MS),
     [queryClient, liveCompanyId],
   );
-  const directCoalescingClient = useMemo(
-    () => createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent(false)),
-    [queryClient, invalidationBatcher],
-  );
-  const calmCoalescingClient = useMemo(
-    () => createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent(true)),
-    [queryClient, invalidationBatcher],
-  );
   useEffect(() => () => invalidationBatcher.dispose(), [invalidationBatcher]);
 
   useEffect(() => {
@@ -2727,6 +2702,11 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       void invalidationBatcher.flushLane("calmAttention");
     }
     wasOnAttentionSurfaceRef.current = onAttentionSurface;
+    const onInboxMine = isInboxMineLocation(location.pathname, nextSearch);
+    if (onInboxMine && !wasOnInboxMineRef.current) {
+      void invalidationBatcher.flushLane("calmInboxMine");
+    }
+    wasOnInboxMineRef.current = onInboxMine;
   }, [location.pathname, location.search, invalidationBatcher]);
 
   useEffect(() => {
@@ -2863,20 +2843,32 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (!getPageVisibility().visible) return;
+          const currentActor = {
+            userId: currentActorRef.current.userId,
+            agentId: currentActorRef.current.agentId,
+          };
           const useCalmAttention =
             !isAttentionSurfaceLocation(pathnameRef.current, searchRef.current) &&
-            !isDirectAttentionLiveEvent(parsed);
+            !isDirectAttentionLiveEvent(parsed, currentActor);
+          const inboxMineUrgency = resolveInboxMineEventUrgency(
+            queryClient,
+            liveCompanyId,
+            parsed,
+            currentActor,
+          );
+          const eventClient = invalidationBatcher.clientForEvent({
+            useCalmAttention,
+            useCalmInboxMine: inboxMineUrgency === "calm",
+          });
           handleLiveEvent(
-            useCalmAttention ? calmCoalescingClient : directCoalescingClient,
+            eventClient,
             liveCompanyId,
             pathnameRef.current,
             parsed,
             pushToast,
             gateRef.current,
-            {
-              userId: currentActorRef.current.userId,
-              agentId: currentActorRef.current.agentId,
-            },
+            currentActor,
+            { calmAttention: useCalmAttention, inboxMineUrgency },
           );
           // Fan the raw event out to component subscribers after cache
           // handling so any reader sees fresh query data.
@@ -2933,8 +2925,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     visible,
     invalidationBatcher,
     queryClient,
-    directCoalescingClient,
-    calmCoalescingClient,
     liveCompanyId,
     pushToast,
     canConnectSocket,
