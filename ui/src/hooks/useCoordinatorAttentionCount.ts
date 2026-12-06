@@ -37,11 +37,15 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     if (!canRead || !companyId || !nextSnoozeAt) return;
     // One deadline per viewer. A hidden tab catches up on focus.
     const due = Date.parse(nextSnoozeAt);
+    if (!Number.isFinite(due)) return;
     let timer: number;
     const schedule = () => {
       const remaining = due - Date.now();
-      if (remaining <= 0) void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
-      else timer = window.setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+      if (remaining <= 0) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
+      } else {
+        timer = window.setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+      }
     };
     schedule();
     return () => window.clearTimeout(timer);

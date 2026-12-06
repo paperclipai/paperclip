@@ -6,6 +6,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { readPendingGovernedWaitInteraction } from "./native-session-executor.js";
 import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
@@ -923,7 +924,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   // must not lose that answer. The run is saved exactly as the previous
   // release's finalizer saves it, with no presentation recorded yet.
   type Hold = "pending approval" | "approval sent back for revision" | "execution stage" | "own question card"
-    | "someone else's confirmation card";
+    | "someone else's confirmation card" | "own connection card";
   async function heldTurn(hold: Hold, disposition: "yielded" | "done" = "yielded") {
     return fixture(true, { disposition, beforeFinalize: async ({ companyId, issueId, runId, agentId }) => {
       if (hold.includes("approval")) {
@@ -937,6 +938,8 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
           sourceRunId: runId, createdByAgentId: agentId, payload: { version: 1, questions: [{ id: "model", prompt: "Which model?",
             selectionMode: "single", required: true, options: [{ id: "flash", label: "Flash" }] }] } });
       }
+      // The turn asked for access with a card and also wrote its reply.
+      if (hold === "own connection card") await insertConnectionCard({ companyId, issueId, runId, agentId });
       // The board addressed this card to another person; the run did not create it.
       if (hold === "someone else's confirmation card") {
         await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", status: "pending",
@@ -949,6 +952,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it.each([
     ["pending approval", "yielded"], ["approval sent back for revision", "yielded"], ["execution stage", "yielded"],
     ["pending approval", "done"], ["someone else's confirmation card", "yielded"],
+    ["own connection card", "yielded"], ["own connection card", "done"],
   ] as const)(
     "recovers a held conversation turn's answer exactly once after a restart: %s (%s)", async (hold, disposition) => {
       const f = await heldTurn(hold, disposition);
@@ -1007,5 +1011,32 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await work.load(f.input)).toEqual([]);
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
     expect(await comments(f.runId)).toEqual([]);
+  });
+
+  async function insertConnectionCard(ids: { companyId: string; issueId: string; runId: string; agentId: string }) {
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId: ids.companyId, issueId: ids.issueId, sourceRunId: ids.runId, createdByAgentId: ids.agentId,
+      kind: "connection_intent", status: "pending", effectiveResolverPolicy: "human_only",
+      continuationPolicy: "wake_assignee", title: "Connect AWS",
+      payload: { version: 1, serviceSlug: "aws", serviceName: "AWS", requestingAgentId: ids.agentId,
+        requestingAgentName: "Conversation agent", phase: "requested" },
+    }).returning();
+    return card;
+  }
+  // The turn that sends a connection card keeps running so its reply reaches the
+  // person. Only the end of the turn parks on the card; questions park at once.
+  it("parks a turn on its connection card only when the turn ends", async () => {
+    const f = await fixture();
+    const card = await insertConnectionCard(f);
+    const lookup = { ...f, continuingInteractionIds: [] as string[] };
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toBeNull();
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: false }))
+      .toMatchObject({ id: card.id, title: "Connect AWS" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      sourceRunId: f.runId, createdByAgentId: f.agentId, kind: "ask_user_questions", status: "pending",
+      effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee", title: "Choose a region",
+      payload: { version: 1, questions: [{ id: "region", prompt: "Which region?", selectionMode: "single",
+        required: true, options: [{ id: "us", label: "US" }] }] } }).returning();
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toMatchObject({ id: question.id });
   });
 });
