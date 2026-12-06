@@ -3620,6 +3620,13 @@
       "when": 1796498505388,
       "tag": "0518_yielding_dracula",
       "breakpoints": true
+    },
+    {
+      "idx": 519,
+      "version": "7",
+      "when": 1796524005296,
+      "tag": "0519_serious_earthquake",
+      "breakpoints": true
     }
   ]
 }

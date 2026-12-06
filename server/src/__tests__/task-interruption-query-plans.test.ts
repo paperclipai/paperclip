@@ -352,13 +352,24 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       const gatesNodes = await explainGenericPlan(planDb, gatesQ!);
       expect(gatesNodes.some((n) => n.type === "Seq Scan" && n.relation === "approvals")).toBe(false);
 
-      // Wave 1 runs: firstClass and legacy lateral probes must use their B-tree indexes and short-circuit
+      // Wave 1 runs: nativeCandidate must use the partial native-issue index (no Sort), and
+      // firstClass/legacy lateral probes must use their B-tree indexes and short-circuit
       // via created_at >= native.created_at instead of scanning all 25 historical native runs.
       const runsQ = mixed.queries.find((q) => q.query.includes("native_interruption_run"));
       expect(runsQ).toBeDefined();
       const runsNodes = await explainGenericPlan(planDb, runsQ!);
+      const nativeNode = runsNodes.find((n) => n.index === "heartbeat_runs_company_native_issue_created_idx");
       const firstClassNode = runsNodes.find((n) => n.index === "heartbeat_runs_company_issue_created_idx");
       const legacyNode = runsNodes.find((n) => n.index === "heartbeat_runs_company_ctx_issue_created_idx");
+      expect(nativeNode, `runsNodes: ${JSON.stringify(runsNodes)}`).toBeDefined();
+      // Native branch is fully ordered by `(company_id, native_issue_id, created_at DESC NULLS FIRST, id DESC NULLS FIRST)`,
+      // so it must not wrap `native_interruption_run` in a `Sort` node (firstClass/legacy still need 1-row Incremental Sort on id).
+      const nativeIndexPos = runsNodes.indexOf(nativeNode!);
+      const nativePredecessors = runsNodes.slice(Math.max(0, nativeIndexPos - 2), nativeIndexPos);
+      expect(
+        nativePredecessors.filter((n) => n.type === "Sort" || n.type === "Incremental Sort"),
+        `runsNodes: ${JSON.stringify(runsNodes)}`,
+      ).toEqual([]);
       expect(firstClassNode, `runsNodes: ${JSON.stringify(runsNodes)}`).toBeDefined();
       expect(legacyNode, `runsNodes: ${JSON.stringify(runsNodes)}`).toBeDefined();
       expect(firstClassNode!.removed).toBeLessThanOrEqual(2);

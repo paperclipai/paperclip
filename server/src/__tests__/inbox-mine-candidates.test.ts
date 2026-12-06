@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import {
-  activityLog, agents, chatConversations, chatEndpoints, companies, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
+  activityLog, agents, chatConversations, chatEndpoints, companies, createDb, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
 import { issueService, type IssueFilters } from "../services/issues.js";
+import { projectService } from "../services/projects.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 // The Mine list ranks candidates from the participation UNION
@@ -578,5 +580,243 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     await assertSearchParity("updated-asc", { readCondition, q: "Hourly Sentry triage and repair", sortField: "updated", sortDir: "asc" }, 5);
     const emptyQuoted = await assertSearchParity("empty-quoted", { readCondition, q: '""', listProjection: "index" }, 10);
     expect(emptyQuoted).toEqual([]);
+  });
+
+  it("installs all seven concurrent indexes and chooses the inbox, activity, and project task-count partial indexes under generic prepared plans", async () => {
+    const expectedIndexes = [
+      "activity_log_company_issue_created_idx",
+      "activity_log_company_issue_handoff_idx",
+      "activity_log_company_user_participation_idx",
+      "heartbeat_runs_company_live_ctx_issue_idx",
+      "heartbeat_runs_company_native_issue_created_idx",
+      "issues_company_human_creator_idx",
+      "issues_company_project_non_conv_idx",
+    ];
+    const indexRows = await ctx.db.$client<{ name: string; indisvalid: boolean; indisready: boolean }[]>`
+      SELECT c.relname AS name, i.indisvalid, i.indisready
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relname = ANY(${expectedIndexes}::text[])
+      ORDER BY c.relname
+    `;
+    expect(indexRows).toEqual(expectedIndexes.map((name) => ({ name, indisvalid: true, indisready: true })));
+
+    const companyId = randomUUID();
+    const userId = `plan-user-${randomUUID()}`;
+    const baseMs = Date.UTC(2026, 9, 1, 12, 0, 0);
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Generic plan indexes",
+      issuePrefix: `G${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    const [agent] = await ctx.db
+      .insert(agents)
+      .values({ companyId, name: "Plan worker", adapterType: "process", status: "active" })
+      .returning();
+    const seededProjects = await ctx.db
+      .insert(projects)
+      .values([
+        { companyId, name: "Plan project A", status: "in_progress", visibility: "open" },
+        { companyId, name: "Plan project B", status: "in_progress", visibility: "open" },
+        { companyId, name: "Plan project C", status: "in_progress", visibility: "open" },
+      ])
+      .returning();
+    const [projectA, projectB, projectC] = seededProjects;
+
+    // Seed realistic table skew so generic prepared plans prefer the partial indexes:
+    // - Most issues are agent-created with project_id IS NULL.
+    // - A small subset are human-created across many distinct user IDs (high NDV for generic estimates).
+    // - A small subset belong to projects (non-conversation) alongside active conversation rows.
+    await ctx.db.$client`
+      INSERT INTO issues (company_id, title, status, priority, created_by_agent_id, project_id, created_at, updated_at)
+      SELECT
+        ${companyId},
+        'Agent bulk ' || g,
+        'in_progress',
+        'medium',
+        ${agent!.id},
+        NULL,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval)
+      FROM generate_series(1, 1800) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO issues (company_id, title, status, priority, created_by_agent_id, project_id, created_at, updated_at)
+      SELECT
+        ${companyId},
+        'Project task ' || g,
+        'todo',
+        'medium',
+        ${agent!.id},
+        CASE (g % 3)
+          WHEN 0 THEN ${projectA!.id}::uuid
+          WHEN 1 THEN ${projectB!.id}::uuid
+          ELSE ${projectC!.id}::uuid
+        END,
+        ${new Date(baseMs).toISOString()}::timestamptz - (((g + 2000) || ' minutes')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - (((g + 2000) || ' minutes')::interval)
+      FROM generate_series(1, 150) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO issues (
+        company_id, title, status, priority, project_id,
+        conversation_agent_id, conversation_user_id, conversation_state, assignee_agent_id,
+        created_by_agent_id, created_at, updated_at
+      )
+      SELECT
+        ${companyId},
+        'Conversation ' || g,
+        'in_progress',
+        'medium',
+        ${projectA!.id}::uuid,
+        ${agent!.id},
+        'conv-user-' || g,
+        'active',
+        ${agent!.id},
+        ${agent!.id},
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval)
+      FROM generate_series(1, 20) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO issues (company_id, title, status, priority, created_by_user_id, created_at, updated_at)
+      SELECT
+        ${companyId},
+        'Human created ' || g,
+        'todo',
+        'medium',
+        CASE WHEN g <= 25 THEN ${userId} ELSE 'other-creator-' || (g % 60) END,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval),
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval)
+      FROM generate_series(1, 180) g
+    `;
+
+    const sampleIssues = await ctx.db.$client<{ id: string }[]>`
+      SELECT id FROM issues WHERE company_id = ${companyId} ORDER BY updated_at ASC LIMIT 40
+    `;
+    const sampleIssueIds = sampleIssues.map((row) => row.id);
+
+    // Seed activity_log with heavy non-issue + local-inbox noise and a smaller set of canonical issue logs
+    // across many user IDs so generic plans choose both partial activity_log indexes.
+    await ctx.db.$client`
+      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+      SELECT
+        ${companyId},
+        'system',
+        'heartbeat',
+        'heartbeat_run.started',
+        'heartbeat_run',
+        gen_random_uuid()::text,
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      FROM generate_series(1, 2000) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+      SELECT
+        ${companyId},
+        'user',
+        CASE WHEN g <= 200 THEN ${userId} ELSE 'noise-user-' || (g % 50) END,
+        CASE WHEN g % 2 = 0 THEN 'issue.read_marked' ELSE 'issue.inbox_archived' END,
+        'issue',
+        (${sampleIssueIds}::text[])[1 + (g % ${sampleIssueIds.length})],
+        ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+      FROM generate_series(1, 2500) g
+    `;
+    await ctx.db.$client`
+      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+      SELECT
+        ${companyId},
+        'user',
+        CASE WHEN g <= 10 THEN ${userId} ELSE 'actor-user-' || (g % 50) END,
+        'issue.updated',
+        'issue',
+        (${sampleIssueIds}::text[])[1 + (g % ${sampleIssueIds.length})],
+        CASE
+          WHEN g <= 5 THEN ${new Date(baseMs).toISOString()}::timestamptz + ((g || ' minutes')::interval)
+          ELSE ${new Date(baseMs).toISOString()}::timestamptz - (((g + 500) || ' minutes')::interval)
+        END
+      FROM generate_series(1, 350) g
+    `;
+    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, activity_log, projects");
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const readCondition = sql<boolean>`true`;
+      const issuesSvc = issueService(planDb);
+
+      // 1. selectParticipationCandidates: human creator + user participation + bulk_logs partial indexes.
+      const participation = await captureClientQueries(planDb, () =>
+        issuesSvc.list(companyId, {
+          readCondition,
+          touchedByUserId: userId,
+          inboxArchivedByUserId: userId,
+          touchedCandidates: "participation",
+          status: INBOX_MINE_ISSUE_STATUS_FILTER,
+          listProjection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: 20,
+          includeRoutineExecutions: true,
+        }),
+      );
+      expect(participation.result.length).toBeGreaterThan(0);
+      const participationQuery = participation.queries.find((q) => q.query.includes("participant_ids AS MATERIALIZED"));
+      expect(participationQuery).toBeDefined();
+      const participationNodes = await explainGenericPlan(planDb, participationQuery!);
+      expect(
+        participationNodes.some((n) => n.index === "issues_company_human_creator_idx"),
+        `participationNodes: ${JSON.stringify(participationNodes)}`,
+      ).toBe(true);
+      expect(
+        participationNodes.some((n) => n.index === "activity_log_company_user_participation_idx"),
+        `participationNodes: ${JSON.stringify(participationNodes)}`,
+      ).toBe(true);
+      expect(
+        participationNodes.some((n) => n.index === "activity_log_company_issue_created_idx"),
+        `participationNodes: ${JSON.stringify(participationNodes)}`,
+      ).toBe(true);
+
+      // 2. selectUpdatedCandidatePage Query 2 (`recent_log_issues`): canonical issue activity partial index.
+      const updatedPage = await captureClientQueries(planDb, () =>
+        issuesSvc.list(companyId, {
+          readCondition,
+          listProjection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: 20,
+          includeRoutineExecutions: true,
+        }),
+      );
+      expect(updatedPage.result).toHaveLength(20);
+      const updatedDeltaQuery = updatedPage.queries.find((q) => q.query.includes("recent_log_issues AS MATERIALIZED"));
+      expect(updatedDeltaQuery).toBeDefined();
+      const updatedDeltaNodes = await explainGenericPlan(planDb, updatedDeltaQuery!);
+      expect(
+        updatedDeltaNodes.some((n) => n.index === "activity_log_company_issue_created_idx"),
+        `updatedDeltaNodes: ${JSON.stringify(updatedDeltaNodes)}`,
+      ).toBe(true);
+      expect(updatedDeltaNodes.some((n) => n.type === "Seq Scan" && n.relation === "activity_log")).toBe(false);
+
+      // 3. projectService.list task counts: non-conversation project partial index.
+      const listedProjects = await captureClientQueries(planDb, () => projectService(planDb).list(companyId));
+      const countById = new Map(listedProjects.result.map((project) => [project.id, project.taskCount]));
+      expect(countById.get(projectA!.id)).toBe(50);
+      expect(countById.get(projectB!.id)).toBe(50);
+      expect(countById.get(projectC!.id)).toBe(50);
+      const taskCountQuery = listedProjects.queries.find(
+        (q) => q.query.includes('from "issues"') && q.query.includes('group by "issues"."project_id"'),
+      );
+      expect(taskCountQuery).toBeDefined();
+      const taskCountNodes = await explainGenericPlan(planDb, taskCountQuery!);
+      expect(
+        taskCountNodes.some((n) => n.index === "issues_company_project_non_conv_idx"),
+        `taskCountNodes: ${JSON.stringify(taskCountNodes)}`,
+      ).toBe(true);
+      expect(taskCountNodes.some((n) => n.type === "Seq Scan" && n.relation === "issues")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 });
