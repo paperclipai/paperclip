@@ -55,8 +55,14 @@ import { hasAcknowledgedNativeReassignmentStopIntent } from "../acknowledged-nat
 import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { heartbeatService } from "../heartbeat.js";
+import { reportRunFailure } from "../run-failure-report.js";
+import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
+vi.mock("../run-failure-report.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../run-failure-report.js")>();
+  return { ...actual, reportRunFailure: vi.fn(actual.reportRunFailure) };
+});
 
 const diagnosticNativeFixture = vi.hoisted(() => ({
   enabled: false,
@@ -1902,6 +1908,29 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent, WORKSPACE_RUNTIME_UPDATING_RETRY);
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
   });
+
+  it.each(["scheduled", "not_scheduled", "scheduler_failed", "interaction_scheduled"] as const)(
+    "reports an unavailable repository catalog only after its retry decision: %s", async scenario => {
+      const f = await fixture(scenario === "interaction_scheduled" ? { contextSnapshot: { interactionId: "interaction-1",
+        interactionStatus: "answered", interactionKind: "ask_user_questions", mutation: "interaction", wakeReason: "issue_commented" } } : {});
+      vi.mocked(reportRunFailure).mockClear();
+      const scheduled = { outcome: "scheduled" } as never;
+      if (scenario === "scheduler_failed") f.deps.scheduleBoundedRetryForRun.mockRejectedValueOnce(new Error("fixture scheduler failure"));
+      else if (scenario === "interaction_scheduled") f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible.mockResolvedValueOnce(scheduled);
+      else f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(scenario === "not_scheduled"
+        ? { outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null } : scheduled);
+      const error = new RepositoryCatalogUnavailableError();
+      await f.completion.failRunSetup(f.setup(error));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "repository_catalog_unavailable",
+        resultJson: { errorFamily: "transient_upstream", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+      expect(write?.[3]).toMatchObject({ phase: "setup", repositoryCatalogRetry: "pending" });
+      expect(reportRunFailure).toHaveBeenCalledOnce();
+      expect(reportRunFailure).toHaveBeenCalledWith(db,
+        expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "repository_catalog_unavailable" }),
+        expect.objectContaining({ phase: "setup", error,
+          repositoryCatalogRetry: scenario === "scheduled" || scenario === "interaction_scheduled" ? "scheduled" : "not_scheduled" }));
+    });
 
   it.each(["context_changed", "deadline_exceeded"] as const)("keeps a retryable %s provider answer a generic setup failure", async reason => {
     const f = await fixture();

@@ -57,6 +57,7 @@ export interface RunFailureReportOptions {
    * `workspace_runtime_updating`), with the same `pending` handshake.
    */
   workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
+  repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {

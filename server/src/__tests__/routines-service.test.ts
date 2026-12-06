@@ -889,6 +889,48 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
   });
 
+  it("excludes system cleanup of the routine's own execution workspaces", async () => {
+    const { companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const [ownIssueId, otherIssueId] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      {
+        id: ownIssueId,
+        companyId,
+        projectId,
+        title: "Routine execution",
+        originKind: "routine_execution",
+        originId: routine.id,
+      },
+      { id: otherIssueId, companyId, projectId, title: "Board task" },
+    ]);
+    const reaperEntry = (sourceIssueId: string, offsetMs: number) => ({
+      companyId,
+      actorType: "system",
+      actorId: "workspace_terminality_reaper",
+      action: "execution_workspace.issue_terminal_archived",
+      entityType: "execution_workspace",
+      entityId: randomUUID(),
+      details: { sourceIssueId },
+      createdAt: new Date(windowStart.getTime() + offsetMs),
+    });
+    await db.insert(activityLog).values(reaperEntry(ownIssueId, 1_000));
+
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: false,
+      windowStart,
+      matchedActivity: null,
+    });
+
+    const [otherEntry] = await db.insert(activityLog).values(reaperEntry(otherIssueId, 2_000)).returning();
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: true,
+      matchedActivity: { id: otherEntry!.id },
+    });
+  });
+
   it("fires for another agent running a child of the routine issue", async () => {
     const { agentId, companyId, projectId, routine, svc } = await seedFixture();
     const windowStart = new Date(Date.now() - 60_000);

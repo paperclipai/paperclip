@@ -844,4 +844,44 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       expect(presentation).toMatchObject({ responsibility: "system", state: "working", canRetry: false });
       expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
     });
+
+  it("suppresses Retry when a batched recovery action matches the shared restore-hold pre-filter", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Restore hold", issuePrefix: `H${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Export agent", adapterType: "paperclip_runner" });
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Lost export workspace",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      nativeIssueId: issue!.id,
+      scopeKind: "issue",
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "native_workspace_sync_out_unrecoverable",
+      finishedAt: new Date(Date.now() - 60_000),
+      runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+    });
+    expect((await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id))
+      .toMatchObject({ state: "failed", canRetry: true });
+
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issue!.id,
+      kind: "workspace_recovery",
+      status: "active",
+      ownerType: "board",
+      cause: "native_workspace_sync_out_unrecoverable",
+      fingerprint: `restore-hold:${runId}`,
+      nextAction: "Inspect lost workspace export.",
+      evidence: { runId },
+    });
+    const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
+    expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
 });
