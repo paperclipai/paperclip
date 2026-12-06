@@ -202,7 +202,7 @@ export function TaskChatInteractionCard({
     return (
       <div
         id={anchorId} data-interaction-id={interaction.id}
-        className="w-full space-y-2"
+        className="flex w-full flex-col gap-2"
         data-testid="task-chat-interaction"
       >
         {resolvedPlanMatchesDocument && showPlanPreview && planDocument ? (
@@ -227,7 +227,7 @@ export function TaskChatInteractionCard({
     return (
       <div
         id={anchorId} data-interaction-id={interaction.id}
-        className="tc-enter-bubble w-full"
+        className="tc-enter-bubble flex w-full flex-col gap-1"
         data-testid="task-chat-interaction"
       >
         <TaskChatCompactInteractionCard

@@ -3800,7 +3800,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
 
     return (
       <div id={anchorId}>
-        <div className="py-1.5">
+        <div className="flex flex-col gap-1 py-1.5">
           <IssueThreadInteractionCard
             interaction={interaction}
             agentMap={agentMap}

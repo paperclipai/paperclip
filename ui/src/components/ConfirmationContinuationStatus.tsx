@@ -3,34 +3,44 @@ import type { IssueThreadInteraction } from "@paperclipai/shared";
 import type { RunForIssue } from "@/api/activity";
 import type { LiveRunForIssue } from "@/api/heartbeats";
 
-type Value = { cardId: string; text: string } | null;
-export const ConfirmationContinuationContext = createContext<Value>(null);
+type StatusByCard = ReadonlyMap<string, string>;
+const EMPTY_STATUS: StatusByCard = new Map();
+export const ConfirmationContinuationContext = createContext<StatusByCard>(EMPTY_STATUS);
 
 export function confirmationContinuation(input: {
   issueId: string; companyId: string; allowed: boolean;
   cards: IssueThreadInteraction[]; runs?: RunForIssue[]; liveRuns?: LiveRunForIssue[];
-}): Value {
-  if (!input.allowed || !input.runs || !input.liveRuns) return null;
-  const cards = input.cards.filter(card => card.issueId === input.issueId && card.companyId === input.companyId &&
-    card.kind === "request_confirmation" && card.status === "accepted" && card.continuationPolicy === "wake_assignee");
-  if (cards.length !== 1) return null;
-  const card = cards[0]!;
-  const runs = input.runs.filter(run => run.confirmationInteractionId === card.id);
-  if (runs.length !== 1) return null;
-  const run = runs[0]!;
-  const live = input.liveRuns.find(item => item.id === run.runId);
-  let text: string;
-  if (run.status === "queued") text = live?.status === "queued" ? "Response received · queued" : "Response received · start unconfirmed";
-  else if (run.status === "running") text = live?.status === "running" && live.processStartedAt && Number.isFinite(Date.parse(live.processStartedAt)) ? "Response received · process started" : "Response received · start unconfirmed";
-  else if (live) return null;
-  else if (run.status === "succeeded") text = "Response received · run completed";
-  else if (run.status === "failed") text = "Response received · run failed";
-  else if (run.status === "cancelled") text = "Response received · run cancelled";
-  else return null;
-  return { cardId: card.id, text };
+}): StatusByCard {
+  if (!input.allowed || !input.runs || !input.liveRuns) return EMPTY_STATUS;
+  const runByCard = new Map<string, RunForIssue | null>();
+  for (const run of input.runs) {
+    const id = run.confirmationInteractionId;
+    if (id) runByCard.set(id, runByCard.has(id) ? null : run);
+  }
+  const liveById = new Map(input.liveRuns.map(run => [run.id, run]));
+  const status = new Map<string, string>();
+  for (const card of input.cards) {
+    if (card.issueId !== input.issueId || card.companyId !== input.companyId ||
+        card.kind !== "request_confirmation" || card.status !== "accepted" || card.continuationPolicy !== "wake_assignee") continue;
+    const run = runByCard.get(card.id);
+    if (!run) continue;
+    const live = liveById.get(run.runId);
+    let text: string;
+    if (run.status === "queued") text = live?.status === "queued" ? "Response received · queued" : "Response received · start unconfirmed";
+    else if (run.status === "running") {
+      text = live?.status === "running" && live.processStartedAt && Number.isFinite(Date.parse(live.processStartedAt))
+        ? "Response received · process started" : "Response received · start unconfirmed";
+    } else if (live) continue;
+    else if (run.status === "succeeded") text = "Response received · run completed";
+    else if (run.status === "failed") text = "Response received · run failed";
+    else if (run.status === "cancelled") text = "Response received · run cancelled";
+    else continue;
+    status.set(card.id, text);
+  }
+  return status;
 }
 
 export function ConfirmationContinuationStatus({ cardId }: { cardId: string }) {
-  const value = useContext(ConfirmationContinuationContext);
-  return value?.cardId === cardId ? <p data-testid="confirmation-continuation-status" className="mt-1 text-xs text-muted-foreground">{value.text}</p> : null;
+  const text = useContext(ConfirmationContinuationContext).get(cardId);
+  return text ? <p data-testid="confirmation-continuation-status" className="text-xs text-muted-foreground">{text}</p> : null;
 }

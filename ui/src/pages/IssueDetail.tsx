@@ -2720,7 +2720,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               liveRunsFetched && !liveRunsError && !isRestoredSavedRead(queryClient, linkedRunsKey) &&
               !isRestoredSavedRead(queryClient, queryKeys.issues.liveRuns(issueQueryRef)) &&
               !isRestoredSavedRead(queryClient, queryKeys.issues.interactions(issueQueryRef)),
-            runs: Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.recentRuns,
+            runs: Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.recentRuns,
             liveRuns,
           })}>
           <TaskTranscriptAgents.Provider value={conversationMode ? null : agentMap}>

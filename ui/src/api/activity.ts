@@ -4,8 +4,8 @@ import { api, type RequestOptions } from "./client";
 export type { RunLivenessState } from "@paperclipai/shared";
 
 export interface RunForIssue {
-  confirmationInteractionId?: string | null;
   runId: string;
+  confirmationInteractionId?: string | null;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
