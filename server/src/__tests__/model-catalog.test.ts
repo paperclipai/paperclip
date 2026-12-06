@@ -1,3 +1,4 @@
+import { lookup } from "node:dns/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   describePricing,
@@ -8,6 +9,9 @@ import {
   parseUnitPrice,
 } from "../services/model-catalog-format.js";
 import { clearGatewayModelsCache, listGatewayModels } from "../services/gateway-models.js";
+
+vi.mock("node:dns/promises", () => ({ lookup: vi.fn() }));
+const lookupMock = vi.mocked(lookup);
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -166,4 +170,37 @@ it("caches a gateway failure, so a repeat request does not wait again", async ()
   await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4007" })).resolves.toBeNull();
   await expect(listGatewayModels({ baseUrl: "http://127.0.0.1:4007" })).resolves.toBeNull();
   expect(fetchSpy).toHaveBeenCalledTimes(1);
+});
+
+it("does not fetch a name that resolves to a private address", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  lookupMock.mockResolvedValueOnce([{ address: "10.4.0.9", family: 4 }] as never);
+  clearGatewayModelsCache("https://internal.example");
+
+  await expect(listGatewayModels({ baseUrl: "https://internal.example" })).resolves.toBeNull();
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+it("fetches a public https gateway and never follows a redirect", async () => {
+  const fetchSpy = vi.fn(async () =>
+    new Response(JSON.stringify({ data: [{ id: "served-model" }] }), { status: 200 }));
+  vi.stubGlobal("fetch", fetchSpy);
+  lookupMock.mockResolvedValueOnce([{ address: "203.0.113.10", family: 4 }] as never);
+  clearGatewayModelsCache("https://gateway.example");
+
+  await expect(listGatewayModels({ baseUrl: "https://gateway.example" })).resolves.toEqual([
+    { id: "served-model", label: "served-model", provider: "gateway.example" },
+  ]);
+  expect(fetchSpy).toHaveBeenCalledWith("https://gateway.example/models",
+    expect.objectContaining({ redirect: "error" }));
+});
+
+it("refuses a plain-http gateway that is not on this host", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  clearGatewayModelsCache("http://gateway.example");
+
+  await expect(listGatewayModels({ baseUrl: "http://gateway.example" })).resolves.toBeNull();
+  expect(fetchSpy).not.toHaveBeenCalled();
 });

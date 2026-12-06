@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 import { describePricing, parseUnitPrice } from "./model-catalog-format.js";
 
@@ -37,6 +38,56 @@ function authHeaders(auth: "bearer" | "api_key" | "none", apiKey: string | null)
   return auth === "api_key" ? { "x-api-key": apiKey } : { authorization: `Bearer ${apiKey}` };
 }
 
+function parseTarget(baseUrl: string): URL | null {
+  try {
+    return new URL(baseUrl);
+  } catch {
+    return null;
+  }
+}
+
+/** A loopback endpoint is the supported case: a model server on this host. */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host.endsWith(".localhost")
+    || host === "::1" || /^127\./.test(host);
+}
+
+function isPrivateAddress(address: string): boolean {
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
+  if (v4) {
+    const first = Number(v4[1]);
+    const second = Number(v4[2]);
+    if (first === 0 || first === 10 || first === 127) return true;
+    if (first === 169 && second === 254) return true;
+    if (first === 172 && second >= 16 && second <= 31) return true;
+    if (first === 192 && second === 168) return true;
+    if (first === 100 && second >= 64 && second <= 127) return true;
+    return false;
+  }
+  const v6 = address.toLowerCase();
+  if (v6 === "::" || v6 === "::1") return true;
+  if (v6.startsWith("::ffff:")) return isPrivateAddress(v6.slice(7));
+  return /^f[cd]/.test(v6) || /^fe[89ab]/.test(v6);
+}
+
+/**
+ * The connection base URL is member-controlled, so the catalog fetch must not
+ * become a way to reach the host network. Loopback is allowed because a local
+ * model server is a supported connection; every other destination must be
+ * public, and a redirect is never followed.
+ */
+async function isAllowedDestination(target: URL): Promise<boolean> {
+  if (isLoopbackHost(target.hostname)) return true;
+  if (target.protocol !== "https:") return false;
+  try {
+    const addresses = await lookup(target.hostname, { all: true, verbatim: true });
+    return addresses.length > 0 && addresses.every((entry) => !isPrivateAddress(entry.address));
+  } catch {
+    return false;
+  }
+}
+
 function catalogEntries(body: unknown): CatalogEntry[] | null {
   if (Array.isArray(body)) return body as CatalogEntry[];
   if (body && typeof body === "object") {
@@ -66,11 +117,14 @@ export async function listGatewayModels(input: {
   };
 
   const provider = providerLabel(baseUrl);
+  const target = parseTarget(baseUrl);
+  if (!target || !(await isAllowedDestination(target))) return remember(null);
   let body: unknown;
   try {
     const response = await fetch(`${baseUrl}/models`, {
       signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
       headers: authHeaders(auth, apiKey),
+      redirect: "error",
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
