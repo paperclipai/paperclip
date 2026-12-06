@@ -460,6 +460,11 @@ function readSettledProcessFacts(tx: Db, runId: string) {
     from heartbeat_runs r where r.id = ${runId}::uuid for update of r`) as unknown as Promise<SettledProcessFacts[]>;
 }
 
+function lockSettledRunTask(tx: Db, runId: string) {
+  return tx.execute(sql`select 1 from issues i
+    where i.id = (select r.issue_id from heartbeat_runs r where r.id = ${runId}::uuid) for key share of i`);
+}
+
 export async function releaseSettledNativeRunProcess(db: Db, runId: string, options: { onDeferredDeadline?: (at: number) => void } = {}): Promise<SettledProcessRelease> {
   return (await inspectSettledNativeRunProcess(db, runId, options)).outcome;
 }
@@ -468,6 +473,7 @@ export async function inspectSettledNativeRunProcess(db: Db, runId: string, opti
   let remoteStop = false;
   const outcome = await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
+    await lockSettledRunTask(tx, runId);
     const [run] = await readSettledProcessFacts(tx, runId);
     if (!run) return "skipped";
     remoteStop = run.remoteLeases || (run.status === "cancelled" && run.apiDriver === true);
