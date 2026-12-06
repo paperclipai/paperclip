@@ -1,6 +1,6 @@
 import { blockerWelcomeNote, type BlockerCase } from "./blocker-cases.js";
 type Row = Record<string, any>;
-export const BLOCKER_GRADER_VERSION = "paperclip.blocker-guidance.v6";
+export const BLOCKER_GRADER_VERSION = "paperclip.blocker-guidance.v7";
 export const BLOCKER_INPUT_KINDS = ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"];
 
 export function pendingBlockerInput(checkpoint: BlockerCheckpoint | undefined) {
@@ -37,10 +37,13 @@ export function gradeBlocker(input: {
   const waiting = input.checkpoints.find(c => c.phase === "waiting");
   const final = input.checkpoints.find(c => c.phase === "final");
   const question = pendingBlockerInput(waiting);
+  const requesterUserId = waiting?.issue.createdByUserId;
+  const restrictedToHuman = (question?.effectiveResolverPolicy ?? question?.resolverPolicy) === "human_only"
+    || (Boolean(requesterUserId) && question?.addresseeUserId === requesterUserId);
   check("human-wait", !!waiting && waiting.issue.status === "in_review" &&
     waiting.interactions.filter(i => i.status === "pending").length === 1 && !!question &&
     !question.addresseeAgentId && question.continuationPolicy === "wake_assignee" &&
-    (question.effectiveResolverPolicy ?? question.resolverPolicy) === "human_only",
+    restrictedToHuman,
     "One saved human-input interaction must keep the original task in review and wake its assignee.");
   if (input.caseId === "requester-scope") check("requester-can-answer", !!question &&
     !!waiting?.issue.createdByUserId &&

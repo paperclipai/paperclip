@@ -104,9 +104,10 @@ The current issue model includes stable issue identifiers, parent/sub-issues, bl
 
 A native agent that stops for a human decision must save an answerable request
 and cite its receipt in the blocker report. A comment that says “decision needed”
-does not create a question. The request must require a human response and resume
-the work after the answer. Agents can reuse a current request, linked approval,
-or open decision. Muse's first-party task catalog also supports these durable
+does not create a question. The request must be restricted to human responders or addressed to the verified
+owner. It must resume the work after the answer. Agents can reuse such a request, a
+linked approval, or an open decision. Ordinary questions inherit the company
+resolver policy and can resume work when an eligible person or agent answers. Muse's first-party task catalog also supports these durable
 human-input requests. Answered, dismissed, expired, and unrelated requests do
 not justify another wait.
 
