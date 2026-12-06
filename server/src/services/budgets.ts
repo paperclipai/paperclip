@@ -1,3 +1,4 @@
+import { markBudgetCancelledWorkForResume } from "./budget-resume-continuation.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -57,6 +58,7 @@ type ScopeRecord = {
 
 type PolicyRow = typeof budgetPolicies.$inferSelect;
 type IncidentRow = typeof budgetIncidents.$inferSelect;
+const overviewExposureBatchSize = 16;
 
 export type BudgetEnforcementScope = {
   companyId: string;
@@ -70,6 +72,8 @@ export type BudgetEnforcementScope = {
 
 export type BudgetServiceHooks = {
   cancelWorkForScope?: (scope: BudgetEnforcementScope) => Promise<void>;
+  /** Deliver budget-resume continuations; the enforcement worker calls it after Stop delivery. */
+  deliverResumeContinuations?: () => Promise<void>;
 };
 
 function currentUtcMonthWindow(now = new Date()) {
@@ -182,6 +186,12 @@ async function resolveSummaryScopeRecord(db: Db, companyId: string, scopeType: B
   }
   if (scope.companyId !== companyId) throw notFound("Budget scope not found");
   return scope;
+}
+
+/** The display name of a budget scope, as budget incidents show it. */
+export async function budgetScopeName(db: Db, scopeType: BudgetScopeType, scopeId: string): Promise<string> {
+  const scope = await resolveScopeRecord(db, scopeType, scopeId);
+  return normalizeScopeName(scopeType, scope.name);
 }
 
 // Keep a large dashboard from filling the database pool with queued reads.
@@ -349,7 +359,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     const now = new Date();
     if (policy.scopeType === "agent") {
       const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
-      await applyAgentBudgetHoldInTransaction(db, policy.companyId, policy.scopeId, true);
+      await applyAgentBudgetHoldInTransaction(db, policy.companyId, policy.scopeId, true, publications);
       return;
     }
 
@@ -420,12 +430,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     await promoteDeferredWorkIntents(db, { companyId: policy.companyId, trigger: "pause_lifted" });
     if (policy.scopeType === "agent") {
       const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
-      await applyAgentBudgetHoldInTransaction(db, policy.companyId, policy.scopeId, false);
+      await applyAgentBudgetHoldInTransaction(db, policy.companyId, policy.scopeId, false, publications);
       return;
     }
 
     if (policy.scopeType === "project") {
-      await notifyRunDispatch(db, { companyId: policy.companyId });
+      await notifyRunDispatch(db, { companyId: policy.companyId, everyTask: true });
       await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
       await db
         .update(projects)
@@ -442,7 +452,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     const scope = await resolveScopeRecord(db, "company", policy.scopeId);
     if (scope.pauseReason !== "budget") return;
     await notifyMuseContactVerification(db,{companyId:policy.companyId});
-    await notifyRunDispatch(db, { companyId: policy.companyId });
+    await notifyRunDispatch(db, { companyId: policy.companyId, everyTask: true });
     await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
     await notifyCompanyRetentionWork(db, policy.companyId);
     await notifyStatusCardIssueChange(db, policy.companyId);
@@ -480,9 +490,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .orderBy(desc(budgetPolicies.updatedAt));
   }
 
-  async function buildPolicySummary(policy: PolicyRow): Promise<BudgetPolicySummary> {
+  async function buildPolicySummary(policy: PolicyRow, precomputedSpend?: ObservedSpend): Promise<BudgetPolicySummary> {
     const scope = await resolveSummaryScopeRecord(db, policy.companyId, policy.scopeType as BudgetScopeType, policy.scopeId);
-    const observed = await computeObservedSpend(db, policy, now);
+    const observed = precomputedSpend ?? await computeObservedSpend(db, policy, now);
     const { total: observedAmount, totalExact: observedAmountExact, unpricedEventCount, pendingRunCount } = observed;
     const { windowStart: start, windowEnd: end } = observed;
     const amount = policy.isActive ? policy.amount : 0;
@@ -502,6 +512,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       reservationCents: policy.reservationCents,
       unpricedEventCount,
       pendingRunCount,
+      unpricedUsageBlocked: unpricedUsageBlocks(policy, observed),
       unpricedUsagePolicy: policy.unpricedUsagePolicy as "block" | "allow",
       remainingAmount: amount > 0 ? Math.max(0, amount - observedAmount) : 0,
       utilizationPercent,
@@ -673,6 +684,14 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         updatedAt: row.updatedAt,
       };
     });
+  }
+
+  async function listOpenIncidents(companyId: string): Promise<BudgetIncident[]> {
+    return hydrateIncidentRows(await db
+      .select()
+      .from(budgetIncidents)
+      .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.status, "open")))
+      .orderBy(desc(budgetIncidents.createdAt)));
   }
 
   async function reconcileScope(companyId: string, scopeType: BudgetScopeType, scopeId: string,
@@ -973,15 +992,15 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       return buildPolicySummary(row);
     },
 
+    /** The `activeIncidents` of `overview`, without the spend of every policy. */
+    openIncidents: listOpenIncidents,
+
     overview: async (companyId: string): Promise<BudgetOverview> => {
       const rows = await listPolicyRows(companyId);
-      const policies = await mapBudgetReads(rows, buildPolicySummary);
-      const activeIncidentRows = await db
-        .select()
-        .from(budgetIncidents)
-        .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.status, "open")))
-        .orderBy(desc(budgetIncidents.createdAt));
-      const activeIncidents = await hydrateIncidentRows(activeIncidentRows);
+      const spend = await computeObservedSpends(db, rows, now, overviewExposureBatchSize);
+      const summaries = rows.map((policy, index) => ({ policy, spend: spend[index] }));
+      const policies = await mapBudgetReads(summaries, ({ policy, spend }) => buildPolicySummary(policy, spend));
+      const activeIncidents = await listOpenIncidents(companyId);
       return {
         companyId,
         policies,
@@ -1007,6 +1026,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       incidentId: string,
       input: BudgetIncidentResolutionInput,
       actorUserId: string,
+      /** The resolving actor's session source, kept for the continuation Retry. */
+      actorSource?: string | null,
+      options: { activityDetails?: Record<string, unknown> } = {},
     ): Promise<BudgetIncident> => {
       const incident = await db
         .select()
@@ -1066,6 +1088,24 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         }
 
         await resumeScopeFromBudget(policy);
+        // Claim the work this stop cancelled for one continuation each, before
+        // the incident closes: a crash before here leaves the incident open,
+        // and resolving it again keeps existing claims. The continuation
+        // worker delivers each claim once its stop has settled.
+        const claimedRunIds = await markBudgetCancelledWorkForResume(db, {
+          companyId, scopeType: policy.scopeType as BudgetScopeType, scopeId: policy.scopeId,
+          incidentId: incident.id, incidentOpenedAt: incident.createdAt, actorUserId, actorSource,
+        });
+        if (claimedRunIds.length > 0) await recordActivity({
+          companyId,
+          actorType: "user",
+          actorId: actorUserId,
+          action: "budget.cancelled_work_resume_requested",
+          entityType: "budget_incident",
+          entityId: incident.id,
+          details: { scopeType: policy.scopeType, scopeId: policy.scopeId, runCount: claimedRunIds.length,
+            sampleRunIds: claimedRunIds.slice(0, 20) },
+        });
         await db
           .update(budgetIncidents)
           .set({
@@ -1100,6 +1140,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           amount: input.amount ?? null,
           scopeType: incident.scopeType,
           scopeId: incident.scopeId,
+          ...options.activityDetails,
         },
       });
 
@@ -1342,6 +1383,8 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
       tx => budgetServiceInTransaction(tx).listPolicies(companyId)),
     overview: (companyId: string) => withAccountingReadSnapshot(db, companyId,
       tx => budgetServiceInTransaction(tx).overview(companyId)),
+    openIncidents: (companyId: string) => withAccountingReadSnapshot(db, companyId,
+      tx => budgetServiceInTransaction(tx).openIncidents(companyId)),
     evaluateAdmission: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       withAccountingReadSnapshot(db, companyId, tx => budgetServiceInTransaction(tx).evaluateAdmission(companyId, agentId, context)),
     evaluateAffectedScopes: (companyId: string, agentId: string | null, projectId: string | null) =>
@@ -1355,11 +1398,12 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
     getInvocationBlock: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       withBudgetSpan("budget.admission.inspect", () => withAccountingReadSnapshot(db, companyId,
         tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context))),
-    resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string) => {
+    resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string,
+      actorSource?: string | null, options: { activityDetails?: Record<string, unknown> } = {}) => {
       const [scope] = await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId }).from(budgetIncidents)
         .where(and(eq(budgetIncidents.id, incidentId), eq(budgetIncidents.companyId, companyId)));
       if (!scope) throw notFound("Budget incident not found");
-      return mutate(companyId, service => service.resolveIncident(companyId, incidentId, input, actorUserId), scope);
+      return mutate(companyId, service => service.resolveIncident(companyId, incidentId, input, actorUserId, actorSource, options), scope);
     },
   };
 }

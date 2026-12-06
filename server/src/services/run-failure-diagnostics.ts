@@ -40,6 +40,24 @@ export interface RunFailureReportOptions {
    * read, as closed labels and counts; its message and stack are never copied.
    */
   nativeCloseFailure?: unknown;
+  /**
+   * The bounded retry decision for a reviewed chat setup wait. The setup path
+   * writes the failed status while `pending`, then reports again with the
+   * decision; a scheduled retry owns recovery and reports its own outcome.
+   */
+  reviewedChatRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a saved-sandbox resume that the provider
+   * answered with an HTTP 5xx, with the same `pending` handshake.
+   */
+  sandboxResumeRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a retryable pre-dispatch workspace storage
+   * failure (`workspace_storage_pending`, `workspace_storage_incomplete` or
+   * `workspace_runtime_updating`), with the same `pending` handshake.
+   */
+  workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
+  repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -374,7 +392,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
       break;
     }
     if (typeof error !== "object") break;
-    const acquisition = options.phase === "setup" && run.errorCode === "setup_failed"
+    // A lease acquisition timeout is retried as a transient provider failure;
+    // it needs the same phase and provider state as a plain setup failure.
+    const acquisition = options.phase === "setup" && (run.errorCode === "setup_failed"
+      || run.errorCode === "environment_provider_unavailable")
       ? getEnvironmentAcquisitionDiagnostic(error, run) : null;
     if (acquisition && execution.environmentAcquisitionPhase === undefined) {
       execution.environmentAcquisitionPhase = acquisition.phase;
@@ -406,6 +427,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (entry.code === undefined) {
       const reasonCode = read(error, "reasonCode");
       if (typeof reasonCode === "string") entry.code = reasonCode;
+    }
+    if (entry.code === undefined) {
+      const detailCode = read(read(error, "details"), "code");
+      if (typeof detailCode === "string" && /^[a-z][a-z0-9_]{1,99}$/.test(detailCode)) entry.code = detailCode;
     }
     const status = read(error, "status") ?? read(error, "statusCode");
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;

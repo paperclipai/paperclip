@@ -115,16 +115,17 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     await noComputerWork();
   });
 
-  it("keeps native Computer-backed setup preparation and warm-task defaults", async () => {
+  it.each([undefined, 7, 20])("applies Computer hire defaults with explicit concurrency %s", async maxConcurrentRuns => {
     const pluginId = randomUUID();
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "required-computer", version: "1.0.0", status: "ready",
-      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1 }] } as never });
+      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1, defaultMaxConcurrentRuns: 2 }] } as never });
     const [computer] = await db.insert(environments).values({ name: "Required Computer", driver: "plugin", status: "active",
       config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } }).returning();
     await instanceSettingsService(db).update({ defaultEnvironmentId: computer.id });
-    const draft = await createAgentLifecycle(db).requestHire(companyId, { name: "Codex setup", adapterType: "paperclip_runner",
+    const draft = await createAgentLifecycle(db).requestHire(companyId, { name: "Codex setup", adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { maxConcurrentRuns } },
       adapterConfig: { provider: "codex", model: "gpt-5.6-luna", lifecycleMode: "per_turn" } }, { setupOnly: true, runnerResolved: true });
     expect(draft).toMatchObject({ status: "paused", lifecycleState: "preparing", lifecycleHolds: ["setup"], adapterConfig: { lifecycleMode: "warm" } });
+    expect(draft.runtimeConfig.heartbeat).toMatchObject({ maxConcurrentRuns: maxConcurrentRuns ?? 2 });
     expect(fetch).not.toHaveBeenCalled();
     await noComputerWork();
   });
