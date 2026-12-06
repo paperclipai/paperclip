@@ -153,11 +153,125 @@ describe("inherited GitHub review wait projection", () => {
     const many = await withStatements(db, () => readInheritedGitHubReviewWaits(db, runs));
     expect(many.result.map(wait => wait?.kind)).toEqual(runs.map(() => "published"));
     expect(many.result.slice(0, 4)).toEqual(few.result);
-    // The requester lineage, the source message link, the reviews and the
-    // publications: one statement each, for any number of runs.
-    expect({ few: few.sql.length, many: many.sql.length }).toEqual({ few: 4, many: 4 });
+    // One recursive provenance read and one combined review+publication read,
+    // for any number of runs.
+    expect({ few: few.sql.length, many: many.sql.length }).toEqual({ few: 2, many: 2 });
     expect(many.sql.filter(text => /from "run_identity_contexts"/i.test(text))).toHaveLength(1);
     expect(many.sql.filter(text => /from "chat_message_links"/i.test(text))).toHaveLength(2);
+    expect(many.sql.filter(text => /from "chat_actions"/i.test(text))).toHaveLength(1);
+  });
+
+  it("matches single-run provenance decisions across multi-hop chains, cycles, and requester changes in constant statements", async () => {
+    const base = await seedGitHubReviewWait(db);
+    const { companyId, agentId } = base;
+
+    // 1. 3-hop board-comment + parent-context chain leading to a published GitHub review.
+    const hop3 = await seedGitHubReviewWait(db, { companyId, agentId });
+    const hop3MidRunId = randomUUID(), hop3LeafRunId = randomUUID();
+    const hop3MidCommentId = randomUUID(), hop3LeafCommentId = randomUUID();
+    const hop3MidCtxId = randomUUID(), hop3LeafCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: hop3MidRunId, companyId, agentId, nativeIssueId: hop3.issueId, responsibleUserId: "operator", activeIdentityContextId: hop3MidCtxId, status: "succeeded" },
+      { id: hop3LeafRunId, companyId, agentId, nativeIssueId: hop3.issueId, responsibleUserId: "operator", activeIdentityContextId: hop3LeafCtxId, status: "succeeded" },
+    ]);
+    await db.insert(issueComments).values([
+      { id: hop3MidCommentId, companyId, issueId: hop3.issueId, authorType: "user", authorUserId: "operator", body: "Follow-up 1" },
+      { id: hop3LeafCommentId, companyId, issueId: hop3.issueId, authorType: "user", authorUserId: "operator", body: "Follow-up 2" },
+    ]);
+    await db.insert(runIdentityContexts).values([
+      { id: hop3MidCtxId, companyId, runId: hop3MidRunId, revision: 1, responsibleUserId: "operator", messageId: hop3MidCommentId, parentContextId: hop3.activeIdentityContextId, cause: "board", correlationId: "hop3-mid", status: "accepted" },
+      { id: hop3LeafCtxId, companyId, runId: hop3LeafRunId, revision: 1, responsibleUserId: "operator", messageId: hop3LeafCommentId, parentContextId: hop3MidCtxId, cause: "board", correlationId: "hop3-leaf", status: "accepted" },
+    ]);
+    const [hop3LeafRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, hop3LeafRunId));
+
+    // 2. Legacy parent sourceRun with nativeIssueId = null falling back to contextSnapshot.issueId.
+    const legacyParent = await seedGitHubReviewWait(db, { companyId, agentId });
+    const legacySourceRunId = randomUUID(), legacyLeafRunId = randomUUID();
+    const legacyOriginCtxId = randomUUID(), legacyLeafCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: legacySourceRunId, companyId, agentId, nativeIssueId: null, issueId: null, responsibleUserId: "operator", contextSnapshot: { issueId: legacyParent.issueId }, status: "succeeded" },
+      { id: legacyLeafRunId, companyId, agentId, nativeIssueId: legacyParent.issueId, responsibleUserId: "operator", activeIdentityContextId: legacyLeafCtxId, status: "succeeded" },
+    ]);
+    await db.insert(runIdentityContexts).values([
+      { id: legacyOriginCtxId, companyId, runId: legacySourceRunId, revision: 1, responsibleUserId: "operator", messageId: legacyParent.commentId, cause: "chat", correlationId: "legacy-origin", status: "accepted" },
+      { id: legacyLeafCtxId, companyId, runId: legacyLeafRunId, revision: 1, responsibleUserId: "operator", messageId: null, parentContextId: legacyOriginCtxId, cause: "issue_tree_resumed", correlationId: "legacy-leaf", status: "accepted" },
+    ]);
+    const [legacyLeafRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, legacyLeafRunId));
+
+    // 3. Cycle in parentContextId (must revoke without infinite recursion).
+    const cycleRunId = randomUUID(), cycleCtxAId = randomUUID(), cycleCtxBId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: cycleRunId, companyId, agentId, nativeIssueId: base.issueId, responsibleUserId: "operator", activeIdentityContextId: cycleCtxAId, status: "succeeded" });
+    await db.insert(runIdentityContexts).values([
+      { id: cycleCtxAId, companyId, runId: cycleRunId, revision: 1, responsibleUserId: "operator", messageId: null, parentContextId: cycleCtxBId, cause: "test", correlationId: "cycle-a", status: "accepted" },
+      { id: cycleCtxBId, companyId, runId: cycleRunId, revision: 2, responsibleUserId: "operator", messageId: null, parentContextId: cycleCtxAId, cause: "test", correlationId: "cycle-b", status: "accepted" },
+    ]);
+    const [cycleRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, cycleRunId));
+
+    // 4. Changed requester after an accepted board message (returns null, not revoked)
+    //    vs changed requester before any accepted message (revoked).
+    const afterBoardRunId = randomUUID(), afterBoardCommentId = randomUUID(), afterBoardCtxId = randomUUID();
+    const beforeMsgRunId = randomUUID(), beforeMsgCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: afterBoardRunId, companyId, agentId, nativeIssueId: hop3.issueId, responsibleUserId: "other-user", activeIdentityContextId: afterBoardCtxId, status: "succeeded" },
+      { id: beforeMsgRunId, companyId, agentId, nativeIssueId: hop3.issueId, responsibleUserId: "other-user", activeIdentityContextId: beforeMsgCtxId, status: "succeeded" },
+    ]);
+    await db.insert(issueComments).values({ id: afterBoardCommentId, companyId, issueId: hop3.issueId, authorType: "user", authorUserId: "other-user", body: "Other requester" });
+    await db.insert(runIdentityContexts).values([
+      { id: afterBoardCtxId, companyId, runId: afterBoardRunId, revision: 1, responsibleUserId: "other-user", messageId: afterBoardCommentId, parentContextId: hop3.activeIdentityContextId, cause: "board", correlationId: "after-board", status: "accepted" },
+      { id: beforeMsgCtxId, companyId, runId: beforeMsgRunId, revision: 1, responsibleUserId: "other-user", messageId: null, parentContextId: hop3.activeIdentityContextId, cause: "board", correlationId: "before-msg", status: "accepted" },
+    ]);
+    const [afterBoardRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, afterBoardRunId));
+    const [beforeMsgRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, beforeMsgRunId));
+
+    // 5. NULL responsibleUserId on null-message chain terminating cleanly (null)
+    //    vs NULL responsibleUserId on board-message context (revoked).
+    const nullUserCleanRunId = randomUUID(), nullUserCleanCtxId = randomUUID();
+    const nullUserBoardRunId = randomUUID(), nullUserBoardCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: nullUserCleanRunId, companyId, agentId, nativeIssueId: hop3.issueId, responsibleUserId: null, activeIdentityContextId: nullUserCleanCtxId, status: "succeeded" },
+      { id: nullUserBoardRunId, companyId, agentId, nativeIssueId: hop3.issueId, responsibleUserId: null, activeIdentityContextId: nullUserBoardCtxId, status: "succeeded" },
+    ]);
+    await db.insert(runIdentityContexts).values([
+      { id: nullUserCleanCtxId, companyId, runId: nullUserCleanRunId, revision: 1, responsibleUserId: null, messageId: null, parentContextId: null, cause: "test", correlationId: "null-clean", status: "accepted" },
+      { id: nullUserBoardCtxId, companyId, runId: nullUserBoardRunId, revision: 1, responsibleUserId: null, messageId: hop3MidCommentId, parentContextId: null, cause: "test", correlationId: "null-board", status: "accepted" },
+    ]);
+    const [nullUserCleanRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nullUserCleanRunId));
+    const [nullUserBoardRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nullUserBoardRunId));
+
+    // 6. Parent sourceRun bound to another task (revoked).
+    const wrongTaskRunId = randomUUID(), wrongTaskCtxId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: wrongTaskRunId, companyId, agentId, nativeIssueId: base.issueId, responsibleUserId: "operator", activeIdentityContextId: wrongTaskCtxId, status: "succeeded" });
+    await db.insert(runIdentityContexts).values({ id: wrongTaskCtxId, companyId, runId: wrongTaskRunId, revision: 1, responsibleUserId: "operator", messageId: null, parentContextId: hop3.activeIdentityContextId, cause: "test", correlationId: "wrong-task", status: "accepted" });
+    const [wrongTaskRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wrongTaskRunId));
+
+    const runs = [
+      hop3LeafRun!,
+      legacyLeafRun!,
+      cycleRun!,
+      afterBoardRun!,
+      beforeMsgRun!,
+      nullUserCleanRun!,
+      nullUserBoardRun!,
+      wrongTaskRun!,
+    ];
+    const expected = [];
+    for (const run of runs) expected.push(await readInheritedGitHubReviewWait(db, run));
+    expect(expected.map(item => item?.kind ?? null)).toEqual([
+      "published",
+      "published",
+      "revoked",
+      null,
+      "revoked",
+      null,
+      "revoked",
+      "revoked",
+    ]);
+
+    const batch = await withStatements(db, () => readInheritedGitHubReviewWaits(db, runs));
+    expect(batch.result).toEqual(expected);
+    // Single recursive provenance statement + single combined review/publication statement,
+    // regardless of 3-hop chains or cycles.
+    expect(batch.sql).toHaveLength(2);
   });
 
   it("binds each call afresh while reusing the compiled query", async () => {
