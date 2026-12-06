@@ -54,8 +54,7 @@ const ANTHROPIC_FAMILY_RE = /^claude-(fable|mythos|opus|sonnet|haiku)(?:[-@].*)?
 function normalizeAnthropicModelId(model: string): string {
   // Preserve variant suffixes such as `[1m]` so long-context variants do not
   // silently fall down to a cheaper standard card; they fall back to the
-  // conservative family maximum instead. OpenCode names direct Anthropic API
-  // models `anthropic/<model>`, and its receipts keep that ID.
+  // conservative family maximum instead.
   return model.trim().toLowerCase().replace(/^anthropic\//, "");
 }
 
