@@ -17,6 +17,23 @@ import {
 describe("task side-panel persistence", () => {
   beforeEach(() => window.localStorage.clear());
 
+  it("restores only valid body offsets in the account, company, and task that saved them", () => {
+    const document = taskPanelDocumentTab("spec", "Spec");
+    const entry = {
+      state: { tabs: [taskPanelPropertiesTab(), document, taskPanelFilesTab()], activeTabId: document.id },
+      launcherOpen: false, userInteracted: true, autoPlanHandled: false, updatedAt: 1,
+    };
+    writeTaskSidePanelState("user-1", "company-1", "task-1", entry);
+    expect(readTaskSidePanelState("user-1", "company-1", "task-1", true)?.scroll).toBeUndefined();
+    writeTaskSidePanelState("user-1", "company-1", "task-1", {
+      ...entry, scroll: { [document.id]: 642.5, properties: -1, files: 300, detached: 45 },
+    });
+    expect(readTaskSidePanelState("user-1", "company-1", "task-1", true)?.scroll).toEqual({ [document.id]: 642.5 });
+    expect(readTaskSidePanelState("user-2", "company-1", "task-1", true)).toBeNull();
+    expect(readTaskSidePanelState("user-1", "company-2", "task-1", true)).toBeNull();
+    expect(readTaskSidePanelState("user-1", "company-1", "task-2", true)).toBeNull();
+  });
+
   it("preserves a reviewed document owner separately from the task conversation", () => {
     const remote = taskPanelDocumentTab("plan", "Reviewed plan", "v1", "task-b");
     const local = taskPanelDocumentTab("plan", "Local plan", "v1");
