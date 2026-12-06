@@ -11,6 +11,7 @@ import { applyOpenCodeProviderEnvAliases } from "./runtime-config.js";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 const MODELS_DISCOVERY_TIMEOUT_MS = 20_000;
+const MAX_MODELS_DISCOVERY_TIMEOUT_MS = 2_147_483_647;
 // `opencode models` is a lightweight metadata call, but on a shared ollama
 // daemon it can queue behind an in-flight `opencode run` generation on the
 // same host and either time out or fail with an opaque error. Retry a few
@@ -174,6 +175,15 @@ export async function discoverOpenCodeModels(
       OPENCODE_DISABLE_PROJECT_CONFIG: "true",
     }),
   );
+  const configuredTimeoutMs = Number(
+    runtimeEnv.PAPERCLIP_OPENCODE_MODELS_DISCOVERY_TIMEOUT_MS,
+  );
+  const timeoutMs =
+    Number.isFinite(configuredTimeoutMs) &&
+    configuredTimeoutMs > 0 &&
+    configuredTimeoutMs <= MAX_MODELS_DISCOVERY_TIMEOUT_MS
+      ? configuredTimeoutMs
+      : MODELS_DISCOVERY_TIMEOUT_MS;
 
   const maxAttempts = MODELS_DISCOVERY_RETRY_DELAYS_MS.length + 1;
   let lastError: Error | undefined;
@@ -186,7 +196,7 @@ export async function discoverOpenCodeModels(
       {
         cwd,
         env: runtimeEnv,
-        timeoutSec: MODELS_DISCOVERY_TIMEOUT_MS / 1000,
+        timeoutSec: timeoutMs / 1000,
         graceSec: 3,
         onLog: async () => {},
       },
@@ -194,7 +204,7 @@ export async function discoverOpenCodeModels(
 
     if (result.timedOut) {
       lastError = new Error(
-        `\`opencode models\` timed out after ${MODELS_DISCOVERY_TIMEOUT_MS / 1000}s.`,
+        `\`opencode models\` timed out after ${timeoutMs / 1000}s.`,
       );
     } else if ((result.exitCode ?? 1) !== 0) {
       const detail =
@@ -233,7 +243,10 @@ export async function discoverOpenCodeModelsCached(
   if (cached && cached.expiresAt > now) return cached.models;
 
   const models = await discoverOpenCodeModels({ command, cwd, env });
-  discoveryCache.set(key, { expiresAt: now + MODELS_CACHE_TTL_MS, models });
+  discoveryCache.set(key, {
+    expiresAt: Date.now() + MODELS_CACHE_TTL_MS,
+    models,
+  });
   return models;
 }
 
