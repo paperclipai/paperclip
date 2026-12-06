@@ -36,6 +36,8 @@ const LOCAL_PROBE_ALLOWED_CALLER_ENV_KEYS = [
  * untrusted caller input, and it never logs, returns, or reflects a proxy
  * value.
  */
+const TRUSTED_HOST_IDENTITY_ENV_KEYS = ["HOME", "USER", "LOGNAME"] as const;
+
 const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"] as const;
 
 /**
@@ -172,6 +174,13 @@ export async function buildLocalAdapterTestProbeEnv(input: {
     const lowerValue = trustedEnv[lowerKey];
     if (isNonEmptyString(lowerValue)) {
       env[lowerKey] = lowerValue;
+    }
+  }
+
+  for (const key of TRUSTED_HOST_IDENTITY_ENV_KEYS) {
+    const value = trustedEnv[key];
+    if (isNonEmptyString(value)) {
+      env[key] = value;
     }
   }
 

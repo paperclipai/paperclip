@@ -139,4 +139,27 @@ describe("buildLocalAdapterTestProbeEnv", () => {
       expect(key.toUpperCase()).not.toContain("PROXY");
     }
   });
+
+  it("forwards HOME, USER, and LOGNAME from the trusted env so the CLI can read its macOS Keychain login", async () => {
+    const { dir } = await makeTrustedPathWithClaude();
+    const built = await buildLocalAdapterTestProbeEnv({
+      callerEnv: { CLAUDE_CONFIG_DIR: "/managed/config" },
+      trustedEnv: { PATH: dir, HOME: "/Users/operator", USER: "operator", LOGNAME: "operator" },
+    });
+    expect(built.env.HOME).toBe("/Users/operator");
+    expect(built.env.USER).toBe("operator");
+    expect(built.env.LOGNAME).toBe("operator");
+    expect(built.env.CLAUDE_CONFIG_DIR).toBe("/managed/config");
+  });
+
+  it("never takes HOME, USER, or LOGNAME from the caller env", async () => {
+    const { dir } = await makeTrustedPathWithClaude();
+    const built = await buildLocalAdapterTestProbeEnv({
+      callerEnv: { HOME: "/caller/home", USER: "caller", LOGNAME: "caller" },
+      trustedEnv: { PATH: dir },
+    });
+    expect(built.env.HOME).toBeUndefined();
+    expect(built.env.USER).toBeUndefined();
+    expect(built.env.LOGNAME).toBeUndefined();
+  });
 });
