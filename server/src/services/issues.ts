@@ -12707,6 +12707,34 @@ export function issueService(db: Db) {
         kind: "work",
       });
 
+      // Keep the transition receipt in the claim transaction. Harness callers
+      // bypass the HTTP route, and startedAt describes the current work episode.
+      const publications: ActivityPublication[] = [];
+      const recordTransition = async (
+        tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+        previousStatus: string,
+        row: typeof issues.$inferSelect,
+      ) => {
+        if (previousStatus === row.status) return;
+        await logActivity(tx as unknown as Db, {
+          companyId: row.companyId,
+          actorType: "agent",
+          actorId: agentId,
+          agentId,
+          runId: checkoutRunId,
+          action: "issue.checkout_transition",
+          entityType: "issue",
+          entityId: id,
+          details: {
+            status: row.status,
+            transitionedAt: row.updatedAt.toISOString(),
+            changes: { status: { from: previousStatus, to: row.status } },
+            _previous: { status: previousStatus },
+          },
+        }, publications);
+      };
+      const publishTransitions = () => publications.forEach(publishActivity);
+
       const now = new Date();
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
         issueCompany.companyId,
@@ -12780,6 +12808,8 @@ export function issueService(db: Db) {
           companyId: issueCompany.companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        const previous = await tx.select({ status: issues.status }).from(issues)
+          .where(eq(issues.id, id)).for("update").then(rows => rows[0]);
         await notifyStatusCardIssueChange(tx, issueCompany.companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -12787,7 +12817,7 @@ export function issueService(db: Db) {
         await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         await notifyRoutineExecutionStatus(tx, id);
-        return tx
+        const claimed = await tx
           .update(issues)
           .set({
             assigneeAgentId: agentId,
@@ -12818,7 +12848,11 @@ export function issueService(db: Db) {
           )
           .returning()
           .then((rows) => rows[0] ?? null);
+        if (claimed && previous) await recordTransition(tx, previous.status, claimed);
+        return claimed;
       });
+      publishTransitions();
+      publications.length = 0;
 
       if (updated) {
         const [enriched] = await withIssueLabels(db, [updated]);
@@ -12930,8 +12964,8 @@ export function issueService(db: Db) {
           }
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
-            await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
-              and ${issues.companyId} = ${issueCompany.companyId} for update`);
+            const previous = await tx.select({ status: issues.status }).from(issues)
+              .where(eq(issues.id, id)).for("update").then(rows => rows[0]);
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId: issueCompany.companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await notifyStatusCardIssueChange(tx, issueCompany.companyId);
@@ -12941,7 +12975,7 @@ export function issueService(db: Db) {
             await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
             await notifyRoutineExecutionStatus(tx, id);
-            return tx
+            const claimed = await tx
               .update(issues)
               .set(adoptionSet)
               .where(
@@ -12957,7 +12991,10 @@ export function issueService(db: Db) {
               )
               .returning()
               .then((rows) => rows[0] ?? null);
+            if (claimed && previous) await recordTransition(tx, previous.status, claimed);
+            return claimed;
           });
+          publishTransitions();
           if (adopted) {
             const [enriched] = await withIssueLabels(db, [adopted]);
             return enriched;
