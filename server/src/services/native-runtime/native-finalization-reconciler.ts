@@ -71,11 +71,8 @@ import {
   isNativeRunnerOwnershipHeld,
   nativeRunnerOwnershipNotHeldCondition,
 } from "./native-runner-ownership.js";
-import {
-  type NativeAuthoritativeIssueStatus,
-} from "./status-arbiter.js";
-
-import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { type NativeAuthoritativeIssueStatus } from "./status-arbiter.js";
+import { admitNativeSessionResumption, readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
@@ -320,6 +317,8 @@ export async function claimNativeSessionResumptions(input: {
         });
         return false;
       }
+
+      if (!await admitNativeSessionResumption(tx, row.run)) return false;
 
       const leaseExpiresAt = new Date(now.getTime() + 20 * 60_000);
       await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });

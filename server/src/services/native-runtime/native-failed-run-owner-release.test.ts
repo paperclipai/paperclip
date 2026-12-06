@@ -10,6 +10,7 @@ import {
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environmentLeases,
+  externalAgentHolds,
   heartbeatRuns,
   issues,
   issueRecoveryActions,
@@ -94,6 +95,93 @@ describe("failed native run owner release", () => {
 
   const coordinator = async (runId: string) =>
     (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
+
+  it.each(["muse", "openai_dot", "grok_bot"])("resumes its own running session for %s", async provider => {
+    await db.update(agents).set({ adapterConfig: { provider } }).where(eq(agents.id, agentId));
+    const { runId } = await nativeRun({ status: "running",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    const onError = vi.fn();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], onError }))
+      .toEqual([{ runId, leaseOwner: expect.any(String), attempt: 1 }]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("serializes two recoveries competing for the final agent slot", async () => {
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agentId));
+    const runs = await Promise.all([0, 1].map(() => nativeRun({ status: "failed",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } })));
+    const claims = await Promise.all(runs.map(({ runId }) => claimNativeSessionResumptions({
+      db, runnerInstanceId: "default", runIds: [runId],
+    })));
+    expect(claims.flat()).toHaveLength(1);
+    const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    expect(rows.filter(row => row.status === "running")).toHaveLength(1);
+    expect(rows.filter(row => row.status === "failed")).toHaveLength(1);
+  });
+
+  it("keeps unresolved holds on the resumed run blocking admission", async () => {
+    await db.update(agents).set({ adapterConfig: { provider: "muse" } }).where(eq(agents.id, agentId));
+    const { runId } = await nativeRun({ status: "running",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    const [hold] = await db.insert(externalAgentHolds).values({ companyId, agentId, runId, provider: "muse",
+      assignmentId: randomUUID(), bindingId: randomUUID(), bindingGeneration: 1 }).returning();
+    const now = new Date();
+    const onError = vi.fn();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now, onError }))
+      .toEqual([]);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ details: { code: "external_agent_overlap" } }));
+    expect(await coordinator(runId)).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+    await db.update(externalAgentHolds).set({ releasedAt: now }).where(eq(externalAgentHolds.id, hold!.id));
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId],
+      now: new Date(now.getTime() + 30_001) })).toHaveLength(1);
+  });
+
+  it("defers recovery for external work and retries after it clears", async () => {
+    const { runId } = await nativeRun({ status: "failed",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    const externalRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: externalRunId, companyId, agentId, status: "running",
+      driverKind: "muse_external" });
+    const before = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+    const now = new Date();
+    const onError = vi.fn();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now, onError }))
+      .toEqual([]);
+    expect(await coordinator(runId)).toMatchObject({ phase: "retryable_failure", leaseOwner: null,
+      leaseExpiresAt: null, nextAttemptAt: new Date(now.getTime() + 30_000) });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toEqual(before);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ details: { code: "external_agent_overlap" } }));
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, externalRunId));
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId],
+      now: new Date(now.getTime() + 30_001) })).toHaveLength(1);
+  });
+
+  it.each(["failed", "running"])("defers %s recovery while the agent's run cap is full and resumes when free", async status => {
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agentId));
+    const { runId } = await nativeRun({ status, errorCode: "native_session_interrupted",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    const competingRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: competingRunId, companyId, agentId, status: "running" });
+    const before = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+    const now = new Date();
+    const onError = vi.fn();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now, onError }))
+      .toEqual([]);
+    expect(await coordinator(runId)).toMatchObject({ phase: "retryable_failure", leaseOwner: null,
+      leaseExpiresAt: null, attempt: 1, nextAttemptAt: new Date(now.getTime() + 30_000) });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toEqual(before);
+    expect(onError).not.toHaveBeenCalled();
+
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, competingRunId));
+    const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId],
+      now: new Date(now.getTime() + 30_001), onError });
+    expect(claim).toEqual({ runId, leaseOwner: expect.stringContaining("default:resume:"), attempt: 1 });
+    expect(await coordinator(runId)).toMatchObject({ phase: "observed", leaseOwner: claim!.leaseOwner, nextAttemptAt: null });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+      .toMatchObject({ status: "running", finishedAt: null, errorCode: null });
+  });
 
   /** What the heartbeat setup-failure path writes; it never touches the coordinator. */
   async function failRunDuringSetup(runId: string, errorCode = "setup_failed", error = LEASE_FAILURE) {
