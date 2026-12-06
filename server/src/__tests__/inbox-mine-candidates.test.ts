@@ -6,9 +6,11 @@ import {
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { selectSearchCandidatePage } from "../services/issue-search-candidates.js";
 import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
+import { parseTaskSearch } from "../services/task-search.js";
 import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -637,8 +639,9 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     `;
 
     await ctx.db.insert(issueComments).values([
-      { companyId, issueId: newerCommentOnlyId, authorUserId: userId, body: "Hourly Sentry triage and repair completed", createdAt: at(101) },
-      { companyId, issueId: newerSplitMatchId, authorUserId: userId, body: "Finished triage and repair steps", createdAt: at(91) },
+      { companyId, issueId: newerCommentOnlyId, authorUserId: userId, body: "Hourly Sentry triage and repair completed prefixonly", createdAt: at(101) },
+      { companyId, issueId: newerSplitMatchId, authorUserId: userId, body: "Finished triage and repair steps prefixonly", createdAt: at(91) },
+      { companyId, issueId: newerDescOnlyId, authorUserId: userId, body: "Follow-up note prefixonly", createdAt: at(81) },
       { companyId, issueId: microNewerCommentId, authorUserId: userId, body: "Hourly Sentry triage and repair microsecond check", createdAt: at(76) },
       { companyId, issueId: deletedCommentIssueId, authorUserId: userId, body: "Hourly Sentry triage and repair deleted", deletedAt: at(111), createdAt: at(110) },
       { companyId, issueId: zebraCommentId, authorUserId: userId, body: "Investigated zebraflux and applied repair", createdAt: at(41) },
@@ -704,6 +707,52 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
       expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
       expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
+
+      // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
+      const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
+      const prioritySql = sql`0`;
+      const overflowOracle = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc" });
+      const overflowRun = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("Hourly Sentry triage and repair"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 4, offset: 1, caps: { cutoffRemainingCap: 1, rareTokenProbeCap: 1 },
+        }),
+      );
+      expect(overflowRun.result.ids).toEqual(overflowOracle.slice(1, 5).map((row) => row.id));
+      expect(overflowRun.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      expect(overflowRun.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
+
+      const prefixDescOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "desc", listProjection: "index" });
+      const prefixHit = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 2, offset: 1, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
+        }),
+      );
+      expect(prefixHit.result.ids).toEqual(prefixDescOracle.slice(1, 3).map((row) => row.id));
+      expect(prefixHit.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixHit.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
+
+      const prefixAscOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "asc", listProjection: "index" });
+      const prefixFallthrough = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "asc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 4 },
+        }),
+      );
+      expect(prefixFallthrough.result.ids).toEqual(prefixAscOracle.slice(0, 2).map((row) => row.id));
+      expect(prefixFallthrough.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixFallthrough.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
+
+      const prefixExhausted = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: [eq(issues.companyId, companyId), eq(issues.status, "in_progress"), readCondition], priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
+        }),
+      );
+      expect(prefixExhausted.result.ids).toEqual([]);
+      expect(prefixExhausted.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixExhausted.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

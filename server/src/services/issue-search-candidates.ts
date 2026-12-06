@@ -37,6 +37,14 @@ export type SearchCandidateSelection = {
 const RARE_TOKEN_PROBE_CAP = 500;
 const ORDER_CUTOFF_REMAINING_CAP = 1000;
 const ORDER_PREFIX_BATCH_MAX = 500;
+const ORDER_PREFIX_BATCH_MIN = 200;
+
+export type SearchCandidateCaps = {
+  rareTokenProbeCap?: number;
+  cutoffRemainingCap?: number;
+  prefixBatchMax?: number;
+  prefixBatchMin?: number;
+};
 
 function toArray<T>(rows: unknown): T[] {
   return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
@@ -45,7 +53,7 @@ function toArray<T>(rows: unknown): T[] {
 /**
  * Probes each search token with a bounded `LIMIT` across `issues`,
  * `issue_comments`, and `issue_documents`. If ANY token is uncapped
- * (`<= RARE_TOKEN_PROBE_CAP` rows in each source) and `identStarts` is
+ * (`<= probeCap` rows in each source) and `identStarts` is
  * uncapped, its exact matching issue-ID union (plus `identStarts`) is a proven
  * superset of every literal match (and for `n === 1`, the exact literal match
  * set before `baseConditions`).
@@ -59,14 +67,16 @@ async function probeRareTokenCandidateSuperset(
   options?: {
     allowSingleToken?: boolean;
     issueScopeFilter?: SQL;
+    probeCap?: number;
   },
 ): Promise<string[] | undefined> {
   const n = taskSearch.tokens.length;
   if (n === 0) return [];
   if (n < 2 && !options?.allowSingleToken) return undefined;
+  const probeCap = options?.probeCap ?? RARE_TOKEN_PROBE_CAP;
   const issueTerms = taskSearchIssueTerms(taskSearch);
   const identStarts = taskSearchIdentStarts(taskSearch);
-  const capPlusOne = RARE_TOKEN_PROBE_CAP + 1;
+  const capPlusOne = probeCap + 1;
   const issueFilter = options?.issueScopeFilter
     ? sql`${issues.companyId} = ${companyId} AND ${visibleIssueCondition()} AND (${options.issueScopeFilter})`
     : sql`${issues.companyId} = ${companyId} AND ${visibleIssueCondition()}`;
@@ -122,14 +132,14 @@ async function probeRareTokenCandidateSuperset(
     bucket.counts[row.src] += 1;
     bucket.ids.add(row.id);
   }
-  if (identList.length > RARE_TOKEN_PROBE_CAP) return undefined;
+  if (identList.length > probeCap) return undefined;
 
   let bestIds: Set<string> | null = null;
   for (const bucket of perToken) {
     if (
-      bucket.counts.i <= RARE_TOKEN_PROBE_CAP &&
-      bucket.counts.c <= RARE_TOKEN_PROBE_CAP &&
-      bucket.counts.d <= RARE_TOKEN_PROBE_CAP
+      bucket.counts.i <= probeCap &&
+      bucket.counts.c <= probeCap &&
+      bucket.counts.d <= probeCap
     ) {
       if (bestIds === null || bucket.ids.size < bestIds.size) {
         bestIds = bucket.ids;
@@ -513,12 +523,17 @@ async function selectSearchOrderCandidatePage(
     sortDir?: "asc" | "desc";
     limit: number;
     offset: number;
+    caps?: SearchCandidateCaps;
   },
 ): Promise<SearchCandidateSelection> {
-  const { companyId, taskSearch, baseConditions, sortField, sortDir, limit, offset } = params;
+  const { companyId, taskSearch, baseConditions, sortField, sortDir, limit, offset, caps } = params;
   const n = taskSearch.tokens.length;
   if (n === 0) return { ids: [], lastActivityByIssueId: null };
 
+  const cutoffRemainingCap = caps?.cutoffRemainingCap ?? ORDER_CUTOFF_REMAINING_CAP;
+  const rareTokenProbeCap = caps?.rareTokenProbeCap ?? RARE_TOKEN_PROBE_CAP;
+  const prefixBatchMax = caps?.prefixBatchMax ?? ORDER_PREFIX_BATCH_MAX;
+  const prefixBatchMin = caps?.prefixBatchMin ?? ORDER_PREFIX_BATCH_MIN;
   const pageWindow = offset + limit;
   const whereClause = sql`${issues.companyId} = ${companyId} AND ${visibleIssueCondition()}${baseConditions.length > 0 ? sql` AND (${and(...baseConditions)})` : sql``}`;
   const identStarts = taskSearchIdentStarts(taskSearch);
@@ -530,7 +545,7 @@ async function selectSearchOrderCandidatePage(
   const fuzzy = taskSearchFuzzyCondition(taskSearch);
 
   // Atomically probes non-seed rows strictly ahead of `cutoff` and, when
-  // `<= ORDER_CUTOFF_REMAINING_CAP`, evaluates literal match + merges with
+  // `<= cutoffRemainingCap`, evaluates literal match + merges with
   // `seedRows` in one snapshot/round-trip. Returns `null` on overflow.
   const resolveWithinCutoff = async (seedRows: readonly OrderSeedRow[]): Promise<string[] | null> => {
     const cutoff = seedRows[seedRows.length - 1]!;
@@ -542,7 +557,7 @@ async function selectSearchOrderCandidatePage(
         SELECT ${issues.id} AS id, ${issueBitmask} AS issue_mask
         FROM remaining_probe rp JOIN ${issues} ON ${issues.id} = rp.id
         WHERE ${issues.companyId} = ${companyId}
-          AND (SELECT cnt FROM probe_stats) <= ${ORDER_CUTOFF_REMAINING_CAP}
+          AND (SELECT cnt FROM probe_stats) <= ${cutoffRemainingCap}
       `,
     );
     const rows = toArray<{ overflowed: boolean; id: string | null }>(
@@ -553,7 +568,7 @@ async function selectSearchOrderCandidatePage(
             WHERE ${whereClause}
               AND ${orderSpec.cutoffCondition(cutoff, false)}
               AND NOT (${issues.id} = ANY(${sql.param(seedIds)}::uuid[]))
-            LIMIT ${ORDER_CUTOFF_REMAINING_CAP + 1}
+            LIMIT ${cutoffRemainingCap + 1}
           ),
           probe_stats AS MATERIALIZED (SELECT count(*)::int AS cnt FROM remaining_probe),
           ${matchCtes},
@@ -567,12 +582,12 @@ async function selectSearchOrderCandidatePage(
             SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
             FROM combined JOIN ${issues} ON ${issues.id} = combined.id
             WHERE ${issues.companyId} = ${companyId}
-              AND (SELECT cnt FROM probe_stats) <= ${ORDER_CUTOFF_REMAINING_CAP}
+              AND (SELECT cnt FROM probe_stats) <= ${cutoffRemainingCap}
             ORDER BY ${orderSpec.orderByIssues} LIMIT ${limit} ${offsetClause}
           ) page
           UNION ALL
           SELECT true AS overflowed, NULL::uuid AS id, NULL::timestamptz AS created_at
-          WHERE (SELECT cnt FROM probe_stats) > ${ORDER_CUTOFF_REMAINING_CAP}
+          WHERE (SELECT cnt FROM probe_stats) > ${cutoffRemainingCap}
         ) result
         ORDER BY overflowed DESC, ${orderSpec.orderByRow}
       `),
@@ -636,6 +651,7 @@ async function selectSearchOrderCandidatePage(
   const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
     allowSingleToken: true,
     issueScopeFilter: scopedFilter,
+    probeCap: rareTokenProbeCap,
   });
 
   if (literalCandidateIds !== undefined) {
@@ -659,10 +675,10 @@ async function selectSearchOrderCandidatePage(
         offsetClause,
       });
     }
-  } else if (!cutoff && pageWindow <= ORDER_PREFIX_BATCH_MAX / 2) {
+  } else if (!cutoff && pageWindow <= prefixBatchMax / 2) {
     // Stage 3b: Every token is common and no direct-issue cutoff exists (e.g.
     // common comment-only term). Check a leading sort-order prefix batch atomically.
-    const prefixCap = Math.min(ORDER_PREFIX_BATCH_MAX, Math.max(pageWindow * 8, 200));
+    const prefixCap = Math.min(prefixBatchMax, Math.max(pageWindow * 8, prefixBatchMin));
     const prefixMatchCtes = buildCandidateContextMatchCtes(
       companyId,
       taskSearch,
@@ -800,6 +816,7 @@ export async function selectSearchCandidatePage(
     sortDir?: "asc" | "desc" | undefined;
     limit: number;
     offset: number;
+    caps?: SearchCandidateCaps;
   },
 ): Promise<SearchCandidateSelection> {
   const {
@@ -811,6 +828,7 @@ export async function selectSearchCandidatePage(
     sortDir,
     limit,
     offset,
+    caps,
   } = params;
 
   if (sortField === "created" || sortField === "id") {
@@ -822,6 +840,7 @@ export async function selectSearchCandidatePage(
       sortDir,
       limit,
       offset,
+      caps,
     });
   }
 
@@ -894,7 +913,7 @@ export async function selectSearchCandidatePage(
   // common sibling tokens.
   if (pageRows.length < limit) {
     const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
-      issueScopeFilter: whereClause,
+      probeCap: caps?.rareTokenProbeCap,
     });
     const priorityFromMatched = sql`CASE m.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
     const searchCtes = taskSearchCtes(companyId, taskSearch, true, whereClause, undefined, {
