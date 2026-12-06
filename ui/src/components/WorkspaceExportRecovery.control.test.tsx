@@ -388,7 +388,8 @@ describe("governed retained-file recovery", () => {
     expect(button("Try file recovery again")).toBeUndefined();
     expect(owns).toHaveBeenLastCalledWith(false);
     expect(owns).not.toHaveBeenCalledWith(true);
-    expect(container.textContent).toContain("use Retry to save them");
+    expect(container.textContent).toContain("Use Retry to reclaim caches and save them");
+    expect(container.textContent).not.toContain("Free space");
     expect(api.recover).not.toHaveBeenCalled();
   });
 

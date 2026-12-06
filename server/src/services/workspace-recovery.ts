@@ -10,6 +10,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
+import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
@@ -391,6 +392,16 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               } catch {
                 cacheReclaimUnconfirmed = true;
                 logger.warn({ runId: input.runId }, "Retained provider cache cleanup could not be confirmed");
+              }
+              if (!reclaimed) {
+                try {
+                  const sandboxReclaim = await reclaimManagedSandboxCaches({ target, assertOwned: ownership.assertHeld, runId: input.runId });
+                  if (sandboxReclaim.changed) reclaimed = true;
+                  if (!sandboxReclaim.confirmed) cacheReclaimUnconfirmed = true;
+                } catch {
+                  cacheReclaimUnconfirmed = true;
+                  logger.warn({ runId: input.runId }, "Managed sandbox cache cleanup could not be confirmed");
+                }
               }
               if (!reclaimed) throw error;
               await ownership.assertHeld();
