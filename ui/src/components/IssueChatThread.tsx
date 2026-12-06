@@ -176,6 +176,7 @@ import {
   type InlineEntityOption,
 } from "./InlineEntitySelector";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { ConfirmationContinuationStatus } from "./ConfirmationContinuationStatus";
 import {
   AssigneeChip,
   ComposerHandoffPreviewRow,
@@ -3799,7 +3800,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
 
     return (
       <div id={anchorId}>
-        <div className="py-1.5">
+        <div className="flex flex-col gap-1 py-1.5">
           <IssueThreadInteractionCard
             interaction={interaction}
             agentMap={agentMap}
@@ -3813,6 +3814,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
+          {interaction.kind === "request_confirmation" && interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee" ? <ConfirmationContinuationStatus cardId={interaction.id} /> : null}
         </div>
       </div>
     );

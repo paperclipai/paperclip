@@ -1,11 +1,23 @@
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { createServer, type Socket } from "node:net";
+import { issueRoutes } from "../routes/issues.js";
+import { activityService } from "../services/activity.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { errorHandler } from "../middleware/index.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   applyPendingMigrations,
   activityLog,
+  agentWakeupRequests,
+  heartbeatRunEvents,
+  costEvents,
+  agentRuntimeState,
+  companySkills,
   agents,
   authUsers,
   companyMemberships,
@@ -75,19 +87,24 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(issueRelations);
+    await db.delete(costEvents);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(workspaceOperations);
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
     await db.delete(goals);
+    await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(instanceSettings);
     await db.delete(companyMemberships);
     await db.delete(instanceUserRoles);
     await db.delete(toolConnections);
     await db.delete(toolApplications);
+    await db.delete(companySkills);
     await db.delete(companies);
     await db.delete(authUsers);
   });
@@ -5027,4 +5044,469 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       ).rejects.toThrow("Unknown interaction kind: unknown_future_kind");
     });
   });
+
+  it("same-company non-recipient may read but cannot answer the original card", async () => {
+    const actors = new Map<string, Express.Request["actor"]>();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = actors.get(req.get("x-fixture-actor")!)!;
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const http = request(app);
+    {
+      for (const name of ["recipient", "nonrecipient"]) await db.insert(authUsers).values({
+        id: name,
+        name,
+        email: `${name}@example.test`,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+      for (const prefix of ["ACA", "ACB"]) {
+        const companyId = randomUUID(),
+          issueId = randomUUID(),
+          agentId = randomUUID(),
+          sourceRun = randomUUID();
+        await db.insert(companies).values({
+          id: companyId,
+          name: prefix,
+          issuePrefix: prefix
+        });
+        for (const name of ["recipient", "nonrecipient"]) {
+          await db.insert(companyMemberships).values({
+            companyId,
+            principalType: "user",
+            principalId: name,
+            status: "active",
+            membershipRole: "operator"
+          });
+          actors.set(name, {
+            type: "board",
+            userId: name,
+            source: "session",
+            companyIds: [companyId],
+            isInstanceAdmin: false
+          });
+        }
+        await db.insert(agents).values({
+          id: agentId,
+          companyId,
+          name: "Agent",
+          role: "engineer",
+          adapterType: "process",
+          status: "idle"
+        });
+        await db.insert(issues).values({
+          id: issueId,
+          companyId,
+          identifier: `${prefix}-1`,
+          issueNumber: 1,
+          title: "ACL fixture",
+          status: "todo",
+          responsibleUserId: "recipient"
+        });
+        await db.insert(heartbeatRuns).values({
+          id: sourceRun,
+          companyId,
+          agentId,
+          issueId,
+          nativeIssueId: issueId,
+          status: "running",
+          contextSnapshot: {
+            issueId
+          }
+        });
+        actors.set(agentId, {
+          type: "agent",
+          companyId,
+          agentId,
+          runId: sourceRun,
+          source: "agent_jwt",
+          onBehalfOfUserId: null,
+          onBehalfOfMemberships: []
+        } as Express.Request["actor"]);
+        const path = `/api/issues/${issueId}/interactions`;
+        const created = await http.post(path).set("x-fixture-actor", agentId).send({
+          kind: "request_confirmation",
+          addresseeUserId: "recipient",
+          continuationPolicy: "none",
+          payload: {
+            version: 1,
+            prompt: "ACL confirmation"
+          }
+        });
+        expect(created.status).toBe(201);
+        const before = await http.get(path).set("x-fixture-actor", "nonrecipient");
+        expect(before.status).toBe(200);
+        expect(before.body.some((c: { id: string; status: string }) => c.id === created.body.id && c.status === "pending")).toBe(true);
+        const attempted = await http.post(`${path}/${created.body.id}/accept`).set("x-fixture-actor", "nonrecipient").send({});
+        expect([403, 404]).toContain(attempted.status);
+        const answered = await http.post(`${path}/${created.body.id}/accept`).set("x-fixture-actor", "recipient").send({});
+        expect(answered.status).toBe(200);
+        const after = await http.get(path).set("x-fixture-actor", "nonrecipient");
+        expect(after.status).toBe(200);
+        expect(after.body.some((c: { id: string; status: string }) => c.id === created.body.id && c.status === "accepted")).toBe(true);
+      }
+    }
+  }, 90_000);
+  it("native card resolution and isolated readback", async () => {
+    const actors = new Map<string, Express.Request["actor"]>();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = actors.get(req.get("x-fixture-actor")!)!;
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const http = request(app);
+    const companyIds = [randomUUID(), randomUUID()];
+    const barriers: ReturnType<typeof createServer>[] = [];
+    const sockets: Socket[] = [];
+    const hb = heartbeatService(db);
+    try {
+      for (const [idx, companyId] of companyIds.entries()) {
+        const actor = "viewer" + idx;
+        await db.insert(authUsers).values({
+          id: actor,
+          name: actor,
+          email: actor + "@example.test",
+          createdAt: new Date(),
+          updatedAt: new Date()
+        });
+        actors.set(actor, {
+          type: "board",
+          userId: actor,
+          source: "session",
+          companyIds: [companyId],
+          isInstanceAdmin: false
+        });
+      }
+      for (const [idx, companyId] of companyIds.entries()) {
+        const actor = "viewer" + idx,
+          other = "viewer" + (1 - idx),
+          aid = randomUUID(),
+          iid = randomUUID(),
+          sourceRunId = randomUUID(),
+          prefix = idx === 0 ? "MPA" : "MPB";
+        await db.insert(companies).values({
+          id: companyId,
+          name: prefix,
+          issuePrefix: prefix,
+          defaultResponsibleUserId: actor
+        });
+        await db.insert(companyMemberships).values({
+          companyId,
+          principalType: "user",
+          principalId: actor,
+          status: "active",
+          membershipRole: "operator"
+        });
+        let connected!: (socket: Socket) => void;
+        const connection = new Promise<Socket>(resolve => {
+          connected = resolve;
+        });
+        const barrier = createServer(socket => {
+          sockets.push(socket);
+          connected(socket);
+        });
+        barriers.push(barrier);
+        await new Promise<void>(resolve => barrier.listen(0, "127.0.0.1", resolve));
+        const address = barrier.address();
+        if (!address || typeof address === "string") throw new Error("Missing barrier address");
+        await db.insert(agents).values({
+          id: aid,
+          companyId,
+          name: prefix,
+          role: "engineer",
+          status: "idle",
+          adapterType: "process",
+          adapterConfig: {
+            command: process.execPath,
+            args: ["-e", "require(\"node:net\").connect(+process.argv[1],\"127.0.0.1\").on(\"end\",()=>process.exit(0))", String(address.port)]
+          },
+          runtimeConfig: {
+            heartbeat: {
+              wakeOnDemand: true,
+              maxConcurrentRuns: 1
+            }
+          }
+        });
+        await db.insert(issues).values({
+          id: iid,
+          companyId,
+          identifier: prefix + "-1",
+          issueNumber: 1,
+          title: prefix + " task",
+          status: "todo",
+          assigneeAgentId: aid,
+          responsibleUserId: actor
+        });
+        await db.insert(heartbeatRuns).values({
+          id: sourceRunId,
+          companyId,
+          agentId: aid,
+          issueId: iid,
+          nativeIssueId: iid,
+          status: "running",
+          contextSnapshot: {
+            issueId: iid
+          }
+        });
+        actors.set(aid, {
+          type: "agent",
+          companyId,
+          agentId: aid,
+          runId: sourceRunId,
+          source: "agent_jwt",
+          onBehalfOfUserId: null,
+          onBehalfOfMemberships: []
+        } as Express.Request["actor"]);
+        const path = "/api/issues/" + iid;
+        const create = await http.post(path + "/interactions").set("x-fixture-actor", aid).send({
+          kind: "request_confirmation",
+          addresseeUserId: actor,
+          continuationPolicy: "wake_assignee",
+          payload: {
+            version: 1,
+            prompt: "Synthetic confirm"
+          }
+        });
+        expect(create.status, JSON.stringify(create.body)).toBe(201);
+        const card = create.body;
+        const pending = await http.get(path + "/interactions").set("x-fixture-actor", actor);
+        expect(pending.status).toBe(200);
+        const accepted = await http.post(path + "/interactions/" + card.id + "/accept").set("x-fixture-actor", actor).send({});
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        await expect.poll(async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, aid)))).length).toBeGreaterThan(1);
+        const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, aid)));
+        const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, aid)));
+        expect(wakes.some(w => w.payload?.interactionId === card.id)).toBe(true);
+        const forbidden = await http.get(path + "/interactions").set("x-fixture-actor", other);
+        expect([403, 404]).toContain(forbidden.status);
+        const rowStamp = async () => (await db.select({
+          id: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          updatedAt: heartbeatRuns.updatedAt,
+          processStartedAt: heartbeatRuns.processStartedAt
+        }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, iid)))).sort((a, b) => a.id.localeCompare(b.id));
+        const beforeRead = await rowStamp();
+        const bootstrap = await http.get(path + "/chat-bootstrap").set("x-fixture-actor", actor);
+        expect(bootstrap.status).toBe(200);
+        const afterRead = await rowStamp();
+        expect(afterRead).toEqual(beforeRead);
+        expect(bootstrap.body.recentRuns.some((r: { confirmationInteractionId: string | null }) => r.confirmationInteractionId === card.id)).toBe(true);
+        const queued = runs.find(r => r.id !== sourceRunId);
+        expect(queued?.status).toBe("queued");
+        expect(queued?.processStartedAt).toBeNull();
+        expect(queued?.contextSnapshot?.interactionId).toBe(card.id);
+        await db.update(heartbeatRuns).set({
+          status: "succeeded",
+          finishedAt: new Date()
+        }).where(eq(heartbeatRuns.id, sourceRunId));
+        await hb.resumeQueuedRunsForAgent(companyId, aid);
+        let active!: typeof heartbeatRuns.$inferSelect;
+        for (let n = 0; n < 100; n++) {
+          active = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)))[0];
+          if (active.processStartedAt || ["failed", "cancelled"].includes(active.status)) break;
+          await new Promise(r => setTimeout(r, 100));
+        }
+        const startedView = await http.get(path + "/chat-bootstrap").set("x-fixture-actor", actor);
+        expect(startedView.body.liveRuns.some((r: { id: string; processStartedAt: string | null }) => r.id === queued!.id && r.processStartedAt)).toBe(true);
+        expect(active.processStartedAt).toBeTruthy();
+        expect(active.contextSnapshot?.interactionId).toBe(card.id);
+        const socket = await connection;
+        socket.end();
+        await new Promise<void>((resolve, reject) => barrier.close(error => error ? reject(error) : resolve()));
+        for (let n = 0; n < 100; n++) {
+          active = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)))[0];
+          if (["succeeded", "failed", "cancelled"].includes(active.status)) break;
+          await new Promise(r => setTimeout(r, 100));
+        }
+        expect(active.status).toBe("succeeded");
+        expect(active.contextSnapshot?.interactionId).toBe(card.id);
+        const finishedView = await http.get(path + "/chat-bootstrap").set("x-fixture-actor", actor);
+        expect(finishedView.status).toBe(200);
+        expect(finishedView.body.recentRuns.some((r: { confirmationInteractionId: string | null; status: string }) => r.confirmationInteractionId === card.id && r.status === "succeeded")).toBe(true);
+        const originalActor = actors.get(actor)!;
+        actors.set(actor, {
+          ...originalActor,
+          companyIds: []
+        } as Express.Request["actor"]);
+        const revoked = await http.get(path + "/chat-bootstrap").set("x-fixture-actor", actor);
+        actors.set(actor, originalActor);
+        const restored = await http.get(path + "/chat-bootstrap").set("x-fixture-actor", actor);
+        expect([403, 404]).toContain(revoked.status);
+        expect(restored.status).toBe(200);
+        const otherIssue = randomUUID(),
+          source2 = randomUUID();
+        await db.insert(issues).values({
+          id: otherIssue,
+          companyId,
+          identifier: prefix + "-2",
+          issueNumber: 2,
+          title: prefix + " control",
+          status: "todo",
+          assigneeAgentId: null,
+          responsibleUserId: actor
+        });
+        await db.insert(heartbeatRuns).values({
+          id: source2,
+          companyId,
+          agentId: aid,
+          issueId: otherIssue,
+          nativeIssueId: otherIssue,
+          status: "running",
+          contextSnapshot: {
+            issueId: otherIssue
+          }
+        });
+        actors.set(aid, {
+          type: "agent",
+          companyId,
+          agentId: aid,
+          runId: source2,
+          source: "agent_jwt",
+          onBehalfOfUserId: null,
+          onBehalfOfMemberships: []
+        } as Express.Request["actor"]);
+        const controlPath = "/api/issues/" + otherIssue;
+        const mismatch = await http.post(controlPath + "/interactions/" + card.id + "/accept").set("x-fixture-actor", actor).send({});
+        expect([403, 404]).toContain(mismatch.status);
+        const withdrawCard = await http.post(controlPath + "/interactions").set("x-fixture-actor", aid).send({
+          kind: "request_confirmation",
+          addresseeUserId: actor,
+          continuationPolicy: "none",
+          payload: {
+            version: 1,
+            prompt: "Synthetic withdraw"
+          }
+        });
+        expect(withdrawCard.status).toBe(201);
+        const withdrawn = await http.post(controlPath + "/interactions/" + withdrawCard.body.id + "/withdraw").set("x-fixture-actor", actor).send({});
+        expect(withdrawn.status).toBe(200);
+        const cancelIssue = randomUUID(),
+          source3 = randomUUID();
+        await db.insert(issues).values({
+          id: cancelIssue,
+          companyId,
+          identifier: prefix + "-3",
+          issueNumber: 3,
+          title: prefix + " cancel control",
+          status: "todo",
+          assigneeAgentId: aid,
+          responsibleUserId: actor
+        });
+        await db.insert(heartbeatRuns).values({
+          id: source3,
+          companyId,
+          agentId: aid,
+          issueId: cancelIssue,
+          nativeIssueId: cancelIssue,
+          status: "running",
+          contextSnapshot: {
+            issueId: cancelIssue
+          }
+        });
+        actors.set(aid, {
+          type: "agent",
+          companyId,
+          agentId: aid,
+          runId: source3,
+          source: "agent_jwt",
+          onBehalfOfUserId: null,
+          onBehalfOfMemberships: []
+        } as Express.Request["actor"]);
+        const cancelPath = "/api/issues/" + cancelIssue;
+        const cancelCard = await http.post(cancelPath + "/interactions").set("x-fixture-actor", aid).send({
+          kind: "request_confirmation",
+          addresseeUserId: actor,
+          continuationPolicy: "wake_assignee",
+          payload: {
+            version: 1,
+            prompt: "Synthetic cancel"
+          }
+        });
+        expect(cancelCard.status).toBe(201);
+        const acceptControl = await http.post(cancelPath + "/interactions/" + cancelCard.body.id + "/accept").set("x-fixture-actor", actor).send({});
+        expect(acceptControl.status).toBe(200);
+        await expect.poll(async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, cancelIssue)))).length).toBeGreaterThan(1);
+        const cancelRuns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, cancelIssue)));
+        const cancelQueued = cancelRuns.find(r => r.id !== source3);
+        expect(cancelQueued?.status).toBe("queued");
+        const cancelled = await hb.cancelRun(cancelQueued!.id, "Synthetic test cancellation");
+        expect(cancelled?.status).toBe("cancelled");
+        expect(cancelled?.processStartedAt).toBeNull();
+        await hb.drainActiveRunExecutions();
+        const commentRun = randomUUID(),
+          wrongTaskRun = randomUUID(),
+          duplicateRun = randomUUID();
+        const originalContext = active.contextSnapshot;
+        await db.insert(heartbeatRuns).values([{
+          id: commentRun,
+          companyId,
+          agentId: aid,
+          issueId: iid,
+          nativeIssueId: iid,
+          status: "succeeded",
+          contextSnapshot: {
+            ...originalContext,
+            source: "issue.comment",
+            commentId: card.id
+          }
+        }, {
+          id: wrongTaskRun,
+          companyId,
+          agentId: aid,
+          issueId: otherIssue,
+          nativeIssueId: otherIssue,
+          status: "succeeded",
+          contextSnapshot: {
+            ...originalContext,
+            issueId: otherIssue
+          }
+        }]);
+        const svc = activityService(db);
+        const projected = await svc.runsForIssue(companyId, iid, actor, undefined, undefined, {
+          skipLivenessBackfill: true
+        });
+        const wrongProjected = await svc.runsForIssue(companyId, otherIssue, actor, undefined, undefined, {
+          skipLivenessBackfill: true
+        });
+        expect(projected.find(r => r.runId === commentRun)?.confirmationInteractionId).toBeNull();
+        expect(wrongProjected.find(r => r.runId === wrongTaskRun)?.confirmationInteractionId).toBeNull();
+        await db.insert(heartbeatRuns).values({
+          id: duplicateRun,
+          companyId,
+          agentId: aid,
+          issueId: iid,
+          nativeIssueId: iid,
+          status: "succeeded",
+          contextSnapshot: originalContext,
+          createdAt: new Date("2020-01-01T00:00:00Z")
+        });
+        const ambiguous = await svc.runsForIssue(companyId, iid, actor, undefined, undefined, {
+          skipLivenessBackfill: true
+        });
+        expect(ambiguous.find(r => r.runId === active.id)?.confirmationInteractionId).toBeNull();
+        expect(ambiguous.find(r => r.runId === duplicateRun)?.confirmationInteractionId).toBeNull();
+        await db.update(heartbeatRuns).set({
+          createdAt: new Date(Date.now() + 60_000)
+        }).where(eq(heartbeatRuns.id, active.id));
+        const window = await svc.runsForIssue(companyId, iid, actor, 2, undefined, {
+          skipLivenessBackfill: true
+        });
+        expect(window.some(r => r.runId === duplicateRun)).toBe(false);
+        expect(window.find(r => r.runId === active.id)?.confirmationInteractionId).toBeNull();
+        const wrong = await http.post(path + "/interactions/" + randomUUID() + "/accept").set("x-fixture-actor", actor).send({});
+        expect([403, 404]).toContain(wrong.status);
+      }
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      for (const barrier of barriers) if (barrier.listening) await new Promise<void>(resolve => barrier.close(() => resolve()));
+      await hb.drainActiveRunExecutions();
+    }
+  }, 90000);
 });
