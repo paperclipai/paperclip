@@ -3436,20 +3436,15 @@ async function resolveGitRepoRootForWorkspaceCleanup(
   worktreePath: string,
   projectWorkspaceCwd: string | null,
 ): Promise<string | null> {
-  if (projectWorkspaceCwd) {
-    const resolvedProjectWorkspaceCwd = path.resolve(projectWorkspaceCwd);
-    const gitDir = await runGit(["rev-parse", "--git-common-dir"], resolvedProjectWorkspaceCwd)
-      .catch(() => null);
-    if (gitDir) {
-      const resolvedGitDir = path.resolve(resolvedProjectWorkspaceCwd, gitDir);
-      return path.dirname(resolvedGitDir);
-    }
+  const projectRoot = projectWorkspaceCwd
+    ? await resolveGitOwnerRepoRoot(projectWorkspaceCwd).catch(() => null)
+    : null;
+  const ownerRoot = projectRoot ?? await resolveGitOwnerRepoRoot(worktreePath).catch(() => null);
+  if (ownerRoot && ownerRoot !== await resolvePathForWorktreeComparison(worktreePath)) {
+    return ownerRoot;
   }
 
-  const gitDir = await runGit(["rev-parse", "--git-common-dir"], worktreePath).catch(() => null);
-  if (!gitDir) return null;
-  const resolvedGitDir = path.resolve(worktreePath, gitDir);
-  return path.dirname(resolvedGitDir);
+  return runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], worktreePath).catch(() => null);
 }
 
 export async function realizeExecutionWorkspace(input: {
