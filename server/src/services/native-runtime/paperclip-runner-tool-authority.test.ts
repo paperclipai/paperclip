@@ -591,6 +591,9 @@ describe("PaperclipRunnerToolAuthority", () => {
   });
 
   it("bounds database reads for a deep native search page", async () => {
+    // Exercise the native channel check when issue privacy SQL does not filter
+    // private channel rows ahead of it.
+    vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "off");
     const ids = Array.from({ length: 2048 }, (_, index) =>
       `10000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`);
     const deniedChannelId = randomUUID();
@@ -613,7 +616,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     const observed = createDb(temporary!.connectionString);
     const now = Date.now(), events: Array<Record<string, unknown>> = [];
     const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
-    installDatabaseResponseCapture(observed, { issues }, capture);
+    installDatabaseResponseCapture(observed, { issues, channels, channelAccessMembers }, capture);
     try {
       const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId });
       const search = (arguments_: Record<string, unknown>) =>
@@ -625,6 +628,10 @@ describe("PaperclipRunnerToolAuthority", () => {
       const reads = events.filter(event => event.table === "issues" && event.operation === "select");
       expect(reads.length).toBeGreaterThan(0);
       expect(reads.reduce((rows, event) => rows + Number(event.rows), 0)).toBeLessThan(100);
+      for (const table of ["channels", "channel_access_members"]) {
+        const reads = events.filter(event => event.table === table && event.operation === "select");
+        expect(reads.reduce((calls, event) => calls + Number(event.calls), 0)).toBe(1);
+      }
       expect(await search({ query: "OLDER INVENTORY", statuses: ["done"], cursor: firstReadable, limit: 1 })).toMatchObject({
         tasks: [{ id: lastReadable }], returnedCount: 1, hasMore: false, nextCursor: null,
       });

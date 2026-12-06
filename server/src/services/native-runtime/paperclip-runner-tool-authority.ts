@@ -1196,7 +1196,9 @@ export class PaperclipRunnerToolAuthority {
         }
         const batchLimit = Math.max(32, limit + 1);
         const page: NativeSearchTask[] = [];
+        const checkedChannelIds = new Set<string>();
         const channelPaths = new Map<string, string>();
+        const deniedChannelIds = new Set<string>();
         let afterId = cursor;
         // Count only readable rows. Advance the internal cursor across rejected
         // candidates, but return the last visible row as the public cursor.
@@ -1209,17 +1211,20 @@ export class PaperclipRunnerToolAuthority {
           const readable = this.binding.museRuntime
             ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id))
             : null;
-          const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
-            this.db, this.binding.companyId, channelActor, matching.map(task => task.channelId),
-          );
+          const newChannelIds = matching.flatMap(({ channelId }) =>
+            channelId && !checkedChannelIds.has(channelId) ? [channelId] : []);
+          if (newChannelIds.length) {
+            const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
+              this.db, this.binding.companyId, channelActor, newChannelIds,
+            );
+            for (const id of newChannelIds) checkedChannelIds.add(id);
+            for (const [id, path] of accessiblePaths) channelPaths.set(id, path);
+            for (const id of inaccessibleIds) deniedChannelIds.add(id);
+          }
           for (const task of matching) {
             if (readable && !readable.has(task.id)) continue;
-            if (task.channelId && inaccessibleIds.has(task.channelId)) continue;
+            if (task.channelId && deniedChannelIds.has(task.channelId)) continue;
             page.push(task);
-            if (task.channelId) {
-              const path = accessiblePaths.get(task.channelId);
-              if (path !== undefined) channelPaths.set(task.channelId, path);
-            }
             if (page.length > limit) break;
           }
           if (rows.length < batchLimit) break;
