@@ -1890,14 +1890,14 @@ function writeEvent(
 }
 
 const DELTA_COALESCE_BACKLOG_BYTES = 64 * 1024;
-const DELTA_COALESCE_MAX_CODE_POINTS = 2_000;
+const DELTA_COALESCE_MAX_UTF8_BYTES = 2_048;
 const DELTA_COALESCE_RECHECK_MS = 250;
 const COALESCIBLE_DELTA_KEYS = new Set(["type", "text", "stream", "tag", "messageId"]);
 type HeldDelta = {
   runId: string | null;
   turnId: string | null;
   payload: Record<string, unknown> & { text: string };
-  codePoints: number;
+  bytes: number;
 };
 let heldDelta: HeldDelta | null = null;
 let heldDeltaTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1916,12 +1916,6 @@ function stdoutBackedUp(): boolean {
   return process.stdout.writableLength >= DELTA_COALESCE_BACKLOG_BYTES;
 }
 
-function codePointCount(value: string): number {
-  let count = 0;
-  for (const _codePoint of value) count++;
-  return count;
-}
-
 function joinsSurrogatePair(left: string, right: string): boolean {
   const last = left.charCodeAt(left.length - 1);
   const first = right.charCodeAt(0);
@@ -1931,7 +1925,7 @@ function joinsSurrogatePair(left: string, right: string): boolean {
 function extendsHeldDelta(
   eventTurnId: string | null,
   payload: Record<string, unknown> & { text: string },
-  codePoints: number,
+  bytes: number,
 ): boolean {
   const held = heldDelta;
   return held !== null
@@ -1941,7 +1935,7 @@ function extendsHeldDelta(
     && held.payload.stream === payload.stream
     && held.payload.tag === payload.tag
     && held.payload.messageId === payload.messageId
-    && held.codePoints + codePoints <= DELTA_COALESCE_MAX_CODE_POINTS
+    && held.bytes + bytes <= DELTA_COALESCE_MAX_UTF8_BYTES
     && !joinsSurrogatePair(held.payload.text, payload.text);
 }
 
@@ -1949,14 +1943,14 @@ function holdDelta(
   eventTurnId: string | null,
   payload: Record<string, unknown> & { text: string },
 ): boolean {
-  const codePoints = codePointCount(payload.text);
-  if (heldDelta !== null && extendsHeldDelta(eventTurnId, payload, codePoints)) {
+  const bytes = Buffer.byteLength(payload.text);
+  if (heldDelta !== null && extendsHeldDelta(eventTurnId, payload, bytes)) {
     heldDelta.payload.text += payload.text;
-    heldDelta.codePoints += codePoints;
+    heldDelta.bytes += bytes;
     return true;
   }
   releaseHeldDelta();
-  heldDelta = { runId, turnId: eventTurnId, payload: { ...payload }, codePoints };
+  heldDelta = { runId, turnId: eventTurnId, payload: { ...payload }, bytes };
   scheduleHeldDeltaRelease();
   return true;
 }
@@ -2000,8 +1994,8 @@ function response(
 }
 
 function writeFrame(value: AcpxSidecarEvent | AcpxSidecarResponse): boolean {
-  if (outputFailed) return false;
   if (heldDelta !== null) releaseHeldDelta();
+  if (outputFailed) return false;
   const line = stringifyAcpxSidecarFrame(value);
   const bytes = Buffer.byteLength(line);
   if (bytes > ACPX_SIDECAR_MAX_FRAME_BYTES) {

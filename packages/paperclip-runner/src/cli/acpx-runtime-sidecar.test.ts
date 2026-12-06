@@ -711,7 +711,7 @@ describe("qualified ACPX runtime sidecar", () => {
       expect(foldDeltas(frames)).toEqual(foldDeltas(produced.map(frame => ({ ...frame, runId: "test-run", turnId: "test-turn" }))));
       const deltaFrames = frames.filter(frame => isPlainDelta(frame.payload));
       expect(deltaFrames.length).toBeLessThan(produced.filter(frame => isPlainDelta(frame.payload)).length / 3);
-      expect(Math.max(...deltaFrames.map(frame => [...frame.payload.text].length))).toBeLessThanOrEqual(2_000);
+      expect(Math.max(...deltaFrames.map(frame => Buffer.byteLength(frame.payload.text)))).toBeLessThanOrEqual(2_048);
     } finally {
       vi.useRealTimers();
     }
@@ -736,6 +736,36 @@ describe("qualified ACPX runtime sidecar", () => {
     expect(frames.map(frame => frame.payload.text ?? frame.payload.type ?? frame.eventType)).toEqual(
       ["one", " two", " three four", "tool_call", " five", "\uFFFD", "\uFFFD", "runtime.turn_terminal"]);
     expect(frames.map(frame => frame.sequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it("keeps a merged multi-byte delta inside the runner's 4,096-byte redaction cut", () => {
+    const wire = loadActualSidecarWriter();
+    const messageId = `pi-message-${"c".repeat(64)}`;
+    const pieces = ["\u6587\u5b57", "\u{1F600}", "\u00fc", "\u6f22"];
+    const sent: string[] = [];
+    wire.bufferedBytes(64 * 1024);
+    for (let index = 0; index < 3_000; index++) {
+      const text = pieces[index % pieces.length]!;
+      sent.push(text);
+      wire.emit("runtime.event", { type: "thinking", text, stream: "thought", tag: null, messageId });
+    }
+    wire.bufferedBytes(0);
+    wire.emit("runtime.turn_terminal", { status: "completed" });
+    const texts = wire.writes.map(line => JSON.parse(line)).filter(frame => frame.payload.type === "thinking").map(frame => frame.payload.text as string);
+    expect(texts.length).toBeLessThan(sent.length);
+    expect(texts.join("")).toBe(sent.join(""));
+    expect(Math.max(...texts.map(text => Buffer.byteLength(text)))).toBeLessThanOrEqual(4_096);
+  });
+
+  it("writes nothing more once releasing a held delta passes the output limit", () => {
+    const wire = loadActualSidecarWriter();
+    const limit = 4 * ACPX_SIDECAR_MAX_FRAME_BYTES;
+    wire.bufferedBytes(limit - 20_000);
+    wire.emit("runtime.event", { type: "thinking", text: "t".repeat(20_000), stream: "thought", tag: null, messageId: `pi-message-${"d".repeat(64)}` });
+    expect(wire.writes).toEqual([]);
+    wire.response(9, true, { ok: true });
+    expect(wire.shutdownReasons).toEqual(["ACPX sidecar output buffer limit exceeded"]);
+    expect(wire.writes).toEqual([]);
   });
 
   it("stops its owned provider under real stdout backpressure and exits with failure after draining", async () => {
@@ -2367,11 +2397,12 @@ function foldDeltas(frames: Array<{ eventType: string; runId?: string; turnId?: 
 /** Actual producer and encoder, with only the destination stream replaced. */
 function loadActualSidecarWriter(mode: "normal" | "backpressure" | "throws" | "queued" = "normal"): {
   emit: (eventType: string, payload: unknown) => boolean; sequence: () => number; writes: string[]; errors: string[];
+  response: (id: number, ok: boolean, result?: Record<string, unknown>) => void;
   bufferedBytes: (bytes: number) => void; shutdownReasons: string[]; readOne: () => boolean; unread: () => number;
 } {
   const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
   const emitStart = source.indexOf("function emit("), emitEnd = source.indexOf("\nfunction diagnostic", emitStart);
-  const writeStart = source.indexOf("function writeFrame("), writeEnd = source.indexOf("\nfunction requireHost", writeStart);
+  const writeStart = source.indexOf("function response("), writeEnd = source.indexOf("\nfunction requireHost", writeStart);
   if (emitStart < 0 || emitEnd < 0 || writeStart < 0 || writeEnd < 0) throw new Error("Actual sidecar writer source not found");
   const writes: string[] = [], errors: string[] = [], shutdownReasons: string[] = [];
   const queued: string[] = [];
@@ -2392,7 +2423,7 @@ function loadActualSidecarWriter(mode: "normal" | "backpressure" | "throws" | "q
     let sequence=0, outputFailed=false; const runId="test-run", turnId="test-turn", MAX_BUFFERED_OUTPUT_BYTES=4*ACPX_SIDECAR_MAX_FRAME_BYTES;
     ${stripTypeScriptTypes(source.slice(emitStart, emitEnd))}
     ${stripTypeScriptTypes(source.slice(writeStart, writeEnd))}
-    return { emit, sequence: () => sequence };
+    return { emit, response, sequence: () => sequence };
   `)(process, stringifyAcpxSidecarFrame, ACPX_SIDECAR_PROTOCOL_VERSION, ACPX_SIDECAR_MAX_FRAME_BYTES, (reason: string) => shutdownReasons.push(reason));
   return { ...writer, writes, errors, bufferedBytes: bytes => { process.stdout.writableLength = bytes; }, shutdownReasons,
     readOne, unread: () => queued.length };
