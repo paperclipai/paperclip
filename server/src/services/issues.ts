@@ -4986,33 +4986,33 @@ function withActiveRuns(
 }
 
 const nativeSearchTaskSelect = {
-  id: issues.id,
-  companyId: issues.companyId,
-  identifier: issues.identifier,
-  title: issues.title,
-  titleNeedsGeneration: issues.titleNeedsGeneration,
+  id: issueListSelect.id,
+  companyId: issueListSelect.companyId,
+  identifier: issueListSelect.identifier,
+  title: issueListSelect.title,
+  titleNeedsGeneration: issueListSelect.titleNeedsGeneration,
   description: issueListSelect.description,
-  status: issues.status,
-  statusVersion: issues.statusVersion,
-  priority: issues.priority,
-  workMode: issues.workMode,
-  assigneeAgentId: issues.assigneeAgentId,
-  assigneeUserId: issues.assigneeUserId,
-  executionRunId: issues.executionRunId,
-  monitorNextCheckAt: issues.monitorNextCheckAt,
-  monitorLastTriggeredAt: issues.monitorLastTriggeredAt,
-  monitorAttemptCount: issues.monitorAttemptCount,
-  monitorNotes: issues.monitorNotes,
-  monitorScheduledBy: issues.monitorScheduledBy,
+  status: issueListSelect.status,
+  statusVersion: issueListSelect.statusVersion,
+  priority: issueListSelect.priority,
+  workMode: issueListSelect.workMode,
+  assigneeAgentId: issueListSelect.assigneeAgentId,
+  assigneeUserId: issueListSelect.assigneeUserId,
+  executionRunId: issueListSelect.executionRunId,
+  monitorNextCheckAt: issueListSelect.monitorNextCheckAt,
+  monitorLastTriggeredAt: issueListSelect.monitorLastTriggeredAt,
+  monitorAttemptCount: issueListSelect.monitorAttemptCount,
+  monitorNotes: issueListSelect.monitorNotes,
+  monitorScheduledBy: issueListSelect.monitorScheduledBy,
   executionPolicy: issueListSelect.executionPolicy,
   executionState: issueListSelect.executionState,
-  parentId: issues.parentId,
-  projectId: issues.projectId,
-  goalId: issues.goalId,
-  channelId: issues.channelId,
-  kvLabels: issues.kvLabels,
-  resultSchemaRef: issues.resultSchemaRef,
-  schemaBlocks: issues.schemaBlocks,
+  parentId: issueListSelect.parentId,
+  projectId: issueListSelect.projectId,
+  goalId: issueListSelect.goalId,
+  channelId: issueListSelect.channelId,
+  kvLabels: issueListSelect.kvLabels,
+  resultSchemaRef: issueListSelect.resultSchemaRef,
+  schemaBlocks: issueListSelect.schemaBlocks,
 };
 
 async function userCommentStatsForIssues(
@@ -6307,6 +6307,28 @@ function creationVisibilityCondition(companyId: string, filters?: IssueFilters) 
   return filters.creationVisibilityUserId
     ? or(boardScopeCondition, touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
     : boardScopeCondition;
+}
+
+function issueListVisibilityConditions(companyId: string, filters?: IssueFilters): SQL[] {
+  const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
+  const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
+  if (scopeCondition) conditions.push(scopeCondition);
+  // Explicit child navigation includes waiting chat tasks, just like
+  // readable-child counts. Ambient lists still omit idle conversations.
+  if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined
+    && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId
+    && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId
+    && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && filters?.inboxArchive?.mode !== "archived") {
+    conditions.push(nonIdleSlackIssueCondition());
+  }
+  if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
+  if (filters?.readCondition) conditions.push(filters.readCondition);
+  const creationCondition = creationVisibilityCondition(companyId, filters);
+  if (creationCondition) conditions.push(creationCondition);
+  const lowTrustCondition = lowTrustBoundaryIssueCondition(companyId, filters?.lowTrustBoundary);
+  if (lowTrustCondition) conditions.push(lowTrustCondition);
+  if (!shouldIncludePluginOperationIssues(filters)) conditions.push(nonPluginOperationIssueCondition());
+  return conditions;
 }
 
 async function blockedInboxIssueConditions(
@@ -8221,21 +8243,20 @@ export function issueService(db: Db) {
       limit: number;
     }) => {
       const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
-      const { condition: scopeCondition } = surfaceScopeCondition({ companyId, scope });
+      const conditions = issueListVisibilityConditions(companyId, {
+        scope,
+        afterId: filters.afterId ?? undefined,
+        readCondition: filters.readCondition,
+      });
       // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
       // candidates so the caller can apply the existing JavaScript case fold.
       const asciiQuery = /^[\x01-\x7f]+$/.test(filters.query);
       const text = sql`(coalesce(${issues.identifier}, 'null') || ' ' || ${issues.title} || ' ' ||
         coalesce(left(${issues.description}, ${ISSUE_LIST_DESCRIPTION_MAX_CHARS}), ''))`;
       const rows = await db.select(nativeSearchTaskSelect).from(issues).where(and(
-        eq(issues.companyId, companyId),
-        visibleIssueCondition(),
-        scopeCondition,
-        filters.includeChannelScope ? undefined : nonIdleSlackIssueCondition(),
-        nonPluginOperationIssueCondition(),
-        filters.readCondition,
+        ...conditions,
+        // Native status inputs are exact values. List query strings support commas and trimming.
         filters.statuses.length ? inArray(issues.status, filters.statuses) : undefined,
-        filters.afterId ? gt(issues.id, filters.afterId) : undefined,
         asciiQuery ? sql`(octet_length(convert_to(${text}, 'UTF8')) <> char_length(${text})
           OR strpos(lower(${text} COLLATE "C"), ${filters.query}) > 0)` : undefined,
       )).orderBy(asc(issues.id)).limit(filters.limit);
@@ -8294,10 +8315,7 @@ export function issueService(db: Db) {
         });
       }
 
-      const conditions = [
-        eq(issues.companyId, companyId),
-        visibleIssueCondition(),
-      ];
+      const conditions = issueListVisibilityConditions(companyId, filters);
       if (filters?.issueIds) {
         if (filters.issueIds.length === 0) return [];
         conditions.push(inArray(issues.id, filters.issueIds));
@@ -8324,17 +8342,6 @@ export function issueService(db: Db) {
         ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
         : undefined;
       if (inboxArchive?.mode === "archived" && archivedCondition) conditions.push(archivedCondition);
-      const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
-      if (scopeCondition) conditions.push(scopeCondition);
-      // Explicit child navigation includes waiting chat tasks, just like
-      // readable-child counts. Ambient lists still omit idle conversations.
-      if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && inboxArchive?.mode !== "archived") {
-        conditions.push(nonIdleSlackIssueCondition());
-      }
-      if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
-      if (filters?.readCondition) conditions.push(filters.readCondition);
-      const creationCondition = creationVisibilityCondition(companyId, filters);
-      if (creationCondition) conditions.push(creationCondition);
       const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
         filters?.assigneeAgentId,
       );
@@ -8387,11 +8394,6 @@ export function issueService(db: Db) {
           )
         `);
       }
-      const lowTrustCondition = lowTrustBoundaryIssueCondition(
-        companyId,
-        filters?.lowTrustBoundary,
-      );
-      if (lowTrustCondition) conditions.push(lowTrustCondition);
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
       const statuses = parseStatusFilter(filters?.status);
@@ -8451,9 +8453,6 @@ export function issueService(db: Db) {
         conditions.push(
           hasPlanDocumentCondition(companyId, filters.hasPlanDocument),
         );
-      }
-      if (!shouldIncludePluginOperationIssues(filters)) {
-        conditions.push(nonPluginOperationIssueCondition());
       }
       if (filters?.labelId) {
         const labeledIssueIds = await db

@@ -642,6 +642,12 @@ describe("PaperclipRunnerToolAuthority", () => {
       }
       expect(await search({ query: "past-preview" })).toMatchObject({ tasks: [], hasMore: false });
       expect(await search({ query: "rnt-2048", statuses: [" done ", "done,blocked"] })).toMatchObject({ tasks: [] });
+      expect(await search({ query: "rnt-2048", statuses: ["a\0b", "\uD800"] })).toMatchObject({
+        tasks: [], hasMore: false, nextCursor: null,
+      });
+      expect(await search({ query: "rnt-2048", statuses: ["a\0b", "done"] })).toMatchObject({
+        tasks: [{ id: lastReadable }], hasMore: false,
+      });
     } finally {
       capture.flush();
       await observed.$client.end();
