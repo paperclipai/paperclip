@@ -474,9 +474,34 @@ import {
 } from "../services/issue-queued-comment-queue.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
-const updateIssueRouteSchema = updateIssueSchema.extend({
-  interrupt: z.boolean().optional(),
-});
+const updateIssueRouteSchema = updateIssueSchema
+  .extend({
+    interrupt: z.boolean().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      typeof value.body === "string" &&
+      typeof value.comment === "string" &&
+      value.body !== value.comment
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "body and comment must match when both are provided",
+        path: ["body"],
+      });
+    }
+  })
+  .transform((value) => {
+    if (value.comment === undefined && value.body !== undefined) {
+      const { body: _body, ...rest } = value;
+      return { ...rest, comment: value.body };
+    }
+    if (value.body !== undefined && value.comment !== undefined) {
+      const { body: _body, ...rest } = value;
+      return rest;
+    }
+    return value;
+  });
 function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comment: { authorAgentId: string | null }) {
   const identifier = issue.identifier ?? null;
   const prefix = identifier && /^[A-Z][A-Z0-9]*-\d+$/.test(identifier) ? identifier.split("-")[0] : null;
@@ -15828,6 +15853,27 @@ export function issueRoutes(
         return;
       }
       let interruptedRunId: string | null = null;
+      let reassignmentHandoffComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
+      let reassignmentHandoffCommentDisposable = false;
+      let issue: Awaited<ReturnType<typeof svc.update>>;
+      let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
+      const stopRelayResult: {
+        value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
+      } = { value: null };
+      const discardReassignmentHandoffComment = async () => {
+        if (!reassignmentHandoffCommentDisposable || !reassignmentHandoffComment) return;
+        const commentId = reassignmentHandoffComment.id;
+        reassignmentHandoffCommentDisposable = false;
+        reassignmentHandoffComment = null;
+        try {
+          await svc.removeComment(commentId, actor.agentId ?? undefined);
+        } catch (error) {
+          logger.warn(
+            { err: error, commentId, issueId: id },
+            "could not roll back reassignment handoff comment",
+          );
+        }
+      };
       const closedExecutionWorkspace =
         await getClosedIssueExecutionWorkspace(existing);
       const isAgentWorkUpdate =
@@ -16348,6 +16394,62 @@ export function issueRoutes(
           });
         }
         if (runToStopForReassignment && !isHumanSelfHandoff) {
+          if (
+            commentBody &&
+            !reassignmentHandoffComment
+          ) {
+            const agentHandoffComment = actor.actorType === "agent";
+            const handoffCommentWithAdapterOverrides =
+              updateFields.assigneeAdapterOverrides !== undefined;
+            const handoffCommentWithStructuredPayload = Boolean(
+              validatedPatchCommentSchemaBlocks.length > 0 ||
+                rawCommentSchemaBlocks !== undefined ||
+                validatedPatchCommentKvLabels !== undefined,
+            );
+            if (agentHandoffComment) {
+              await assertAgentInteraction(db, {
+                companyId: existing.companyId,
+                actorAgentId: actor.agentId,
+                operation: "comment",
+                issueId: id,
+                texts: [commentBody],
+                lock: true,
+              });
+            }
+            reassignmentHandoffComment = await svc.addComment(
+              id,
+              commentBody,
+              {
+                agentId: actor.agentId ?? undefined,
+                userId: actor.actorType === "user" ? actor.actorId : undefined,
+                runId: actor.runId,
+                onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
+              },
+              {
+                attachmentIds: commentAttachmentIds,
+                ...(validatedPatchCommentKvLabels !== undefined
+                  ? { kvLabels: validatedPatchCommentKvLabels }
+                  : {}),
+                ...(validatedPatchCommentSchemaBlocks.length > 0 ||
+                rawCommentSchemaBlocks !== undefined
+                  ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
+                  : {}),
+                clientRequestId:
+                  actor.actorType === "user" ? commentClientRequestId : undefined,
+                mirrorToSlack: actor.actorType === "user",
+                authorizationReason: issueMutationAuthorizationReason,
+                sourceTrust: commentAttachmentIds?.length ||
+                  handoffCommentWithAdapterOverrides ||
+                  handoffCommentWithStructuredPayload ||
+                  agentHandoffComment
+                  ? await sourceTrustForActorWrite(existing, actor)
+                  : undefined,
+                onInsert: () => {
+                  reassignmentHandoffCommentDisposable = true;
+                },
+              },
+            );
+          }
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {
             cancelled = await heartbeat.cancelRun(
@@ -16364,7 +16466,10 @@ export function issueRoutes(
           } catch (error) {
             // The durable Stop intent is committed; only its remote owner's
             // acknowledgement is outstanding. Settle below like any pending Stop.
-            if (!(error instanceof HttpError && parseObject(error.details).code === "native_stop_pending")) throw error;
+            if (!(error instanceof HttpError && parseObject(error.details).code === "native_stop_pending")) {
+              await discardReassignmentHandoffComment();
+              throw error;
+            }
           }
           if (!cancelled || cancelled.status !== "cancelled") {
             // A native Stop can outlast this request. Once its durable fence is
@@ -16376,27 +16481,34 @@ export function issueRoutes(
             // retry, so it keeps requiring a confirmed stop.
             // Read the server-owned Stop fence through the bounded evidence projection,
             // which is available even where the presentation projection hides resultJson.
-            const current = await heartbeat.getRun(runToStopForReassignment.id, { includeExecutionEvidence: true });
-            const finishedWithoutRetry = Boolean(current) && (
-              ["succeeded", "cancelled", "timed_out", "interrupted"].includes(current!.status) ||
-              (current!.status === "failed" && current!.runtimeMode !== "native"));
-            const stopDurablyRequested = current?.runtimeMode === "native" &&
-              ["running", "queued"].includes(current.status) &&
-              parseObject(current.resultJson).reassignmentStopRequested === true;
-            if (!finishedWithoutRetry && !stopDurablyRequested) {
-              throw conflict(
-                "The active agent run could not be stopped before reassignment",
-                {
-                  code: "runner_goal_reassignment_stop_unconfirmed",
-                  runId: runToStopForReassignment.id,
-                },
-              );
+            try {
+              const current = await heartbeat.getRun(runToStopForReassignment.id, { includeExecutionEvidence: true });
+              const finishedWithoutRetry = Boolean(current) && (
+                ["succeeded", "cancelled", "timed_out", "interrupted"].includes(current!.status) ||
+                (current!.status === "failed" && current!.runtimeMode !== "native"));
+              const stopDurablyRequested = current?.runtimeMode === "native" &&
+                ["running", "queued"].includes(current.status) &&
+                parseObject(current.resultJson).reassignmentStopRequested === true;
+              if (!finishedWithoutRetry && !stopDurablyRequested) {
+                await discardReassignmentHandoffComment();
+                throw conflict(
+                  "The active agent run could not be stopped before reassignment",
+                  {
+                    code: "runner_goal_reassignment_stop_unconfirmed",
+                    runId: runToStopForReassignment.id,
+                  },
+                );
+              }
+            } catch (error) {
+              await discardReassignmentHandoffComment();
+              throw error;
             }
           }
           interruptedRunId = runToStopForReassignment.id;
         }
       }
 
+      try {
       const terminalizingIssue =
         typeof updateFields.status === "string" &&
         updateFields.status !== existing.status &&
@@ -16476,9 +16588,6 @@ export function issueRoutes(
           checkoutRunId: existing.checkoutRunId,
           executionRunId: existing.executionRunId,
         }));
-      const stopRelayResult: {
-        value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
-      } = { value: null };
       const patchChannelPublications: ActivityPublication[] = [];
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
@@ -16680,6 +16789,7 @@ export function issueRoutes(
             { deferForOtherTask: true },
           );
         if (reopenOutcome === null) {
+          await discardReassignmentHandoffComment();
           return;
         }
         // Install the guard only when this request set the reopen-pending flag. A
@@ -16690,7 +16800,6 @@ export function issueRoutes(
           reopenedGeneration = reopenOutcome.generation;
         }
       }
-      let issue: Awaited<ReturnType<typeof svc.update>>;
       // Clear the reopen-pending flag if this update leaves the issue terminal, so
       // the rebuilt worktree does not leak. The guard reads `issue` when the
       // response ends, so it also covers a null return and a thrown error. It clears
@@ -16705,8 +16814,6 @@ export function issueRoutes(
       });
       const decision =
         transition.decision && decisionId ? transition.decision : null;
-      let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
-        null;
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -16752,7 +16859,7 @@ export function issueRoutes(
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.
-              transactionalComment = await svc.addComment(
+              transactionalComment = reassignmentHandoffComment ?? await svc.addComment(
                 id,
                 commentBody,
                 {
@@ -16839,15 +16946,22 @@ export function issueRoutes(
             "issue update rejected with 422",
           );
         }
+        await discardReassignmentHandoffComment();
         throw err;
       }
       if (!issue) {
+        await discardReassignmentHandoffComment();
         res.status(404).json({ error: "Issue not found" });
         return;
       }
+      reassignmentHandoffCommentDisposable = false;
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
       await flushIssuePostCommitActions(postCommitIssueActions);
+      } catch (error) {
+        await discardReassignmentHandoffComment();
+        throw error;
+      }
 
       if (enteringBlocked) {
         const blockedIssue = issue;
@@ -17425,9 +17539,25 @@ export function issueRoutes(
           });
           return saved;
         };
-        comment ??= actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)
-          ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
-          : await addCommentAndReceipt(db);
+        if (!comment && reassignmentHandoffComment) {
+          const savedHandoffComment = reassignmentHandoffComment;
+          comment = savedHandoffComment;
+          if (actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)) {
+            await db.transaction((tx) => enqueueFastResponse(tx as unknown as Db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId: issue.assigneeAgentId,
+              responsibleUserId: actor.actorId,
+              sourceCommentId: savedHandoffComment.id,
+              sourceKey: `comment:${savedHandoffComment.id}`,
+              acceptedAt: new Date(savedHandoffComment.createdAt),
+            }));
+          }
+        } else {
+          comment ??= actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)
+            ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
+            : await addCommentAndReceipt(db);
+        }
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
         goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
