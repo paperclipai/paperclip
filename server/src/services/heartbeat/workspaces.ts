@@ -467,6 +467,7 @@ export async function ensureManagedProjectWorkspace(input: {
       cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
     }
   }
+  await retainCurrentWorkspaceSource(cwd);
   const inFlight = managedCheckoutMaterializations.get(cwd);
   if (inFlight) {
     await inFlight;
