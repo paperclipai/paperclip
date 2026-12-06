@@ -131,6 +131,7 @@ import {
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import type { TaskChatHistorySource } from "@/components/task-chat/useTaskChatInputHistory";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
   RunnerGoalWidget,
@@ -421,6 +422,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  inputHistorySource?: TaskChatHistorySource;
   conversationMode?: boolean;
   creationActivity?: ActivityEvent[];
   createdTasks?: Issue[];
@@ -3758,6 +3760,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <div className="relative z-10">
                         <TaskChatComposer
                           onAdd={handleThreadAdd}
+                          inputHistorySource={props.inputHistorySource}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !("clientStatus" in comment && comment.clientStatus)
