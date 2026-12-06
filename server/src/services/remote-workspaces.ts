@@ -10,7 +10,7 @@ import path from "node:path";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
-import { retireFullReusableSandbox } from "./full-reusable-sandbox.js";
+import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -1047,6 +1047,15 @@ export async function saveRemoteWorkspace(input: {
         eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)));
     });
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
+    if (boundary === "final" && captured && (captured.usedReadOnlyFallback
+      || (typeof captured.sandboxAvailableBytes === "number" && captured.sandboxAvailableBytes < REUSABLE_SANDBOX_MIN_FREE_BYTES))) {
+      await retireLowSpaceReusableSandbox(
+        input.db,
+        input.lease,
+        input.runId,
+        captured.usedReadOnlyFallback ? "sandbox_disk_full" : "sandbox_low_space",
+      );
+    }
     return { snapshotId: saved.id, generation: saved.generation, sha256: saved.sha256, savedAt: at.toISOString(),
       ...(unchanged ? { unchanged: true as const } : {}) };
   } catch (error) {
