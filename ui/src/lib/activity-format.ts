@@ -74,6 +74,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.successful_run_handoff_escalated": "escalated missing next step on",
   "issue.accepted_plan_decomposition_updated": "updated accepted-plan decomposition on",
   "issue.recovery_action_opened": "opened a recovery action on",
+  "issue.stalled_queued_replacement": "reported a replacement run still queued on",
   "issue.workspace_recovered": "recovered saved work for",
   "issue.retry_continued_from_saved_work": "continued from saved work on",
   "issue.workspace_recovery_requested": "requested workspace recovery for",
@@ -189,6 +190,7 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.cross_issue_influence_observed": "made a cross-task write",
   "issue.attribution_spoof_rejected": "tried to choose its own responsible user",
   "issue.recovery_action_opened": "Opened a source-scoped recovery action",
+  "issue.stalled_queued_replacement": "Replacement run still queued",
   "issue.workspace_recovered": "Saved work recovered.",
   "issue.retry_continued_from_saved_work": "Retry continued from saved work.",
   "issue.workspace_recovery_requested": "Requested workspace recovery",
@@ -262,6 +264,7 @@ export function formatActivityEntityLabel(entityType: string, details?: Record<s
 }
 
 export function formatActivityOutcome(action: string, details?: Record<string, unknown> | null): string | null {
+  if (action === "issue.stalled_queued_replacement") return readText(details?.message);
   if (action === "tool_application.archived" && details?.reason === "last_connection_removed") {
     return "Its last connection was removed.";
   }

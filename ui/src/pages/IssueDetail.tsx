@@ -354,7 +354,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { formatIssueActivityAction } from "@/lib/activity-format";
+import { formatActivityOutcome, formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
 import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
@@ -3193,6 +3193,7 @@ function IssueDetailActivityTab({
           }
           renderActivityEvent={(evt) => {
             const tone = successfulRunHandoffActivityTone(evt.action);
+            const outcome = formatActivityOutcome(evt.action, evt.details);
             const isHandoffWarning =
               evt.action === SUCCESSFUL_RUN_HANDOFF_REQUIRED_ACTION ||
               evt.action === SUCCESSFUL_RUN_HANDOFF_ESCALATED_ACTION;
@@ -3225,6 +3226,7 @@ function IssueDetailActivityTab({
                     {relativeTime(evt.createdAt)}
                   </span>
                 </div>
+                {outcome ? <p className="text-muted-foreground">{outcome}</p> : null}
                 <IssueReferenceActivitySummary event={evt} />
                 {/* Field-level who/what/why receipt for agent and board edits alike. */}
                 <IssueFieldChangeReceipt
