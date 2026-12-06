@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver, type InvalidateQueryFilters } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
+  CALM_INBOX_MINE_SPACING_MS,
   OFF_SURFACE_ATTENTION_SPACING_MS,
   createCoalescingQueryClient,
   createInvalidationBatcher,
@@ -316,6 +317,7 @@ describe("createMultiLaneBatcher", () => {
     await vi.advanceTimersByTimeAsync(OFF_SURFACE_ATTENTION_SPACING_MS);
     expect(calls).toHaveLength(3);
     expect(OFF_SURFACE_ATTENTION_SPACING_MS).toBe(45_000);
+    expect(CALM_INBOX_MINE_SPACING_MS).toBe(60_000);
     batcher.dispose();
   });
 });

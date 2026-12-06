@@ -2769,6 +2769,12 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       queryKeys.agents.list(companyId),
       queryKeys.liveRuns(companyId),
       [...queryKeys.attention(companyId), "viewer", "summary"] as const,
+      queryKeys.access.currentBoardAccess,
+      [...queryKeys.access.currentBoardAccess, "viewer"] as const,
+      queryKeys.companies.list("viewer"),
+      queryKeys.primaryAgent.mine(companyId, "viewer"),
+      queryKeys.cloudInference.status(companyId),
+      queryKeys.resourceMemberships.mine(companyId),
       queryKeys.projects.list(companyId),
       queryKeys.approvals.list(companyId),
       queryKeys.access.joinRequests(companyId),
@@ -2782,13 +2788,17 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     // Per-entity queries, restored-only saved reads, stale boot reads (>10s), and on-surface /decisions feed still reconcile.
     expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: [...queryKeys.access.currentBoardAccess, "viewer"], state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.companies.list("viewer"), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.primaryAgent.mine(companyId, "viewer"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.cloudInference.status(companyId), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: { data: [], dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
     expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: false })).toBe(false);
   });
 
-  it("classifies attention surfaces and direct attention live events accurately", () => {
-    const { isAttentionSurfaceLocation, isDirectAttentionLiveEvent } = __liveUpdatesTestUtils;
+  it("classifies attention surfaces, inbox/mine locations, and direct attention live events accurately", () => {
+    const { isAttentionSurfaceLocation, isDirectAttentionLiveEvent, isInboxMineLocation } = __liveUpdatesTestUtils;
     expect(isAttentionSurfaceLocation("/DEMO/decisions", "")).toBe(true);
     expect(isAttentionSurfaceLocation("/DEMO/decisions/queues/ops", "")).toBe(true);
     expect(isAttentionSurfaceLocation("/decisions", "")).toBe(true);
@@ -2796,14 +2806,156 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(isAttentionSurfaceLocation("/DEMO/issues", "?view=mine")).toBe(false);
     expect(isAttentionSurfaceLocation("/DEMO/chats", "")).toBe(false);
 
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.created" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "join_request", action: "join_request.created" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.claimed" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_created" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "inbox", action: "inbox.dismissed" } })).toBe(true);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.comment_added" } })).toBe(false);
-    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.updated" } })).toBe(false);
-    expect(isDirectAttentionLiveEvent({ type: "heartbeat.run.status", payload: { runId: "r-1", status: "running" } })).toBe(false);
+    expect(isInboxMineLocation("/DEMO/issues", "?view=mine")).toBe(true);
+    expect(isInboxMineLocation("/DEMO/issues", "")).toBe(true);
+    expect(isInboxMineLocation("/DEMO/inbox/mine", "")).toBe(true);
+    expect(isInboxMineLocation("/DEMO/issues", "?view=all")).toBe(false);
+    expect(isInboxMineLocation("/DEMO/decisions", "")).toBe(false);
+
+    // Current user's own attention mutations (resolving/claiming/dismissing/snoozing) bypass the off-surface calm lane.
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.claimed", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.transferred", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_answered", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "company", action: "inbox.dismissed", actorType: "user", actorId: "viewer" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.decided", actorType: "system", actorId: "decision-executor", details: { decidedByUserId: "viewer" } } }, actor)).toBe(true);
+    // Authenticated sockets strip actorType/actorId on non-issue board resolution actions.
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "company", action: "inbox.dismissed" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "company", action: "inbox.snoozed" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.approved" } }, actor)).toBe(true);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.decided" } }, actor)).toBe(true);
+
+    // Background agent/system/other-user attention churn stays on the 45s calm lane while off /decisions.
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.created", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "approval", action: "approval.created" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "join_request", action: "join_request.created" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.created" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "decision", action: "decision.effect_succeeded" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "budget_incident", action: "budget.hard_threshold_crossed" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.status_decision_recorded", actorType: "system", actorId: "native-status-committer" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_resolved", actorType: "system", actorId: "system" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.thread_interaction_accepted", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "attention.claimed", actorType: "user", actorId: "other-user" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.recovery_action_resolved", actorType: "system", actorId: "recovery" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.comment_added", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "activity.logged", payload: { entityType: "issue", action: "issue.updated", actorType: "agent", actorId: "agent-1" } }, actor)).toBe(false);
+    expect(isDirectAttentionLiveEvent({ type: "heartbeat.run.status", payload: { runId: "r-1", status: "running" } }, actor)).toBe(false);
+  });
+
+  it("classifies inbox/mine activity and heartbeat refresh urgency accurately across tracked, user-relevant, calm, and unrelated events", () => {
+    const client = new QueryClient();
+    const { classifyInboxMineActivityRefresh, classifyInboxMineHeartbeatRefresh } = __liveUpdatesTestUtils;
+    const contextKey = [...queryKeys.issues.list(companyId), "mine-context", "viewer"] as const;
+
+    // Without a cached snapshot, fall back to regular ambient refresh.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "other-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+
+    client.setQueryData(contextKey, {
+      userId: "viewer",
+      issues: [{ id: "mine-1", identifier: "DEMO-1", interruption: null }],
+      contextIssues: [{ id: "ctx-parent", identifier: "DEMO-0" }],
+      failureRuns: [{ id: "fail-1", agentId: "agent-failed", issueId: "fail-issue" }],
+      failureIssueIds: ["fail-issue"],
+    });
+
+    // Tracked Mine tasks, context issues, failure issues, Mine subtasks, own activity, toastEligible: true, and explicit viewer details refresh on ambient.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "mine-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "ctx-parent", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "child-1", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: ["mine-1"],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "new-task", action: "issue.created", actorType: "user", actorId: "viewer", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "mentioned-task", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor, { toastEligible: true })).toBe("ambient");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "assigned-task", action: "issue.updated", actorType: "user", actorId: "other", details: { assigneeUserId: "viewer" }, recentSubtaskParentIds: [],
+    }, actor)).toBe("ambient");
+
+    // Provably unrelated background company activity skips inbox/mine completely.
+    for (const action of [
+      "issue.created",
+      "issue.updated",
+      "issue.comment_added",
+      "issue.checked_out",
+      "issue.released",
+      "issue.document_updated",
+      "issue.thread_interaction_resolved",
+      "board.task.completed",
+    ]) {
+      expect(classifyInboxMineActivityRefresh(client, companyId, {
+        entityType: "issue", entityId: "unrelated-task", action, actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+      }, actor, { toastEligible: false }), action).toBe("none");
+    }
+
+    // Untracked events that could still add a pending interaction/assignment when details are stripped route to the 60s calm lane.
+    for (const action of [
+      "issue.thread_interaction_created",
+      "issue.status_decision_recorded",
+      "board.task.assigned",
+      "issue.reviewers_updated",
+    ]) {
+      expect(classifyInboxMineActivityRefresh(client, companyId, {
+        entityType: "issue", entityId: "unrelated-task", action, actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+      }, actor, { toastEligible: false }), action).toBe("calm");
+    }
+    // Missing toastEligible / recentSubtaskParentIds on untracked update falls back calmly instead of hammering every 10s.
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "unrelated-task", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [],
+    }, actor)).toBe("calm");
+    expect(classifyInboxMineActivityRefresh(client, companyId, {
+      entityType: "issue", entityId: "unrelated-task", action: "issue.comment_added", actorType: "agent", actorId: "agent-1",
+    }, actor, { toastEligible: false })).toBe("calm");
+
+    // Heartbeat urgency: unrelated failed/timed_out with toastEligible: false spaces calmly; cancelled/scheduled_retry/queued/interrupted skip; relevant runs stay ambient.
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "timed_out", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("calm");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "cancelled", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "scheduled_retry", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "queued", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "interrupted", agentId: "agent-other", issueId: "unrelated-task", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: "mine-1", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("ambient");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: "other-assigned", recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: true })).toBe("ambient");
+    expect(classifyInboxMineHeartbeatRefresh(client, companyId, {
+      status: "failed", agentId: "agent-other", issueId: null, recentSubtaskParentIds: [],
+    }, "heartbeat.run.status", { toastEligible: false })).toBe("ambient");
+
+    // Off-surface calm interaction activity must not cancel in-flight attention queries while still cancelling interaction views.
+    const cancelSpy = vi.spyOn(client, "cancelQueries");
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      companyId,
+      { entityType: "issue", entityId: "unrelated-task", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+      actor,
+      { calmAttention: true, toastEligible: false },
+    );
+    expect(cancelSpy).not.toHaveBeenCalledWith({ queryKey: queryKeys.attention(companyId) });
+    expect(cancelSpy).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
+    client.clear();
   });
 
   it("skips cascading refetches on coalesced heartbeat.run.queued and unchanged active running ticks", () => {

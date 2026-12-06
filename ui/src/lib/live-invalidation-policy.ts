@@ -42,6 +42,24 @@ export function isAttentionSummaryQueryKey(companyId: string | null, queryKey: r
   return isAttentionQueryKey(companyId, queryKey) && queryKey[queryKey.length - 1] === "summary";
 }
 
+export function isInboxMineQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
+  return !!companyId && startsWithQueryKey(queryKey, queryKeys.issues.listMineByMe(companyId));
+}
+
+/** Whether the route renders the combined Inbox Mine task list. */
+export function isInboxMineLocation(pathname: string, search: string = ""): boolean {
+  const relative = toCompanyRelativePath(pathname);
+  if (relative === "/inbox/mine") return true;
+  if (relative !== "/issues") return false;
+  if (!search) return true;
+  try {
+    const view = new URLSearchParams(search).get("view");
+    return !view || view === "mine";
+  } catch {
+    return false;
+  }
+}
+
 /** Whether the route renders the shared `/decisions` attention feed query. */
 export function isAttentionFeedLocation(pathname: string): boolean {
   return toCompanyRelativePath(pathname) === "/decisions";
@@ -69,51 +87,87 @@ export function isAttentionSurfaceLocation(pathname: string, search: string = ""
   return toCompanyRelativePath(pathname).startsWith("/decisions/");
 }
 
-const DIRECT_ATTENTION_ENTITY_TYPES = new Set([
-  "decision",
-  "approval",
-  "join_request",
-  "budget_incident",
-  "budget_policy",
-]);
-
-const DIRECT_ATTENTION_ACTIONS = new Set([
+/**
+ * Attention resolution/triage actions performed by human board users (resolving,
+ * claiming, transferring, closing, dismissing, snoozing, or restoring).
+ *
+ * Background agent/system lifecycle events (`issue.status_decision_recorded`,
+ * `issue.thread_interaction_created`/`_updated`/`_resolved`/`_expired`,
+ * `issue.recovery_action_resolved`, `issue.provider_limit_retry_settled`,
+ * `issue.retry_requested`, `approval.created`, `decision.created`,
+ * `decision.effect_*`, `decision.cancelled`, `budget_incident`, `budget_policy`,
+ * `join_request`) are deliberately excluded: while the user is off `/decisions`
+ * or `/issues?view=needs_attention`, they coalesce into the 45s `calmAttention`
+ * lane so background company activity never bursts `GET /attention/summary`.
+ */
+const USER_ATTENTION_MUTATION_ACTIONS = new Set([
   "inbox.dismissed",
   "inbox.snoozed",
   "inbox.restored",
-  "issue.status_decision_recorded",
-  "issue.provider_limit_retry_settled",
-  "issue.recovery_action_resolved",
-  "issue.retry_requested",
+  "attention.claimed",
+  "attention.transferred",
+  "attention.closed",
+  "approval.approved",
+  "approval.rejected",
+  "approval.cancelled",
+  "approval.revision_requested",
+  "decision.decided",
+  "decision.dismissed",
+  "issue.thread_interaction_answered",
+  "issue.thread_interaction_accepted",
+  "issue.thread_interaction_rejected",
+  "issue.thread_interaction_withdrawn",
+  "issue.thread_interaction_item_verdicts_submitted",
 ]);
 
 /**
- * Whether a live event directly mutates an attention item (approval,
- * interaction, join request, decision, budget stop, claim/transfer/close, or
- * dismissal) as opposed to a generic run or task lifecycle tick. Off-surface
- * views flush direct attention events on the fast lane and space generic
- * events on the calm off-surface attention lane.
+ * Whether an off-surface live event represents a direct attention mutation by
+ * the current user (e.g. resolving/claiming/dismissing/snoozing a decision,
+ * approval, or interaction from another tab) that should flush the sidebar
+ * attention summary immediately instead of waiting for the 45s `calmAttention`
+ * lane. On `/decisions` / `/issues?view=needs_attention`, `isAttentionSurfaceLocation`
+ * already routes every attention event to the fast lane regardless of actor.
  */
-export function isDirectAttentionLiveEvent(event: {
-  type: string;
-  payload?: Record<string, unknown>;
-}): boolean {
+export function isDirectAttentionLiveEvent(
+  event: {
+    type: string;
+    payload?: Record<string, unknown>;
+  },
+  currentActor?: { userId: string | null; agentId: string | null },
+): boolean {
   if (event.type !== "activity.logged") return false;
   const payload = readRecord(event.payload);
   if (!payload) return false;
-  const entityType = readString(payload.entityType);
   const action = readString(payload.action);
+  if (!action || !USER_ATTENTION_MUTATION_ACTIONS.has(action)) return false;
+
+  const actorType = readString(payload.actorType);
+  const actorId = readString(payload.actorId);
   const details = readRecord(payload.details);
-  return (
-    (entityType !== null && DIRECT_ATTENTION_ENTITY_TYPES.has(entityType)) ||
-    (action !== null && (
-      action.startsWith("attention.") ||
-      action.startsWith("issue.thread_interaction_") ||
-      DIRECT_ATTENTION_ACTIONS.has(action)
-    )) ||
-    typeof details?.handledForUserId === "string" ||
-    (action === "issue.updated" && readString(details?.source) === "native_status_decision")
-  );
+  const currentUserId = currentActor?.userId ?? null;
+
+  // Whenever actor identity is present (all local-mode events and all
+  // issue-scoped authenticated events), require the current user as actor or
+  // explicit recipient/decider so background agents, system rules, and other
+  // users stay on the 45s calm lane.
+  if (actorType !== null || actorId !== null) {
+    if (!currentUserId) return false;
+    return (
+      (actorType === "user" && actorId === currentUserId) ||
+      readString(details?.handledForUserId) === currentUserId ||
+      readString(details?.decidedByUserId) === currentUserId ||
+      readString(details?.userId) === currentUserId
+    );
+  }
+
+  // On authenticated sockets, non-issue board mutations (`inbox.dismissed`,
+  // `inbox.snoozed`, `inbox.restored`, company-scoped `attention.closed`,
+  // `approval.approved`/`rejected`/`cancelled`/`revision_requested`,
+  // `decision.decided`/`dismissed`) omit `actorType`/`actorId`. Issue-scoped
+  // events always include actor identity from `readActivityIdentity`, so an
+  // issue event missing actor identity stays calm.
+  const entityType = readString(payload.entityType);
+  return entityType !== "issue";
 }
 
 const VISIBLE_ROW_DETAIL_DIRECT_ACTIVITY_ACTIONS = new Set([
@@ -180,6 +234,7 @@ export function issueListBroadcastExclusions(companyId: string) {
   return [
     queryKeys.issues.mentionPool(companyId),
     queryKeys.issues.listIndex(companyId),
+    queryKeys.issues.listMineByMe(companyId),
     queryKeys.issues.summaries(companyId),
     queryKeys.issues.labels(companyId),
     queryKeys.issues.onboardingFirstTask(companyId),
@@ -305,12 +360,92 @@ export function shouldRefreshAgentsListForHeartbeat(
   return !existing.some((agent) => agent.id === agentId);
 }
 
+export type InboxMineRefreshUrgency = "none" | "calm" | "ambient";
+
 const FAILURE_OR_RETRY_RUN_STATUSES = new Set([
   "scheduled_retry",
   "failed",
   "timed_out",
   "cancelled",
 ]);
+
+const SERVER_TOAST_ELIGIBLE_ISSUE_ACTIONS = new Set([
+  "issue.created",
+  "issue.updated",
+  "issue.comment_added",
+]);
+
+/**
+ * Issue-scoped activity actions that cannot add an untracked task into another
+ * user's Mine participation set (`touchedByUserCondition`). When performed by
+ * someone else on an issue that is neither in the viewer's cached Mine snapshot
+ * nor a subtask of one, skipping `GET /inbox/mine` is safe.
+ */
+const NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS = new Set([
+  "issue.checked_out",
+  "issue.checkout",
+  "issue.released",
+  "issue.admin_force_release",
+  "issue.deleted",
+  "issue.comment_cancelled",
+  "issue.blockers.updated",
+  "issue.blockers_updated",
+  "issue.relations.updated",
+  "issue.approval_linked",
+  "issue.approval_unlinked",
+  "issue.accepted_plan_decomposition_updated",
+  "issue.feedback_vote_saved",
+  "issue.low_trust_output_promoted",
+  "issue.recovery_action_resolved",
+  "issue.recovery_generation_replaced",
+  "issue.execution_recovery_settled",
+  "issue.successful_run_handoff_resolved",
+  "issue.provider_limit_retry_settled",
+  "issue.retry_requested",
+  "issue.scheduled_retry_retry_now",
+  "issue.task_watchdog_fingerprint_reviewed",
+  "issue.thread_interaction_updated",
+  "issue.thread_interaction_resolved",
+  "issue.thread_interaction_expired",
+  "issue.thread_interaction_cancelled",
+  "issue.thread_interaction_withdrawn",
+  "issue.thread_interaction_answered",
+  "issue.thread_interaction_accepted",
+  "issue.thread_interaction_rejected",
+  "issue.thread_interaction_item_verdicts_submitted",
+  "board.comment.posted",
+  "board.task.created",
+  "board.task.ready",
+  "board.task.claimed",
+  "board.task.lease_released",
+  "board.task.lease_expired_requeued",
+  "board.task.lease_poison_blocked",
+  "board.task.completed",
+  "board.task.failed",
+  "board.task.blocked",
+  "board.task.unblocked",
+  "board.task.cancelled",
+  "board.task.reopened",
+  "board.task.dependencies_changed",
+]);
+
+function isNonParticipationUntrackedIssueAction(action: string | null): boolean {
+  if (!action) return false;
+  return (
+    NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS.has(action) ||
+    action.startsWith("issue.document_") ||
+    action.startsWith("issue.attachment_") ||
+    action.startsWith("issue.work_product_") ||
+    action.startsWith("issue.tree_") ||
+    action.startsWith("issue.monitor_") ||
+    action.startsWith("issue.watchdog_") ||
+    action.startsWith("issue.review_path_recovery_") ||
+    action.startsWith("issue.workspace_recovery_") ||
+    action.startsWith("issue.relation") ||
+    action.startsWith("issue.blocker") ||
+    action.startsWith("browser.")
+  );
+}
 
 /**
  * Extract the owning task/issue id from a heartbeat run record, checking the
@@ -325,6 +460,185 @@ export function readHeartbeatRunIssueId(run: {
   return readString(context?.issueId) ?? readString(context?.taskId);
 }
 
+function readCachedInboxMineSnapshots(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  companyId: string,
+): InboxMineSnapshot[] | null {
+  if (typeof queryClient.getQueriesData !== "function") return null;
+  const snapshots = queryClient
+    .getQueriesData<InboxMineSnapshot>({ queryKey: [...queryKeys.issues.list(companyId), "mine-context"] })
+    .map(([, data]) => data)
+    .filter((data): data is InboxMineSnapshot => !!data && Array.isArray(data.issues));
+  return snapshots.length > 0 ? snapshots : null;
+}
+
+function snapshotTracksIssue(snapshot: InboxMineSnapshot, issueId: string): boolean {
+  return (
+    snapshot.issues.some((issue) => issue.id === issueId || issue.identifier === issueId) ||
+    (Array.isArray(snapshot.contextIssues) &&
+      snapshot.contextIssues.some((issue) => issue.id === issueId || issue.identifier === issueId)) ||
+    (Array.isArray(snapshot.failureIssueIds) && snapshot.failureIssueIds.includes(issueId)) ||
+    (Array.isArray(snapshot.failureRuns) &&
+      snapshot.failureRuns.some((run) => readHeartbeatRunIssueId(run) === issueId))
+  );
+}
+
+function readSubtaskParentIds(payload: Record<string, unknown>): string[] | undefined {
+  return Array.isArray(payload.recentSubtaskParentIds)
+    ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string")
+    : undefined;
+}
+
+/**
+ * Classify how urgently an `activity.logged` event (`entityType === "issue"`)
+ * should refresh the cached combined Mine inbox (`GET /companies/:id/inbox/mine`):
+ * - `"ambient"`: tracked Mine/context/failure task, Mine subtask, own user
+ *   activity, server-confirmed `toastEligible: true`, explicit viewer reference
+ *   in details, or no cached Mine snapshot yet.
+ * - `"none"`: provably unrelated background company chatter (untracked task,
+ *   not a Mine subtask, not own actor, and either server-confirmed
+ *   `toastEligible: false` on create/update/comment or a non-participation
+ *   lifecycle/content action).
+ * - `"calm"`: untracked task on an action where stripped authenticated details
+ *   could still add a pending interaction/assignment for this viewer (e.g.
+ *   `issue.thread_interaction_created`, `issue.status_decision_recorded`,
+ *   `board.task.assigned`, or events missing `recentSubtaskParentIds`/`toastEligible`).
+ */
+export function classifyInboxMineActivityRefresh(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  companyId: string,
+  payload: Record<string, unknown>,
+  currentActor: { userId: string | null; agentId: string | null },
+  options?: { toastEligible?: boolean },
+): InboxMineRefreshUrgency {
+  const snapshots = readCachedInboxMineSnapshots(queryClient, companyId);
+  if (!snapshots) return "ambient";
+
+  const entityId = readString(payload.entityId);
+  const action = readString(payload.action);
+  const actorType = readString(payload.actorType);
+  const actorId = readString(payload.actorId);
+  const details = readRecord(payload.details);
+  const currentUserId = currentActor.userId;
+
+  const ownActorActivity =
+    (actorType === "user" && !!currentUserId && actorId === currentUserId) ||
+    (actorType === "agent" && !!currentActor.agentId && actorId === currentActor.agentId);
+  if (ownActorActivity || options?.toastEligible === true) return "ambient";
+
+  if (
+    currentUserId &&
+    details &&
+    (readString(details.assigneeUserId) === currentUserId ||
+      readString(details.userId) === currentUserId ||
+      readString(details.handledForUserId) === currentUserId ||
+      readString(details.conversationUserId) === currentUserId ||
+      readString(details.transferredToUserId) === currentUserId ||
+      readString(details.claimedByUserId) === currentUserId)
+  ) {
+    return "ambient";
+  }
+
+  if (entityId && snapshots.some((snapshot) => snapshotTracksIssue(snapshot, entityId))) {
+    return "ambient";
+  }
+
+  const parentIds = readSubtaskParentIds(payload);
+  if (parentIds && parentIds.length > 0) {
+    const parentSet = new Set(parentIds);
+    if (snapshots.some((snapshot) => snapshot.issues.some((issue) => parentSet.has(issue.id)))) {
+      return "ambient";
+    }
+  }
+
+  if (!parentIds) return "calm";
+
+  if (action && SERVER_TOAST_ELIGIBLE_ISSUE_ACTIONS.has(action)) {
+    return options?.toastEligible === false ? "none" : "calm";
+  }
+
+  if (isNonParticipationUntrackedIssueAction(action)) {
+    return "none";
+  }
+
+  return "calm";
+}
+
+/**
+ * Classify how urgently a heartbeat run lifecycle event (`heartbeat.run.queued`
+ * or `heartbeat.run.status`) should refresh the cached combined Mine inbox
+ * (`GET /companies/:id/inbox/mine`). Live running indicators on Mine rows come
+ * from `liveRuns(companyId)`, not `inbox/mine`.
+ */
+export function classifyInboxMineHeartbeatRefresh(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  companyId: string,
+  payload: Record<string, unknown>,
+  eventType: "heartbeat.run.queued" | "heartbeat.run.status" = "heartbeat.run.status",
+  options?: { toastEligible?: boolean },
+): InboxMineRefreshUrgency {
+  const status = readString(payload.status) ?? (eventType === "heartbeat.run.queued" ? "queued" : null);
+  const snapshots = readCachedInboxMineSnapshots(queryClient, companyId);
+  if (!snapshots) return "ambient";
+
+  const agentId = readString(payload.agentId);
+  const issueId = readString(payload.issueId);
+  const parentIds = readSubtaskParentIds(payload);
+
+  const matchesFailureRun = snapshots.some((snapshot) =>
+    Array.isArray(snapshot.failureRuns) && snapshot.failureRuns.some((run) =>
+      (agentId !== null && run.agentId === agentId) ||
+      (issueId !== null && readHeartbeatRunIssueId(run) === issueId),
+    ),
+  );
+  if (matchesFailureRun || options?.toastEligible === true) return "ambient";
+
+  // `heartbeat.run.queued` from the server omits `issueId`, and `queued` run
+  // status ticks drive live indicators via `liveRuns` rather than `inbox/mine`.
+  if ((eventType === "heartbeat.run.queued" && !issueId) || status === "queued") {
+    return "none";
+  }
+
+  if (!parentIds) return "ambient";
+  const parentSet = new Set(parentIds);
+  const parentInMine = parentSet.size > 0 && snapshots.some((snapshot) =>
+    snapshot.issues.some((issue) => parentSet.has(issue.id)),
+  );
+  if (parentInMine) return "ambient";
+
+  const issueInMine = issueId !== null && snapshots.some((snapshot) => snapshotTracksIssue(snapshot, issueId));
+
+  if (status === "running") {
+    return issueId !== null && snapshots.some((snapshot) =>
+      snapshot.issues.some((issue) => issue.id === issueId && issue.interruption != null),
+    )
+      ? "ambient"
+      : "none";
+  }
+
+  if (status === "succeeded" || status === "interrupted") {
+    return issueInMine ? "ambient" : "none";
+  }
+
+  if (status === "failed" || status === "timed_out") {
+    if (issueInMine || !issueId) return "ambient";
+    // When the server proved this failed run's task is outside the viewer's Mine
+    // participation (`toastEligible === false`), space refreshes calmly in case
+    // the viewer is the agent's responsible user without hammering every 10s.
+    return options?.toastEligible === false ? "calm" : "ambient";
+  }
+
+  if (status === "cancelled" || status === "scheduled_retry") {
+    if (issueInMine || !issueId) return "ambient";
+    // `latestFailedRunsByAgent` only includes `failed` and `timed_out`, so an
+    // untracked task with `toastEligible === false` cannot alter `inbox/mine`.
+    return options?.toastEligible === false ? "none" : "ambient";
+  }
+
+  if (status && FAILURE_OR_RETRY_RUN_STATUSES.has(status)) return "ambient";
+  return issueInMine ? "ambient" : "calm";
+}
+
 /**
  * Whether a heartbeat run lifecycle event can change the cached combined Mine
  * inbox snapshot (`GET /companies/:id/inbox/mine`). Live running indicators on
@@ -335,59 +649,9 @@ export function shouldRefreshInboxMineForHeartbeat(
   companyId: string,
   payload: Record<string, unknown>,
   eventType: "heartbeat.run.queued" | "heartbeat.run.status" = "heartbeat.run.status",
+  options?: { toastEligible?: boolean },
 ): boolean {
-  const status = readString(payload.status) ?? (eventType === "heartbeat.run.queued" ? "queued" : null);
-  if (status && FAILURE_OR_RETRY_RUN_STATUSES.has(status)) return true;
-  if (typeof queryClient.getQueriesData !== "function") return true;
-
-  const snapshots = queryClient
-    .getQueriesData<InboxMineSnapshot>({ queryKey: [...queryKeys.issues.list(companyId), "mine-context"] })
-    .map(([, data]) => data)
-    .filter((data): data is InboxMineSnapshot => !!data && Array.isArray(data.issues));
-  if (snapshots.length === 0) return true;
-
-  const agentId = readString(payload.agentId);
-  const issueId = readString(payload.issueId);
-  const parentIds = Array.isArray(payload.recentSubtaskParentIds)
-    ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string")
-    : undefined;
-
-  const matchesFailureRun = snapshots.some((snapshot) =>
-    Array.isArray(snapshot.failureRuns) && snapshot.failureRuns.some((run) =>
-      (agentId !== null && run.agentId === agentId) ||
-      (issueId !== null && readHeartbeatRunIssueId(run) === issueId),
-    ),
-  );
-  if (matchesFailureRun) return true;
-
-  // `heartbeat.run.queued` from the server omits `issueId`; live badge updates
-  // flow through `liveRuns` and the subsequent `heartbeat.run.status` carries
-  // `issueId` and `recentSubtaskParentIds`.
-  if (eventType === "heartbeat.run.queued" && !issueId) {
-    return false;
-  }
-
-  if (!parentIds) return true;
-  const parentSet = new Set(parentIds);
-  const parentInMine = parentSet.size > 0 && snapshots.some((snapshot) =>
-    snapshot.issues.some((issue) => parentSet.has(issue.id)),
-  );
-  if (parentInMine) return true;
-
-  if (status === "running") {
-    return issueId !== null && snapshots.some((snapshot) =>
-      snapshot.issues.some((issue) => issue.id === issueId && issue.interruption != null),
-    );
-  }
-
-  if (status === "succeeded" && issueId !== null) {
-    return snapshots.some((snapshot) =>
-      snapshot.issues.some((issue) => issue.id === issueId) ||
-      (Array.isArray(snapshot.contextIssues) && snapshot.contextIssues.some((issue) => issue.id === issueId)),
-    );
-  }
-
-  return true;
+  return classifyInboxMineHeartbeatRefresh(queryClient, companyId, payload, eventType, options) !== "none";
 }
 
 function isInitialOpenFreshSkippableQuery(
@@ -399,6 +663,11 @@ function isInitialOpenFreshSkippableQuery(
     isAmbientCompanyQueryKey(companyId, queryKey) ||
     (!onAttentionSurface && isAttentionQueryKey(companyId, queryKey)) ||
     isAttentionSummaryQueryKey(companyId, queryKey) ||
+    startsWithQueryKey(queryKey, queryKeys.access.currentBoardAccess) ||
+    startsWithQueryKey(queryKey, queryKeys.companies.all) ||
+    startsWithQueryKey(queryKey, ["primary-agent", companyId]) ||
+    startsWithQueryKey(queryKey, queryKeys.cloudInference.status(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.resourceMemberships.mine(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.projects.all(companyId)) ||
     startsWithQueryKey(queryKey, ["approvals", companyId]) ||
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
