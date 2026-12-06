@@ -2,8 +2,23 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { companySkills, pluginCompanySettings, pluginManagedResources, plugins, type Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { unprocessable } from "../errors.js";
-import { buildSkillRuntimeName } from "./company-skills.js";
+import { buildSkillRuntimeName, companySkillService } from "./company-skills.js";
+import { environmentService } from "./environments.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { pluginManagedSkillService } from "./plugin-managed-skills.js";
+import { trackIdleWork } from "./task-admission.js";
+import { logger } from "../middleware/logger.js";
+
+export async function importAgentEnvironmentSkills(db: Db, agent: { companyId: string; defaultEnvironmentId: string | null }) {
+  const environmentId = agent.defaultEnvironmentId ?? (await instanceSettingsService(db).get()).defaultEnvironmentId;
+  const environment = environmentId ? await environmentService(db).getById(environmentId) : null;
+  await environmentSkillConfig(db, agent.companyId, environment, {});
+}
+
+export function importAgentEnvironmentSkillsInBackground(db: Db, agent: { id: string; companyId: string; defaultEnvironmentId: string | null }) {
+  void trackIdleWork(importAgentEnvironmentSkills(db, agent)).catch(err =>
+    logger.warn({ err, agentId: agent.id, companyId: agent.companyId }, "Could not import environment skills during agent setup"));
+}
 
 /** Environment capabilities join the normal authorized, versioned skill selection. */
 export async function environmentSkillConfig(db: Db, companyId: string,
@@ -27,12 +42,13 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     .where(and(eq(pluginManagedResources.companyId, companyId), eq(pluginManagedResources.pluginId, plugin.id),
       eq(pluginManagedResources.resourceKind, "skill"), inArray(pluginManagedResources.resourceKey, keys)));
   const selected = new Map(installed.map(skill => [skill.resourceKey, skill.key]));
-  for (const key of keys) {
-    if (selected.has(key) || !installMissing) continue;
+  const missing = installMissing ? keys.filter(key => !selected.has(key)) : [];
+  if (missing.length) await companySkillService(db).refreshInventory(companyId);
+  for (const key of missing) {
     const result = await db.transaction(async tx => {
       // Serialize first installation across concurrent agents in this company.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${plugin.id}:${key}`}, 0))`);
-      return pluginManagedSkillService(tx as unknown as Db, { pluginId: plugin.id, pluginKey, manifest: plugin.manifestJson }).reconcile(key, companyId);
+      return pluginManagedSkillService(tx as unknown as Db, { pluginId: plugin.id, pluginKey, manifest: plugin.manifestJson }).reconcile(key, companyId, { skipInventoryRefresh: true });
     });
     if (!result.skill) throw unprocessable("Environment skill is unavailable");
     selected.set(key, result.skill.key);

@@ -116,6 +116,16 @@ describe("fast response provider", () => {
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(4096);
     expect(prompt).toContain("Fix the border");
   });
+  it("instructs referencing the concrete user request instead of generic filler boilerplate", () => {
+    const prompt = fastResponsePrompt({
+      agentName: "Ponytail",
+      title: "Provide the letter A",
+      recent: ["GIVE ME A B", "B"],
+      message: "what's that spell??",
+    });
+    expect(prompt).toContain("generic filler");
+    expect(prompt).not.toContain("Speak in the affirmative that you will be able to help/assist/answer the user");
+  });
   it("calls OpenRouter through the SDK with latency routing and records the charge", async () => {
     const fetch = vi.fn(async () => response(chatResponse()));
     const result = await runFastResponseProvider(
@@ -141,7 +151,7 @@ describe("fast response provider", () => {
     expect(body.tools).toBeUndefined();
     expect(fetch).toHaveBeenCalledTimes(1);
   });
-  it.each([
+  it.each<[AiConnectionMetadata, string, string | null]>([
     [
       {
         provider: "openai",
@@ -172,7 +182,7 @@ describe("fast response provider", () => {
       "http://localhost:8080/v1/chat/completions",
       null,
     ],
-  ] as const)(
+  ])(
     "honors saved chat endpoint/auth %j",
     async (metadata, expectedUrl, auth) => {
       const fetch = vi.fn(async () => response(chatResponse()));
