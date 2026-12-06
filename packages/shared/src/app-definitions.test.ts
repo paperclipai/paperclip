@@ -296,7 +296,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(66);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(67);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -503,15 +503,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slack")?.guidanceMd).toContain("reactions");
     expect(channel("slack")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 70 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(70);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(71);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 70);
+    ).toHaveProperty("size", 71);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -714,6 +714,18 @@ describe("AppDefinition catalog", () => {
       auth: "none",
       defaults: { serverUrl: "https://mcp.context7.com/mcp" },
     });
+    expect(
+      APP_DEFINITIONS.find((app) => app.slug === "aeogeo")?.methods.map(
+        (candidate) => ({
+          key: candidate.key,
+          auth: candidate.auth,
+          serverUrl: candidate.defaults?.serverUrl,
+        }),
+      ),
+    ).toEqual([
+      { key: "free", auth: "none", serverUrl: "https://mcp.aeogeo.site" },
+      { key: "mcp-oauth", auth: "oauth", serverUrl: "https://mcp.aeogeo.site/mcp" },
+    ]);
     expect(
       APP_DEFINITIONS.find((app) => app.slug === "planetscale")?.methods.map(
         (candidate) => candidate.key,
@@ -953,7 +965,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
