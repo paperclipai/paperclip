@@ -22,6 +22,16 @@ function scrollTopEdge(owner: HTMLElement | Window) {
   return owner instanceof HTMLElement ? owner.getBoundingClientRect().top + owner.clientTop : 0;
 }
 
+function windowBreadcrumb(element: HTMLElement, owner: HTMLElement | Window) {
+  if (owner !== window) return null;
+  const header = element.closest(".app-content-column")?.querySelector<HTMLElement>(":scope > .app-breadcrumb");
+  return header && getComputedStyle(header).position === "sticky" ? header : null;
+}
+
+function readingEdge(element: HTMLElement, owner: HTMLElement | Window) {
+  return Math.max(scrollTopEdge(owner), windowBreadcrumb(element, owner)?.getBoundingClientRect().bottom ?? 0);
+}
+
 export function MarkdownDocumentOutline({ children, fold = false }: { children: ReactNode; fold?: boolean }) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const foldRef = useRef<FoldCurtainHandle>(null);
@@ -33,6 +43,9 @@ export function MarkdownDocumentOutline({ children, fold = false }: { children: 
   const [sections, setSections] = useState<Section[]>([]);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState<HTMLHeadingElement>();
+  const [breadcrumbHeight, setBreadcrumbHeight] = useState(0);
+
+  const hasOutline = sections.length > 1;
 
   useLayoutEffect(() => {
     const body = bodyRef.current;
@@ -48,6 +61,21 @@ export function MarkdownDocumentOutline({ children, fold = false }: { children: 
       section.heading === next[index]?.heading && section.title === next[index]?.title) ? previous : next);
   }, [children]);
 
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body || !hasOutline) return;
+    const header = body.closest(".app-content-column")?.querySelector<HTMLElement>(":scope > .app-breadcrumb");
+    const measure = () => setBreadcrumbHeight(windowBreadcrumb(body, scrollOwner(body))?.getBoundingClientRect().height ?? 0);
+    const observer = new ResizeObserver(measure);
+    if (header) observer.observe(header);
+    window.addEventListener("resize", measure);
+    measure();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [hasOutline]);
+
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
 
   useEffect(() => {
@@ -55,7 +83,7 @@ export function MarkdownDocumentOutline({ children, fold = false }: { children: 
     const owner = scrollOwner(sections[0]!.heading);
     let frame = 0;
     const update = (revealCurrent = false) => {
-      const line = scrollTopEdge(owner) + READING_OFFSET + 12;
+      const line = readingEdge(sections[0]!.heading, owner) + READING_OFFSET + 12;
       let current = sections[0]!.heading;
       for (const { heading } of sections) {
         if (heading.getBoundingClientRect().top > line) break;
@@ -127,13 +155,12 @@ export function MarkdownDocumentOutline({ children, fold = false }: { children: 
     changeOpen(false);
     if (foldRef.current) flushSync(() => foldRef.current?.reveal(heading));
     const owner = scrollOwner(heading);
-    const distance = heading.getBoundingClientRect().top - scrollTopEdge(owner) - READING_OFFSET;
+    const distance = heading.getBoundingClientRect().top - readingEdge(heading, owner) - READING_OFFSET;
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
     owner.scrollBy({ top: distance, behavior: "instant" });
   };
 
-  const hasOutline = sections.length > 1;
   const firstLevel = hasOutline ? Math.min(...sections.map(section => section.level)) : 1;
 
   return (
@@ -142,7 +169,8 @@ export function MarkdownDocumentOutline({ children, fold = false }: { children: 
         {fold ? <FoldCurtain revealRef={foldRef}>{children}</FoldCurtain> : children}
       </div>
       {hasOutline && (
-        <div className="sticky top-3 z-10 shrink-0 print:hidden">
+        <div className="sticky top-3 z-10 shrink-0 print:hidden"
+          style={breadcrumbHeight ? { top: `calc(var(--spacing) * 3 + ${breadcrumbHeight}px)` } : undefined}>
           <Popover open={open} onOpenChange={changeOpen}>
             <PopoverTrigger asChild>
               <Button type="button" variant="outline" size="icon-sm"
