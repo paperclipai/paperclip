@@ -201,6 +201,33 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
       return { connection: toConnection(current), runtimeSlot: null };
     }
     await assertConnectorConnectionSetupEnabled(connection);
+    if (connection.transport === "chat_sdk") {
+      const [endpoint] = await db.select({
+        status: chatEndpoints.status,
+        healthMessage: chatEndpoints.healthMessage,
+        lastError: chatEndpoints.lastError,
+      }).from(chatEndpoints).where(and(
+        eq(chatEndpoints.companyId, connection.companyId),
+        eq(chatEndpoints.connectionId, connection.id),
+      )).limit(1);
+      if (!endpoint || !["active", "attention", "revoked"].includes(endpoint.status)) {
+        return { connection: toConnection(connection), runtimeSlot: null };
+      }
+      let status: ToolConnectionHealthStatus = endpoint.status === "active"
+        ? endpoint.lastError ? "degraded" : "ok"
+        : "error";
+      if (connection.healthStatus === "failed" && status !== "ok") status = "failed";
+      const updated = await updateConnectionHealth(connection, status, endpoint.healthMessage ?? endpoint.lastError);
+      await audit({
+        companyId: connection.companyId,
+        connectionId: connection.id,
+        action: "tool_connection.health_check",
+        outcome: status === "ok" ? "success" : "failure",
+        actor,
+        details: { transport: connection.transport, endpointStatus: endpoint.status },
+      });
+      return { connection: toConnection(updated), runtimeSlot: null };
+    }
     const unavailableServices: string[] = [];
     try {
       assertSupportedConnection(connection);
