@@ -4087,9 +4087,10 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Update an agent",
+  description: "instructionsBundle is accepted only when creating or hiring an agent. To edit instruction content, read GET /api/agents/{id}/instructions-bundle/file and save with PUT /api/agents/{id}/instructions-bundle/file using the returned revision or hash guard.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true })),
+    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true, instructionsBundle: true })),
   },
   responses: {
     200: r.ok(),
@@ -4217,11 +4218,12 @@ registry.registerPath({
   path: "/api/agents/{id}/instructions-bundle/file",
   tags: ["agents"],
   summary: "Save or rename a managed agent instructions file with a source hash guard",
+  description: "Read GET /api/agents/{id}/instructions-bundle/file first. For the entry file, set baseRevisionId to the returned revision.id (null for a new entry), or baseHash to contentHash. Other managed files require baseHash (null for a new file). Renames require baseHash. A stale guard returns 409; a missing required guard returns 422.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(upsertAgentInstructionsFileSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 409: r.conflict, 422: r.unprocessable },
 });
 
 for (const operation of [

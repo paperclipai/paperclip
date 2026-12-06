@@ -365,6 +365,14 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("preserves instruction bundle hiring and hash-guarded file updates", () => {
+    const paths = buildOpenApiSpec().paths;
+    const hire = paths["/api/companies/{companyId}/agent-hires"].post.requestBody.content["application/json"].schema;
+    expect(hire.properties).toHaveProperty("instructionsBundle");
+    const file = paths["/api/agents/{id}/instructions-bundle/file"].put.requestBody.content["application/json"].schema;
+    expect(file.properties).toHaveProperty("baseHash");
+  });
+
   it("describes cached link results with the lookup shape and shared batch bound", () => {
     const paths = buildOpenApiSpec().paths;
     const batch = paths["/api/companies/{companyId}/link-previews/cached"].get;
