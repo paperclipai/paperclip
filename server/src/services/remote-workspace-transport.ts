@@ -605,8 +605,13 @@ export async function captureRemoteWorkspaceArchive(input: {
 
 const TRANSIENT_READONLY_CAPTURE_FAILURE =
   /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=(?:operation_failed|timed_out) transport=(?:transport_closed|transport_timeout|provider_unavailable|provider_rate_limited|sandbox_state_transition)(?: |$)/;
+const READONLY_CAPTURE_TIMEOUT_FAILURE =
+  /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=(?:operation_failed|timed_out) transport=transport_timeout(?: |$)/;
 export function isTransientReadOnlyCaptureFailure(error: unknown) {
   return error instanceof Error && TRANSIENT_READONLY_CAPTURE_FAILURE.test(error.message);
+}
+export function isReadOnlyCaptureTimeout(error: unknown) {
+  return error instanceof Error && READONLY_CAPTURE_TIMEOUT_FAILURE.test(error.message);
 }
 
 /** Captures a sandbox directory without writing to the sandbox. The copy is

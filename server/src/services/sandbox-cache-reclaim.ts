@@ -1,4 +1,5 @@
 import { logger } from "../middleware/logger.js";
+import { EXCLUDED_DEPENDENCY_MARKERS } from "./remote-workspace-readonly-inventory.js";
 import type { RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 
 export type ManagedSandboxCacheReclaimResult = {
@@ -40,6 +41,9 @@ const os = require("node:os");
 const cp = require("node:child_process");
 
 const homeCachePaths = ${JSON.stringify(HOME_CACHE_RELATIVE_PATHS)};
+// Shared source of truth from remote-workspace-readonly-inventory.ts so cache
+// reclamation never drifts from the snapshot exclusion rule.
+const excludedDependencyMarkers = ${JSON.stringify(EXCLUDED_DEPENDENCY_MARKERS)};
 const MAX_SCAN_ENTRIES = 50000;
 const MAX_SCAN_DEPTH = 6;
 
@@ -113,9 +117,9 @@ const removeIfCanonicalDir = async (target, label, removed, forbiddenRoot) => {
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
         if (entry.name === ".git" || entry.name === ".paperclip-runtime") continue;
         const full = path.join(dir, entry.name);
-        const markerPath = entry.name === "node_modules"
-          ? path.join(dir, "package.json")
-          : path.join(full, "pyvenv.cfg");
+        const markerPath = entry.name === excludedDependencyMarkers.nodeModulesDir
+          ? path.join(dir, excludedDependencyMarkers.nodeModulesSiblingMarker)
+          : path.join(full, excludedDependencyMarkers.pythonVenvChildMarker);
         const marker = await fs.lstat(markerPath).catch(() => null);
         if (marker && marker.isFile() && !marker.isSymbolicLink()) {
           if (currentRepo) {

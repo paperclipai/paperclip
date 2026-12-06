@@ -11,7 +11,7 @@ import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js"
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
-import { isTransientReadOnlyCaptureFailure, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { isReadOnlyCaptureTimeout, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
@@ -381,7 +381,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {
-              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isTransientReadOnlyCaptureFailure(error)) throw error;
+              // Read-only capture only runs after normal archive capture already hit
+              // REMOTE_WORKSPACE_SANDBOX_DISK_FULL. Reclaim caches on explicit disk-full
+              // or read-only timeouts (so the retry can use the fast archive path); let
+              // transient transport/provider drops rethrow straight to retry_transient
+              // without deleting caches.
+              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isReadOnlyCaptureTimeout(error)) throw error;
               let reclaimed = false;
               try {
                 const reclaim = await reclaimInactiveNativeProviderCache({ db, companyId: input.companyId,
