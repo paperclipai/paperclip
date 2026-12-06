@@ -46,15 +46,13 @@ export function isInboxMineQueryKey(companyId: string | null, queryKey: readonly
   return !!companyId && startsWithQueryKey(queryKey, queryKeys.issues.listMineByMe(companyId));
 }
 
-/** Whether the route renders the combined Inbox Mine task list. */
+/** Whether the route explicitly renders the combined Inbox Mine task list. */
 export function isInboxMineLocation(pathname: string, search: string = ""): boolean {
   const relative = toCompanyRelativePath(pathname);
   if (relative === "/inbox/mine") return true;
-  if (relative !== "/issues") return false;
-  if (!search) return true;
+  if (relative !== "/issues" || !search) return false;
   try {
-    const view = new URLSearchParams(search).get("view");
-    return !view || view === "mine";
+    return new URLSearchParams(search).get("view") === "mine";
   } catch {
     return false;
   }
@@ -376,34 +374,22 @@ const SERVER_TOAST_ELIGIBLE_ISSUE_ACTIONS = new Set([
 ]);
 
 /**
- * Issue-scoped activity actions that cannot add an untracked task into another
- * user's Mine participation set (`touchedByUserCondition`). When performed by
- * someone else on an issue that is neither in the viewer's cached Mine snapshot
- * nor a subtask of one, skipping `GET /inbox/mine` is safe.
+ * Narrow set of high-frequency issue-scoped actions that, when performed by a
+ * *different* actor on an untracked task, cannot add that task to this viewer's
+ * Mine participation (`touchedByUserCondition` in
+ * `server/src/services/issue-participation.ts`: human creator, `assigneeUserId`,
+ * pending user-addressed interaction, viewer's own activity, or viewer's own
+ * direct comment).
+ *
+ * Unknown or unlisted actions deliberately fall through to the 60-second
+ * `"calm"` lane so new server participation rules never silently stall.
  */
 const NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS = new Set([
   "issue.checked_out",
   "issue.checkout",
   "issue.released",
-  "issue.admin_force_release",
   "issue.deleted",
   "issue.comment_cancelled",
-  "issue.blockers.updated",
-  "issue.blockers_updated",
-  "issue.relations.updated",
-  "issue.approval_linked",
-  "issue.approval_unlinked",
-  "issue.accepted_plan_decomposition_updated",
-  "issue.feedback_vote_saved",
-  "issue.low_trust_output_promoted",
-  "issue.recovery_action_resolved",
-  "issue.recovery_generation_replaced",
-  "issue.execution_recovery_settled",
-  "issue.successful_run_handoff_resolved",
-  "issue.provider_limit_retry_settled",
-  "issue.retry_requested",
-  "issue.scheduled_retry_retry_now",
-  "issue.task_watchdog_fingerprint_reviewed",
   "issue.thread_interaction_updated",
   "issue.thread_interaction_resolved",
   "issue.thread_interaction_expired",
@@ -414,19 +400,6 @@ const NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS = new Set([
   "issue.thread_interaction_rejected",
   "issue.thread_interaction_item_verdicts_submitted",
   "board.comment.posted",
-  "board.task.created",
-  "board.task.ready",
-  "board.task.claimed",
-  "board.task.lease_released",
-  "board.task.lease_expired_requeued",
-  "board.task.lease_poison_blocked",
-  "board.task.completed",
-  "board.task.failed",
-  "board.task.blocked",
-  "board.task.unblocked",
-  "board.task.cancelled",
-  "board.task.reopened",
-  "board.task.dependencies_changed",
 ]);
 
 function isNonParticipationUntrackedIssueAction(action: string | null): boolean {
@@ -436,13 +409,6 @@ function isNonParticipationUntrackedIssueAction(action: string | null): boolean 
     action.startsWith("issue.document_") ||
     action.startsWith("issue.attachment_") ||
     action.startsWith("issue.work_product_") ||
-    action.startsWith("issue.tree_") ||
-    action.startsWith("issue.monitor_") ||
-    action.startsWith("issue.watchdog_") ||
-    action.startsWith("issue.review_path_recovery_") ||
-    action.startsWith("issue.workspace_recovery_") ||
-    action.startsWith("issue.relation") ||
-    action.startsWith("issue.blocker") ||
     action.startsWith("browser.")
   );
 }
@@ -460,16 +426,60 @@ export function readHeartbeatRunIssueId(run: {
   return readString(context?.issueId) ?? readString(context?.taskId);
 }
 
-function readCachedInboxMineSnapshots(
+const INBOX_MINE_PAGE_SIZE = 100;
+
+interface CachedInboxMineIssue {
+  id?: string;
+  identifier?: string | null;
+  interruption?: unknown;
+}
+
+interface CachedInboxMineState {
+  snapshots: InboxMineSnapshot[];
+  olderPageIssues: CachedInboxMineIssue[];
+  hasTruncatedPages: boolean;
+}
+
+function readCachedInboxMineState(
   queryClient: Pick<QueryClient, "getQueriesData">,
   companyId: string,
-): InboxMineSnapshot[] | null {
+): CachedInboxMineState | null {
   if (typeof queryClient.getQueriesData !== "function") return null;
   const snapshots = queryClient
     .getQueriesData<InboxMineSnapshot>({ queryKey: [...queryKeys.issues.list(companyId), "mine-context"] })
     .map(([, data]) => data)
     .filter((data): data is InboxMineSnapshot => !!data && Array.isArray(data.issues));
-  return snapshots.length > 0 ? snapshots : null;
+  if (snapshots.length === 0) return null;
+
+  const olderPagesByUser = new Map<string, Array<{ offset: number; issues: CachedInboxMineIssue[] }>>();
+  const olderPageIssues: CachedInboxMineIssue[] = [];
+  for (const [queryKey, data] of queryClient.getQueriesData<CachedInboxMineIssue[]>({
+    queryKey: queryKeys.issues.listMineByMe(companyId),
+  })) {
+    if (!Array.isArray(data) || queryKey.length < 5) continue;
+    const olderMarker = queryKey[queryKey.length - 2];
+    const offset = queryKey[queryKey.length - 1];
+    if (olderMarker !== "older" || typeof offset !== "number") continue;
+    olderPageIssues.push(...data);
+    const maybeUserId = queryKey[queryKey.length - 3];
+    const userBucket = typeof maybeUserId === "string" ? maybeUserId : "";
+    const pages = olderPagesByUser.get(userBucket) ?? [];
+    pages.push({ offset, issues: data });
+    olderPagesByUser.set(userBucket, pages);
+  }
+
+  const hasTruncatedPages = snapshots.some((snapshot) => {
+    if (snapshot.issues.length < INBOX_MINE_PAGE_SIZE) return false;
+    const olderPages = olderPagesByUser.get(snapshot.userId) ?? olderPagesByUser.get("") ?? [];
+    if (olderPages.length === 0) return true;
+    let lastPage = olderPages[0]!;
+    for (const page of olderPages) {
+      if (page.offset > lastPage.offset) lastPage = page;
+    }
+    return lastPage.issues.length >= INBOX_MINE_PAGE_SIZE;
+  });
+
+  return { snapshots, olderPageIssues, hasTruncatedPages };
 }
 
 function snapshotTracksIssue(snapshot: InboxMineSnapshot, issueId: string): boolean {
@@ -483,6 +493,29 @@ function snapshotTracksIssue(snapshot: InboxMineSnapshot, issueId: string): bool
   );
 }
 
+function stateTracksIssue(state: CachedInboxMineState, issueId: string): boolean {
+  return (
+    state.snapshots.some((snapshot) => snapshotTracksIssue(snapshot, issueId)) ||
+    state.olderPageIssues.some((issue) => issue.id === issueId || issue.identifier === issueId)
+  );
+}
+
+function stateTracksParent(state: CachedInboxMineState, parentSet: ReadonlySet<string>): boolean {
+  return (
+    state.snapshots.some((snapshot) => snapshot.issues.some((issue) => parentSet.has(issue.id))) ||
+    state.olderPageIssues.some((issue) => typeof issue.id === "string" && parentSet.has(issue.id))
+  );
+}
+
+function stateHasInterruptedIssue(state: CachedInboxMineState, issueId: string): boolean {
+  return (
+    state.snapshots.some((snapshot) =>
+      snapshot.issues.some((issue) => issue.id === issueId && issue.interruption != null),
+    ) ||
+    state.olderPageIssues.some((issue) => issue.id === issueId && issue.interruption != null)
+  );
+}
+
 function readSubtaskParentIds(payload: Record<string, unknown>): string[] | undefined {
   return Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string")
@@ -491,18 +524,21 @@ function readSubtaskParentIds(payload: Record<string, unknown>): string[] | unde
 
 /**
  * Classify how urgently an `activity.logged` event (`entityType === "issue"`)
- * should refresh the cached combined Mine inbox (`GET /companies/:id/inbox/mine`):
- * - `"ambient"`: tracked Mine/context/failure task, Mine subtask, own user
- *   activity, server-confirmed `toastEligible: true`, explicit viewer reference
- *   in details, or no cached Mine snapshot yet.
+ * should refresh the cached combined Mine inbox (`GET /companies/:id/inbox/mine`
+ * and any loaded paginated older pages):
+ * - `"ambient"`: tracked Mine/context/failure/older-page task, Mine subtask,
+ *   own user activity, server-confirmed `toastEligible: true`, explicit viewer
+ *   reference in details, or no cached Mine snapshot yet.
  * - `"none"`: provably unrelated background company chatter (untracked task,
  *   not a Mine subtask, not own actor, and either server-confirmed
- *   `toastEligible: false` on create/update/comment or a non-participation
- *   lifecycle/content action).
- * - `"calm"`: untracked task on an action where stripped authenticated details
- *   could still add a pending interaction/assignment for this viewer (e.g.
- *   `issue.thread_interaction_created`, `issue.status_decision_recorded`,
- *   `board.task.assigned`, or events missing `recentSubtaskParentIds`/`toastEligible`).
+ *   `toastEligible: false` on create/update/comment — which checks full DB
+ *   participation beyond page 1 — or a non-participation lifecycle/content
+ *   action when all Mine pages are already loaded).
+ * - `"calm"`: untracked task where stripped authenticated details or unloaded
+ *   older Mine pages (`hasTruncatedPages`) mean the task could still enter or
+ *   re-order the first page (e.g. `issue.thread_interaction_created`,
+ *   `issue.status_decision_recorded`, `board.task.assigned`, non-toast actions
+ *   on a truncated Mine list, or events missing `recentSubtaskParentIds`/`toastEligible`).
  */
 export function classifyInboxMineActivityRefresh(
   queryClient: Pick<QueryClient, "getQueriesData">,
@@ -511,8 +547,8 @@ export function classifyInboxMineActivityRefresh(
   currentActor: { userId: string | null; agentId: string | null },
   options?: { toastEligible?: boolean },
 ): InboxMineRefreshUrgency {
-  const snapshots = readCachedInboxMineSnapshots(queryClient, companyId);
-  if (!snapshots) return "ambient";
+  const state = readCachedInboxMineState(queryClient, companyId);
+  if (!state) return "ambient";
 
   const entityId = readString(payload.entityId);
   const action = readString(payload.action);
@@ -539,14 +575,14 @@ export function classifyInboxMineActivityRefresh(
     return "ambient";
   }
 
-  if (entityId && snapshots.some((snapshot) => snapshotTracksIssue(snapshot, entityId))) {
+  if (entityId && stateTracksIssue(state, entityId)) {
     return "ambient";
   }
 
   const parentIds = readSubtaskParentIds(payload);
   if (parentIds && parentIds.length > 0) {
     const parentSet = new Set(parentIds);
-    if (snapshots.some((snapshot) => snapshot.issues.some((issue) => parentSet.has(issue.id)))) {
+    if (stateTracksParent(state, parentSet)) {
       return "ambient";
     }
   }
@@ -554,11 +590,18 @@ export function classifyInboxMineActivityRefresh(
   if (!parentIds) return "calm";
 
   if (action && SERVER_TOAST_ELIGIBLE_ISSUE_ACTIONS.has(action)) {
+    // Server `taskToastEligible` evaluates `touchedByUserCondition` against the
+    // full database (not just page 1), so `toastEligible === false` remains
+    // authoritative even when the Mine list spans multiple pages.
     return options?.toastEligible === false ? "none" : "calm";
   }
 
   if (isNonParticipationUntrackedIssueAction(action)) {
-    return "none";
+    // When the Mine list is truncated past the loaded page boundary, an
+    // uncached older Mine task (e.g. rank #101+) can still be checked out or
+    // updated and move onto page 1, so fall back to the 60s calm lane instead
+    // of dropping the refresh.
+    return state.hasTruncatedPages ? "calm" : "none";
   }
 
   return "calm";
@@ -567,8 +610,8 @@ export function classifyInboxMineActivityRefresh(
 /**
  * Classify how urgently a heartbeat run lifecycle event (`heartbeat.run.queued`
  * or `heartbeat.run.status`) should refresh the cached combined Mine inbox
- * (`GET /companies/:id/inbox/mine`). Live running indicators on Mine rows come
- * from `liveRuns(companyId)`, not `inbox/mine`.
+ * (`GET /companies/:id/inbox/mine` and loaded older pages). Live running
+ * indicators on Mine rows come from `liveRuns(companyId)`, not `inbox/mine`.
  */
 export function classifyInboxMineHeartbeatRefresh(
   queryClient: Pick<QueryClient, "getQueriesData">,
@@ -578,14 +621,14 @@ export function classifyInboxMineHeartbeatRefresh(
   options?: { toastEligible?: boolean },
 ): InboxMineRefreshUrgency {
   const status = readString(payload.status) ?? (eventType === "heartbeat.run.queued" ? "queued" : null);
-  const snapshots = readCachedInboxMineSnapshots(queryClient, companyId);
-  if (!snapshots) return "ambient";
+  const state = readCachedInboxMineState(queryClient, companyId);
+  if (!state) return "ambient";
 
   const agentId = readString(payload.agentId);
   const issueId = readString(payload.issueId);
   const parentIds = readSubtaskParentIds(payload);
 
-  const matchesFailureRun = snapshots.some((snapshot) =>
+  const matchesFailureRun = state.snapshots.some((snapshot) =>
     Array.isArray(snapshot.failureRuns) && snapshot.failureRuns.some((run) =>
       (agentId !== null && run.agentId === agentId) ||
       (issueId !== null && readHeartbeatRunIssueId(run) === issueId),
@@ -601,37 +644,32 @@ export function classifyInboxMineHeartbeatRefresh(
 
   if (!parentIds) return "ambient";
   const parentSet = new Set(parentIds);
-  const parentInMine = parentSet.size > 0 && snapshots.some((snapshot) =>
-    snapshot.issues.some((issue) => parentSet.has(issue.id)),
-  );
-  if (parentInMine) return "ambient";
+  if (parentSet.size > 0 && stateTracksParent(state, parentSet)) return "ambient";
 
-  const issueInMine = issueId !== null && snapshots.some((snapshot) => snapshotTracksIssue(snapshot, issueId));
+  const issueInMine = issueId !== null && stateTracksIssue(state, issueId);
 
   if (status === "running") {
-    return issueId !== null && snapshots.some((snapshot) =>
-      snapshot.issues.some((issue) => issue.id === issueId && issue.interruption != null),
-    )
-      ? "ambient"
-      : "none";
+    return issueId !== null && stateHasInterruptedIssue(state, issueId) ? "ambient" : "none";
   }
 
   if (status === "succeeded" || status === "interrupted") {
-    return issueInMine ? "ambient" : "none";
+    if (issueInMine) return "ambient";
+    return state.hasTruncatedPages ? "calm" : "none";
   }
 
-  if (status === "failed" || status === "timed_out") {
+  if (status === "failed" || status === "timed_out" || status === "scheduled_retry") {
     if (issueInMine || !issueId) return "ambient";
-    // When the server proved this failed run's task is outside the viewer's Mine
-    // participation (`toastEligible === false`), space refreshes calmly in case
-    // the viewer is the agent's responsible user without hammering every 10s.
+    // When `toastEligible` is explicitly `false` (either server-proved outside
+    // Mine for `failed`/`timed_out`, or not computed by `taskToastEligible` for
+    // `scheduled_retry`), space untracked refreshes on the 60s calm lane rather
+    // than dropping them or hammering every 10s.
     return options?.toastEligible === false ? "calm" : "ambient";
   }
 
-  if (status === "cancelled" || status === "scheduled_retry") {
+  if (status === "cancelled") {
     if (issueInMine || !issueId) return "ambient";
-    // `latestFailedRunsByAgent` only includes `failed` and `timed_out`, so an
-    // untracked task with `toastEligible === false` cannot alter `inbox/mine`.
+    // `taskToastEligible` checks full-DB Mine participation for `cancelled`,
+    // and `latestFailedRunsByAgent` excludes `cancelled`.
     return options?.toastEligible === false ? "none" : "ambient";
   }
 

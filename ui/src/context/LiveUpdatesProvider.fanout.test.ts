@@ -292,12 +292,7 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
     let pathname = "/DEMO/issues";
     let search = "?view=mine";
     const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY);
-    const eventClients = {
-      direct: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: false, useCalmInboxMine: false })),
-      calmAttention: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: true, useCalmInboxMine: false })),
-      calmInboxMine: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: false, useCalmInboxMine: true })),
-      calmBoth: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: true, useCalmInboxMine: true })),
-    };
+    const coalescingClient = createCoalescingQueryClient(client, batcher);
     const counters: Record<string, Counter> = {};
     const read = <T,>(name: string, data: T) => {
       counters[name] ??= vi.fn(async () => data);
@@ -375,19 +370,20 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
         event as Parameters<typeof __liveUpdatesTestUtils.resolveInboxMineEventUrgency>[2],
         ACTOR,
       );
-      const useCalmInboxMine = inboxMineUrgency === "calm";
-      const eventClient = useCalmAttention
-        ? (useCalmInboxMine ? eventClients.calmBoth : eventClients.calmAttention)
-        : (useCalmInboxMine ? eventClients.calmInboxMine : eventClients.direct);
-      __liveUpdatesTestUtils.handleLiveEvent(
-        eventClient,
-        COMPANY,
-        pathname,
-        event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
-        () => null,
-        gate,
-        ACTOR,
-        { calmAttention: useCalmAttention, inboxMineUrgency },
+      batcher.withEventMode(
+        { useCalmAttention, useCalmInboxMine: inboxMineUrgency === "calm" },
+        () => {
+          __liveUpdatesTestUtils.handleLiveEvent(
+            coalescingClient,
+            COMPANY,
+            pathname,
+            event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
+            () => null,
+            gate,
+            ACTOR,
+            { calmAttention: useCalmAttention, inboxMineUrgency },
+          );
+        },
       );
     };
 
@@ -476,12 +472,7 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
     const pathname = "/DEMO/issues";
     const search = "?view=mine";
     const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, COMPANY);
-    const eventClients = {
-      direct: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: false, useCalmInboxMine: false })),
-      calmAttention: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: true, useCalmInboxMine: false })),
-      calmInboxMine: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: false, useCalmInboxMine: true })),
-      calmBoth: createCoalescingQueryClient(client, batcher.forEvent({ useCalmAttention: true, useCalmInboxMine: true })),
-    };
+    const coalescingClient = createCoalescingQueryClient(client, batcher);
 
     const mineContextKey = [...queryKeys.issues.list(COMPANY), "mine-context", "viewer"] as const;
     const mineQueryKey = [...queryKeys.issues.listMineByMe(COMPANY), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"] as const;
@@ -551,19 +542,20 @@ describe("issues?view=mine 60-second busy-company fan-out", () => {
         event as Parameters<typeof __liveUpdatesTestUtils.resolveInboxMineEventUrgency>[2],
         ACTOR,
       );
-      const useCalmInboxMine = inboxMineUrgency === "calm";
-      const eventClient = useCalmAttention
-        ? (useCalmInboxMine ? eventClients.calmBoth : eventClients.calmAttention)
-        : (useCalmInboxMine ? eventClients.calmInboxMine : eventClients.direct);
-      __liveUpdatesTestUtils.handleLiveEvent(
-        eventClient,
-        COMPANY,
-        pathname,
-        event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
-        () => null,
-        gate,
-        ACTOR,
-        { calmAttention: useCalmAttention, inboxMineUrgency },
+      batcher.withEventMode(
+        { useCalmAttention, useCalmInboxMine: inboxMineUrgency === "calm" },
+        () => {
+          __liveUpdatesTestUtils.handleLiveEvent(
+            coalescingClient,
+            COMPANY,
+            pathname,
+            event as Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[3],
+            () => null,
+            gate,
+            ACTOR,
+            { calmAttention: useCalmAttention, inboxMineUrgency },
+          );
+        },
       );
     };
 

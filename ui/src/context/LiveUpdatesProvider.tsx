@@ -10,7 +10,6 @@ import {
   classifyInboxMineHeartbeatRefresh,
   invalidateVisibleRowDetails,
   isAmbientCompanyQueryKey,
-  isAttentionQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
   isInboxMineLocation,
@@ -28,6 +27,10 @@ import {
   TERMINAL_OR_RETRY_RUN_STATUSES,
   type InboxMineRefreshUrgency,
 } from "../lib/live-invalidation-policy";
+import {
+  createLiveInvalidationBatcher,
+  resolveInboxMineEventUrgency,
+} from "../lib/live-invalidation-batcher";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
@@ -50,14 +53,8 @@ import {
 } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
-  CALM_INBOX_MINE_SPACING_MS,
-  OFF_SURFACE_ATTENTION_SPACING_MS,
   createCoalescingQueryClient,
-  createInvalidationBatcher,
-  createMultiLaneBatcher,
   excludingQueryKeys,
-  type InvalidationBatcher,
-  type MultiLaneInvalidationBatcher,
 } from "../lib/query-invalidation-batcher";
 import {
   patchRunStatusInList,
@@ -2526,128 +2523,6 @@ function handleLiveEvent(
   }
 }
 
-type LiveInvalidationLane = "fast" | "ambient" | "inboxMine" | "calmAttention" | "calmInboxMine";
-
-interface LiveInvalidationEventMode {
-  useCalmAttention: boolean;
-  useCalmInboxMine?: boolean;
-}
-
-interface LiveInvalidationBatcher extends MultiLaneInvalidationBatcher<LiveInvalidationLane> {
-  /**
-   * Returns a view of this batcher for one live event, routing `attention`
-   * keys either to the 45s calm off-surface lane or directly to the fast lane,
-   * and routing `inbox/mine` keys either to the 60s calm background lane or to
-   * its dedicated 10s `inboxMine` lane (so unrelated company `activity`/
-   * `dashboard`/`sidebarBadges` flushes never delay a viewer-relevant Mine
-   * refresh, while superseding any queued calm timer).
-   */
-  forEvent: (mode: boolean | LiveInvalidationEventMode) => InvalidationBatcher;
-}
-
-function resolveInboxMineEventUrgency(
-  queryClient: QueryClient,
-  companyId: string,
-  event: LiveEvent,
-  currentActor: { userId: string | null; agentId: string | null },
-): InboxMineRefreshUrgency {
-  const payload = event.payload ?? {};
-  const toastEligible = typeof event.toastEligible === "boolean" ? event.toastEligible : undefined;
-  if (event.type === "heartbeat.run.queued" || event.type === "heartbeat.run.status") {
-    return classifyInboxMineHeartbeatRefresh(queryClient, companyId, payload, event.type, {
-      toastEligible,
-    });
-  }
-  if (event.type === "activity.logged" && readString(payload.entityType) === "issue") {
-    const action = readString(payload.action);
-    if (action === "issue.read_marked" || action === "issue.read_unmarked") {
-      return "ambient";
-    }
-    return classifyInboxMineActivityRefresh(queryClient, companyId, payload, currentActor, {
-      toastEligible,
-    });
-  }
-  return "ambient";
-}
-
-function createLiveInvalidationBatcher(
-  queryClient: QueryClient,
-  companyId: string | null,
-  ambientSpacingMs: number = AMBIENT_INVALIDATION_SPACING_MS,
-  options: {
-    calmAttentionSpacingMs?: number;
-    calmInboxMineSpacingMs?: number;
-  } = {},
-): LiveInvalidationBatcher {
-  const fastLane = createInvalidationBatcher(queryClient);
-  const ambientLane = createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs });
-  const inboxMineLane = createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs });
-  const calmAttentionLane = createInvalidationBatcher(queryClient, undefined, {
-    minSpacingMs: options.calmAttentionSpacingMs ?? OFF_SURFACE_ATTENTION_SPACING_MS,
-  });
-  const calmInboxMineLane = createInvalidationBatcher(queryClient, undefined, {
-    minSpacingMs: options.calmInboxMineSpacingMs ?? CALM_INBOX_MINE_SPACING_MS,
-  });
-  const baseBatcher = createMultiLaneBatcher<LiveInvalidationLane>(
-    {
-      fast: fastLane,
-      ambient: ambientLane,
-      inboxMine: inboxMineLane,
-      calmAttention: calmAttentionLane,
-      calmInboxMine: calmInboxMineLane,
-    },
-    (filters) => (filters.queryKey && isAmbientCompanyQueryKey(companyId, filters.queryKey) ? "ambient" : "fast"),
-  );
-  const scheduleForMode = (
-    useCalmAttention: boolean,
-    useCalmInboxMine: boolean,
-  ): InvalidationBatcher["schedule"] => (filters, invalidateOptions) => {
-    const queryKey = filters.queryKey;
-    if (queryKey && isAttentionQueryKey(companyId, queryKey)) {
-      if (useCalmAttention) {
-        return calmAttentionLane.schedule(filters, { ...invalidateOptions, cancelRefetch: false });
-      }
-      // A direct or on-surface attention refresh supersedes any queued
-      // off-surface refresh and restarts its spacing window.
-      calmAttentionLane.clearPending?.();
-      calmAttentionLane.markBaseline?.(Date.now());
-      return fastLane.schedule(filters, invalidateOptions);
-    }
-    if (queryKey && isInboxMineQueryKey(companyId, queryKey)) {
-      if (useCalmInboxMine) {
-        return calmInboxMineLane.schedule(filters, { ...invalidateOptions, cancelRefetch: false });
-      }
-      // A relevant/tracked Mine refresh supersedes any queued calm background
-      // refresh and uses the dedicated Mine lane so unrelated ambient flushes
-      // do not block its 300ms leading edge.
-      calmInboxMineLane.clearPending?.();
-      calmInboxMineLane.markBaseline?.(Date.now());
-      return inboxMineLane.schedule(filters, invalidateOptions);
-    }
-    return baseBatcher.schedule(filters, invalidateOptions);
-  };
-  const makeView = (useCalmAttention: boolean, useCalmInboxMine: boolean): InvalidationBatcher => ({
-    schedule: scheduleForMode(useCalmAttention, useCalmInboxMine),
-    flush: baseBatcher.flush,
-    markBaseline: baseBatcher.markBaseline,
-    dispose: baseBatcher.dispose,
-  });
-  const directView = makeView(false, false);
-  const calmAttentionView = makeView(true, false);
-  const calmInboxMineView = makeView(false, true);
-  const calmBothView = makeView(true, true);
-  return {
-    ...baseBatcher,
-    schedule: directView.schedule,
-    forEvent: (mode) => {
-      const useCalmAttention = typeof mode === "boolean" ? mode : mode.useCalmAttention;
-      const useCalmInboxMine = typeof mode === "boolean" ? false : Boolean(mode.useCalmInboxMine);
-      if (useCalmAttention) return useCalmInboxMine ? calmBothView : calmAttentionView;
-      return useCalmInboxMine ? calmInboxMineView : directView;
-    },
-  };
-}
-
 function resolveLiveCompanyId(
   selectedCompanyId: string | null,
   selectedCompanyLiveId: string | null,
@@ -2815,13 +2690,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     () => createLiveInvalidationBatcher(queryClient, liveCompanyId, AMBIENT_INVALIDATION_SPACING_MS),
     [queryClient, liveCompanyId],
   );
-  const eventCoalescingClients = useMemo(
-    () => ({
-      direct: createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent({ useCalmAttention: false, useCalmInboxMine: false })),
-      calmAttention: createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent({ useCalmAttention: true, useCalmInboxMine: false })),
-      calmInboxMine: createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent({ useCalmAttention: false, useCalmInboxMine: true })),
-      calmBoth: createCoalescingQueryClient(queryClient, invalidationBatcher.forEvent({ useCalmAttention: true, useCalmInboxMine: true })),
-    }),
+  const coalescingClient = useMemo(
+    () => createCoalescingQueryClient(queryClient, invalidationBatcher),
     [queryClient, invalidationBatcher],
   );
   useEffect(() => () => invalidationBatcher.dispose(), [invalidationBatcher]);
@@ -2989,19 +2859,20 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             parsed,
             currentActor,
           );
-          const useCalmInboxMine = inboxMineUrgency === "calm";
-          const eventClient = useCalmAttention
-            ? (useCalmInboxMine ? eventCoalescingClients.calmBoth : eventCoalescingClients.calmAttention)
-            : (useCalmInboxMine ? eventCoalescingClients.calmInboxMine : eventCoalescingClients.direct);
-          handleLiveEvent(
-            eventClient,
-            liveCompanyId,
-            pathnameRef.current,
-            parsed,
-            pushToast,
-            gateRef.current,
-            currentActor,
-            { calmAttention: useCalmAttention, inboxMineUrgency },
+          invalidationBatcher.withEventMode(
+            { useCalmAttention, useCalmInboxMine: inboxMineUrgency === "calm" },
+            () => {
+              handleLiveEvent(
+                coalescingClient,
+                liveCompanyId,
+                pathnameRef.current,
+                parsed,
+                pushToast,
+                gateRef.current,
+                currentActor,
+                { calmAttention: useCalmAttention, inboxMineUrgency },
+              );
+            },
           );
           // Fan the raw event out to component subscribers after cache
           // handling so any reader sees fresh query data.
@@ -3058,7 +2929,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     visible,
     invalidationBatcher,
     queryClient,
-    eventCoalescingClients,
+    coalescingClient,
     liveCompanyId,
     pushToast,
     canConnectSocket,
