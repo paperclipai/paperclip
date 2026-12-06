@@ -589,11 +589,42 @@ describeEmbeddedPostgres("issue review attention", () => {
     });
   });
 
-  it("preloads verified review facts in loadAttentionSourceLanes, covers revision_requested approvals, and emits liveness sub-phase traces", async () => {
+  it("matches standalone listReviewAttention across a mixed fixture when using preloaded facts in loadAttentionSourceLanes", async () => {
     const { companyId, agentId } = await seed();
     const stalledReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L1" });
     const revisionApprovalReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L2" });
     const pendingApprovalReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L3" });
+    const activeRunReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L4" });
+    const queuedWakeReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L5" });
+    const hiddenInteractionReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L6" });
+    const scheduledMonitorReviewId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-L7",
+      monitorNextCheckAt: new Date(Date.now() + 5 * 60_000),
+      executionPolicy: { monitor: { maxAttempts: 3 }, unrelatedPolicyKey: { keepOutOfProjection: true } },
+    });
+    const nearTermMonitorReviewId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-L8",
+      monitorNextCheckAt: new Date(Date.now() + 20_000),
+      executionPolicy: { monitor: { maxAttempts: 3 }, unrelatedPolicyKey: { keepOutOfProjection: true } },
+    });
+    const humanReviewerReviewId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-L9",
+      assigneeUserId: "board-user",
+    });
+    const participantReviewId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-L10",
+      executionState: { status: "pending", currentParticipant: { type: "agent", agentId } },
+    });
+    const recoveryActionReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L11" });
+    const strandedRecoveryReviewId = await insertReview({ companyId, agentId, identifier: "RVA-L12" });
 
     const revisionApprovalId = randomUUID();
     const pendingApprovalId = randomUUID();
@@ -617,6 +648,51 @@ describeEmbeddedPostgres("issue review attention", () => {
       { companyId, issueId: revisionApprovalReviewId, approvalId: revisionApprovalId },
       { companyId, issueId: pendingApprovalReviewId, approvalId: pendingApprovalId },
     ]);
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "running",
+      contextSnapshot: { issueId: activeRunReviewId },
+    });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "automation",
+      reason: "issue_commented",
+      status: "queued",
+      payload: { issueId: queuedWakeReviewId },
+    });
+    // `suggest_routine` is excluded from `loadInteractionLane`, so it reaches
+    // `lane_review_liveness` and must still be covered by `interactionRows`.
+    await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId: hiddenInteractionReviewId,
+      kind: "suggest_routine",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      payload: { version: 1, prompt: "Suggest?" },
+    });
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: recoveryActionReviewId,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: agentId,
+      cause: "review_path_lost",
+      fingerprint: "review-path-preloaded",
+      evidence: {},
+      nextAction: "Restore review path",
+    });
+    await db.insert(issues).values({
+      companyId,
+      identifier: "RVA-REC-1",
+      title: "Stranded review recovery",
+      status: "todo",
+      priority: "medium",
+      originKind: "stranded_issue_recovery",
+      originId: strandedRecoveryReviewId,
+    });
 
     const observedSubPhases: AttentionReviewLivenessSubPhase[] = [];
     const baseTiming = createAttentionReadTiming();
@@ -647,8 +723,61 @@ describeEmbeddedPostgres("issue review attention", () => {
     // prefiltering, while only `pending` populates `pendingApprovalByIssueId`.
     expect(lanes.pre.pendingApprovalByIssueId.get(pendingApprovalReviewId)).toBe(pendingApprovalId);
     expect(lanes.pre.pendingApprovalByIssueId.has(revisionApprovalReviewId)).toBe(false);
-    expect(lanes.pre.suspectReviewRows.map((row) => row.id)).toEqual([stalledReviewId]);
+    expect(lanes.pre.suspectReviewRows.map((row) => row.id).sort()).toEqual([
+      stalledReviewId,
+      activeRunReviewId,
+      queuedWakeReviewId,
+      hiddenInteractionReviewId,
+      nearTermMonitorReviewId,
+      strandedRecoveryReviewId,
+    ].sort());
+
+    // Compare the preloaded `lane_review_liveness` output against standalone
+    // `listReviewAttention` (without `preloaded`) for every suspect review.
+    const standalone = await svc.listReviewAttention(
+      companyId,
+      lanes.pre.suspectReviewRows.map((row) => ({ id: row.id, companyId: row.companyId, status: row.status })),
+    );
+    expect(lanes.reviewAttentionByIssueId).toEqual(standalone);
     expect(lanes.reviewAttentionByIssueId.get(stalledReviewId)?.state).toBe("stalled");
+    expect(lanes.reviewAttentionByIssueId.get(activeRunReviewId)?.state).toBe("covered");
+    expect(lanes.reviewAttentionByIssueId.get(queuedWakeReviewId)?.state).toBe("covered");
+    expect(lanes.reviewAttentionByIssueId.get(hiddenInteractionReviewId)?.state).toBe("covered");
+    expect(lanes.reviewAttentionByIssueId.get(nearTermMonitorReviewId)?.state).toBe("covered");
+    expect(lanes.reviewAttentionByIssueId.get(strandedRecoveryReviewId)?.state).toBe("covered");
+
+    // Also prove full equivalence when calling `listReviewAttention` with ALL
+    // `reviewRows` preloaded (including reviews with approvals, recovery actions,
+    // scheduled monitors, human reviewers, and execution participants).
+    const allPreloaded = await svc.listReviewAttention(companyId, lanes.pre.reviewRows, db, {
+      preloaded: {
+        reviewIssues: lanes.pre.reviewRows.map((row) => ({
+          ...row,
+          conversationAgentId: null,
+          conversationUserId: null,
+          conversationState: null,
+          externalConversationState: null,
+        })),
+        agents: lanes.pre.preloadedAgents,
+        activeRecoveryActions: lanes.pre.activeRecoveryActionFacts,
+        pendingOrRevisionApprovals: lanes.pre.pendingOrRevisionApprovalFacts,
+      },
+    });
+    const allStandalone = await svc.listReviewAttention(
+      companyId,
+      lanes.pre.reviewRows.map((row) => ({ id: row.id, companyId: row.companyId, status: row.status })),
+    );
+    expect(allPreloaded).toEqual(allStandalone);
+    for (const id of [
+      revisionApprovalReviewId,
+      pendingApprovalReviewId,
+      scheduledMonitorReviewId,
+      humanReviewerReviewId,
+      participantReviewId,
+      recoveryActionReviewId,
+    ]) {
+      expect(allPreloaded.get(id)?.state, id).toBe("covered");
+    }
 
     // Preloaded facts skip `approvals` and `recovery_actions` queries inside
     // `lane_review_liveness` while tracing active sub-phases without bloating Server-Timing.

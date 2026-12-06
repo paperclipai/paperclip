@@ -73,6 +73,7 @@ export type AttentionReadSpanAttributes = {
   "attention.read.review_liveness.input_count"?: number;
   "attention.read.review_liveness.active_review_count"?: number;
   "attention.read.review_liveness.row_count"?: number;
+  "attention.read.review_liveness.scanned_row_count"?: number;
   "attention.read.review_liveness.skipped_issue_refetch"?: boolean;
   "attention.read.review_liveness.external_wait_candidate_count"?: number;
 };

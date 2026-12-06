@@ -236,11 +236,18 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
         updatedAt: Date;
       }>,
       allActiveRecoveryIssueIds: new Set<string>(),
+      activeRecoveryActionFacts: [] as Array<{
+        id: string;
+        companyId: string;
+        issueId: string;
+        status: string;
+        createdAt: Date;
+      }>,
     };
   }
   // Load all active/escalated recovery actions in one read: human-owned rows
   // feed the recovery cards, and all active rows (including agent-owned) also
-  // feed `filterSuspectReviews` to shrink `listReviewAttention`.
+  // feed `filterSuspectReviews` and `listReviewAttention` preloaded facts.
   const allRows = await timing.time("lane_recovery", () =>
     readDb
       .select({
@@ -269,11 +276,19 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
   );
   const allActiveRecoveryIssueIds = new Set<string>();
   const recoveryRows = [];
+  const activeRecoveryActionFacts = [];
   for (const row of allRows) {
     allActiveRecoveryIssueIds.add(row.sourceIssueId);
+    activeRecoveryActionFacts.push({
+      id: row.id,
+      companyId,
+      issueId: row.sourceIssueId,
+      status: row.status,
+      createdAt: row.createdAt,
+    });
     if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
-  return { recoveryRows, allActiveRecoveryIssueIds };
+  return { recoveryRows, allActiveRecoveryIssueIds, activeRecoveryActionFacts };
 }
 
 async function loadReviewLane(
@@ -551,7 +566,7 @@ async function loadReviewAndInteractionPreLane(
   reviewsPromise: ReturnType<typeof loadReviewLane>,
 ) {
   const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
-  const [interactionRows, { recoveryRows, allActiveRecoveryIssueIds }, reviewRows] = await Promise.all([
+  const [interactionRows, { recoveryRows, allActiveRecoveryIssueIds, activeRecoveryActionFacts }, reviewRows] = await Promise.all([
     interactionsPromise,
     recoveryPromise,
     reviewsPromise,
@@ -614,6 +629,7 @@ async function loadReviewAndInteractionPreLane(
               issueId: issueApprovals.issueId,
               approvalId: approvals.id,
               status: approvals.status,
+              createdAt: approvals.createdAt,
             })
             .from(issueApprovals)
             .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -624,7 +640,7 @@ async function loadReviewAndInteractionPreLane(
               sql`${approvals.status} IN ('pending', 'revision_requested')`,
             ))
             .orderBy(asc(approvals.createdAt), asc(approvals.id))
-        : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string }>),
+        : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string; createdAt: Date }>),
       holdRunIds.length > 0
         ? providerHoldRuns(readDb, companyId, holdRunIds)
         : Promise.resolve(new Map<string, Awaited<ReturnType<typeof providerHoldRuns>> extends Map<string, infer V> ? V : never>()),
@@ -687,12 +703,20 @@ async function loadReviewAndInteractionPreLane(
 
     return {
       recoveryRows,
+      activeRecoveryActionFacts,
       reviewRows,
       reviewIssueIds,
       companyAgentMap,
       preloadedAgents: needsCompanyAgents ? companyAgentRows : undefined,
       visibleInteractionRows,
       pendingApprovalByIssueId,
+      pendingOrRevisionApprovalFacts: pendingReviewApprovalRows.map((row) => ({
+        id: row.approvalId,
+        companyId,
+        issueId: row.issueId,
+        status: row.status,
+        createdAt: row.createdAt,
+      })),
       holdRuns,
       suspectReviewRows,
     };
@@ -751,6 +775,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(({
       suspectReviewRows,
       preloadedAgents,
+      activeRecoveryActionFacts,
+      pendingOrRevisionApprovalFacts,
     }) =>
       suspectReviewRows.length > 0
         ? timing.time("lane_review_liveness", (setAttrs) => {
@@ -779,8 +805,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
                   externalConversationState: null,
                 })),
                 agents: preloadedAgents,
-                noActiveRecoveryActions: true,
-                noPendingOrRevisionRequestedApprovals: true,
+                activeRecoveryActions: activeRecoveryActionFacts,
+                pendingOrRevisionApprovals: pendingOrRevisionApprovalFacts,
               },
             });
           })

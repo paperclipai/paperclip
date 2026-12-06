@@ -13,6 +13,7 @@ import {
   issues,
   toolActionDeliveries,
   toolActionRequests,
+  type Db,
 } from "@paperclipai/db";
 import type {
   IssueReviewAttention,
@@ -97,23 +98,34 @@ export type PreloadedReviewAttentionIssue = SelectedReviewIssue & {
   externalConversationState: "active" | "waiting" | null;
 };
 
+export type ReviewAttentionFactRow = {
+  id: string;
+  companyId: string;
+  issueId: string;
+  status: string;
+  createdAt: Date;
+};
+
 export type ListReviewAttentionOptions = {
   readExternalReviewWaits?: ExternalReviewWaitReader;
   traceSubPhase?: AttentionReviewLivenessTracer;
   /**
    * Optional facts already loaded in the same attention read pass.
-   * Callers must only supply complete company/suspect-scoped sets loaded under
-   * the same visibility and read predicates so classification stays equivalent.
+   * Callers supply complete company/review-scoped fact sets loaded under the
+   * same visibility and read predicates, and `listIssueReviewAttentionMap`
+   * applies its own review-id and status filters to them.
    */
   preloaded?: {
     reviewIssues?: readonly PreloadedReviewAttentionIssue[];
     agents?: readonly ReviewAttentionAgentRow[];
-    /** True when the caller already excluded any review with an active/escalated recovery action. */
-    noActiveRecoveryActions?: boolean;
-    /** True when the caller already excluded any review with a pending or revision_requested approval. */
-    noPendingOrRevisionRequestedApprovals?: boolean;
+    /** Complete active/escalated recovery actions for the company. */
+    activeRecoveryActions?: readonly ReviewAttentionFactRow[];
+    /** Complete pending or revision_requested linked approvals for the review set. */
+    pendingOrRevisionApprovals?: readonly ReviewAttentionFactRow[];
   };
 };
+
+type ReviewAttentionDb = Pick<Db, "select" | "selectDistinct">;
 
 // What the review classification reads of a task. It never reads the
 // description, so a request for many reviews does not load every task body.
@@ -141,13 +153,6 @@ const reviewAttentionIssueSelect = {
   lastStatusDecisionId: issues.lastStatusDecisionId,
   updatedAt: issues.updatedAt,
 };
-
-type ActiveRunRow = { id: string; companyId: string; issueId: string | null; agentId: string; status: string; createdAt: Date };
-type ActiveWakeRow = { id: string; companyId: string; issueId: string | null; agentId: string; status: string; reason: string | null; idempotencyKey: string | null; runId: string | null; createdAt: Date };
-type ToolDeliveryCandidateRow = { id: string; companyId: string; issueId: string; agentId: string | null; createdAt: Date };
-type InteractionRow = { id: string; companyId: string; issueId: string; status: string; kind: string; createdByAgentId: string | null; sourceRunId: string | null; addresseeAgentId: string | null; effectiveResolverPolicy: string; resolverPolicyProvenance: string | null; createdAt: Date };
-type ApprovalOrRecoveryActionRow = { id: string; companyId: string; issueId: string; status: string; createdAt: Date };
-type RecoveryIssueRow = { id: string; companyId: string; originKind: string; originId: string | null; status: string; createdAt: Date };
 
 function parseObject(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -225,7 +230,7 @@ function parseToolActionContinuationRequestId(idempotencyKey: string | null | un
 }
 
 async function excludeIdleSlackReviewIssues(
-  dbOrTx: any,
+  dbOrTx: ReviewAttentionDb,
   companyId: string,
   unknownSlackRows: SelectedReviewIssue[],
 ): Promise<Set<string>> {
@@ -255,7 +260,7 @@ async function excludeIdleSlackReviewIssues(
         sql`${chatEndpoints.status} IN ('active', 'verifying')`,
       ),
     );
-  const waitingIssueIds = (waitingChatRows as Array<{ issueId: string | null }>)
+  const waitingIssueIds = waitingChatRows
     .map((row) => row.issueId)
     .filter((id): id is string => Boolean(id));
   if (waitingIssueIds.length === 0) return new Set();
@@ -270,14 +275,14 @@ async function excludeIdleSlackReviewIssues(
         sql`not (${nonIdleSlackIssueCondition()})`,
       ),
     );
-  return new Set((idleRows as Array<{ id: string }>).map((row) => row.id));
+  return new Set(idleRows.map((row) => row.id));
 }
 
 function queryToolActionDeliveryCandidates(
-  dbOrTx: any,
+  dbOrTx: ReviewAttentionDb,
   companyId: string,
   extraWhere: SQL | undefined,
-): Promise<ToolDeliveryCandidateRow[]> {
+) {
   return dbOrTx
     .select({
       id: toolActionDeliveries.actionRequestId,
@@ -320,7 +325,7 @@ function queryToolActionDeliveryCandidates(
 }
 
 export async function listIssueReviewAttentionMap(
-  dbOrTx: any,
+  dbOrTx: ReviewAttentionDb,
   companyId: string,
   issueRows: IssueReviewAttentionInput[],
   readExternalReviewWaitsOrOptions?: ExternalReviewWaitReader | ListReviewAttentionOptions,
@@ -340,7 +345,7 @@ export async function listIssueReviewAttentionMap(
   const readExternalReviewWaits: ExternalReviewWaitReader =
     options.readExternalReviewWaits ??
     createExternalReviewWaitReader(
-      dbOrTx,
+      dbOrTx as Db,
       companyId,
       undefined,
       traceSubPhase ? { traceSubPhase } : undefined,
@@ -471,7 +476,7 @@ export async function listIssueReviewAttentionMap(
     // Literal active statuses guarantee index scans on `(company_id, status)`
     // under generic prepared plans instead of bitmap-scanning historical runs
     // by `context_snapshot->>'issueId'`.
-    const rows = (await dbOrTx
+    const rows = await dbOrTx
       .select({
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
@@ -486,8 +491,13 @@ export async function listIssueReviewAttentionMap(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.status} IN ('queued', 'running')`,
         ),
-      )) as ActiveRunRow[];
-    setAttrs({ "attention.read.review_liveness.row_count": rows.length });
+      );
+    setAttrs({
+      "attention.read.review_liveness.row_count": rows.filter(
+        (row) => row.issueId !== null && reviewIdSet.has(row.issueId),
+      ).length,
+      "attention.read.review_liveness.scanned_row_count": rows.length,
+    });
     return rows;
   });
 
@@ -496,7 +506,7 @@ export async function listIssueReviewAttentionMap(
     // (`WHERE status IN ('queued', 'deferred_issue_execution', 'claimed')`) with
     // 1 parameter, returning both active review wakes and active
     // `tool-action-response:*` continuations in a single read.
-    const rows = (await dbOrTx
+    const rows = await dbOrTx
       .select({
         id: agentWakeupRequests.id,
         companyId: agentWakeupRequests.companyId,
@@ -519,8 +529,13 @@ export async function listIssueReviewAttentionMap(
           eq(agentWakeupRequests.companyId, companyId),
           activeWakeupRequestStatusCondition(),
         ),
-      )) as ActiveWakeRow[];
-    setAttrs({ "attention.read.review_liveness.row_count": rows.length });
+      );
+    setAttrs({
+      "attention.read.review_liveness.row_count": rows.filter(
+        (row) => row.issueId !== null && reviewIdSet.has(row.issueId),
+      ).length,
+      "attention.read.review_liveness.scanned_row_count": rows.length,
+    });
     return rows;
   });
 
@@ -563,7 +578,7 @@ export async function listIssueReviewAttentionMap(
 
     const allActiveRunIds = companyActiveRuns.map((row) => row.id);
     if (allActiveRunIds.length > 0) {
-      const runLinkedToolWakes = (await dbOrTx
+      const runLinkedToolWakes = await dbOrTx
         .select({
           id: agentWakeupRequests.id,
           runId: agentWakeupRequests.runId,
@@ -577,7 +592,7 @@ export async function listIssueReviewAttentionMap(
             sql`${agentWakeupRequests.idempotencyKey} LIKE 'tool-action-response:%'`,
             sql`${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')`,
           ),
-        )) as Array<{ id: string; runId: string | null; idempotencyKey: string | null }>;
+        );
       for (const wake of runLinkedToolWakes) {
         const requestId = parseToolActionContinuationRequestId(wake.idempotencyKey);
         if (requestId && !activeContinuationByRequestId.has(requestId)) {
@@ -664,10 +679,10 @@ export async function listIssueReviewAttentionMap(
             .from(agents)
             .where(eq(agents.companyId, companyId));
           setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-          return rows as ReviewAttentionAgentRow[];
+          return rows;
         }),
     runSubPhase("interactions", async (setAttrs) => {
-      const rows = (await dbOrTx
+      const rows = await dbOrTx
         .select({
           id: issueThreadInteractions.id,
           companyId: issueThreadInteractions.companyId,
@@ -688,14 +703,21 @@ export async function listIssueReviewAttentionMap(
             sql`${issueThreadInteractions.status} = 'pending'`,
             sql`${issueThreadInteractions.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
           ),
-        )) as InteractionRow[];
+        );
       setAttrs({ "attention.read.review_liveness.row_count": rows.length });
       return rows;
     }),
-    preloaded?.noPendingOrRevisionRequestedApprovals
-      ? Promise.resolve([])
+    preloaded?.pendingOrRevisionApprovals !== undefined
+      ? Promise.resolve(
+          preloaded.pendingOrRevisionApprovals.filter(
+            (row) =>
+              row.companyId === companyId &&
+              reviewIdSet.has(row.issueId) &&
+              (row.status === "pending" || row.status === "revision_requested"),
+          ),
+        )
       : runSubPhase("approvals", async (setAttrs) => {
-          const rows = (await dbOrTx
+          const rows = await dbOrTx
             .select({
               id: approvals.id,
               companyId: issueApprovals.companyId,
@@ -712,14 +734,21 @@ export async function listIssueReviewAttentionMap(
                 sql`${approvals.status} IN ('pending', 'revision_requested')`,
                 sql`${issueApprovals.issueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
               ),
-            )) as ApprovalOrRecoveryActionRow[];
+            );
           setAttrs({ "attention.read.review_liveness.row_count": rows.length });
           return rows;
         }),
-    preloaded?.noActiveRecoveryActions
-      ? Promise.resolve([])
+    preloaded?.activeRecoveryActions !== undefined
+      ? Promise.resolve(
+          preloaded.activeRecoveryActions.filter(
+            (row) =>
+              row.companyId === companyId &&
+              reviewIdSet.has(row.issueId) &&
+              (row.status === "active" || row.status === "escalated"),
+          ),
+        )
       : runSubPhase("recovery_actions", async (setAttrs) => {
-          const rows = (await dbOrTx
+          const rows = await dbOrTx
             .select({
               id: issueRecoveryActions.id,
               companyId: issueRecoveryActions.companyId,
@@ -734,7 +763,7 @@ export async function listIssueReviewAttentionMap(
                 sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
                 sql`${issueRecoveryActions.sourceIssueId} = any(${sql.param(activeReviewIds)}::uuid[])`,
               ),
-            )) as ApprovalOrRecoveryActionRow[];
+            );
           setAttrs({ "attention.read.review_liveness.row_count": rows.length });
           return rows;
         }),
@@ -783,7 +812,7 @@ export async function listIssueReviewAttentionMap(
             ),
           ),
       ]);
-      const combined = [...stranded, ...liveness] as RecoveryIssueRow[];
+      const combined = [...stranded, ...liveness];
       setAttrs({ "attention.read.review_liveness.row_count": combined.length });
       return combined;
     }),
@@ -794,7 +823,7 @@ export async function listIssueReviewAttentionMap(
             .from(authUsers)
             .where(sql`${authUsers.id} = any(${sql.param([...userIds])}::text[])`);
           setAttrs({ "attention.read.review_liveness.row_count": rows.length });
-          return rows as Array<{ id: string; name: string }>;
+          return rows;
         })
       : Promise.resolve([]),
   ]);
