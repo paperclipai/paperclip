@@ -314,6 +314,7 @@ import {
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
 import { NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { deterministicRunAttachFailure } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -9608,6 +9609,12 @@ function classifyNativeSessionFailure(
   if (message.toLowerCase().includes(NATIVE_CURRENT_WAKE_COMMENTS_UNREAD.toLowerCase())) {
     return NATIVE_CURRENT_WAKE_COMMENTS_UNREAD;
   }
+  // A definite run.attach command rejection cannot succeed on a same-run retry:
+  // the Runner already refused the saved session/profile or found unsettled
+  // prior work and exited. Unsettled work requires reconciliation; profile or
+  // session incompatibility stops this run so the next run starts fresh.
+  const runAttachRefusal = deterministicRunAttachFailure(message);
+  if (runAttachRefusal) return runAttachRefusal;
   // The runner reported a definite session.open outcome. That command runs
   // before any prompt, so provider work cannot have started. An indeterminate
   // outcome stays generic.
