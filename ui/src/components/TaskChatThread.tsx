@@ -433,6 +433,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
+  openInteraction?: { id: string; requestId: number };
 };
 
 type PendingComposerInput =
@@ -3104,6 +3105,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     setSelectedPendingKey(key);
     setTakeoverMode("open");
   }, [pendingComposerInputs]);
+  const interactionOpenRequest = props.openInteraction;
+  const lastInteractionOpenRequest = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!interactionOpenRequest || lastInteractionOpenRequest.current === interactionOpenRequest.requestId) return;
+    if (!pendingComposerInputs.some(input => input.kind === "durable" && input.interaction.id === interactionOpenRequest.id)) return;
+    lastInteractionOpenRequest.current = interactionOpenRequest.requestId;
+    reopenToolReview(interactionOpenRequest.id);
+  }, [interactionOpenRequest, pendingComposerInputs, reopenToolReview]);
 
   const renderInteraction = useCallback(
     (item: TaskChatInteractionItem) => (
