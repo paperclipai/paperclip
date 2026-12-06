@@ -10,10 +10,11 @@ import { Button } from "@/components/ui/button";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { bindAccount } from "@/lib/account-scope";
 import { clearDraft, loadStructuredDraft, saveStructuredDraft } from "@/lib/composer-draft";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 
-type AttachmentDraft = { title: string; body: string };
+type AttachmentDraft = { title: string; body: string; backupId?: string };
 
 interface Props {
   companyId: string;
@@ -108,12 +109,13 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
       return;
     }
     setComparison(document);
-    setDraft(stored ?? { title, body });
+    setDraft(stored ?? { title, body, backupId: crypto.randomUUID() });
   });
 
   const save = () => run(async (isCurrent) => {
     if (!draft) return;
-    saveStructuredDraft(storageKey, draft);
+    if (!loadStructuredDraft<AttachmentDraft | null>(storageKey, null)) saveStructuredDraft(storageKey, draft);
+    const submitted = draft;
     try {
       const document = await issuesApi.createAttachmentDocument(issueId, key, {
         format: "markdown",
@@ -125,7 +127,10 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
       await verify();
       if (!isCurrent()) return;
       if (!isSourceDocument(document) || document.latestRevisionNumber !== 1) throw new Error();
-      clearDraft(storageKey);
+      const stored = loadStructuredDraft<AttachmentDraft | null>(storageKey, null);
+      if (stored && stored.backupId === submitted.backupId && stored.title === submitted.title && stored.body === submitted.body) {
+        clearDraft(storageKey);
+      }
       openDocumentRef.current(document);
     } catch (failure) {
       if (!isCurrent()) return;
@@ -154,19 +159,19 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
     status: error ? <p role="status" className="px-3 py-2 text-sm text-destructive">{error}</p> : null,
     draft: draft ? <div className="space-y-2" aria-label="Attachment draft">
       <MarkdownEditor value={draft.body} readOnly={busy} onChange={(body) => {
-        const next = { ...draft, body };
+        const next = { ...draft, body, backupId: crypto.randomUUID() };
         saveStructuredDraft(storageKey, next);
         setDraft(next);
       }} placeholder="Markdown body" />
       {error && <p role="status" className="text-sm text-destructive">{error}</p>}
-      {comparison && <details>
+      {comparison && <details className={ANALYTICS_WORK_CONTENT_CLASS}>
         <summary>View the saved version</summary>
         <pre className="whitespace-pre-wrap">{comparison.body}</pre>
         <Button type="button" variant="outline" onClick={() => void openComparison()}>Open saved document</Button>
       </details>}
-      <div className="flex gap-2">
+      <div className="flex w-full items-center justify-between gap-2">
         <Button type="button" variant="outline" disabled={busy} onClick={() => {
-          saveStructuredDraft(storageKey, draft);
+          if (!loadStructuredDraft<AttachmentDraft | null>(storageKey, null)) saveStructuredDraft(storageKey, draft);
           setError(null);
           setDraft(null);
         }}>Return to preview</Button>

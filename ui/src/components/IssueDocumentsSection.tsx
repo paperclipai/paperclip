@@ -1685,7 +1685,8 @@ function AccountIssueDocumentsSection({
       const current = sortedDocuments.find((doc) => doc.key === candidate.key);
       if (candidate.issueId !== issue.id || candidate.companyId !== issue.companyId || !candidate.latestRevisionId ||
           candidate.lockedAt || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(candidate.key)) return false;
-      if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber)) return false;
+      if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber ||
+          (current.latestRevisionNumber === candidate.latestRevisionNumber && current.latestRevisionId !== candidate.latestRevisionId))) return false;
       const occupied = draftRef.current;
       if (occupied) return !occupied.isNew && occupied.key === candidate.key;
       syncDocumentCaches(candidate);

@@ -227,8 +227,8 @@ it("projects one document editor without replacing its draft", async () => {
     await render(undefined, nextIssue);
     await vi.waitFor(() => expect(container.querySelector("#document-report")).not.toBeNull());
     expect(surfaces.editingKey).toBeNull();
-    await act(async () => { expect(surfaces.beginPanelEdit(nextReport)).toBe(true); });
-    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Original report");
+    await act(async () => { expect(surfaces.beginPanelEdit({ ...nextReport, latestRevisionNumber: nextReport.latestRevisionNumber + 1, latestRevisionId: "newer", body: "Newer report" })).toBe(true); });
+    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Newer report");
   } finally {
     await act(async () => root.unmount());
     client.clear();
