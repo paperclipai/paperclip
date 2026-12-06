@@ -15833,6 +15833,11 @@ export function issueRoutes(
       let interruptedRunId: string | null = null;
       let reassignmentHandoffComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
       let reassignmentHandoffCommentDisposable = false;
+      let issue: Awaited<ReturnType<typeof svc.update>>;
+      let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null = null;
+      const stopRelayResult: {
+        value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
+      } = { value: null };
       const discardReassignmentHandoffComment = async () => {
         if (!reassignmentHandoffCommentDisposable || !reassignmentHandoffComment) return;
         const commentId = reassignmentHandoffComment.id;
@@ -16481,6 +16486,7 @@ export function issueRoutes(
         }
       }
 
+      try {
       const terminalizingIssue =
         typeof updateFields.status === "string" &&
         updateFields.status !== existing.status &&
@@ -16560,9 +16566,6 @@ export function issueRoutes(
           checkoutRunId: existing.checkoutRunId,
           executionRunId: existing.executionRunId,
         }));
-      const stopRelayResult: {
-        value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
-      } = { value: null };
       const patchChannelPublications: ActivityPublication[] = [];
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
@@ -16775,7 +16778,6 @@ export function issueRoutes(
           reopenedGeneration = reopenOutcome.generation;
         }
       }
-      let issue: Awaited<ReturnType<typeof svc.update>>;
       // Clear the reopen-pending flag if this update leaves the issue terminal, so
       // the rebuilt worktree does not leak. The guard reads `issue` when the
       // response ends, so it also covers a null return and a thrown error. It clears
@@ -16790,8 +16792,6 @@ export function issueRoutes(
       });
       const decision =
         transition.decision && decisionId ? transition.decision : null;
-      let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
-        null;
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -16936,6 +16936,10 @@ export function issueRoutes(
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
       await flushIssuePostCommitActions(postCommitIssueActions);
+      } catch (error) {
+        await discardReassignmentHandoffComment();
+        throw error;
+      }
 
       if (enteringBlocked) {
         const blockedIssue = issue;

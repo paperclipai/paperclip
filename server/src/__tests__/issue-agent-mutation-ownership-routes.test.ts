@@ -169,6 +169,7 @@ const mockExternalObjectService = vi.hoisted(() => ({
 const mockIssueTreeControlService = vi.hoisted(() => ({ getActivePauseHoldGate: vi.fn(async (): Promise<unknown> => null) }));
 const mockLogActivity = vi.hoisted(() => vi.fn(async (_db: unknown, _input: LogActivityInput) => undefined));
 const mockObserveCrossIssueInfluence = vi.hoisted(() => vi.fn(async () => null));
+const mockResolveActorSourceTrustForIssue = vi.hoisted(() => vi.fn());
 
 const mockRetryWorkspaceExport = vi.hoisted(() => vi.fn());
 const mockRequestWorkspaceRecovery = vi.hoisted(() => vi.fn());
@@ -239,6 +240,15 @@ function registerRouteMocks() {
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
   }));
+
+  vi.doMock("../services/source-trust.js", async () => {
+    const actual = await vi.importActual<typeof import("../services/source-trust.js")>("../services/source-trust.js");
+    mockResolveActorSourceTrustForIssue.mockImplementation(actual.resolveActorSourceTrustForIssue);
+    return {
+      ...actual,
+      resolveActorSourceTrustForIssue: mockResolveActorSourceTrustForIssue,
+    };
+  });
 
   vi.doMock("../services/cross-issue-influence-limit.js", () => ({
     observeCrossIssueInfluence: mockObserveCrossIssueInfluence,
@@ -3324,6 +3334,26 @@ describe("agent issue mutation checkout ownership", () => {
         "comment-handoff",
         ownerAgentId,
       );
+    });
+
+    it("rolls back the handoff comment when a later PATCH gate rejects the reassignment", async () => {
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+      mockResolveActorSourceTrustForIssue
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("source trust lookup failed"));
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalled();
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
     it("does not roll back a pre-existing handoff comment returned by addComment", async () => {
