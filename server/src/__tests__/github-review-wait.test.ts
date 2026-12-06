@@ -7,6 +7,7 @@ import { agents, chatActions, chatConversations, chatEndpointResources, chatEndp
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureReviewWaitQueries, seedGitHubReviewWait, setGitHubReviewAssessment,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { readInheritedGitHubReviewWait, readInheritedGitHubReviewWaits } from "../services/chat-channels/github/review-wait.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
@@ -573,6 +574,30 @@ describe("inherited GitHub review wait projection", () => {
     expect(heartbeatScans.length).toBeGreaterThan(0);
     for (const scan of heartbeatScans) {
       expect(scan.actualLoops).toBeLessThanOrEqual(runs.length);
+    }
+
+    // Generic prepared plan: chat_github_reviews_company_endpoint_issue_latest_idx
+    // must satisfy latestGitHubReviewSubquery (ORDER BY created_at DESC, id DESC LIMIT 1)
+    // without a Sort or Seq Scan on chat_github_reviews.
+    const planConnectionString = process.env.PAPERCLIP_TEST_DATABASE_URL ?? temporary.connectionString;
+    const planDb = createDb(planConnectionString, { maxConnections: 1 });
+    try {
+      const genericRun = await captureClientQueries(planDb, () => readInheritedGitHubReviewWaits(planDb, runs));
+      expect(genericRun.result.map(wait => wait?.kind)).toEqual(runs.map(() => "published"));
+      const genericReviewQ = genericRun.queries.find((q) => /from "chat_github_reviews"/i.test(q.query));
+      expect(genericReviewQ).toBeDefined();
+      const reviewNodes = await explainGenericPlan(planDb, genericReviewQ!);
+      const latestReviewNode = reviewNodes.find(
+        (n) => n.index === "chat_github_reviews_company_endpoint_issue_latest_idx",
+      );
+      expect(latestReviewNode, `reviewNodes: ${JSON.stringify(reviewNodes)}`).toBeDefined();
+      expect(reviewNodes.some((n) => n.type === "Seq Scan" && n.relation === "chat_github_reviews")).toBe(false);
+      // The lateral `latest_github_review` Limit must read directly from the ordered index without an inner Sort.
+      const latestIdx = reviewNodes.indexOf(latestReviewNode!);
+      const latestPredecessor = reviewNodes[latestIdx - 1];
+      expect(latestPredecessor?.type, `reviewNodes: ${JSON.stringify(reviewNodes)}`).toBe("Limit");
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
     }
   });
 });

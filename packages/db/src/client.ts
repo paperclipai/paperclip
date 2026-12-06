@@ -955,6 +955,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0516_exotic_spectrum.sql",
   "0517_happy_luminals.sql",
   "0519_serious_earthquake.sql",
+  "0520_fuzzy_rafael_vega.sql",
 ]);
 
 async function applyPendingMigrationsManually(
