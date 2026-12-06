@@ -32,10 +32,10 @@
           "mcp:write"
         ]
       },
-      "guidanceMd": "Sign in to Kitful and approve access. The connection acts as the Kitful account that signs in and sees that account's sites, articles and Search Console data. Write tools start enabled and remain governed by Paperclip's action policies.",
+      "guidanceMd": "Sign in to Kitful and approve access. The connection acts as the Kitful account that signs in and sees that account's sites, articles and Search Console data. New connections start write and destructive actions on Ask first; read actions are usable right away.",
       "warnings": [
         "A Kitful account. A free account includes 30 credits; paid plans add more.",
-        "write_article spends 20 credits for each article and publish_article puts an article live on the site's connected WordPress, Shopify, Ghost, Framer, headless blog or webhook destination. Each one first returns the cost or the destination and acts only when the call repeats it. Set these two actions to Ask first before agents run unattended."
+        "write_article spends 20 credits for each article and publish_article puts an article live on the site's connected WordPress, Shopify, Ghost, Framer, headless blog or webhook destination. Each one first returns the cost or the destination and acts only when the call repeats it. New connections start these actions on Ask first."
       ],
       "consoleLinks": {
         "docs": "https://kitful.ai/docs/integrations/mcp"
@@ -44,7 +44,7 @@
       "capabilityProfile": {
         "key": "write",
         "label": "Read and write",
-        "description": "Read sites, articles, article runs and Google Search Console data, add a site, save draft articles and host images. write_article spends credits and publish_article puts an article live on the site. Set these two actions to Ask first before agents run unattended."
+        "description": "Read sites, articles, article runs and Google Search Console data, add a site, save draft articles and host images. write_article spends credits and publish_article puts an article live on the site. Write and destructive actions start on Ask first."
       }
     }
   ],
@@ -73,6 +73,6 @@
       "publish_article"
     ],
     "unlisted": "write",
-    "quarantineNewEntries": false
+    "quarantineNewEntries": true
   }
 }

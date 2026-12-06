@@ -496,15 +496,32 @@ export function activityService(db: Db) {
         : row.actorType === "user" ? userNames.get(row.actorId) : undefined) ?? activityActorFallbackName(row.actorType, row.actorId) }));
     },
 
-    forIssue: (issueId: string, limit?: number) => {
+    forIssue: (issueId: string, limit?: number, companyId?: string) => {
+      const companyPredicate = companyId
+        ? eq(activityLog.companyId, companyId)
+        : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
       const query = db
         .select()
         .from(activityLog)
         .where(
           or(
-            and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)),
-            and(or(eq(activityLog.action, "project.created"), eq(activityLog.action, "company.skill_created")), sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-              sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`),
+            and(
+              ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
+              eq(activityLog.entityType, "issue"),
+              eq(activityLog.entityId, issueId),
+            ),
+            and(
+              companyPredicate,
+              eq(activityLog.entityType, "project"),
+              eq(activityLog.action, "project.created"),
+              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            ),
+            and(
+              companyPredicate,
+              eq(activityLog.entityType, "company_skill"),
+              eq(activityLog.action, "company.skill_created"),
+              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            ),
           ),
         )
         .orderBy(desc(activityLog.createdAt), desc(activityLog.id));

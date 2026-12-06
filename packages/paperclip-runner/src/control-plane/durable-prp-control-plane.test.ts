@@ -95,6 +95,74 @@ it("admits only source maintenance while the authenticated owner differs", async
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
+function fillAndRetireCommandJournal(core: DurablePrpControlPlane): void {
+  for (let index = 0; index < 500; index += 1) {
+    core.queueCommand("semantic_tool.result", { callId: `call-${index}`, result: { ok: true }, isError: false },
+      `command_tool_full_${index}`);
+  }
+  expect(() => core.queueCommand("turn.start", { text: "more work" })).toThrow("command_journal_full");
+  expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+  for (const type of ["turn.stop", "runner.drain", "runner.suspend", "session.close"]) {
+    expect(core.queueCommand(type, {}, `command_retire_${type.replace(".", "_")}`).type).toBe(type);
+  }
+}
+
+it("keeps room to retire a session whose work filled the command journal", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-retirement-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    fillAndRetireCommandJournal(core);
+    expect(core.store.state.commands).toHaveLength(504);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.store.state.commands).toHaveLength(504);
+    expect(reopened.queueCommand("runner.suspend", {}, "command_retire_again").type).toBe("runner.suspend");
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("bounds the retirement reserve and leaves the journal unchanged when it is full", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-reserve-bound-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    fillAndRetireCommandJournal(core);
+    for (let index = 504; index < 563; index += 1) {
+      core.queueCommand("runner.suspend", {}, `command_retire_suspend_${index}`);
+    }
+    expect(core.store.state.commands).toHaveLength(563);
+    expect(core.queueCommand("session.close", {}, "command_retire_last").controllerSeq).toBe(564);
+    expect(core.store.state.commands).toHaveLength(564);
+    const before = JSON.stringify(core.store.state.commands);
+    expect(() => core.queueCommand("runner.suspend", {}, "command_retire_overflow")).toThrow("command_journal_full");
+    expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+    expect(JSON.stringify(core.store.state.commands)).toBe(before);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("checkpoints a retired session whose work filled the command journal", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-checkpoint-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    fillAndRetireCommandJournal(core);
+    await core.flushCheckpoint();
+    expect(core.store.state.commands).toHaveLength(504);
+    const restored = decodeDurablePrpCheckpoint(checkpoint.records);
+    expect([...restored.records.keys()].filter(key => key.startsWith("command:"))).toHaveLength(504);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("keeps already-dispatching target work independent of predecessor completion", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-target-dispatch-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { compactToolInputSchema, re2PortableSchema } from "./re2-schema-patterns.js";
+import { compactToolDescription, compactToolInputSchema, re2PortableSchema } from "./re2-schema-patterns.js";
 import { appendSemanticToolReceipt, semanticCanonicalJson as canonicalJson, semanticInputSha256, type SemanticToolReceipt } from "./semantic-tool-receipt.js";
 import {
   createServer,
@@ -178,13 +178,17 @@ export async function startRunnerToolBridge(
   const admittedTools = [...visibleTools, ...privateTools];
   const servedTools = visibleTools.map(tool => {
     let inputSchema = tool.inputSchema;
+    let description = tool.description;
     if (options.schemaPatternDialect === "re2") {
       inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
     }
     if (options.compactToolSchemas === true) {
       inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
+      description = compactToolDescription(description);
     }
-    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+    return inputSchema === tool.inputSchema && description === tool.description
+      ? tool
+      : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
   });
   const calls = new Map<string, AdmittedCall>();
   const controllers = new Map<string, AbortController>();

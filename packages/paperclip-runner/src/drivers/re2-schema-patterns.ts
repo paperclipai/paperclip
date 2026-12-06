@@ -123,6 +123,8 @@ const COMPACT_DROPPED_SCHEMA_KEYWORDS = new Set([
   "$id",
   "examples",
   "default",
+  "format",
+  "pattern",
   "minLength",
   "maxLength",
   "minItems",
@@ -131,20 +133,52 @@ const COMPACT_DROPPED_SCHEMA_KEYWORDS = new Set([
   "maximum",
 ]);
 
+const DEFAULT_COMPACT_DESCRIPTION_MAX_LENGTH = 120;
+
+/**
+ * Compact a tool's top-level MCP description for clients with a tight total
+ * tool-declaration budget (e.g., Antigravity CLI, which counts full
+ * `functionDeclarations` including descriptions and silently drops large tools
+ * like `paperclip_finish` / `paperclip_block` when the server overflows).
+ */
+export function compactToolDescription(
+  description: string | undefined,
+  maxLength = DEFAULT_COMPACT_DESCRIPTION_MAX_LENGTH,
+): string | undefined {
+  if (description === undefined) return undefined;
+  const normalized = description.trim().replace(/\s+/g, " ");
+  if (normalized.length <= maxLength) return normalized;
+  const sentenceEnd = normalized.indexOf(". ");
+  const firstSentence = sentenceEnd > 0 ? normalized.slice(0, sentenceEnd + 1) : normalized;
+  if (firstSentence.length <= maxLength) {
+    return firstSentence;
+  }
+  const withoutParentheticals = firstSentence.replace(/\s*\([^)]*\)/g, "").replace(/\s+([.,;:])/g, "$1").trim();
+  if (withoutParentheticals.length > 0 && withoutParentheticals.length <= maxLength) {
+    return withoutParentheticals;
+  }
+  if (maxLength <= 3) return normalized.slice(0, Math.max(0, maxLength));
+  const slice = normalized.slice(0, maxLength - 3);
+  const lastSpace = slice.lastIndexOf(" ");
+  const trimmed = (lastSpace > Math.floor(maxLength / 2) ? slice.slice(0, lastSpace) : slice).trimEnd();
+  return `${trimmed}...`;
+}
+
 /**
  * Compact a JSON Schema for MCP clients with a tight total tool-declaration
  * byte budget (e.g., Antigravity CLI, which packs MCP tools smallest-first and
- * drops large schemas like `paperclip_finish` when the server exceeds ~40 KB).
- * Drops metadata/range keywords from schema nodes while preserving all property
- * names (including keys named `description` or `title`), literal `enum`/`const`
- * values, types, and `required` lists. Calls are still validated against the
- * original full schema.
+ * drops large tools like `paperclip_finish` when the server overflows).
+ * Drops metadata/format/pattern/range keywords from schema nodes while
+ * preserving all property names (including keys named `description` or
+ * `title`), nullable types, literal `enum`/`const` values, and `required`
+ * lists. Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
   if (schema === null || typeof schema !== "object") return schema;
+  const record = schema as Record<string, Json>;
   const result: Record<string, Json> = {};
-  for (const [key, value] of Object.entries(schema as Record<string, Json>)) {
+  for (const [key, value] of Object.entries(record)) {
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && value === false) continue;
     if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {

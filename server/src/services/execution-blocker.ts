@@ -13,11 +13,11 @@ import { heldRetryOffersRetry, heldTaskRetryRefusals } from "./task-retry-eligib
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
-import { unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair, recoveredWorkMessage, savedWorkOffersRetry, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
-import { nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
+import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
@@ -78,42 +78,83 @@ const blockerRunFields = {
 export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
   "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
 
-export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
-  if (await nativeManualAdmissionHoldsExecution(db, { companyId, runId })) return true;
+/**
+ * Batched cleanup-pending check for a set of predecessor runs in one company.
+ * Preserves the exact admission predicate used by `hasPendingRunCleanup` without
+ * issuing 3 queries per predecessor run.
+ */
+export async function pendingRunCleanupRunIds(
+  db: Db,
+  companyId: string,
+  runIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(runIds)];
+  const pending = new Set<string>();
+  if (uniqueIds.length === 0) return pending;
+
+  // Read manual-admission holds (delegating to the canonical helper) and
+  // recovery-cleanup stop leases in one parallel wave instead of per run.
+  const [heldRunIds, recoveryLeases] = await Promise.all([
+    nativeManualAdmissionHeldRunIds(db, companyId, uniqueIds),
+    db.select()
+      .from(environmentLeases)
+      .where(and(
+        eq(environmentLeases.companyId, companyId),
+        inArray(environmentLeases.heartbeatRunId, uniqueIds),
+        sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
+      )),
+  ]);
+  for (const runId of heldRunIds) pending.add(runId);
+
+  const remaining = uniqueIds.filter((id) => !pending.has(id));
+  if (remaining.length === 0) return pending;
+
   // Recovery saved the files and re-stopped this sandbox before queueing its
   // destroy. That destroy is resource cleanup, not a live owner of the run.
-  const recoveredStopped = (await db.select().from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId),
-    sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
-  ))).filter(hasRecoveredCleanupStopReceipt).map(lease => lease.id);
+  const recoveredStopped = recoveryLeases
+    .filter(hasRecoveredCleanupStopReceipt)
+    .map((lease) => lease.id);
+
   // A missing predecessor row owns nothing: deleting a run nulls its leases'
   // run reference and removes its finalization coordinator. Failing closed on
   // absence stranded the successor with no next action (invariants 3 and 7).
-  const [state] = await db.execute<{ pending: boolean }>(sql`SELECT EXISTS (SELECT 1 FROM ${heartbeatRuns}
-    WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.id} = ${runId} AND (
-    ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
-    OR EXISTS (SELECT 1 FROM ${environmentLeases}
-      WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${runId}
-        ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map(id => sql`${id}`), sql`, `)})` : sql``}
-        AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
-            ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
-              AND ${environmentLeases.cleanupStatus} = 'success', false))
-          OR ${environmentLeases.status} IN ('active', 'pending_cleanup') OR ${environmentLeases.cleanupStatus} = 'failed'
-          OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'
-          OR (${heartbeatRuns.runtimeMode} = 'native' AND NOT COALESCE(
-            (${environmentLeases.status} IN ('released', 'expired', 'failed')
-              AND ${environmentLeases.releasedAt} IS NOT NULL AND (${environmentLeases.cleanupStatus} = 'success'
-                OR (${environmentLeases.cleanupStatus} IS NULL AND (
-                  (${environmentLeases.provider} = 'local' AND ${environmentLeases.providerLeaseId} IS NULL)
-                  OR (${environmentLeases.provider} = 'ssh' AND ${environmentLeases.metadata}->>'driver' = 'ssh'
-                    AND ${environmentLeases.providerLeaseId} LIKE 'ssh://%')))))
-            OR (${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
-              AND ${environmentLeases.cleanupStatus} = 'success'), false))))))
-    OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
-      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${runId}
-        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
-          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))) AS pending`);
-  return state?.pending === true;
+  const rows = await db
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      inArray(heartbeatRuns.id, remaining),
+      sql`(
+        ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
+        OR EXISTS (SELECT 1 FROM ${environmentLeases}
+          WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
+            ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map((id) => sql`${id}`), sql`, `)})` : sql``}
+            AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
+                ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+                  AND ${environmentLeases.cleanupStatus} = 'success', false))
+              OR ${environmentLeases.status} IN ('active', 'pending_cleanup') OR ${environmentLeases.cleanupStatus} = 'failed'
+              OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'
+              OR (${heartbeatRuns.runtimeMode} = 'native' AND NOT COALESCE(
+                (${environmentLeases.status} IN ('released', 'expired', 'failed')
+                  AND ${environmentLeases.releasedAt} IS NOT NULL AND (${environmentLeases.cleanupStatus} = 'success'
+                    OR (${environmentLeases.cleanupStatus} IS NULL AND (
+                      (${environmentLeases.provider} = 'local' AND ${environmentLeases.providerLeaseId} IS NULL)
+                      OR (${environmentLeases.provider} = 'ssh' AND ${environmentLeases.metadata}->>'driver' = 'ssh'
+                        AND ${environmentLeases.providerLeaseId} LIKE 'ssh://%')))))
+                OR (${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+                  AND ${environmentLeases.cleanupStatus} = 'success'), false))))
+        OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
+          WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+            AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
+              OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure')))
+      )`,
+    ));
+  for (const row of rows) pending.add(row.id);
+  return pending;
+}
+
+export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
+  return (await pendingRunCleanupRunIds(db, companyId, [runId])).has(runId);
 }
 
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
@@ -308,6 +349,39 @@ function ownNativeResumePredicate(runId: string) {
     and ${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'
     and ${issueRecoveryActions.wakePolicy}->>'runId' = ${runId}
     and ${issueRecoveryActions.evidence}->>'runId' = ${runId}), false)`;
+}
+
+const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET: ReadonlySet<string> = new Set(
+  NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES,
+);
+
+/**
+ * Strict superset pre-filter aligned with `restoreHoldPredicate()`.
+ * Kept beside `restoreHoldPredicate()` so adding a restore-hold branch cannot drift.
+ */
+export function isRestoreHoldCandidateRecoveryAction(row: {
+  cause: string;
+  workspaceRestoreFailure: string | null;
+  workspaceRestoreRecoverySchema: string | null;
+}): boolean {
+  return (
+    NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET.has(row.cause) ||
+    row.workspaceRestoreFailure === "restore_unsafe_archive" ||
+    row.workspaceRestoreRecoverySchema === LEGACY_WORKSPACE_RECOVERY_SCHEMA
+  );
+}
+
+/**
+ * SQL superset matching `isRestoreHoldCandidateRecoveryAction` so batched
+ * recovery-action queries filter out unrelated historical rows without
+ * drifting from `restoreHoldPredicate()`.
+ */
+export function restoreHoldCandidateSql() {
+  return or(
+    inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]),
+    sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
+    sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
+  )!;
 }
 
 export function restoreHoldPredicate() {
