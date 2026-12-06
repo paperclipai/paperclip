@@ -1610,6 +1610,69 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(host.textContent).not.toContain("Approve & run");
   });
 
+  it.each([false, true])("shows the linked Review request link instead of Approve & run while formal board approval is pending (compact=%s)", (compact) => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    Object.assign(interaction.payload.toolAction!, {
+      approvalId: "approval-1",
+      formalApprovalStatus: "pending",
+    });
+
+    const host = renderCard({
+      interaction,
+      ...(compact ? { presentationVariant: "coordinator-decision" } : {}),
+      onAcceptInteraction: vi.fn(),
+      onRejectInteraction: vi.fn(),
+    });
+
+    expect(host.textContent).not.toContain("Approve & run");
+    expect(host.textContent).not.toContain("Allow once");
+    const reviewLink = Array.from(host.querySelectorAll("a")).find((link) =>
+      link.textContent?.includes("Review request"),
+    );
+    expect(reviewLink?.getAttribute("href")).toBe("/approvals/approval-1");
+  });
+
+  it("restores Approve & run once the refreshed interaction reports the formal board approval is approved", () => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    Object.assign(interaction.payload.toolAction!, {
+      approvalId: "approval-1",
+      formalApprovalStatus: "approved",
+    });
+
+    const host = renderCard({
+      interaction,
+      onAcceptInteraction: vi.fn(),
+      onRejectInteraction: vi.fn(),
+    });
+
+    expect(host.textContent).toContain("Approve & run");
+    expect(host.querySelector('a[href="/approvals/approval-1"]')).toBeNull();
+  });
+
+  it("renders an actionable Review request link without retry advice when clicking returns formal_approval_required", async () => {
+    const accept = vi.fn().mockRejectedValue(
+      new ApiError("Tool action request requires formal board approval before execution", 409, {
+        error: "Tool action request requires formal board approval before execution",
+        code: "formal_approval_required",
+        details: { approvalId: "approval-99", code: "formal_approval_required" },
+      }),
+    );
+
+    const host = renderCard({
+      interaction: pendingToolActionWriteInteraction,
+      onAcceptInteraction: accept,
+      onRejectInteraction: vi.fn(),
+    });
+
+    const approve = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Approve & run");
+    await act(async () => { approve?.click(); });
+
+    expect(accept).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("Approve & run");
+    expect(host.textContent).not.toMatch(/try again/i);
+    expect(host.querySelector('a[href="/approvals/approval-99"]')?.textContent).toContain("Review request");
+  });
+
   it("keeps the generic confirmation rendering for cards without a toolAction", () => {
     const host = renderCard({
       interaction: pendingRequestConfirmationInteraction,

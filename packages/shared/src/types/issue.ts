@@ -6,6 +6,7 @@ import type { ProposeDashboardChangesPayload, ProposeDashboardChangesResult } fr
 import type { TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "./task-workspace.js";
 import type { ExecutionProjection, ExecutionBlocker, TaskInterruptionPresentation } from "./execution-projection.js";
 import type {
+  ApprovalStatus,
   IssueCommentAuthorType,
   IssueCommentMetadataRowType,
   IssueCommentPresentationKind,
@@ -1575,6 +1576,8 @@ export interface RequestConfirmationToolActionPayload {
   argumentsHash: string;
   /** Null for ordinary human reviews; explicit action deadlines still apply. */
   expiresAt: string | null;
+  approvalId?: string | null;
+  formalApprovalStatus?: ApprovalStatus | null;
 }
 
 export interface RequestConfirmationSecretProposalPayload {

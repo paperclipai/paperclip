@@ -12,6 +12,7 @@ import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
+import { projectToolActionFormalApprovals } from "./tool-access/tool-action-formal-approval-projection.js";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
@@ -2605,8 +2606,12 @@ export function issueThreadInteractionService(
   async function withAcceptanceReadiness(
     interactions: IssueThreadInteraction[],
     issueWorkspace?: { companyId: string; executionWorkspaceId: string | null },
+    options?: { projectFormalApprovals?: boolean },
   ): Promise<IssueThreadInteraction[]> {
     interactions = await projectGitHubInteractionErrors(db, interactions);
+    if (options?.projectFormalApprovals !== false) {
+      interactions = await projectToolActionFormalApprovals(db, interactions);
+    }
     const guarded = interactions.filter((interaction) =>
       interaction.status === "pending"
       && interaction.sourceRunId
@@ -4921,24 +4926,28 @@ export function issueThreadInteractionService(
         .from(issues)
         .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
-      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
         try {
-          const item = hydrateInteractionForIssue(row, issue);
-          const group = hydratedByIssue.get(row.issueId);
-          if (group) group.push(item);
-          else hydratedByIssue.set(row.issueId, [item]);
+          hydratedItems.push(hydrateInteractionForIssue(row, issue));
         } catch (error) {
           if (!(error instanceof z.ZodError)) throw error;
           // Skip unparseable legacy rows rather than failing the whole batch;
           // callers fall back to per-issue reads when an inline interaction is absent.
         }
       }
+      const projectedItems = await projectToolActionFormalApprovals(db, hydratedItems);
+      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      for (const item of projectedItems) {
+        const group = hydratedByIssue.get(item.issueId);
+        if (group) group.push(item);
+        else hydratedByIssue.set(item.issueId, [item]);
+      }
       const readyGroups = await Promise.all(
         [...hydratedByIssue.entries()].map(([issueId, group]) =>
-          withAcceptanceReadiness(group, issueById.get(issueId)),
+          withAcceptanceReadiness(group, issueById.get(issueId), { projectFormalApprovals: false }),
         ),
       );
       return new Map(readyGroups.flat().map((item) => [item.id, item]));
