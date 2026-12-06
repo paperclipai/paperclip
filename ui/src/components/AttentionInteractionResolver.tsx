@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useRef, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
@@ -92,9 +92,13 @@ export function AttentionInteractionResolver({
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
   const confirmAction = useAttentionActionConfirmation();
-  const cancel = useMemo<DecisionCardCancel | null>(() => onCancelRequest
-    ? { onCancel: async (reason) => { await confirmAction(); await onCancelRequest(reason); } }
-    : null, [confirmAction, onCancelRequest]);
+  // Callers pass a new closure each render; keep the context value stable.
+  const cancelRequestRef = useRef(onCancelRequest);
+  cancelRequestRef.current = onCancelRequest;
+  const canCancel = Boolean(onCancelRequest);
+  const cancel = useMemo<DecisionCardCancel | null>(() => canCancel
+    ? { onCancel: async (reason) => { await confirmAction(); await cancelRequestRef.current?.(reason); } }
+    : null, [canCancel, confirmAction]);
 
   const hydratedInitialInteraction = useMemo<IssueThreadInteraction | null>(() => {
     return initialInteraction && initialInteraction.id === interactionId && isIssueThreadInteraction(initialInteraction)
