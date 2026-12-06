@@ -100,18 +100,29 @@ export function needsYouTaskRef(item: AttentionItem): AttentionSubject | null {
   return item.relatedIssue ?? (item.subject.kind === "issue" ? item.subject : null);
 }
 
+const ISSUE_PATH = /^\/[^/?#\\\s]+\/issues\/[^/?#\\\s]+$/;
+
+export function needsYouInteractionTarget(item: AttentionItem): string | null {
+  const { subject, relatedIssue } = item;
+  if (item.sourceKind !== "issue_thread_interaction" || !subject.id || !subject.href || !relatedIssue?.href) return null;
+  if (!subject.companyId || subject.companyId !== relatedIssue.companyId) return null;
+  const href = relatedIssue.href;
+  return ISSUE_PATH.test(href) && subject.href === `${href}#interaction-${subject.id}` ? subject.href : null;
+}
+
 /**
  * The footer's task link (PAP-775, UI4, UI5): the task's standard status icon,
  * then its ID, then (when there is room) its title. Opens the exact spot in
  * the task (IA5).
  */
-export function NeedsYouTaskLink({ task, short = false, onOpen }: {
+export function NeedsYouTaskLink({ task, short = false, onOpen, openTo }: {
   task: AttentionSubject | null;
   short?: boolean;
+  openTo?: string | null;
   onOpen: (href: string) => void;
 }) {
   if (!task?.href) return null;
-  const href = task.href;
+  const href = openTo ?? task.href;
   return <button type="button" data-attention-task-link title={task.title ?? undefined} onClick={() => onOpen(href)}
     className={cn("flex min-w-0 items-center gap-1.5 text-left text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground", short ? "shrink-0" : "max-w-full")}>
     {task.status ? <StatusIcon status={task.status} size="sm" /> : null}
