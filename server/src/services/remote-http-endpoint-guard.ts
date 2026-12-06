@@ -157,8 +157,7 @@ export function isAlwaysDeniedLinkLocalIp(address: string): boolean {
   const hextets = parseIpv6Hextets(clean);
   if (!hextets) return false;
   if ((hextets[0]! & 0xffc0) === 0xfe80) return true;
-  const embedded = extractEmbeddedIpv4Hextets(hextets);
-  return embedded !== null && embedded[0] === 0xa9fe;
+  return extractEmbeddedIpv4Hextets(hextets).some(([hi]) => hi === 0xa9fe);
 }
 
 function isPrivateOrReservedIpv4(address: string): boolean {
@@ -268,7 +267,7 @@ function extractMappedIpv4(hextets: readonly number[]): string | null {
   return null;
 }
 
-function extractEmbeddedIpv4Hextets(hextets: readonly number[]): [number, number] | null {
+function extractEmbeddedIpv4Hextets(hextets: readonly number[]): Array<[number, number]> {
   const h0 = hextets[0]!;
   const h1 = hextets[1]!;
   const h2 = hextets[2]!;
@@ -279,19 +278,30 @@ function extractEmbeddedIpv4Hextets(hextets: readonly number[]): [number, number
   const h7 = hextets[7]!;
   if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0) {
     if ((h4 === 0 && (h5 === 0 || h5 === 0xffff)) || (h4 === 0xffff && h5 === 0)) {
-      return [h6, h7];
+      return [[h6, h7]];
     }
   }
-  if (h0 === 0x0064 && h1 === 0xff9b && (h2 === 0 || h2 === 0x0001) && h3 === 0 && h4 === 0 && h5 === 0) {
-    return [h6, h7];
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return [[h6, h7]];
+  }
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) {
+    const candidates: Array<[number, number]> = [[h6, h7]];
+    if ((h4 >> 8) === 0) {
+      candidates.push(
+        [h3, ((h4 & 0xff) << 8) | (h5 >> 8)],
+        [((h3 & 0xff) << 8) | (h4 & 0xff), h5],
+        [((h4 & 0xff) << 8) | (h5 >> 8), ((h5 & 0xff) << 8) | (h6 >> 8)],
+      );
+    }
+    return candidates;
   }
   if (h0 === 0x2002) {
-    return [h1, h2];
+    return [[h1, h2]];
   }
   if (h0 === 0x2001 && h1 === 0) {
-    return [h6 ^ 0xffff, h7 ^ 0xffff];
+    return [[h6 ^ 0xffff, h7 ^ 0xffff]];
   }
-  return null;
+  return [];
 }
 
 function isPrivateOrReservedIpv6(hextets: readonly number[]): boolean {

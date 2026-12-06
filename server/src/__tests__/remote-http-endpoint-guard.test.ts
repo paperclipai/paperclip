@@ -76,7 +76,7 @@ describe("remote HTTP endpoint guard", () => {
     },
   );
 
-  it.each(["127.0.0.1", "10.1.2.3", "fd00::1"])(
+  it.each(["127.0.0.1", "10.1.2.3", "fd00::1", "64:ff9b:1::10.0.0.1"])(
     "allows intended private address %s when private networking is allowed",
     async (address) => {
       const url = address.includes(":") ? `http://[${address}]/mcp` : `http://${address}/mcp`;
@@ -113,6 +113,10 @@ describe("remote HTTP endpoint guard", () => {
     "::ffff:0:169.254.169.254",
     "64:ff9b::169.254.169.254",
     "64:ff9b:1::169.254.169.254",
+    "64:ff9b:1:abcd::a9fe:a9fe",
+    "64:ff9b:1:a9fe:a9:fe00::",
+    "64:ff9b:1:12a9:fe:a9fe::",
+    "64:ff9b:1:1234:a9:fea9:fe00:0",
     "2002:a9fe:a9fe::1",
     "0:0:0:0:0:ffff:169.254.169.254",
     "0:0:0:0:0:ffff:a9fe:a9fe",
