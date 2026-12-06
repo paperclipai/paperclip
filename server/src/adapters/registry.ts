@@ -1,6 +1,10 @@
 import { pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { HttpError } from "../errors.js";
-import type { AdapterRuntimeCommandSpec, ServerAdapterModule } from "./types.js";
+import type {
+  AdapterModel,
+  AdapterRuntimeCommandSpec,
+  ServerAdapterModule,
+} from "./types.js";
 import { parseAdapterModelsEnv } from "../services/adapter-models-env.js";
 import { isAiKeyVerificationFailureCode } from "../services/ai-api-key-failures.js";
 import { validateAiApiKey } from "../services/ai-api-key-test.js";
@@ -48,6 +52,7 @@ import {
   agentConfigurationDoc as codexAgentConfigurationDoc,
   models as codexModels,
 } from "@paperclipai/adapter-codex-local";
+import { createServerAdapter as createDevinLocalServerAdapter } from "@paperclipai/adapter-devin-local/server";
 import {
   execute as cursorExecute,
   listCursorSkills,
@@ -832,6 +837,8 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
   loginCapability: codexLoginCapability,
 };
 
+const devinLocalAdapter: ServerAdapterModule = createDevinLocalServerAdapter();
+
 const cursorLocalAdapter: ServerAdapterModule = {
   type: "cursor",
   runtimeToolDelivery: "environment",
@@ -1052,6 +1059,7 @@ function registerBuiltInAdapters() {
     claudeLocalAdapter,
     codexLocalAdapter,
     paperclipRunnerAdapter,
+    devinLocalAdapter,
     openCodeLocalAdapter,
     piLocalAdapter,
     cursorCloudAdapter,
@@ -1223,7 +1231,7 @@ function getDeclaredAdapterModels(): ReturnType<typeof parseAdapterModelsEnv> {
   return value;
 }
 
-function declaredModelsForAdapter(type: string): { id: string; label: string }[] | null {
+function declaredModelsForAdapter(type: string): AdapterModel[] | null {
   const declared = getDeclaredAdapterModels()?.[type];
   return declared?.length
     ? declared.map((model) => ({ id: model.id, label: model.label ?? model.id }))
@@ -1238,7 +1246,7 @@ export function canRefreshAdapterModels(type: string): boolean {
   return Boolean(adapter?.refreshModels || adapter?.listModels);
 }
 
-export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
+export async function listAdapterModels(type: string): Promise<AdapterModel[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
   const adapter = findActiveServerAdapter(type);
@@ -1254,7 +1262,7 @@ export async function listAdapterModels(type: string): Promise<{ id: string; lab
   return adapter.models ?? [];
 }
 
-export async function refreshAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
+export async function refreshAdapterModels(type: string): Promise<AdapterModel[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
   if (findActiveServerAdapter(type) === codexLocalAdapter) return listAdapterModels(type);

@@ -20,7 +20,7 @@ import { testAgentSetup } from "@/lib/test-agent-setup";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
 import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
-import { useState, useEffect, useRef, useMemo, useCallback, Children, isValidElement, type ReactNode } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, useId, Children, isValidElement, type ReactNode } from "react";
 import type { AdapterConfigSection } from "../adapters/types";
 import { useConfigSchema } from "../adapters/schema-config-fields";
 import { schemaFieldSection } from "../adapters/config-sections";
@@ -92,7 +92,18 @@ import {
 } from "./agent-config-primitives";
 import { defaultCreateValues } from "./agent-config-defaults";
 import { getUIAdapter } from "../adapters";
+import { buildDevinEffortOptions } from "../adapters/devin-local/effort-options";
+import { DevinModelPicker } from "../adapters/devin-local/model-picker";
+import { isFusionModelId } from "@paperclipai/adapter-devin-local/ui";
+import {
+  devinModelActionError,
+  devinModelView,
+  type DevinModelDraftStatus,
+} from "../adapters/devin-local/model-selection";
+import { ModelDropdown } from "./ModelDropdown";
+export { ModelDropdown } from "./ModelDropdown";
 import { ClaudeLocalAdvancedFields } from "../adapters/claude-local/config-fields";
+import { DevinLocalConfigFields } from "../adapters/devin-local/config-fields";
 import { MarkdownEditor } from "./MarkdownEditor";
 import { ChoosePathButton } from "./PathInstructionsModal";
 import { ReportsToPicker } from "./ReportsToPicker";
@@ -165,6 +176,8 @@ type AgentConfigFormProps = {
   canConfigureProviderTrace?: boolean;
   /** Hide the prompt template field from the Identity section (used when it's shown in a separate Prompts tab). */
   hidePromptTemplate?: boolean;
+  onModelDraftStatusChange?: (status: DevinModelDraftStatus) => void;
+  modelScopeKey?: string;
   /** Render the main configuration sections or the dedicated edit-only Secrets surface. */
   content?: "configuration" | "secrets";
   /** Keep variable bindings beside secret access in a unified edit surface. */
@@ -216,7 +229,7 @@ export function resolveEffectiveAgentEnv(
 }
 
 export function supportsAdapterModelRefresh(adapterType: string): boolean {
-  return adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "paperclip_runner" || adapterType === "opencode_local";
+  return adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "paperclip_runner" || adapterType === "opencode_local" || adapterType === "devin_local";
 }
 
 export function resolvePaperclipRunnerTransitionModel(
@@ -535,6 +548,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
 
   // ---- Edit mode: overlay for dirty tracking ----
   const [overlay, setOverlay] = useState<AgentConfigOverlay>(emptyOverlay);
+  const [modelScopeResetRevision, setModelScopeResetRevision] = useState(0);
+  const [modelDraftEntry, setModelDraftEntry] = useState<{ scopeKey: string; status: DevinModelDraftStatus } | null>(null);
+  const [modelGateError, setModelGateError] = useState<string | null>(null);
+  const modelActionErrorRef = useRef<string | null>(null);
+  const modelScopeKeyRef = useRef("");
+  const modelSelectionRevisionRef = useRef(0);
+  const createModelScopeId = useId();
   const [environmentDraftDirty, setEnvironmentDraftDirty] = useState(false);
   const [environmentEditorKey, setEnvironmentEditorKey] = useState(0);
   const [runnerUpgrade, setRunnerUpgrade] = useState<{
@@ -580,12 +600,17 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         setOverlay((prev) =>
           persisted ? subtractPersistedOverlay(prev, persisted) : { ...emptyOverlay },
         );
+        if (!persisted) {
+          setModelDraftEntry(null);
+          setModelGateError(null);
+          setModelScopeResetRevision((key) => key + 1);
+        }
       }
       agentRef.current = props.agent;
     }
   }, [isCreate, !isCreate ? props.agent : undefined]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const isDirty = !isCreate && (isOverlayDirty(overlay) || environmentDraftDirty);
+  const isDirty = !isCreate && (isOverlayDirty(overlay) || environmentDraftDirty || (modelDraftEntry !== null && modelDraftEntry.scopeKey === modelScopeKeyRef.current && modelDraftEntry.status.dirty));
 
   type RecordOverlayGroup = "identity" | "adapterConfig" | "heartbeat" | "debug" | "runtime";
 
@@ -720,10 +745,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     setOverlay({ ...emptyOverlay });
     setEnvironmentDraftDirty(false);
     setEnvironmentEditorKey(key => key + 1);
+    setModelDraftEntry(null);
+    setModelGateError(null);
+    setModelScopeResetRevision(key => key + 1);
   }, []);
 
   const handleSave = useCallback(async () => {
     if (isCreate) return;
+    const modelError = modelActionErrorRef.current;
+    setModelGateError(modelError);
+    if (modelError) return;
     const flushResult = flushEnvironmentDraft();
     if (flushResult.status === "blocked") return;
     const flushedEnv = flushResult.status === "flushed" ? flushResult.value : null;
@@ -848,6 +879,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     && shouldShowLegacyWorkingDirectoryField({ isCreate, adapterConfig: config });
   const uiAdapter = useMemo(() => getUIAdapter(adapterType), [adapterType]);
   const fieldsUiAdapter = useMemo(() => getUIAdapter(fieldsAdapterType), [fieldsAdapterType]);
+  const usesNativeDevinRunPolicy = adapterType === "devin_local" && uiAdapter.ConfigFields === DevinLocalConfigFields;
   const supportedEnvironmentDrivers = useMemo(
     () => new Set(supportedEnvironmentDriversForAdapter(fieldsAdapterType)),
     [fieldsAdapterType],
@@ -1261,7 +1293,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelRefresh = modelRefreshes[modelRefreshScope];
   const refreshingModels = modelRefresh?.status === "pending";
   const refreshModelsError = !connectionModels && modelRefresh?.status === "error" ? modelRefresh.message : null;
-  const models = connectionModels?.models ?? fetchedModels ?? externalModels ?? [];
+  // A new model choice supersedes a failed refresh in the same catalog scope.
+  const clearModelRefreshError = () => setModelRefreshes(previous => {
+    if (previous[modelRefreshScope]?.status !== "error") return previous;
+    const { [modelRefreshScope]: _cleared, ...remaining } = previous;
+    return remaining;
+  });
+  const models: AdapterModel[] = connectionModels?.models ?? fetchedModels ?? externalModels ?? [];
   // `useConnectionModels` owns its own query and exposes only `error`; the
   // adapter-models read is gated on its view below, so a transient refetch
   // failure keeps the cached list without an error line.
@@ -1291,6 +1329,37 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     enabled: Boolean(!isCreate && selectedCompanyId),
   });
 
+  // Current model for display
+  const currentModelValue = isCreate
+    ? val!.model ?? ""
+    : eff("adapterConfig", "model", String(config.model ?? ""));
+  const currentModelId = typeof currentModelValue === "string" ? currentModelValue : "";
+
+  const modelScopeKey = props.modelScopeKey ?? JSON.stringify([
+    selectedCompanyId,
+    isCreate ? "create" : "edit",
+    isCreate ? createModelScopeId : props.agent.id,
+    adapterType,
+    currentDefaultEnvironmentId || null,
+    modelScopeResetRevision,
+  ]);
+  const modelDraftStatus: DevinModelDraftStatus =
+    modelDraftEntry && modelDraftEntry.scopeKey === modelScopeKey
+      ? modelDraftEntry.status
+      : { view: devinModelView(currentModelId, models), dirty: false, pending: false, message: null };
+  modelActionErrorRef.current =
+    adapterType === "devin_local"
+      ? devinModelActionError(currentModelId, modelDraftStatus)
+      : null;
+  modelScopeKeyRef.current = modelScopeKey;
+  const effectiveCommand = isCreate
+    ? (val!.command ?? "")
+    : String(eff("adapterConfig", "command", String(config.command ?? "")) ?? "");
+  const devinCustomCommand =
+    adapterType === "devin_local" &&
+    effectiveCommand.trim().length > 0 &&
+    effectiveCommand.trim() !== "devin";
+
   /** Props passed to adapter-specific config field components */
   const adapterFieldProps = {
     companyId: selectedCompanyId ?? undefined,
@@ -1316,6 +1385,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
     museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
+    fusionView: adapterType === "devin_local" && modelDraftStatus.view === "fusion",
   };
 
   // Section toggle state — advanced always starts collapsed
@@ -1338,6 +1408,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const [thinkingEffortOpen, setThinkingEffortOpen] = useState(false);
 
   function buildAdapterConfigForTest(adapterConfigPatch?: Record<string, unknown>): Record<string, unknown> {
+    const modelGate = modelActionErrorRef.current;
+    if (modelGate) throw new Error(modelGate);
     if (isCreate) {
       const next = uiAdapter.buildAdapterConfig(val!);
       if (adapterConfigPatch) {
@@ -1358,6 +1430,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       if (!selectedCompanyId) {
         throw new Error("Select an organization to test adapter environment");
       }
+      const earlyModelGate = modelActionErrorRef.current;
+      if (earlyModelGate) throw new Error(earlyModelGate);
+      const selectionScope = modelScopeKey;
+      const selectionRevision = modelSelectionRevisionRef.current;
+      const selectionCurrent = () =>
+        modelScopeKeyRef.current === selectionScope &&
+        modelSelectionRevisionRef.current === selectionRevision;
       const flushResult = flushEnvironmentDraft();
       if (flushResult.status === "blocked") {
         throw new Error(flushResult.reason);
@@ -1431,7 +1510,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         // managed sandbox instead of sending the hidden local id to the server.
         visibleEnvironmentIds: environmentList.map((environment) => environment.id),
       });
+      if (!selectionCurrent()) {
+        throw new Error("The model selection changed while resolving the environment. Run the test again.");
+      }
       const adapterConfig = buildAdapterConfigForTest(adapterConfigPatch);
+      if (!selectionCurrent()) {
+        throw new Error("The model selection changed while resolving the environment. Run the test again.");
+      }
       const agentId = isCreate ? undefined : props.agent.id;
       const aiConnection = isCreate ? undefined : aiRuntimeConnectionBindingSchema.safeParse(
         currentAiConnection,
@@ -1451,6 +1536,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           throw new Error(qualification.summary || "Could not verify the saved computer. Run test again.");
         }
       }
+      const staleTestError =
+        "The model selection changed while the test ran. Run the test again.";
       if (props.compactTestFeedback) {
         const providerAdapter = adapterType === "paperclip_runner"
           ? adapterConfig.provider === "codex" ? "codex_local"
@@ -1458,9 +1545,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             : adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude" ? "claude_local"
               : adapterType
           : adapterType;
-        return testAgentSetup({ companyId: selectedCompanyId, adapterType, providerAdapter, adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
+        const tested = await testAgentSetup({ companyId: selectedCompanyId, adapterType, providerAdapter, adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
+        if (!selectionCurrent()) throw new Error(staleTestError);
+        return tested;
       }
-      return agentsApi.testEnvironment(selectedCompanyId, adapterType, { adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
+      const outcome = await agentsApi.testEnvironment(selectedCompanyId, adapterType, { adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
+      if (!selectionCurrent()) throw new Error(staleTestError);
+      return outcome;
     },
   });
   const [testActionPending, setTestActionPending] = useState(false);
@@ -1632,16 +1723,11 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     loginEnvironmentId,
   ]);
 
-  // Current model for display
-  const currentModelValue = isCreate
-    ? val!.model ?? ""
-    : eff("adapterConfig", "model", String(config.model ?? ""));
-  const currentModelId = typeof currentModelValue === "string" ? currentModelValue : "";
-
   async function handleRefreshModels() {
     const pending = pendingModelRefreshes.current;
     if (!selectedCompanyId || pending.has(modelRefreshScope)) return;
     pending.add(modelRefreshScope);
+    const selectionRevision = modelSelectionRevisionRef.current;
     setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "pending" } }));
     try {
       const refreshed = await agentsApi.adapterModels(selectedCompanyId, modelAdapterType, {
@@ -1658,7 +1744,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       });
     } catch (error) {
       const message = describeError(error).body;
-      setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "error", message } }));
+      // A model choice made while the refresh ran supersedes its failure.
+      const superseded = modelSelectionRevisionRef.current !== selectionRevision;
+      setModelRefreshes(previous => {
+        if (!superseded) return { ...previous, [modelRefreshScope]: { status: "error", message } };
+        const { [modelRefreshScope]: _superseded, ...remaining } = previous;
+        return remaining;
+      });
     } finally {
       pending.delete(modelRefreshScope);
     }
@@ -1672,27 +1764,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         : adapterType === "opencode_local"
           ? "variant"
           : harnessType === "grok_local" ? "reasoningEffort"
+          : adapterType === "devin_local" ? "thinkingEffort"
           : adapterType === "pi_local" ? "thinking" : "effort";
-  const thinkingEffortOptions =
-    isCodexHarness
-      ? codexReasoningEffortOptions(currentModelId, "Auto").map((option) => ({
-          id: option.value,
-          label: option.label,
-        }))
-      : adapterType === "cursor"
-        ? cursorModeOptions
-        : adapterType === "opencode_local"
-          ? openCodeThinkingEffortOptions
-          : adapterType === "kimi_local"
-            ? kimiThinkingEffortOptions
-            : adapterType === "pi_local"
-              ? [{ id: "", label: "Auto" }, ...["off", "minimal", "low", "medium", "high", "xhigh"].map(id => ({ id, label: id }))]
-              : harnessType === "claude_local" || harnessType === "grok_local"
-                ? [{ id: "", label: "Auto" }, ...setupEfforts(harnessType, currentModelId).map((id) => ({
-                    id,
-                    label: id === "xhigh" ? "X-High" : id[0].toUpperCase() + id.slice(1),
-                  }))]
-                : claudeThinkingEffortOptions;
   const currentThinkingEffort = isCreate
     ? val!.thinkingEffort
     : isCodexHarness || (adapterType === "paperclip_runner" && ["claude_local", "grok_local"].includes(harnessType))
@@ -1706,10 +1779,33 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         : adapterType === "opencode_local"
           ? eff("adapterConfig", "variant", String(config.variant ?? ""))
           : eff("adapterConfig", thinkingEffortKey, String(config[thinkingEffortKey] ?? ""));
+  const thinkingEffortOptions =
+    isCodexHarness
+      ? codexReasoningEffortOptions(currentModelId, "Auto").map((option) => ({
+          id: option.value,
+          label: option.label,
+        }))
+      : adapterType === "cursor"
+        ? cursorModeOptions
+        : adapterType === "opencode_local"
+          ? openCodeThinkingEffortOptions
+          : adapterType === "kimi_local"
+            ? kimiThinkingEffortOptions
+            : adapterType === "devin_local"
+              ? buildDevinEffortOptions(models.find((m) => m.id === currentModelId)?.efforts, currentThinkingEffort ?? "")
+            : adapterType === "pi_local"
+              ? [{ id: "", label: "Auto" }, ...["off", "minimal", "low", "medium", "high", "xhigh"].map(id => ({ id, label: id }))]
+              : harnessType === "claude_local" || harnessType === "grok_local"
+                ? [{ id: "", label: "Auto" }, ...setupEfforts(harnessType, currentModelId).map((id) => ({
+                    id,
+                    label: id === "xhigh" ? "X-High" : id[0].toUpperCase() + id.slice(1),
+                  }))]
+                : claudeThinkingEffortOptions;
   const showThinkingEffort = !(harnessType === "pi_local" && fieldsAdapterType === "paperclip_runner")
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
-    && (adapterType !== "paperclip_runner" || isRunnerHarness);
+    && (adapterType !== "paperclip_runner" || isRunnerHarness)
+    && !(adapterType === "devin_local" && modelDraftStatus.view === "fusion");
   const codexSearchEnabled = adapterType === "codex_local"
     ? (isCreate ? Boolean(val!.search) : eff("adapterConfig", "search", Boolean(config.search)))
     : false;
@@ -2274,6 +2370,105 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
 
           {renderAdapterFields("adapter")}
           {isLocal && cloudHarnessAllowed && (<>
+              {adapterType === "devin_local" ? (
+              <DevinModelPicker
+                models={models}
+                value={currentModelId}
+                onChange={(uid) => {
+                  modelSelectionRevisionRef.current += 1;
+                  clearModelRefreshError();
+                  resetTestEnvironmentRef.current();
+                  const option = models.find((m) => m.id === uid);
+                  const fusionChoice = Boolean(option?.fusion) || isFusionModelId(uid);
+                  const wasFusion =
+                    modelDraftStatus.view === "fusion" ||
+                    isFusionModelId(currentModelId) ||
+                    Boolean(models.find((m) => m.id === currentModelId)?.fusion);
+                  if (isCreate) {
+                    const schemaValues = { ...(val!.adapterSchemaValues ?? {}) };
+                    if (fusionChoice) {
+                      delete schemaValues.thinkingEffort;
+                      delete schemaValues.contextSize;
+                      delete schemaValues.fastMode;
+                      delete schemaValues.priority;
+                    } else if (wasFusion) {
+                      delete schemaValues.thinkingEffort;
+                    }
+                    set!({
+                      model: uid,
+                      ...(fusionChoice || wasFusion
+                        ? { thinkingEffort: "", adapterSchemaValues: schemaValues }
+                        : {}),
+                    });
+                    return;
+                  }
+                  setOverlay((previous) => ({
+                    ...previous,
+                    adapterConfig: {
+                      ...previous.adapterConfig,
+                      model: uid || undefined,
+                      ...(fusionChoice
+                        ? {
+                            thinkingEffort: undefined,
+                            contextSize: undefined,
+                            fastMode: undefined,
+                            priority: undefined,
+                          }
+                        : wasFusion
+                          ? { thinkingEffort: undefined }
+                          : {}),
+                    },
+                  }));
+                }}
+                open={modelOpen}
+                onOpenChange={setModelOpen}
+                allowDefault
+                required={false}
+                groupByProvider={false}
+                creatable
+                detectedModel={detectedModel}
+                detectedModelCandidates={detectedModelCandidates}
+                onDetectModel={async () => {
+                  const result = await refetchDetectedModel();
+                  if (result.error) throw result.error;
+                  return result.data?.model ?? null;
+                }}
+                onRefreshModels={handleRefreshModels}
+                refreshingModels={refreshingModels}
+                detectModelLabel="Detect model"
+                emptyDetectHint="No model detected. Select or enter one manually."
+                scopeKey={modelScopeKey}
+                catalogState={
+                  refreshModelsError || fetchedModelsError
+                    ? "error"
+                    : externalModels
+                      ? "ready"
+                      : fetchingModels
+                        ? "loading"
+                        : "ready"
+                }
+                catalogError={
+                  refreshModelsError ??
+                  (fetchedModelsError instanceof Error
+                    ? fetchedModelsError.message
+                    : null)
+                }
+                customCommand={devinCustomCommand}
+                onDraftStatusChange={(status) => {
+                  if (modelScopeKey !== modelScopeKeyRef.current) return;
+                  modelSelectionRevisionRef.current += 1;
+                  if (status.dirty || status.pending) {
+                    resetTestEnvironmentRef.current();
+                  }
+                  modelActionErrorRef.current = devinModelActionError(
+                    currentModelId,
+                    status,
+                  );
+                  setModelDraftEntry({ scopeKey: modelScopeKey, status });
+                  props.onModelDraftStatusChange?.(status);
+                }}
+              />
+              ) : (
               <ModelDropdown
                 models={models}
                 loadingModels={connectionModels?.isLoading ?? (fetchingModels || fetchedModelsView.kind === "reconnecting")}
@@ -2321,7 +2516,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 detectModelLabel="Detect model"
                 emptyDetectHint="No model detected. Select or enter one manually."
               />
-              {refreshModelsError ? (
+              )}
+              {modelGateError && (
+                <p role="alert" className="text-xs text-destructive">
+                  {modelGateError}
+                </p>
+              )}
+              {adapterType === "devin_local" ? null : refreshModelsError ? (
                 <p className="text-xs text-destructive">{refreshModelsError}</p>
               ) : connectionModelsError ? (
                 <p className="text-xs text-destructive">{describeError(connectionModelsError).body}</p>
@@ -2346,7 +2547,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               {showThinkingEffort && (
                 <>
                   <ThinkingEffortDropdown
-                    value={currentThinkingEffort}
+                    value={adapterType === "devin_local" && currentThinkingEffort === "auto" ? "" : currentThinkingEffort}
                     options={thinkingEffortOptions}
                     onChange={(v) =>
                       isCreate
@@ -2561,13 +2762,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               {/* Edit-only: timeout + grace period */}
               {!isCreate && (
                 <>
-                  {!configSchema?.fields.some((field) => field.key === "timeoutSec") && (
+                  {(usesNativeDevinRunPolicy || !configSchema?.fields.some((field) => field.key === "timeoutSec")) && (
                   <Field label="Timeout (sec)" hint={help.timeoutSec}>
                     <DraftNumberInput
                       value={eff(
                         "adapterConfig",
                         "timeoutSec",
-                        Number(config.timeoutSec ?? 0),
+                        Number(config.timeoutSec ?? (usesNativeDevinRunPolicy ? 1800 : 0)),
                       )}
                       onCommit={(v) => mark("adapterConfig", "timeoutSec", v)}
                       immediate
@@ -2575,7 +2776,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     />
                   </Field>
                   )}
-                  {!configSchema?.fields.some((field) => field.key === "graceSec") && (
+                  {(usesNativeDevinRunPolicy || !configSchema?.fields.some((field) => field.key === "graceSec")) && (
                   <Field label="Interrupt grace period (sec)" hint={help.graceSec}>
                     <DraftNumberInput
                       value={eff(
@@ -4508,402 +4709,7 @@ function ExperimentalBadge() {
   );
 }
 
-export type ModelGroupEntry = { group: string; label: string; note?: string };
-
-export function ModelDropdown({
-  models,
-  value,
-  onChange,
-  open,
-  onOpenChange,
-  allowDefault,
-  required,
-  groupByProvider,
-  preserveOrder,
-  creatable,
-  detectedModel,
-  detectedModelCandidates,
-  onDetectModel,
-  onRefreshModels,
-  refreshingModels,
-  loadingModels,
-  detectModelLabel,
-  emptyDetectHint,
-  defaultLabel,
-  presentation = "searchable",
-  groupModel,
-}: {
-  models: AdapterModel[];
-  value: string;
-  onChange: (id: string) => void;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  allowDefault: boolean;
-  required: boolean;
-  groupByProvider: boolean;
-  /** Keep the adapter's list order (curated lists) instead of sorting ungrouped entries by id. */
-  preserveOrder?: boolean;
-  creatable?: boolean;
-  detectedModel?: string | null;
-  detectedModelCandidates?: string[];
-  onDetectModel?: () => Promise<string | null>;
-  onRefreshModels?: () => Promise<void>;
-  refreshingModels?: boolean;
-  loadingModels?: boolean;
-  detectModelLabel?: string;
-  emptyDetectHint?: string;
-  defaultLabel?: string;
-  presentation?: "searchable" | "native";
-  /** Groups a curated list by model family, keeping its order; each entry shows
-   * the variant (for example a thinking level) and an optional note. */
-  groupModel?: (model: AdapterModel) => ModelGroupEntry | null;
-}) {
-  const [modelSearch, setModelSearch] = useState("");
-  const [enteringCustomModel, setEnteringCustomModel] = useState(false);
-  const [detectingModel, setDetectingModel] = useState(false);
-  const selected = models.find((m) => m.id === value);
-  const manualModel = modelSearch.trim();
-  const canCreateManualModel = Boolean(
-    creatable &&
-      manualModel &&
-      !models.some((m) => m.id.toLowerCase() === manualModel.toLowerCase()),
-  );
-  // Model IDs already shown as detected/candidate badges — exclude from regular list
-  const promotedModelIds = useMemo(() => {
-    const set = new Set<string>();
-    if (detectedModel) set.add(detectedModel);
-    for (const c of detectedModelCandidates ?? []) {
-      if (c) set.add(c);
-    }
-    return set;
-  }, [detectedModel, detectedModelCandidates]);
-
-  const filteredModels = useMemo(() => {
-    return models.filter((m) => {
-      if (promotedModelIds.has(m.id)) return false;
-      if (!modelSearch.trim()) return true;
-      const q = modelSearch.toLowerCase();
-      const provider = extractProviderId(m.id) ?? "";
-      return (
-        m.id.toLowerCase().includes(q) ||
-        m.label.toLowerCase().includes(q) ||
-        provider.toLowerCase().includes(q)
-      );
-    });
-  }, [models, modelSearch, promotedModelIds]);
-  const groupedModels = useMemo((): Array<{ provider: string; heading?: string; entries: AdapterModel[] }> => {
-    if (groupModel && !groupByProvider) {
-      const groups = new Map<string, AdapterModel[]>();
-      const other: AdapterModel[] = [];
-      for (const model of filteredModels) {
-        const group = groupModel(model)?.group;
-        if (!group) { other.push(model); continue; }
-        groups.set(group, [...(groups.get(group) ?? []), model]);
-      }
-      return [...[...groups].map(([group, entries]) => ({ provider: group, heading: group, entries })),
-        ...(other.length ? [{ provider: "other", heading: groups.size ? "Other models" : undefined, entries: other }] : [])];
-    }
-    if (!groupByProvider) {
-      // A hand-ordered list (newest release of each family first, older releases at the end) is
-      // shown as the adapter ordered it; a discovered list has no stable order, so sort it.
-      const entries = preserveOrder ? filteredModels : [...filteredModels].sort((a, b) => a.id.localeCompare(b.id));
-      return [{ provider: "models", entries }];
-    }
-    const map = new Map<string, AdapterModel[]>();
-    for (const model of filteredModels) {
-      const provider = extractProviderId(model.id) ?? "other";
-      const group = map.get(provider) ?? [];
-      group.push(model);
-      map.set(provider, group);
-    }
-    return Array.from(map.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([provider, entries]) => ({
-        provider,
-        entries: [...entries].sort((a, b) => a.id.localeCompare(b.id)),
-      }));
-  }, [filteredModels, groupByProvider, preserveOrder, groupModel]);
-  const entryLabel = (model: AdapterModel) => {
-    const entry = groupModel?.(model);
-    return entry ? (entry.note ? `${entry.label} · ${entry.note}` : entry.label) : model.label;
-  };
-
-  async function handleDetectModel() {
-    if (!onDetectModel) return;
-    setDetectingModel(true);
-    try {
-      const nextModel = await onDetectModel();
-      if (nextModel) {
-        onChange(nextModel);
-        onOpenChange(false);
-        setModelSearch("");
-      }
-    } finally {
-      setDetectingModel(false);
-    }
-  }
-
-  if (presentation === "native") {
-    const customOption = "__paperclip_custom_model__";
-    const extraModels = [...new Set([value, ...promotedModelIds])].filter(id => id && (!models.some(model => model.id === id) || promotedModelIds.has(id)));
-    return (
-      <Field label="Model" hint={help.model}>
-        <NativeSelect
-          aria-label="Model"
-          aria-busy={loadingModels || refreshingModels}
-          value={enteringCustomModel ? customOption : value}
-          required={required && !enteringCustomModel}
-          onChange={event => {
-            const next = event.target.value;
-            setEnteringCustomModel(next === customOption);
-            if (next !== customOption) onChange(next);
-          }}
-        >
-          <option value="" disabled={!allowDefault}>
-            {allowDefault ? (defaultLabel ?? "Default") : loadingModels ? "Loading models…" : required ? "Select model (required)" : "Select model"}
-          </option>
-          {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? id}</option>)}
-          {groupedModels.map(({ provider, heading, entries }) => groupByProvider || heading ? (
-            <optgroup key={provider} label={heading ?? provider}>
-              {entries.map(model => <option key={model.id} value={model.id}>{groupByProvider ? model.label : entryLabel(model)}</option>)}
-            </optgroup>
-          ) : entries.map(model => <option key={model.id} value={model.id}>{entryLabel(model)}</option>))}
-          {creatable && <option value={customOption}>Enter custom model…</option>}
-        </NativeSelect>
-        {enteringCustomModel && (
-          <label className="mt-3 block space-y-1 text-xs text-muted-foreground">
-            Model ID
-            <Input aria-label="Model ID" value={value} onChange={event => onChange(event.target.value)}
-              placeholder="Enter model ID or alias" autoFocus required={required} />
-          </label>
-        )}
-        {loadingModels && <p role="status" className="mt-2 text-xs text-muted-foreground">Loading models…</p>}
-        {onRefreshModels && <Button type="button" variant="ghost" size="sm" disabled={refreshingModels}
-          onClick={() => void onRefreshModels()}>{refreshingModels ? "Refreshing…" : "Refresh models"}</Button>}
-      </Field>
-    );
-  }
-
-  return (
-    <Field label="Model" hint={help.model}>
-      <SelectPopover aria-label="Model" value={value}
-        displayValue={<span className={cn("truncate", !value && "text-muted-foreground")}>
-          {selected?.label ?? (value || (allowDefault ? (defaultLabel ?? "Default") : required ? "Select model (required)" : "Select model"))}
-        </span>}
-        open={open}
-        onOpenChange={(nextOpen) => {
-          onOpenChange(nextOpen);
-          if (!nextOpen) setModelSearch("");
-        }}
-      >
-        <div role="listbox" aria-label="Model">
-          <div className="relative mb-1">
-            <input
-              className="w-full px-2 py-1.5 pr-6 text-xs bg-transparent outline-none border-b border-border placeholder:text-muted-foreground/50"
-              placeholder={creatable ? "Search models... (type to create)" : "Search models..."}
-              value={modelSearch}
-              onChange={(e) => setModelSearch(e.target.value)}
-              autoFocus
-            />
-            {modelSearch && (
-              <button
-                type="button"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                onClick={() => setModelSearch("")}
-              >
-                <svg aria-hidden="true" focusable="false" className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              </button>
-            )}
-          </div>
-          {onDetectModel && !modelSearch.trim() && (
-            <button
-              type="button"
-              className="flex items-center gap-1.5 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-muted-foreground"
-              onClick={() => {
-                void handleDetectModel();
-              }}
-              disabled={detectingModel}
-            >
-              <svg aria-hidden="true" focusable="false" className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                <path d="M3 3v5h5" />
-              </svg>
-              {detectingModel ? "Detecting..." : detectedModel ? (detectModelLabel?.replace(/^Detect\b/, "Re-detect") ?? "Re-detect from config") : (detectModelLabel ?? "Detect from config")}
-            </button>
-          )}
-          {onRefreshModels && !modelSearch.trim() && (
-            <button
-              type="button"
-              className="flex items-center gap-1.5 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-muted-foreground"
-              onClick={() => {
-                void onRefreshModels();
-              }}
-              disabled={refreshingModels}
-            >
-              <svg aria-hidden="true" focusable="false" className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3 12a9 9 0 0 1 15.28-6.36L21 8" />
-                <path d="M21 3v5h-5" />
-                <path d="M21 12a9 9 0 0 1-15.28 6.36L3 16" />
-                <path d="M8 16H3v5" />
-              </svg>
-              {refreshingModels ? "Refreshing..." : "Refresh models"}
-            </button>
-          )}
-          {value && (!models.some((m) => m.id === value) || promotedModelIds.has(value)) && (
-            <button
-              type="button"
-              role="option" aria-selected
-              className={cn(
-                "flex items-center w-full px-2 py-1.5 text-sm rounded bg-accent/50",
-              )}
-              onClick={() => {
-                onOpenChange(false);
-              }}
-            >
-              <span className="block w-full text-left truncate font-mono text-xs" title={value}>
-                {models.find((m) => m.id === value)?.label ?? value}
-              </span>
-              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-green-500/15 text-green-400 border-green-500/20">
-                current
-              </Badge>
-            </button>
-          )}
-          {detectedModel && detectedModel !== value && (
-            <button
-              type="button"
-              role="option" aria-selected={false}
-              className={cn(
-                "flex items-center w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50",
-              )}
-              onClick={() => {
-                onChange(detectedModel);
-                onOpenChange(false);
-              }}
-            >
-              <span className="block w-full text-left truncate font-mono text-xs" title={detectedModel}>
-                {models.find((m) => m.id === detectedModel)?.label ?? detectedModel}
-              </span>
-              <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-blue-500/15 text-blue-400 border-blue-500/20">
-                detected
-              </Badge>
-            </button>
-          )}
-          {detectedModelCandidates
-            ?.filter((candidate) => candidate && candidate !== detectedModel && candidate !== value)
-            .map((candidate) => {
-              const entry = models.find((m) => m.id === candidate);
-              return (
-                <button
-                  key={`detected-${candidate}`}
-                  type="button"
-                  role="option" aria-selected={false}
-                  className={cn(
-                    "flex items-center w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50",
-                  )}
-                  onClick={() => {
-                    onChange(candidate);
-                    onOpenChange(false);
-                  }}
-                >
-                  <span className="block w-full text-left truncate font-mono text-xs" title={candidate}>
-                    {entry?.label ?? candidate}
-                  </span>
-                  <Badge variant="outline" className="ml-auto text-(length:--text-nano) px-1.5 bg-sky-500/15 text-sky-400 border-sky-500/20">
-                    config
-                  </Badge>
-                </button>
-              );
-            })}
-          <div className="max-h-(--sz-240px) overflow-y-auto">
-            {allowDefault && (
-              <button
-                type="button"
-                role="option" aria-selected={!value}
-                className={cn(
-                  "flex items-center gap-2 w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50",
-                  !value && "bg-accent",
-                )}
-                onClick={() => {
-                  onChange("");
-                  onOpenChange(false);
-                }}
-              >
-                Default
-              </button>
-            )}
-            {canCreateManualModel && (
-              <button
-                type="button"
-                role="option" aria-selected={false}
-                className="flex items-center justify-between gap-2 w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50"
-                onClick={() => {
-                  onChange(manualModel);
-                  onOpenChange(false);
-                  setModelSearch("");
-                }}
-              >
-                <span>Use manual model</span>
-                <span className="text-xs font-mono text-muted-foreground">{manualModel}</span>
-              </button>
-            )}
-            {groupedModels.map((group) => (
-              <div key={group.provider} className="mb-1 last:mb-0">
-                {groupByProvider && (
-                  <div className="px-2 py-1 text-(length:--text-nano) uppercase tracking-wide text-muted-foreground">
-                    {group.provider} ({group.entries.length})
-                  </div>
-                )}
-                {!groupByProvider && group.heading && (
-                  <div role="presentation" className="px-2 py-1 text-xs font-medium text-muted-foreground">
-                    {group.heading}
-                  </div>
-                )}
-                {group.entries.map((m) => (
-                  <button
-                    type="button"
-                    key={m.id}
-                    role="option" aria-selected={m.id === value}
-                    className={cn(
-                      "flex items-center w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50",
-                      m.id === value && "bg-accent",
-                    )}
-                    onClick={() => {
-                      onChange(m.id);
-                      onOpenChange(false);
-                    }}
-                  >
-                    {groupByProvider ? (
-                      <span className="block w-full text-left truncate" title={m.id}>{extractModelName(m.id)}</span>
-                    ) : groupModel?.(m) ? (
-                      <span className="flex w-full min-w-0 items-baseline gap-2 text-left" title={m.id}>
-                        <span className="truncate">{groupModel(m)!.label}</span>
-                        {groupModel(m)!.note && <span className="truncate text-xs text-muted-foreground">{groupModel(m)!.note}</span>}
-                      </span>
-                    ) : (
-                      <span className="block w-full text-left truncate" title={m.id}>{m.label}</span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            ))}
-            {filteredModels.length === 0 && !canCreateManualModel && promotedModelIds.size === 0 && (
-              <div className="px-2 py-2 space-y-2">
-                <p className="text-xs text-muted-foreground">
-                  {loadingModels ? "Loading models…" : onDetectModel
-                    ? (emptyDetectHint ?? "No model detected yet. Enter a provider/model manually.")
-                    : "No models found."}
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-      </SelectPopover>
-    </Field>
-  );
-}
+export type { ModelGroupEntry } from "./ModelDropdown";
 
 function ThinkingEffortDropdown({
   value,

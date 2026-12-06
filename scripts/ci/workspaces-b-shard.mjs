@@ -1,8 +1,8 @@
 // Duration-weighted project sharding for `general-workspaces-b`.
 // Measured weights (ms, batched multi-project Vitest run on 4-core runners):
-// `@paperclipai/adapter-utils` (~2,146 tests, ~135s) dominates the 17-project
-// lane and equals the combined batched runtime of the remaining 16 packages
-// (~133s), so a 2-shard LPT split naturally balances ~2.2m per shard.
+// `@paperclipai/adapter-utils` (~2,146 tests, ~135s) dominates the 18-project
+// lane and equals the combined batched runtime of the remaining 17 packages
+// (~136s), so a 2-shard LPT split naturally balances ~2.2m per shard.
 export const DEFAULT_WORKSPACE_PROJECT_WEIGHT_MS = 10_000;
 
 export const WORKSPACES_B_PROJECT_DURATIONS_MS = Object.freeze({
@@ -19,6 +19,8 @@ export const WORKSPACES_B_PROJECT_DURATIONS_MS = Object.freeze({
   "@paperclipai/adapter-kimi-local": 5_000,
   "@paperclipai/adapter-openclaw-gateway": 4_100,
   "@paperclipai/adapter-cursor-local": 4_000,
+  // Standalone run ~5.5s, on par with pi-local (~5.3s).
+  "@paperclipai/adapter-devin-local": 2_400,
   "@paperclipai/adapter-pi-local": 2_300,
   "@paperclipai/adapter-cursor-cloud": 2_300,
   "@paperclipai/skills-catalog": 1_600,
