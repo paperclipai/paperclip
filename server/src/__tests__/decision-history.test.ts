@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
@@ -64,6 +65,69 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     if (externalUrl && db) await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
     await db?.$client.end({ timeout: 1 });
     await temp?.cleanup();
+  });
+
+  it("uses the receipt index for personal history across every source", async () => {
+    const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    const decisionId = randomUUID(), interactionId = randomUUID(), approvalId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Receipt read cost", issuePrefix: "RRC" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Routine task", createdByAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId });
+    await db.insert(decisions).values({ id: decisionId, companyId, originIssueId: issueId, originAgentId: agentId,
+      originRunId: runId, title: "Decision", body: "Choose", options: [], status: "expired",
+      expiresAt: new Date(), decidedAt: new Date(), signedSpec: "test", targetSnapshots: {} });
+    await db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId,
+      kind: "request_confirmation", status: "expired", resolvedAt: new Date(), payload: { version: 1, prompt: "Confirm?" } });
+    await db.insert(approvals).values({ id: approvalId, companyId, type: "request_board_approval",
+      status: "cancelled", payload: {}, decidedAt: new Date() });
+    await db.execute(sql`insert into activity_log (company_id, actor_id, action, entity_type, entity_id, details)
+      select ${companyId}::uuid, 'worker', 'issue.updated', 'issue', ${issueId}, '{}'
+      from generate_series(1, 5000)`);
+    const sources = [
+      { sourceKind: "decision", sourceId: decisionId },
+      { sourceKind: "issue_thread_interaction", sourceId: interactionId },
+      { sourceKind: "approval", sourceId: approvalId },
+    ];
+    await db.insert(activityLog).values(sources.map(source => ({ companyId, actorType: "user", actorId: "handler",
+      action: "attention.transferred", entityType: "issue", entityId: issueId,
+      details: { handledForUserId: "recipient", receipt: { ...source, outcome: "transferred",
+        issueId, title: "Transferred", actorUserId: "handler", transferredToUserId: "other" } } })));
+    await db.execute(sql`analyze activity_log`);
+    const statements: Array<{ sql: string; params: unknown[] }> = [];
+    const recorded = drizzle(db.$client, { schema: db._.fullSchema,
+      logger: { logQuery: (query, params) => statements.push({ sql: query, params }) } }) as unknown as typeof db;
+    for (const [userId, handledForMe] of [["handler", false], ["recipient", false], ["recipient", true]] as const) {
+      statements.length = 0;
+      const page = await decisionHistoryService(recorded).list(companyId, {
+        actor: { type: "board", userId }, userId, scope: "mine", handledForMe,
+      });
+      expect(new Set(page.items.map(item => item.sourceId))).toEqual(new Set(sources.map(source => source.sourceId)));
+      const queries = statements.filter(statement => statement.sql.includes('exists (')
+        && statement.sql.includes('from "activity_log"'));
+      expect(queries).toHaveLength(3);
+      for (const query of queries) {
+        const [result] = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query.sql}`, query.params as never[]);
+        type Plan = { "Node Type": string; "Relation Name"?: string; "Index Name"?: string; Plans?: Plan[] };
+        const activityNodes: Plan[] = [];
+        function visit(plan: Plan) {
+          if (plan["Relation Name"] === "activity_log") activityNodes.push(plan);
+          plan.Plans?.forEach(visit);
+        }
+        visit(result["QUERY PLAN"][0].Plan);
+        expect(activityNodes.length).toBeGreaterThan(0);
+        for (const plan of activityNodes) {
+          expect(plan["Node Type"]).not.toBe("Seq Scan");
+          if (plan["Node Type"] === "Bitmap Heap Scan") {
+            expect(plan.Plans?.filter(child => child["Node Type"] === "Bitmap Index Scan")).toEqual([expect.objectContaining({
+              "Node Type": "Bitmap Index Scan", "Index Name": "activity_log_company_handled_for_created_idx",
+            })]);
+          } else {
+            expect(plan["Index Name"]).toBe("activity_log_company_handled_for_created_idx");
+          }
+        }
+      }
+    }
   });
 
   it("projects mixed review verdicts into history instead of generic answers", async () => {

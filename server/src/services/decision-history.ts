@@ -187,6 +187,8 @@ function receiptSourceCondition(companyId: string, person: SQL, sourceKind: Deci
   return sql<boolean>`exists (
     select 1 from ${activityLog}
     where ${activityLog.companyId} = ${companyId}
+      and (${activityLog.details} ->> 'handledForUserId') IS NOT NULL
+      and (${activityLog.details} ->> 'handledForUserId') >= ''
       and ${person}
       and ((${activityLog.details} -> 'receipt' ->> 'sourceKind' = ${sourceKind}
         and ${activityLog.details} -> 'receipt' ->> 'sourceId' = ${sourceId}::text)
