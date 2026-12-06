@@ -180,12 +180,28 @@ export function telegramCallbackDataByteLength(
   );
 }
 
+/**
+ * The listed choices of a question whose form offers a written "Other" answer,
+ * for chat paths that cannot take that answer. Choice questions offer Other by
+ * default, so these paths keep the choices they showed before; the written
+ * answer stays available in Paperclip, which the published text links to.
+ */
+function listedChoicesQuestion(
+  interaction: AskUserQuestionsInteraction,
+  question: AskUserQuestionsQuestion | undefined,
+): AskUserQuestionsQuestion | undefined {
+  if (!question?.allowOther) return question;
+  if (!interaction.payload.questionSet?.questions.find(item => item.id === question.id)?.customAnswer) return question;
+  const options = question.options.filter(option => !option.freeText);
+  return options.length > 0 ? { ...question, allowOther: false, options } : question;
+}
+
 export function nativeChatQuestion(
   interaction: AskUserQuestionsInteraction,
   maxOptions = MAX_NATIVE_QUESTION_OPTIONS,
 ): AskUserQuestionsQuestion | null {
   if (interaction.payload.questions.length !== 1) return null;
-  const question = interaction.payload.questions[0];
+  const question = listedChoicesQuestion(interaction, interaction.payload.questions[0])!;
   if (
     question.selectionMode !== "single" ||
     question.allowOther === true ||
@@ -206,7 +222,7 @@ export function nativeChatCustomQuestion(interaction: AskUserQuestionsInteractio
 }
 
 export function nativeChatMultiQuestion(interaction: AskUserQuestionsInteraction): AskUserQuestionsQuestion | null {
-  const question = interaction.payload.questions[0];
+  const question = listedChoicesQuestion(interaction, interaction.payload.questions[0]);
   if (interaction.payload.questions.length !== 1 || !question || question.selectionMode !== "multi" || question.allowOther || question.options.length === 0 || question.options.length > 100 || question.options.some(option => option.freeText)) return null;
   return question;
 }

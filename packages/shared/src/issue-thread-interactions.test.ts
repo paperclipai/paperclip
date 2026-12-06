@@ -47,18 +47,22 @@ describe("issue thread interaction schemas", () => {
         { id: "multi", prompt: "Multi?", required: false, answerMode: "multi_select", options },
         { id: "off", prompt: "Off?", required: true, answerMode: "single_select", options, customAnswer: { enabled: false } },
         { id: "labelled", prompt: "Labelled?", required: true, answerMode: "single_select", options, customAnswer: { enabled: true, label: "Something else" } },
+        // Naming the default answer needs no enabled flag.
+        { id: "named", prompt: "Named?", required: true, answerMode: "single_select", options, customAnswer: { label: "Another team", placeholder: "Team name" } },
         { id: "text", prompt: "Text?", required: true, answerMode: "text" },
       ],
     } } });
     if (parsed.kind !== "ask_user_questions") throw new Error("expected questions");
     expect(parsed.payload.questionSet?.questions.map((question) => question.customAnswer)).toEqual([
-      { enabled: true }, { enabled: true }, undefined, { enabled: true, label: "Something else" }, undefined,
+      { enabled: true }, { enabled: true }, undefined, { enabled: true, label: "Something else" },
+      { enabled: true, label: "Another team", placeholder: "Team name" }, undefined,
     ]);
     expect(parsed.payload.questions).toMatchObject([
       { id: "default", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { id: "paperclip_custom_answer", label: "Other", freeText: true }] },
       { id: "multi", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { id: "paperclip_custom_answer", freeText: true }] },
       { id: "off", allowOther: false, options: [{ id: "yes" }, { id: "no" }] },
       { id: "labelled", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { label: "Something else", freeText: true }] },
+      { id: "named", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { label: "Another team", description: "Team name", freeText: true }] },
       { id: "text", options: [{ id: "paperclip_text_answer", freeText: true }] },
     ]);
     expect(askUserQuestionsPayloadSchema.parse(parsed.payload)).toEqual(parsed.payload);

@@ -327,6 +327,58 @@ describeEmbeddedPostgres(
       }
     });
 
+    // Choice questions offer a written Other answer by default. A chat app that
+    // cannot take that answer keeps the in-chat choices it showed before, and
+    // the written answer stays available in Paperclip.
+    it.each(["microsoft-teams", "discord", "telegram"] as const)("keeps %s answer buttons for a choice question with the default Other", async provider => {
+      const fixture = await seedBoundIssue([provider]);
+      const service = issueThreadInteractionService(db);
+      const interaction = await service.create({ id: fixture.issueId, companyId: fixture.companyId }, {
+        kind: "ask_user_questions",
+        payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+          id: "agent", prompt: "Which agent failed?", answerMode: "single_select", required: true,
+          options: [{ id: "codie", label: "Codie" }, { id: "claude", label: "Claude" }],
+        }] } },
+      }, { agentId: fixture.agentId });
+      if (interaction.kind !== "ask_user_questions") throw new Error("expected questions");
+      expect(interaction.payload.questionSet?.questions[0]?.customAnswer).toEqual({ enabled: true });
+      const [publication] = await publicationsForInteraction(fixture.companyId, interaction.id);
+      expect(publication.payload.card?.actions).toEqual([
+        expect.objectContaining({ type: "callback", label: "Codie" }),
+        expect.objectContaining({ type: "callback", label: "Claude" }),
+      ]);
+      expect(publication.payload.card?.body).toContain("You can also provide your own answer.");
+      expect(publication.payload.text).toContain(fixture.issueId);
+    });
+
+    it("keeps the Slack pick-several selection for a question with the default Other", async () => {
+      const fixture = await seedBoundIssue(["slack"]);
+      const service = issueThreadInteractionService(db);
+      const interaction = await service.create({ id: fixture.issueId, companyId: fixture.companyId }, {
+        kind: "ask_user_questions",
+        payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+          id: "agents", prompt: "Which agents failed?", answerMode: "multi_select", required: true,
+          options: [{ id: "codie", label: "Codie" }, { id: "claude", label: "Claude" }],
+        }] } },
+      }, { agentId: fixture.agentId });
+      const [publication] = await publicationsForInteraction(fixture.companyId, interaction.id);
+      expect(publication.payload.card?.selection).toMatchObject({ multiple: true, options: [{ label: "Codie" }, { label: "Claude" }] });
+    });
+
+    it.each(["slack", "microsoft-teams", "discord"] as const)("keeps the %s in-chat form for several choice questions with the default Other", async provider => {
+      const fixture = await seedBoundIssue([provider]);
+      const service = issueThreadInteractionService(db);
+      const interaction = await service.create({ id: fixture.issueId, companyId: fixture.companyId }, {
+        kind: "ask_user_questions",
+        payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: ["Codie", "Claude"].map(agent => ({
+          id: agent, prompt: `Convert ${agent}?`, answerMode: "single_select" as const, required: true,
+          options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+        })) } },
+      }, { agentId: fixture.agentId });
+      const [publication] = await publicationsForInteraction(fixture.companyId, interaction.id);
+      expect(publication.payload.card?.actions).toEqual([expect.objectContaining({ type: "callback", label: "Respond" })]);
+    });
+
     it.each([100, 101, 128])("preserves the complete response path for %i choices plus Other", async count => {
       const fixture = await seedBoundIssue(["slack"]);
       const service = issueThreadInteractionService(db);

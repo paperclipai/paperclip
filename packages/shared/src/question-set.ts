@@ -9,7 +9,8 @@ function syntheticOptionId(existing: readonly string[], preferred: string): stri
 
 /**
  * New choice questions offer a written "Other" answer unless the author sends
- * `customAnswer: { enabled: false }`. This runs on untrusted creation input,
+ * `customAnswer: { enabled: false }`; a `customAnswer` with only a label or
+ * placeholder names that answer. This runs on untrusted creation input,
  * before validation, so the stored form always states its choice explicitly.
  */
 export function applyQuestionSetCreationDefaults(value: unknown): unknown {
@@ -24,10 +25,14 @@ export function applyQuestionSetCreationDefaults(value: unknown): unknown {
       if (entry.answerMode !== "single_select" && entry.answerMode !== "multi_select") return question;
       if (entry.customAnswer === undefined) return { ...entry, customAnswer: { enabled: true } };
       const custom = entry.customAnswer;
-      if (custom && typeof custom === "object" && (custom as Record<string, unknown>).enabled === false) {
+      if (!custom || typeof custom !== "object" || Array.isArray(custom)) return question;
+      const enabled = (custom as Record<string, unknown>).enabled;
+      if (enabled === false) {
         const { customAnswer: _off, ...rest } = entry;
         return rest;
       }
+      // A label or placeholder alone names the default answer.
+      if (enabled === undefined) return { ...entry, customAnswer: { ...custom, enabled: true } };
       return question;
     }),
   };

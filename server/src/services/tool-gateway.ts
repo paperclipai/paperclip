@@ -101,7 +101,7 @@ import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { inferToolRisk } from "./tool-risk-inference.js";
 import { executePluginConnectionTool as executePluginConnectionWorkerTool, pluginCatalogEntryCurrent, pluginConnectionIdentity, pluginConnectionToolTimeoutMs, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "./plugin-connector-runtime.js";
-import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
+import { questionSetToAskUserQuestionsPayload, requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactSensitiveText } from "../redaction.js";
 import { collectSensitiveStringValues } from "../middleware/redact-sensitive.js";
@@ -7191,7 +7191,10 @@ export function createToolGatewayService(
         summary: built.questionSet.description,
         continuationPolicy: "wake_assignee",
         resolverPolicy: "human_only",
-        payload: { version: 1, supersedeOnUserComment: false, questionSet: built.questionSet },
+        // Send the explicit stored form so the card gets no default written
+        // "Other" answer: the app accepts only its own values, and
+        // elicitationContent drops a typed answer on a choice field.
+        payload: { ...questionSetToAskUserQuestionsPayload(built.questionSet), supersedeOnUserComment: false },
       },
       { agentId: input.agentId },
       // Each provider question is independent: a new one must never expire
