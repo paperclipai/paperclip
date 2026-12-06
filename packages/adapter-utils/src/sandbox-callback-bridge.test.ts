@@ -1629,6 +1629,8 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/issues" },
       { method: "GET", path: "/api/companies/co-1/projects" },
       { method: "GET", path: "/api/companies/co-1/goals" },
+      { method: "POST", path: "/api/companies/co-1/goals" },
+      { method: "PATCH", path: "/api/goals/goal-1" },
       { method: "GET", path: "/api/companies/co-1/org" },
       { method: "GET", path: "/api/companies/co-1/approvals" },
       { method: "GET", path: "/api/companies/co-1/routines" },
@@ -1747,6 +1749,12 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/approvals/ap-1/approve" },
       { method: "POST", path: "/api/approvals/ap-1/reject" },
       { method: "POST", path: "/api/companies/co-1/logo" },
+      { method: "DELETE", path: "/api/goals/goal-1" },
+      { method: "PUT", path: "/api/goals/goal-1" },
+      // Only the two documented goal-write shapes are admitted; the reversed
+      // method/path pairings must stay denied.
+      { method: "POST", path: "/api/goals/goal-1" },
+      { method: "PATCH", path: "/api/companies/co-1/goals" },
       { method: "GET", path: "/api/companies/co-1/secrets" },
       { method: "PATCH", path: "/api/secrets/secret-1" },
     ];
