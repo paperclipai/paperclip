@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { hostname } from "node:os";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -25,6 +26,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+import { currentProcessSpaceHash, currentProcessStartedAtMs } from "../services/controller-process-identity.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { PROCESS_IDENTITY_RECORDED } from "../services/native-local-process-stop.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "../services/native-runtime/status-arbiter.js";
 import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
 
@@ -49,7 +53,7 @@ describeEmbeddedPostgres("release_run_resources stop receipt", () => {
 
   afterAll(async () => temporary?.cleanup());
 
-  async function seedRunCancellation(processPid: number) {
+  async function seedRunCancellation(processPid: number, processStartedAt: Date, processHostHash: string) {
     const issueId = randomUUID();
     const runId = randomUUID();
     const contractId = randomUUID();
@@ -75,7 +79,8 @@ describeEmbeddedPostgres("release_run_resources stop receipt", () => {
       runtimeModeResolvedAt: new Date(),
       processPid,
       processGroupId: processPid,
-      processStartedAt: new Date(),
+      processStartedAt,
+      processHostHash,
       nativeIssueId: issueId,
       contextSnapshot: { issueId },
       completionContractId: contractId,
@@ -92,6 +97,9 @@ describeEmbeddedPostgres("release_run_resources stop receipt", () => {
         },
       },
     });
+    await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: PROCESS_IDENTITY_RECORDED,
+      payload: { targetKind: "local", hostname: hostname(), processPid, processGroupId: processPid,
+        processStartedAt: processStartedAt.toISOString() } });
     await db.insert(completionContracts).values({
       id: contractId,
       companyId,
@@ -193,9 +201,10 @@ describeEmbeddedPostgres("release_run_resources stop receipt", () => {
     return child.pid!;
   }
 
-  it.each(["exited", "alive"] as const)("records a stop receipt before releasing an %s local process", async (state) => {
-    const pid = state === "exited" ? await exitedPid() : process.pid;
-    const seeded = await seedRunCancellation(pid);
+  it.each(["exited", "alive", "elsewhere"] as const)("records a stop receipt only before releasing a local process that this host proves stopped (%s)", async (state) => {
+    const pid = state === "alive" ? process.pid : await exitedPid();
+    const startedAt = state === "alive" ? new Date((await currentProcessStartedAtMs())!) : new Date(Date.now() - 60_000);
+    const seeded = await seedRunCancellation(pid, startedAt, state === "elsewhere" ? "another-pid-space" : currentProcessSpaceHash());
 
     await commitNativeStatusDecision({
       db,

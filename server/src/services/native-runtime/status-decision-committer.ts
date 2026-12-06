@@ -12,7 +12,7 @@ import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finaliza
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
-import { recordNativeLocalProcessStopInTransaction } from "../native-local-process-stop.js";
+import { recordedLocalExecutionStopped, recordNativeLocalProcessStopInTransaction } from "../native-local-process-stop.js";
 import { readPreservedNativeResultFinalization, type PreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
@@ -996,7 +996,7 @@ async function materializeDecisionEffect(input: {
       .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId))))
       .some((lease) => lease.provider !== "local");
     const processReleased = remote || (!run.processPid && !run.processGroupId) ||
-      await recordNativeLocalProcessStopInTransaction(input.tx, run);
+      (await recordedLocalExecutionStopped(input.tx, run) && await recordNativeLocalProcessStopInTransaction(input.tx, run));
     const [released] = await input.tx
       .update(heartbeatRuns)
       .set({
