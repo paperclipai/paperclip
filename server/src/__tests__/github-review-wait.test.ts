@@ -8,6 +8,8 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { captureReviewWaitQueries, seedGitHubReviewWait, setGitHubReviewAssessment,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";
 import { readInheritedGitHubReviewWait, readInheritedGitHubReviewWaits } from "../services/chat-channels/github/review-wait.js";
+import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
+import { HttpError } from "../errors.js";
 
 const reviewWaitChanges = ["disabled", "inactive", "review_state", "review_agent", "repository", "repository_id",
   "thread", "publication", "identity", "endpoint_agent", "company"] as const;
@@ -272,6 +274,85 @@ describe("inherited GitHub review wait projection", () => {
     // Single recursive provenance statement + single combined review/publication statement,
     // regardless of 3-hop chains or cycles.
     expect(batch.sql).toHaveLength(2);
+
+    // Direct parity between `chatRunSourceMessageIds` and `chatRunSourceMessageId`
+    // across `provider`, `allowLegacyWakeComment`, and exact 403 messages.
+    const legacyParentRunId = randomUUID();
+    const legacyParentCtxId = randomUUID();
+    const legacyChildRunId = randomUUID();
+    const legacyChildCtxId = randomUUID();
+    const boardClearsLegacyRunId = randomUUID();
+    const boardClearsLegacyCtxId = randomUUID();
+    const noCtxLegacyRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: legacyParentRunId, companyId, agentId,
+        nativeIssueId: hop3.issueId, responsibleUserId: "operator", status: "succeeded",
+        contextSnapshot: { wakeCommentId: "legacy-parent-comment" },
+      },
+      {
+        id: legacyChildRunId, companyId, agentId,
+        nativeIssueId: hop3.issueId, responsibleUserId: "operator", status: "succeeded",
+        contextSnapshot: {},
+      },
+      {
+        id: boardClearsLegacyRunId, companyId, agentId,
+        nativeIssueId: hop3.issueId, responsibleUserId: "operator", status: "succeeded",
+        contextSnapshot: { wakeCommentId: "should-be-cleared-by-board-comment" },
+      },
+      {
+        id: noCtxLegacyRunId, companyId, agentId,
+        nativeIssueId: hop3.issueId, responsibleUserId: "operator", status: "succeeded",
+        contextSnapshot: { wakeCommentId: "legacy-no-ctx-comment" },
+      },
+    ]);
+    await db.insert(runIdentityContexts).values([
+      {
+        id: legacyParentCtxId, companyId, runId: legacyParentRunId,
+        revision: 1, responsibleUserId: "operator", cause: "board", correlationId: "legacy-parent", status: "accepted",
+      },
+      {
+        id: legacyChildCtxId, companyId, runId: legacyChildRunId,
+        revision: 1, responsibleUserId: "operator", parentContextId: legacyParentCtxId, cause: "board", correlationId: "legacy-child", status: "accepted",
+      },
+      {
+        id: boardClearsLegacyCtxId, companyId, runId: boardClearsLegacyRunId,
+        revision: 1, responsibleUserId: "operator", messageId: hop3MidCommentId, cause: "board", correlationId: "board-clears-legacy", status: "accepted",
+      },
+    ]);
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: legacyChildCtxId }).where(eq(heartbeatRuns.id, legacyChildRunId));
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: boardClearsLegacyCtxId }).where(eq(heartbeatRuns.id, boardClearsLegacyRunId));
+    const [legacyChildRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, legacyChildRunId));
+    const [boardClearsLegacyRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, boardClearsLegacyRunId));
+    const [noCtxLegacyRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, noCtxLegacyRunId));
+
+    const allOriginRuns = [...runs, legacyChildRun!, boardClearsLegacyRun!, noCtxLegacyRun!];
+    const normalizeOrigin = (value: { messageId: string | null } | { forbidden: HttpError }) =>
+      "forbidden" in value ? { forbidden: value.forbidden.message } : value;
+    const singleOrigin = async (
+      run: typeof allOriginRuns[number],
+      opts: Parameters<typeof chatRunSourceMessageIds>[2],
+    ) => {
+      try {
+        return { messageId: await chatRunSourceMessageId(db, run, opts) };
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 403) return { forbidden: error.message };
+        throw error;
+      }
+    };
+
+    for (const opts of [
+      { provider: "github" as const },
+      { provider: "github" as const, allowLegacyWakeComment: true },
+      {},
+      { allowLegacyWakeComment: true },
+    ]) {
+      const expectedOrigins = [];
+      for (const run of allOriginRuns) expectedOrigins.push(await singleOrigin(run, opts));
+      const batchedOrigins = await withStatements(db, () => chatRunSourceMessageIds(db, allOriginRuns, opts));
+      expect(batchedOrigins.result.map(normalizeOrigin)).toEqual(expectedOrigins);
+      expect(batchedOrigins.sql).toHaveLength(1);
+    }
   });
 
   it("binds each call afresh while reusing the compiled query", async () => {

@@ -421,6 +421,17 @@ function resolvePrincipalMembershipRequirement(
     : { kind: "allow" };
 }
 
+/** SQL user-id selector matching `resolvePrincipalMembershipRequirement` for
+ * the consolidated read-mode membership prefetch join; keep in sync with the
+ * helper above. */
+function principalMembershipUserIdSql() {
+  return sql<string | null>`case
+    when ${chatIdentityLinks.status} = 'linked' then ${chatIdentityLinks.paperclipUserId}
+    when ${chatEndpoints.allowUnlinkedPeople} then ${chatEndpoints.sponsorUserId}
+    else null
+  end`;
+}
+
 async function authorizeSpekoPrincipal(
   tx: Db,
   endpoint: AuthorizationEndpoint,
@@ -971,11 +982,7 @@ export async function authorizeChatConversationsForBoundRuns(
         sql`${chatEndpoints.provider} <> 'speko'`,
         eq(companyMemberships.companyId, companyId),
         sql`${companyMemberships.principalType} = 'user'`,
-        sql`${companyMemberships.principalId} = case
-          when ${chatIdentityLinks.status} = 'linked' then ${chatIdentityLinks.paperclipUserId}
-          when ${chatEndpoints.allowUnlinkedPeople} then ${chatEndpoints.sponsorUserId}
-          else null
-        end`,
+        sql`${companyMemberships.principalId} = ${principalMembershipUserIdSql()}`,
       ),
     )
     .where(
