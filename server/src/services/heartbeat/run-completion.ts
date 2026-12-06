@@ -1736,9 +1736,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // bootstrap budget; the worker is restarted or replaced meanwhile.
     const pluginWorkerUnavailableFailure = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findPluginWorkerUnavailableError(outerErr) : null;
-    // Retryable pre-dispatch workspace storage failures (`storage_pending` and
-    // `remote_incomplete`) retry the same workspace within the bootstrap budget;
-    // an updating runtime (`runtime_updating`) waits in its own lane.
+    // Retryable pre-dispatch workspace storage failures (`storage_pending`,
+    // `remote_incomplete` and a provider call that timed out) retry the same
+    // workspace within the bootstrap budget; an updating runtime
+    // (`runtime_updating`) waits in its own lane.
     const workspaceStorageRetryCode = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null
       ? findRetryableWorkspaceStorageSetupCode(outerErr) : null;
