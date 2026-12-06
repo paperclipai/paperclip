@@ -1049,7 +1049,12 @@ export async function saveRemoteWorkspace(input: {
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
     if (boundary === "final" && captured && (captured.usedReadOnlyFallback
       || (typeof captured.sandboxAvailableBytes === "number" && captured.sandboxAvailableBytes < REUSABLE_SANDBOX_MIN_FREE_BYTES))) {
-      await retireLowSpaceReusableSandbox(input.db, input.lease, input.runId);
+      await retireLowSpaceReusableSandbox(
+        input.db,
+        input.lease,
+        input.runId,
+        captured.usedReadOnlyFallback ? "sandbox_disk_full" : "sandbox_low_space",
+      );
     }
     return { snapshotId: saved.id, generation: saved.generation, sha256: saved.sha256, savedAt: at.toISOString(),
       ...(unchanged ? { unchanged: true as const } : {}) };

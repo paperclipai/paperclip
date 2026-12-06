@@ -19,6 +19,8 @@ const HOME_CACHE_RELATIVE_PATHS = [
   ".cargo/registry/cache",
 ] as const;
 
+const DEFAULT_HOME_PREFIX_ALLOWLIST = ["/home/", "/root"] as const;
+
 /**
  * Reclaims well-known regenerable package-manager caches and untracked dependency
  * directories (the exact dependency directories workspace snapshots already exclude)
@@ -26,8 +28,10 @@ const HOME_CACHE_RELATIVE_PATHS = [
  *
  * Safety invariants:
  * - Managed sandboxes only (`target.transport === "sandbox"`); never touches a local host.
- * - Never follows symlinks and never modifies `.git`, `.paperclip-runtime`, sessions, or tracked files.
- * - Needs zero free disk space (performs only stat/readdir/git-ls-files/rm).
+ * - Resolves every candidate with `realpath` and verifies canonical equality (`real === target`),
+ *   so symlinked ancestors or leaf symlinks can never redirect deletion outside the intended path.
+ * - Uses the nearest enclosing Git repository for tracked-file checks, failing closed on any error.
+ * - Needs zero free disk space (performs only stat/realpath/readdir/git-ls-files/rm).
  */
 const RECLAIM_MANAGED_SANDBOX_CACHES_SCRIPT = String.raw`
 const fs = require("node:fs/promises");
@@ -58,26 +62,34 @@ const safeRealDir = async (dir) => {
   return real === dir ? real : null;
 };
 
-const removeIfRealDir = async (target, label, removed) => {
-  const st = await fs.lstat(target).catch(() => null);
-  if (!st || !st.isDirectory() || st.isSymbolicLink()) return;
-  await fs.rm(target, { recursive: true, force: true }).catch(() => null);
-  const after = await fs.lstat(target).catch(() => null);
+const overlaps = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+
+const removeIfCanonicalDir = async (target, label, removed, forbiddenRoot) => {
+  // Requiring realpath(target) === target guarantees neither target nor any
+  // ancestor component is a symlink.
+  const real = await safeRealDir(target);
+  if (!real) return;
+  if (forbiddenRoot && overlaps(real, forbiddenRoot)) return;
+  await fs.rm(real, { recursive: true, force: true }).catch(() => null);
+  const after = await fs.lstat(real).catch(() => null);
   if (!after) removed.push(label);
 };
 
 (async () => {
   const remoteCwd = process.argv[1];
+  const allowedHomePrefixes = JSON.parse(process.argv[2] || "[]");
   const cwdReal = await safeRealDir(remoteCwd);
   const removed = [];
 
   // 1. Reclaim well-known package-manager caches under $HOME (strictly outside remoteCwd).
   const home = await safeRealDir(os.homedir());
-  if (home && (home.startsWith("/home/") || home === "/root") && (!cwdReal || (home !== cwdReal && !home.startsWith(cwdReal + "/")))) {
+  const homeAllowed = Boolean(home) && allowedHomePrefixes.some((prefix) =>
+    prefix.endsWith("/") ? home.startsWith(prefix) : home === prefix || home.startsWith(prefix + "/")
+  );
+  if (home && homeAllowed && (!cwdReal || !overlaps(home, cwdReal))) {
     for (const rel of homeCachePaths) {
       const candidate = path.join(home, rel);
-      if (cwdReal && (candidate === cwdReal || candidate.startsWith(cwdReal + "/") || cwdReal.startsWith(candidate + "/"))) continue;
-      await removeIfRealDir(candidate, "~/" + rel, removed);
+      await removeIfCanonicalDir(candidate, "~/" + rel, removed, cwdReal);
     }
   }
 
@@ -90,7 +102,9 @@ const removeIfRealDir = async (target, label, removed) => {
       const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
       if (!entries) return;
       const names = entries.map((e) => e.name);
-      const currentRepo = !repoRoot && names.includes(".git") ? dir : repoRoot;
+      // Always switch to the nearest enclosing Git repository so nested checkouts
+      // check tracked files against their own Git index, never an outer repo.
+      const currentRepo = names.includes(".git") ? dir : repoRoot;
       for (const entry of entries) {
         if (++scanned > MAX_SCAN_ENTRIES) return;
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
@@ -108,7 +122,7 @@ const removeIfRealDir = async (target, label, removed) => {
             if (tracked !== false) continue;
           }
           const relToCwd = path.relative(cwdReal, full).split(path.sep).join("/");
-          await removeIfRealDir(full, relToCwd, removed);
+          await removeIfCanonicalDir(full, relToCwd, removed, null);
           continue;
         }
         await visit(full, depth + 1, currentRepo);
@@ -128,15 +142,17 @@ export async function reclaimManagedSandboxCaches(input: {
   target: RemoteWorkspaceTarget;
   assertOwned: () => Promise<void>;
   runId?: string;
+  homePrefixAllowlist?: readonly string[];
 }): Promise<ManagedSandboxCacheReclaimResult> {
   if (input.target.transport !== "sandbox" || !input.target.runner) {
     return { changed: false, confirmed: true, removedPaths: [] };
   }
   await input.assertOwned();
+  const allowlist = input.homePrefixAllowlist ?? DEFAULT_HOME_PREFIX_ALLOWLIST;
   try {
     const response = await input.target.runner.execute({
       command: "node",
-      args: ["-e", RECLAIM_MANAGED_SANDBOX_CACHES_SCRIPT, input.target.remoteCwd],
+      args: ["-e", RECLAIM_MANAGED_SANDBOX_CACHES_SCRIPT, input.target.remoteCwd, JSON.stringify(allowlist)],
       cwd: input.target.remoteCwd,
       bypassSession: true,
       env: { NODE_OPTIONS: "", NODE_PATH: "" },

@@ -381,7 +381,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {
-              if (workspaceSaveRestCause(error) !== "sandbox_disk_full") throw error;
+              const isReadOnlyCaptureTimeout = error instanceof Error
+                && /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=timed_out transport=transport_timeout(?: |$)/.test(error.message);
+              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isReadOnlyCaptureTimeout) throw error;
               let reclaimed = false;
               try {
                 const reclaim = await reclaimInactiveNativeProviderCache({ db, companyId: input.companyId,
