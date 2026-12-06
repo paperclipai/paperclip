@@ -3262,4 +3262,59 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shares task-index and mention-pool 30s throttle clocks across distinct clientForEvent mode wrappers", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, companyId);
+      const listIndexKey = queryKeys.issues.listIndex(companyId);
+      const mentionPoolKey = queryKeys.issues.mentionPool(companyId);
+
+      // Slow 5s reads so a second event in a different mode arrives while the first read is still in flight.
+      const listIndexFetch = vi.fn(() => new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 5_000)));
+      const mentionPoolFetch = vi.fn(() => new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 5_000)));
+      const unsubIndex = new QueryObserver(client, { queryKey: listIndexKey, queryFn: listIndexFetch, staleTime: 30_000 }).subscribe(() => {});
+      const unsubPool = new QueryObserver(client, { queryKey: mentionPoolKey, queryFn: mentionPoolFetch, staleTime: 30_000 }).subscribe(() => {});
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(listIndexFetch).toHaveBeenCalledTimes(1);
+      expect(mentionPoolFetch).toHaveBeenCalledTimes(1);
+
+      // Move past the 30s window so the first event triggers an immediate trailing refresh (which takes 5s).
+      await vi.advanceTimersByTimeAsync(31_000);
+      const calmClient = batcher.clientForEvent({ useCalmAttention: true, useCalmInboxMine: true });
+      const promptClient = batcher.clientForEvent({ useCalmAttention: false, useCalmInboxMine: false });
+
+      // Event 1 via calmClient schedules the refresh for both task-index and mention-pool.
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        calmClient,
+        companyId,
+        { entityType: "issue", entityId: "outside-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+        actor,
+        { calmAttention: true, inboxMineUrgency: "none", toastEligible: false },
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Event 2 via a DIFFERENT mode wrapper arrives while the 5s refresh from Event 1 is still in flight.
+      __liveUpdatesTestUtils.invalidateActivityQueries(
+        promptClient,
+        companyId,
+        { entityType: "issue", entityId: "outside-2", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+        actor,
+        { calmAttention: false, inboxMineUrgency: "ambient", toastEligible: true },
+      );
+
+      // Over the next 20s (still within the 30s window), neither query should refetch a second time.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(listIndexFetch).toHaveBeenCalledTimes(2);
+      expect(mentionPoolFetch).toHaveBeenCalledTimes(2);
+
+      unsubIndex();
+      unsubPool();
+      batcher.dispose();
+      client.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1078,7 +1078,8 @@ function refreshMentionPoolForActivity(
   }
   const pool = queryClient.getQueryData<Issue[]>(queryKey);
   if (!pool) return;
-  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  const cache = queryClient.getQueryCache();
+  const query = cache.find({ queryKey, exact: true });
   if (!query) return;
   // A pending invalidation (for example a rename while the picker was closed)
   // must survive: writing data would clear it and make the old list look fresh.
@@ -1103,10 +1104,10 @@ function refreshMentionPoolForActivity(
     }
     return;
   }
-  let refresh = mentionPoolRefreshes.get(queryClient);
+  let refresh = mentionPoolRefreshes.get(cache);
   if (!refresh) {
     refresh = new Map();
-    mentionPoolRefreshes.set(queryClient, refresh);
+    mentionPoolRefreshes.set(cache, refresh);
   }
   const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
   refresh.set(companyId, state);
@@ -1135,16 +1136,17 @@ function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string
     queryClient.invalidateQueries({ queryKey, exact: true });
     return;
   }
-  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  const cache = queryClient.getQueryCache();
+  const query = cache.find({ queryKey, exact: true });
   if (!query) return;
   if (query.getObserversCount() === 0) {
     queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
     return;
   }
-  let refresh = taskIndexRefreshes.get(queryClient);
+  let refresh = taskIndexRefreshes.get(cache);
   if (!refresh) {
     refresh = new Map();
-    taskIndexRefreshes.set(queryClient, refresh);
+    taskIndexRefreshes.set(cache, refresh);
   }
   const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
   refresh.set(companyId, state);
