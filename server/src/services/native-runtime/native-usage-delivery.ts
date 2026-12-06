@@ -5,6 +5,7 @@ import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import type { NativeExecutionInput, PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { priceAnthropicReceipt } from "../anthropic-pricing.js";
 import { priceCodexReceipt } from "../codex-pricing.js";
+import { priceVertexGeminiReceipt } from "../vertex-gemini-pricing.js";
 import { liveRunUsageCostCents } from "../budget-live-usage.js";
 import { receiptFingerprint } from "../receipt-fingerprint.js";
 import { persistUsageReceipt, type UsageReceiptEnvelope } from "../usage-receipts.js";
@@ -101,8 +102,8 @@ async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput,
   // With no finished run in this session, the delivering run is the only owner
   // left. Its own delta already excludes this usage, so it is never counted twice.
   const owner = exact ?? runs[0] ?? { id: input.runId };
-  const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: input.provider.model ?? "unknown", usage, usageBasis: "per_run",
-    complete: true, costUsd: nativeUsageCostUsd(measured, input.provider) ?? null }));
+  const receipt = priceVertexGeminiReceipt(priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: input.provider.model ?? "unknown", usage, usageBasis: "per_run",
+    complete: true, costUsd: nativeUsageCostUsd(measured, input.provider) ?? null })));
   await persistUsageReceipt(db, { schema: "paperclip/accounting-receipt/v1", id: uuid(`${owner.id}:${input.runnerInstanceId}:${event.sourceEventId}`),
     companyId: input.companyId, runId: owner.id, adapterType: "paperclip_runner", sourceId: uuid(`late:${owner.id}:${input.runId}:${input.runnerInstanceId}`),
     sequence: event.sourceSeq, receivedAt: event.emittedAt, receipt,
@@ -195,7 +196,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
         receivedAt: event.emittedAt, producerEvent: fact, receipt: { complete: false } };
       const snapshot = observe(envelope);
       const usage = normalizeNativeUsage(snapshot.usage, { inputIncludesCacheReads: input.provider.kind === "codex" });
-      envelope.receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing,
+      envelope.receipt = priceVertexGeminiReceipt(priceAnthropicReceipt(priceCodexReceipt({ ...input.billing,
         model: input.provider.model ?? "unknown", usage, usageBasis: "per_run", complete: snapshot.complete && usage !== undefined,
         ...(typeof snapshot.usage?.providerRequestId === "string" ? { providerRequestId: snapshot.usage.providerRequestId } : {}),
         costUsd: usage ? nativeUsageCostUsd(snapshot.usage, input.provider) ?? null : null,
@@ -205,7 +206,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
         ...(snapshot.usage?.accountingUsageLost === true ? { pricingProvenance: {
           source: typeof snapshot.usage.accountingCostUsdExact === "string" ? "provider_reported" as const : "unknown" as const,
           version: "accounting-receipt/v1", evidence: NATIVE_LOST_TURN_USAGE_EVIDENCE } } : {}),
-      }));
+      })));
       envelope.liveCostCents = liveRunUsageCostCents(envelope.receipt as AdapterUsageCheckpoint);
       pending = envelope;
     }

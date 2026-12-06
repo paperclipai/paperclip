@@ -6,6 +6,9 @@ const API_KEY_NAMES: Readonly<Record<string, readonly string[]>> = {
   anthropic: ["ANTHROPIC_API_KEY"],
   deepseek: ["DEEPSEEK_API_KEY"],
   google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+  // Vertex AI has no subscription plan: an explicitly configured service
+  // account credential bills the Google Cloud project per token.
+  "google-vertex": ["GOOGLE_APPLICATION_CREDENTIALS"],
   xai: ["XAI_API_KEY"],
   groq: ["GROQ_API_KEY"],
   opencode: ["OPENCODE_API_KEY"],
