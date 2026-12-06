@@ -605,6 +605,8 @@ type IssueCommentRunLogAttributionRun = {
   logContent: string;
 };
 
+const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 type DerivedIssueCommentAttribution = {
   derivedAuthorAgentId: string;
   derivedCreatedByRunId: string;
@@ -13434,6 +13436,7 @@ export function issueService(db: Db) {
     },
 
     getComment: async (commentId: string) => {
+      if (!CANONICAL_UUID_PATTERN.test(commentId)) return null;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
       const comment = await db
         .select()
