@@ -24,7 +24,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SETUP_TOKEN_SESSION_NOT_FOUND,
   SETUP_TOKEN_PROVIDER_UNSUPPORTED,
-  isTerminalSessionState,
+  SETUP_TOKEN_ACTIVE_STATES,
   type SetupTokenCleanupRecord,
   type SetupTokenCleanupStore,
   type SetupTokenLeaseManager,
@@ -302,7 +302,7 @@ function buildTransport(opts: { onSubmit?: "complete" | "throw" | "pending" } = 
           row.companyId === key.companyId &&
           row.ownerUserId === key.ownerUserId &&
           row.adapterType === key.adapterType &&
-          !isTerminalSessionState(row.state) &&
+          SETUP_TOKEN_ACTIVE_STATES.includes(row.state) &&
           row.deadline > now
         ) {
           return { ...row };
@@ -989,7 +989,7 @@ describe("company-and-environment setup-token route — strict request contract"
     const res = await startCompanySession(app, {
       environmentId: ENVIRONMENT_ID,
       adapterType: "claude_local",
-      agentId: "44444444-4444-4444-8444-444444444444",
+      unknownField: "unsupported",
     });
     expect(res.status).toBe(400);
     expect(transport.records).toEqual([]);

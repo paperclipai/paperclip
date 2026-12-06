@@ -1,12 +1,15 @@
+import { persistHeartbeatRunProcessMetadata } from "../services/heartbeat/run-lifecycle.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   subscribeDatabaseWork,
   costEvents,
   activityLog,
   agents,
+  agentWakeupRequests,
   companies,
   completionContracts,
   createDb,
@@ -28,7 +31,13 @@ vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClien
 
 import { heartbeatService } from "../services/heartbeat.ts";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
-import { recoveryService } from "../services/recovery/service.ts";
+import {
+  ISSUE_TERMINAL_MIN_RUN_AGE_MS,
+  recoveryService,
+} from "../services/recovery/service.ts";
+
+const orphanedRunStartedAt = () =>
+  new Date(Date.now() - ISSUE_TERMINAL_MIN_RUN_AGE_MS - 5_000);
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_STALE_LOCK_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -63,6 +72,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     await db.delete(heartbeatRuns);
     await db.delete(completionContracts);
     await db.delete(issues);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -72,7 +82,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     await tempDb?.cleanup();
   });
 
-  async function seed() {
+  async function seed(options?: { runningRunStartedAt?: Date }) {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const failedRunId = randomUUID();
@@ -110,7 +120,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
         agentId,
         status: "running",
         invocationSource: "manual",
-        startedAt: new Date(),
+        startedAt: options?.runningRunStartedAt ?? new Date(),
       },
     ]);
 
@@ -125,21 +135,61 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     await db.update(heartbeatRuns).set({ processPid: 2_000_000_000,
       contextSnapshot: { issueId, explicitUserContinuation: { previousRunId: failedRunId, commentId: randomUUID() } },
     }).where(eq(heartbeatRuns.id, runningRunId));
-    const beforeOrphanedRunTerminalWrite = vi.fn(async () => {
+    // The sweep hands the legacy run to the one lost-process settle path;
+    // finalization wins that race and records the run timed out.
+    const settleLostRunProcess = vi.fn(async () => {
       await db.update(heartbeatRuns).set({ status: "timed_out", finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, runningRunId));
     });
     const settleExplicitContinuationRetry = vi.fn(async () => {});
-    const result = await recoveryService(db, { enqueueWakeup: vi.fn(), beforeOrphanedRunTerminalWrite,
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(), settleLostRunProcess,
       ...(withSettler ? { settleExplicitContinuationRetry } : {}),
     }).sweepStaleIssueLocks();
-    expect(beforeOrphanedRunTerminalWrite).toHaveBeenCalledOnce();
-    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+    expect(settleLostRunProcess).toHaveBeenCalledOnce();
+    // The sweep reads the outcome back and never clears the retry's lock.
+    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [runningRunId] });
     expect(settleExplicitContinuationRetry).toHaveBeenCalledTimes(withSettler ? 1 : 0);
     if (withSettler) expect(settleExplicitContinuationRetry).toHaveBeenCalledWith(expect.objectContaining({
       id: runningRunId, status: "timed_out",
     }));
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(runningRunId);
+  });
+
+  // Section E: clearing a stale lock is a hold-release event. A message saved
+  // behind the lock is made due at once instead of waiting out its backoff.
+  it("promotes a message saved behind a stale lock when the sweep clears it", async () => {
+    const { companyId, agentId, failedRunId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Saved behind a stale lock", status: "in_progress",
+      priority: "high", assigneeAgentId: agentId, checkoutRunId: failedRunId, executionRunId: failedRunId });
+    const [saved] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+      status: "deferred_issue_execution", requestedByActorType: "user", updatedAt: new Date(),
+      payload: { issueId, executionWait: { reason: "company.inactive", trigger: "pause_lifted" } } }).returning();
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn() }).sweepStaleIssueLocks({ companyId, issueId });
+    expect(result.issueIds).toEqual([issueId]);
+    const [after] = await db.select({ updatedAt: agentWakeupRequests.updatedAt }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, saved.id));
+    expect(after.updatedAt.getTime()).toBeLessThanOrEqual(Date.now() - 29_000);
+  });
+
+  it("does not promote a saved message when the guarded clear keeps the lock", async () => {
+    const { companyId, agentId, failedRunId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Lock taken back", status: "in_progress",
+      priority: "high", assigneeAgentId: agentId, checkoutRunId: failedRunId, executionRunId: failedRunId });
+    const savedAt = new Date();
+    const [saved] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+      status: "deferred_issue_execution", requestedByActorType: "user", updatedAt: savedAt,
+      payload: { issueId, executionWait: { reason: "company.inactive", trigger: "pause_lifted" } } }).returning();
+    // A resume returns the run to running after the sweep read it.
+    const beforeStaleLockClear = vi.fn(async () => {
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, failedRunId));
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(), beforeStaleLockClear }).sweepStaleIssueLocks({ companyId, issueId });
+    expect(result.issueIds).toEqual([]);
+    const [after] = await db.select({ updatedAt: agentWakeupRequests.updatedAt }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, saved.id));
+    expect(after.updatedAt.getTime()).toBe(savedAt.getTime());
   });
 
   it("clears lock columns when checkoutRunId points at a terminal heartbeat run", async () => {
@@ -185,6 +235,23 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     );
   });
 
+  it.each(["in_progress", "done"] as const)("waits for a live executor to settle its run before clearing the lock of a %s task", async status => {
+    const { companyId, agentId, failedRunId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Executor still settling", status,
+      priority: "high", assigneeAgentId: agentId, executionRunId: failedRunId, executionLockedAt: new Date() });
+    const deadlines: number[] = [];
+    const whileLive = await recoveryService(db, { enqueueWakeup: vi.fn(), liveRunExecutions: new Set([failedRunId]) })
+      .sweepStaleIssueLocks({ companyId, issueId, onDeferredDeadline: at => deadlines.push(at) });
+    expect(whileLive.issueIds).toEqual(status === "done" ? [issueId] : []);
+    expect(deadlines).toHaveLength(status === "done" ? 0 : 1);
+    const afterExecutor = await recoveryService(db, { enqueueWakeup: vi.fn(), liveRunExecutions: new Set<string>() })
+      .sweepStaleIssueLocks({ companyId, issueId });
+    expect(afterExecutor.issueIds).toEqual(status === "done" ? [] : [issueId]);
+    const [row] = await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issueId));
+    expect(row.executionRunId).toBeNull();
+  });
+
   it("does not clear locks while the referenced run is still running", async () => {
     const { companyId, agentId, runningRunId } = await seed();
     const issueId = randomUUID();
@@ -216,7 +283,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
   });
 
   it("does not terminalize a session-goal control run solely because its issue is done", async () => {
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({ runningRunStartedAt: orphanedRunStartedAt() });
     const issueId = randomUUID();
     await db
       .update(heartbeatRuns)
@@ -258,7 +325,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     runtimeMode?: "native" | "legacy";
     variant?: "ordinary" | "cancelled" | "wrong_child" | "wrong_reason" | "wrong_agent" | "unfinished_child" | "foreign_child";
   } = {}) {
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({ runningRunStartedAt: orphanedRunStartedAt() });
     const issueId = randomUUID();
     const childIssueId = randomUUID();
     const variant = options.variant;
@@ -394,14 +461,62 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     expect(second.cleared).toBe(0);
   });
 
-  it("terminalizes an orphaned running run whose process is gone, then clears the lock", async () => {
+  it.each([[false, true], [true, false]] as const)(
+    "judges a pre-upgrade pid with no recorded space only on a single-host server (ephemeral: %s)", async (ephemeral, terminalized) => {
+    vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", ephemeral ? "true" : "");
+    try {
+      const { companyId, agentId, runningRunId } = await seed();
+      await db.update(heartbeatRuns).set({ processPid: 2_000_000_000, processHostHash: null })
+        .where(eq(heartbeatRuns.id, runningRunId));
+      await db.insert(issues).values({ id: randomUUID(), companyId, title: "Pre-upgrade orphan", status: "in_progress",
+        priority: "high", assigneeAgentId: agentId, checkoutRunId: runningRunId, executionRunId: runningRunId,
+        executionLockedAt: new Date() });
+      const result = await heartbeatService(db).sweepStaleIssueLocks();
+      expect(result.terminalizedRunIds.includes(runningRunId)).toBe(terminalized);
+      const events = await db.select({ details: activityLog.details }).from(activityLog)
+        .where(and(eq(activityLog.runId, runningRunId), eq(activityLog.action, "legacy_host_unknown_dead_pid_proof")));
+      expect(events).toHaveLength(terminalized ? 1 : 0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([["local", true], ["remote", false]] as const)("stamps a %s process pid with its PID space", async (targetKind, local) => {
+    const { runningRunId } = await seed();
+    await persistHeartbeatRunProcessMetadata(db, runningRunId, { pid: process.pid, processGroupId: null,
+      startedAt: new Date().toISOString(), targetKind });
+    const [run] = await db.select({ processHostHash: heartbeatRuns.processHostHash }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runningRunId));
+    expect(run?.processHostHash).toBe(local ? currentProcessSpaceHash() : "remote");
+  });
+
+  it.each([
+    ["another host", "another-host-pid-space", false],
+    ["a sandbox", "remote", false],
+    ["an unreadable PID space", "unknown", false],
+    ["this PID space", "current", true],
+  ] as const)("judges a dead recorded pid only in its own PID space (%s)", async (_name, space, terminalized) => {
+    const { companyId, agentId, runningRunId } = await seed();
+    await db.update(heartbeatRuns).set({ processPid: 2_000_000_000,
+      processHostHash: space === "current" ? currentProcessSpaceHash() : space })
+      .where(eq(heartbeatRuns.id, runningRunId));
+    await db.insert(issues).values({ id: randomUUID(), companyId, title: "Cross-host orphan", status: "in_progress",
+      priority: "high", assigneeAgentId: agentId, checkoutRunId: runningRunId, executionRunId: runningRunId,
+      executionLockedAt: new Date() });
+    const result = await heartbeatService(db).sweepStaleIssueLocks();
+    expect(result.terminalizedRunIds.includes(runningRunId)).toBe(terminalized);
+    const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    // A legacy run with a proven-gone child gets the one lost-process
+    // reaper's outcome; an unprovable one stays running (Stop releases it).
+    expect(run?.status).toBe(terminalized ? "failed" : "running");
+  });
+
+  it("terminalizes an orphaned running native run whose process is gone, then clears the lock", async () => {
     const { companyId, agentId, runningRunId } = await seed();
     // The run recorded a pid, but the process and its sandbox are gone. A pid
-    // this large never maps to a live process, so isPidAlive returns false.
+    // this large never maps to a live process, so the prover finds it gone.
     // The issue is not terminal, so only the process-death authority applies.
     await db
       .update(heartbeatRuns)
-      .set({ processPid: 2_000_000_000 })
+      .set({ processPid: 2_000_000_000, runtimeMode: "native" })
       .where(eq(heartbeatRuns.id, runningRunId));
     const issueId = randomUUID();
     await db.insert(issues).values({
@@ -553,7 +668,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
   });
 
   async function seedPendingNativeResult(phase: string, options: { terminalIssue?: boolean; deferCoordinator?: boolean } = {}) {
-    const fixture = await seed();
+    const fixture = await seed(options.terminalIssue ? { runningRunStartedAt: orphanedRunStartedAt() } : undefined);
     const { companyId, agentId, runningRunId } = fixture;
     const issueId = randomUUID();
     const contractId = randomUUID();
@@ -681,7 +796,9 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     // the in-memory handle and the recorded pid can both persist. The
     // process-death authority misses this case. The issue-terminal authority
     // catches it: the issue reached "done" while the run row stayed "running".
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({
+      runningRunStartedAt: orphanedRunStartedAt(),
+    });
     // process.pid is the live test process, so isPidAlive returns true.
     await db
       .update(heartbeatRuns)
@@ -742,7 +859,9 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
   });
 
   it("terminalizes a running run to cancelled when its issue is cancelled (reuse-lease path)", async () => {
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({
+      runningRunStartedAt: orphanedRunStartedAt(),
+    });
     await db
       .update(heartbeatRuns)
       .set({ processPid: process.pid })
@@ -783,6 +902,79 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     );
   });
 
+  it("does not terminalize a freshly started run under a momentarily terminal issue (reassignment hand-off)", async () => {
+    const { companyId, agentId, runningRunId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Hand-off — issue momentarily done while the next run starts",
+      status: "done",
+      priority: "high",
+      assigneeAgentId: agentId,
+      checkoutRunId: runningRunId,
+      executionRunId: runningRunId,
+      executionLockedAt: new Date(),
+    });
+
+    const heartbeat = heartbeatService(db);
+    const deadlines: number[] = [];
+    const result = await heartbeat.sweepStaleIssueLocks({ onDeferredDeadline: (at) => deadlines.push(at) });
+
+    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+
+    const [run] = await db
+      .select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runningRunId));
+    expect(run?.status).toBe("running");
+    expect(deadlines).toContain(run!.startedAt!.getTime() + ISSUE_TERMINAL_MIN_RUN_AGE_MS);
+
+    const lock = await db
+      .select({
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]);
+    expect(lock).toEqual({
+      checkoutRunId: runningRunId,
+      executionRunId: runningRunId,
+    });
+  });
+
+  it("still settles a freshly started run under a terminal issue once its process is gone", async () => {
+    const { companyId, agentId, runningRunId } = await seed();
+    await db
+      .update(heartbeatRuns)
+      .set({ processPid: 2_000_000_000, processHostHash: currentProcessSpaceHash(), updatedAt: new Date() })
+      .where(eq(heartbeatRuns.id, runningRunId));
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Fresh run, dead process, issue done",
+      status: "done",
+      priority: "high",
+      assigneeAgentId: agentId,
+      checkoutRunId: runningRunId,
+      executionRunId: runningRunId,
+      executionLockedAt: new Date(),
+    });
+
+    const result = await heartbeatService(db).sweepStaleIssueLocks();
+
+    expect(result.terminalizedRunIds).toEqual([runningRunId]);
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toEqual({ status: "failed", errorCode: "process_lost" });
+    const [lock] = await db.select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(lock.checkoutRunId).not.toBe(runningRunId);
+    expect(lock.executionRunId).not.toBe(runningRunId);
+  });
+
   it("does not terminalize a running run whose process is alive and whose issue is not terminal", async () => {
     const { companyId, agentId, runningRunId } = await seed();
     // process.pid is the live test process, so isPidAlive returns true.
@@ -821,7 +1013,9 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
   });
 
   it("does not terminalize or clear issue locks when an ownership hold arrives after the sweep snapshot", async () => {
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({
+      runningRunStartedAt: orphanedRunStartedAt(),
+    });
     const issueId = randomUUID();
     await db
       .update(heartbeatRuns)
@@ -915,7 +1109,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     // A stale lock on a terminal issue and the real lock on an active issue can
     // point at the same running run. The terminal reference alone must not
     // terminalize the run, because the run is still live for the active issue.
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({ runningRunStartedAt: orphanedRunStartedAt() });
     // process.pid is the live test process, so isPidAlive returns true.
     await db
       .update(heartbeatRuns)
@@ -975,7 +1169,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     // fallback in terminalizeOrphanedRunningRun could read that terminal status
     // and terminalize the run. An active issue still owns the run, so the sweep
     // must suppress the fallback and keep the run live.
-    const { companyId, agentId, runningRunId } = await seed();
+    const { companyId, agentId, runningRunId } = await seed({ runningRunStartedAt: orphanedRunStartedAt() });
     // process.pid is the live test process, so isPidAlive returns true.
     await db
       .update(heartbeatRuns)
@@ -1036,6 +1230,67 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     expect(activeLock).toEqual({ checkoutRunId: runningRunId, executionRunId: runningRunId });
   });
 
+  // One lost-process reaper (Phase 3, non-wake recovery): the orphan sweep no
+  // longer judges a legacy child itself. It hands the run to the
+  // active-execution reaper, so the run gets that reaper's failed/process_lost
+  // outcome and retry policy, with no age guard once the child is proven gone,
+  // and the dead run no longer holds the task.
+  it("hands a legacy run whose child is proven gone to the one lost-process reaper", async () => {
+    const { companyId, agentId, runningRunId } = await seed();
+    await db.update(heartbeatRuns).set({ processPid: 2_000_000_000, processHostHash: currentProcessSpaceHash(),
+      updatedAt: new Date() }).where(eq(heartbeatRuns.id, runningRunId));
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Lost legacy child", status: "in_progress",
+      priority: "high", assigneeAgentId: agentId, checkoutRunId: runningRunId, executionRunId: runningRunId,
+      executionLockedAt: new Date() });
+    const result = await heartbeatService(db).sweepStaleIssueLocks();
+    expect(result.terminalizedRunIds).toEqual([runningRunId]);
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toEqual({ status: "failed", errorCode: "process_lost" });
+    const [lock] = await db.select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+      .from(issues).where(eq(issues.id, issueId));
+    expect(lock.checkoutRunId).not.toBe(runningRunId);
+    expect(lock.executionRunId).not.toBe(runningRunId);
+  });
+
+  // RC-27: the reaper waited out a 5-minute age guard even when the shared
+  // prover could already show the legacy child was gone. Age is never proof.
+  it("settles a legacy run whose child is proven gone without waiting out the age guard", async () => {
+    const { runningRunId } = await seed();
+    await db.update(heartbeatRuns).set({ processPid: 2_000_000_000, processHostHash: currentProcessSpaceHash(),
+      updatedAt: new Date() }).where(eq(heartbeatRuns.id, runningRunId));
+    await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toEqual({ status: "failed", errorCode: "process_lost" });
+  });
+
+  // Greptile on #20004: the reaper proved children only for session adapters,
+  // so a handed-over `process` run with a live child fell through to
+  // process_lost once the age guard passed.
+  it("never releases a process-adapter run whose recorded child is still alive", async () => {
+    const { agentId, runningRunId } = await seed();
+    await db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, agentId));
+    await db.update(heartbeatRuns).set({ processPid: process.pid, processHostHash: currentProcessSpaceHash(),
+      updatedAt: new Date(Date.now() - 10 * 60_000) }).where(eq(heartbeatRuns.id, runningRunId));
+    await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toEqual({ status: "running", errorCode: "process_detached" });
+  });
+
+  it("never releases a legacy run whose child is unprovable, and names Stop as the way out", async () => {
+    const { runningRunId } = await seed();
+    await db.update(heartbeatRuns).set({ processPid: 2_000_000_000, processHostHash: "another-host-pid-space",
+      updatedAt: new Date(Date.now() - 10 * 60_000) }).where(eq(heartbeatRuns.id, runningRunId));
+    await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+    expect(run.error).toMatch(/cannot prove child pid .* stopped .*stop the run/);
+  });
+
   it("still clears the lock when the audit write fails after terminalization", async () => {
     const { companyId, agentId, runningRunId } = await seed();
     // The run recorded a pid that never maps to a live process, so the sweep
@@ -1043,7 +1298,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     // process-death authority drives the terminalization here.
     await db
       .update(heartbeatRuns)
-      .set({ processPid: 2_000_000_000 })
+      .set({ processPid: 2_000_000_000, runtimeMode: "native" })
       .where(eq(heartbeatRuns.id, runningRunId));
     const issueId = randomUUID();
     await db.insert(issues).values({

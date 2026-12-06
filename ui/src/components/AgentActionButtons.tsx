@@ -6,6 +6,7 @@ import {
   Play,
   Plus,
   MoreHorizontal,
+  MessagesSquare,
   Loader2,
   Copy,
   RotateCcw,
@@ -161,6 +162,9 @@ export function AgentActionButtons({
   companyId,
   size = "sm",
   assignLabel = "Assign Task",
+  showAssignIcon = true,
+  assignIcon: AssignIcon = Plus,
+  showChat = false,
   runLabel = "Run now",
   showStatus = true,
   showRun = true,
@@ -183,6 +187,9 @@ export function AgentActionButtons({
   companyId?: string | null;
   size?: "sm" | "default";
   assignLabel?: string;
+  showAssignIcon?: boolean;
+  assignIcon?: typeof Plus;
+  showChat?: boolean;
   runLabel?: string;
   showStatus?: boolean;
   showRun?: boolean;
@@ -211,7 +218,6 @@ export function AgentActionButtons({
    * omitted, failures surface as toasts (used by the list view).
    */
   onActionError?: (message: string | null) => void;
-  /** Called after termination succeeds so callers can leave now-hidden detail routes. */
   onTerminateSuccess?: (agent: Agent) => void;
   /** Extra content rendered just before the overflow menu (e.g. live-run link). */
   children?: React.ReactNode;
@@ -223,6 +229,7 @@ export function AgentActionButtons({
   const { pushToast } = useToastActions();
   const [moreOpen, setMoreOpen] = useState(false);
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false);
+  const [terminateConfirmOpen, setTerminateConfirmOpen] = useState(false);
   const pendingNavigationChangesRef = useRef(hasPendingNavigationChanges);
   const beforeNavigateRef = useRef(onBeforeNavigate);
   const agentActionStartedDirtyRef = useRef(false);
@@ -288,8 +295,6 @@ export function AgentActionButtons({
       onActionError?.(null);
       invalidateAgent();
       if (action === "terminate") {
-        const state = (data as Agent).lifecycleState;
-        if (state === "terminating" || state === "cleaning_up") return;
         if (!confirmLateNavigationChanges(agentActionStartedDirtyRef)) return;
         onTerminateSuccess?.(data as Agent);
       }
@@ -392,6 +397,30 @@ export function AgentActionButtons({
           <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogAction onClick={() => agentAction.mutate("pause")}>
             Pause anyway
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  ) : null;
+  const terminateDialog = !hideTerminate ? (
+    <AlertDialog open={terminateConfirmOpen} onOpenChange={setTerminateConfirmOpen}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Terminate {agent.name}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            This terminates the agent and removes it from active agent lists. It also revokes the agent&apos;s API keys. Run history and configuration are kept, but the board has no restore action.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            onClick={() => {
+              if (onTerminateSuccess && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
+              agentAction.mutate("terminate");
+            }}
+          >
+            Terminate agent
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -510,10 +539,7 @@ export function AgentActionButtons({
                 <button
                   type="button"
                   className={cn(item, "text-destructive")}
-                  onClick={select(() => {
-                    if (onTerminateSuccess && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
-                    agentAction.mutate("terminate");
-                  })}
+                  onClick={select(() => setTerminateConfirmOpen(true))}
                 >
                   <Trash2 className={cn(icon, "text-destructive")} />
                   Terminate
@@ -522,6 +548,11 @@ export function AgentActionButtons({
             )}
           </PopoverContent>
         </Popover>
+        {showChat && <Button variant="outline" size={size} aria-label={`Chat with ${agent.name}`} title="Chat with this agent"
+          disabled={disabled} onClick={() => { if (!onBeforeNavigate || onBeforeNavigate()) navigate(`/chats/${canonicalAgentRef}`); }}>
+          <MessagesSquare className="size-4" />
+          Chat
+        </Button>}
         {needsSetup ? (
           <Button size={size} disabled={disabled} onClick={finishSetup}>
             <Play className="size-4" />
@@ -534,11 +565,12 @@ export function AgentActionButtons({
             disabled={assignAndRunDisabled}
             title={workActionsDisabled ? workActionsDisabledReason : undefined}
           >
-            <Plus className="size-4" />
+            {showAssignIcon && <AssignIcon className="size-4" />}
             {assignLabel}
           </Button>
         )}
         {pauseDialog}
+        {terminateDialog}
       </div>
     );
   }
@@ -616,6 +648,7 @@ export function AgentActionButtons({
           </AlertDialogContent>
         </AlertDialog>
       )}
+      {terminateDialog}
       {showStatus && (
         <span className="hidden sm:inline">
           <AgentStatusBadge status={agent.status} />
@@ -668,8 +701,7 @@ export function AgentActionButtons({
               className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
               onClick={() => {
                 setMoreOpen(false);
-                if (onTerminateSuccess && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
-                agentAction.mutate("terminate");
+                setTerminateConfirmOpen(true);
               }}
             >
               <Trash2 className="h-3 w-3" />

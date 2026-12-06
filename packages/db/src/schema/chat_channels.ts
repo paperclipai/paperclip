@@ -400,6 +400,10 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    index("chat_conversations_company_active_issue_idx")
+      .on(table.companyId, table.issueId, table.endpointId, table.state)
+      .where(sql`${table.state} IN ('active', 'waiting')`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,
@@ -487,6 +491,11 @@ export const chatDeliveries = pgTable(
       table.endpointId,
       table.deduplicationKey,
     ),
+    // Review checks find their delivery by the GitHub webhook delivery id.
+    index("chat_deliveries_github_automatic_delivery_idx")
+      .on(table.endpointId, sql`(${table.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId')`)
+      .where(sql`(${table.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId') is not null`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.endpointId],
       foreignColumns: [chatEndpoints.companyId, chatEndpoints.id],
@@ -638,6 +647,16 @@ export const chatMessageLinks = pgTable(
       table.conversationId,
       table.providerMessageId,
     ),
+    // Source-comment and delivery lookups (GitHub review waits and checks).
+    // These also serve the comment and delivery `on delete set null` actions.
+    index("chat_message_links_company_comment_idx")
+      .on(table.companyId, table.commentId)
+      .where(sql`${table.commentId} is not null`)
+      .concurrently(),
+    index("chat_message_links_delivery_idx")
+      .on(table.deliveryId)
+      .where(sql`${table.deliveryId} is not null`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.conversationId],
       foreignColumns: [chatConversations.companyId, chatConversations.id],
@@ -685,11 +704,36 @@ export const chatActions = pgTable(
       table.endpointId,
       table.providerActionId,
     ),
+    // Chat-admission checks read an issue's inbound input and its failed-run
+    // retries by company and payload issue id.
+    index("chat_actions_company_issue_kind_idx")
+      .on(table.companyId, sql`(${table.payload}->>'issueId')`, table.kind, table.status)
+      .where(sql`${table.kind} IN ('inbound_wakeup', 'failed_run_retry')`)
+      .concurrently(),
     index("chat_actions_github_stale_head_idx").on(table.companyId, table.endpointId,
       sql`(${table.payload}->'event'->>'deliveryId')`).where(sql`${table.kind} = 'github_review_check'
         and ${table.status} = 'cancelled' and ${table.result}->>'code' = 'stale_head'`),
     index("chat_actions_github_check_work_idx").on(table.id).where(sql`${table.kind} = 'github_review_check'
       and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`),
+    index("chat_actions_github_task_publications_idx")
+      .on(table.companyId, table.endpointId, sql`(${table.payload}->'session'->>'issueId')`, table.updatedAt)
+      .where(sql`${table.kind} = 'github_review_publication' and ${table.status} = 'processed'`)
+      .concurrently(),
+    index("chat_actions_github_run_publications_idx")
+      .on(
+        table.companyId,
+        table.endpointId,
+        sql`(${table.payload}->'session'->>'issueId')`,
+        sql`(${table.payload}->'session'->>'runId')`,
+      )
+      .where(sql`${table.kind} = 'github_review_publication'`)
+      .concurrently(),
+    index("chat_actions_pending_work_idx")
+      .on(table.kind, table.createdAt, table.id)
+      .where(
+        sql`${table.status} IN ('received', 'processing', 'queued', 'provider_confirmed', 'admitting', 'resolving', 'validating', 'dispatching') OR (${table.kind} = 'failed_run_retry' AND ${table.status} IN ('issued', 'processing')) OR (${table.status} = 'failed' AND ${table.result}->>'retryable' = 'true')`,
+      )
+      .concurrently(),
     index("chat_actions_github_terminal_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
       and ${table.status} = 'processed' and ${table.deliveryId} is not null
       and coalesce(${table.result}->>'final', 'false') <> 'true'`),
