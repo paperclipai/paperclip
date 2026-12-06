@@ -17,6 +17,7 @@ import { decisionRetentionService } from "../services/decision-retention.js";
 import { documentService } from "../services/documents.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 describe("decision receipt navigation", () => {
   it("preserves all verdict outcomes in a mixed review summary", () => {
@@ -750,70 +751,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const connStr = externalUrl ?? temp!.connectionString;
     const planDb = createDb(connStr, { maxConnections: 1 });
     try {
-      type Captured = { query: string; params: unknown[] };
-      const captureCalls = async <T>(fn: () => Promise<T>): Promise<{ result: T; queries: Captured[] }> => {
-        const queries: Captured[] = [];
-        const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
-        const origUnsafe = client.unsafe.bind(client);
-        client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-          if (typeof query === "string") {
-            queries.push({ query, params: Array.isArray(params) ? params : [] });
-          }
-          return origUnsafe(query, params, opts);
-        };
-        try {
-          return { result: await fn(), queries };
-        } finally {
-          client.unsafe = origUnsafe;
-        }
-      };
-
-      type PlanNode = { type: string; index?: string; relation?: string; sortKey?: string[]; loops?: number };
-      const flattenPlan = (node: Record<string, unknown>, out: PlanNode[] = []): PlanNode[] => {
-        out.push({
-          type: String(node["Node Type"] ?? ""),
-          index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
-          relation: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
-          sortKey: Array.isArray(node["Sort Key"]) ? node["Sort Key"].map(String) : undefined,
-          loops: typeof node["Actual Loops"] === "number" ? node["Actual Loops"] : undefined,
-        });
-        if (Array.isArray(node.Plans)) {
-          for (const child of node.Plans) flattenPlan(child as Record<string, unknown>, out);
-        }
-        return out;
-      };
-
-      const explainGeneric = async (captured: Captured): Promise<PlanNode[]> => {
-        const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-        await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
-        try {
-          await planDb.$client.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
-          const [meta] = await planDb.$client`
-            select parameter_types::text[] as parameter_types
-            from pg_prepared_statements
-            where name = ${stmtName}
-          `;
-          const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
-          const argsSql = captured.params
-            .map((val, idx) => {
-              const typ = paramTypes[idx] ?? "text";
-              if (val === null || val === undefined) return `NULL::${typ}`;
-              if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
-              if (Array.isArray(val)) {
-                return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
-              }
-              return `'${String(val).replace(/'/g, "''")}'::${typ}`;
-            })
-            .join(", ");
-          const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-          const [explained] = await planDb.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
-          const root = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
-          return flattenPlan(root);
-        } finally {
-          await planDb.$client.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
-          await planDb.$client.unsafe("SET plan_cache_mode = auto");
-        }
-      };
+      const captureCalls = <T>(fn: () => Promise<T>) => captureClientQueries(planDb, fn);
+      const explainGeneric = (captured: Parameters<typeof explainGenericPlan>[1]) => explainGenericPlan(planDb, captured);
 
       const actor = { type: "board" as const, userId, isInstanceAdmin: true, companyIds: [companyId] };
       const historySvc = decisionHistoryService(planDb);

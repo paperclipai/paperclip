@@ -7,21 +7,22 @@ import {
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
-  nativeRunResults,
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
-import { isRestoreHoldCandidateRecoveryAction } from "./execution-blocker.js";
+import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
-import { EXHAUSTED_FINALIZATION_FAILURE_CODE, EXHAUSTED_FINALIZATION_RETRY_KIND } from "./native-runtime/exhausted-finalization-retry.js";
+import {
+  exhaustedNativeFinalizationJoinedSql,
+  savedResultRetryPendingJoinedSql,
+} from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
-import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES } from "./native-runtime/native-workspace-reconstruction.js";
+import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
-import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 
 export function boundedJsonString(value: SQL, limit: number) {
   return sql<string | null>`case when jsonb_typeof(${value}) = 'string' then left(${value} #>> '{}', ${limit}) else null end`;
@@ -147,8 +148,6 @@ export async function loadLatestInterruptionRuns(
     "setupCommandFailure" jsonb
   )`;
 
-  const retryKindJson = JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }]);
-
   return db
     .select({
       issueId: requestedIssueId,
@@ -202,22 +201,8 @@ export async function loadLatestInterruptionRuns(
         and ${nrf.resultId} is null and ${nrf.leaseOwner} is null
         and coalesce(${nrf.failureDetail}->>'successorRunId', '') = ''
         then ${nrf.updatedAt} end`.mapWith((value) => (value == null ? null : new Date(value))),
-      nativeFinalizationRetry: sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
-        and ${nrf.runId} is not null and ${nrf.issueId} = ${heartbeatRuns.nativeIssueId}
-        and ${nrf.phase} = 'terminal_failure' and ${nrf.failureCode} = ${EXHAUSTED_FINALIZATION_FAILURE_CODE}
-        and ${nrf.leaseOwner} is null and ${nrf.resultId} is not null
-        and ${nrf.failureDetail}->'successorRunId' is null
-        then exists (select 1 from ${nativeRunResults}
-          where ${nativeRunResults.id} = ${nrf.resultId}
-            and ${nativeRunResults.companyId} = ${nrf.companyId}
-            and ${nativeRunResults.runId} = ${nrf.runId}
-            and ${nativeRunResults.schemaStatus} = 'accepted')
-        else false end`,
-      nativeFinalizationRetryPending: sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
-        and ${nrf.runId} is not null and ${nrf.resultId} is not null
-        and ${nrf.phase} not in ('committed', 'terminal_failure')
-        then coalesce(${nrf.recoveryHistory} @> ${retryKindJson}::jsonb, false)
-        else false end`,
+      nativeFinalizationRetry: exhaustedNativeFinalizationJoinedSql(nrf),
+      nativeFinalizationRetryPending: savedResultRetryPendingJoinedSql(nrf),
       // The run whose resultJson supplied providerFailure. A scheduled retry
       // shows its predecessor's reason, so redaction must use that run's registry.
       providerFailureRunId: sql<string>`case when ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
@@ -227,16 +212,7 @@ export async function loadLatestInterruptionRuns(
       setupFailureRunId: sql<string>`case when ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         and ${rjCol("setupCommandFailure")} is null
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
-      resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then jsonb_build_object(
-        'cancellation', jsonb_build_object(
-          'source', left(${rjCol("cancellation")}->>'source', 32),
-          'expected', ${rjCol("cancellation")}->'expected',
-          'initiator', jsonb_build_object('type', left(${rjCol("cancellation")}->'initiator'->>'type', 32)),
-          'reason', left(${rjCol("cancellation")}->>'reason', 512),
-          'recordedAt', left(${rjCol("cancellation")}->>'recordedAt', 64)),
-        'executionCancellation', jsonb_build_object(
-          'state', left(${rjCol("executionCancellation")}->>'state', 32),
-          'proof', left(${rjCol("executionCancellation")}->>'proof', 64)),
+      resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
@@ -398,9 +374,7 @@ export async function loadBatchedRecoveryActions(
     params.queuedContinuationIds.length
       ? inArray(sql<string>`${issueRecoveryActions.evidence}->>'continuationRunId'`, [...params.queuedContinuationIds])
       : undefined,
-    inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]),
-    sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
-    sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
+    restoreHoldCandidateSql(),
   ].filter((predicate): predicate is SQL => predicate !== undefined);
 
   return db.select({
@@ -793,7 +767,7 @@ export async function loadAgentBlockerHandoffRunIds(
       eq(statusDecisions.companyId, companyId),
       inArray(statusDecisions.issueId, issueIds),
       inArray(statusDecisions.runId, runIds),
-      sql`${statusDecisions.reasonCode} = ${sql.raw(`'${NATIVE_AGENT_BLOCKER_HANDOFF_CODE.replaceAll("'", "''")}'`)}`,
+      eq(statusDecisions.reasonCode, NATIVE_AGENT_BLOCKER_HANDOFF_CODE),
       sql`${statusDecisions.applicationState} = 'applied'`,
     ));
   return new Set(rows.map((row) => row.runId));

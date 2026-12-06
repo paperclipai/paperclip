@@ -60,21 +60,24 @@ export type LatestSuccessfulRunHandoffActivityRow = {
  * remain eligible under generic prepared plans.
  */
 export async function selectLatestSuccessfulRunHandoffActivityRows(
-  dbOrTx: Pick<Db, "selectDistinctOn">,
+  dbOrTx: Pick<Db, "select"> & Partial<Pick<Db, "selectDistinctOn">>,
   companyId: string,
   issueIds: readonly string[],
 ): Promise<LatestSuccessfulRunHandoffActivityRow[]> {
   const uniqueIssueIds = [...new Set(issueIds)];
   if (uniqueIssueIds.length === 0) return [];
-  return dbOrTx
-    .selectDistinctOn([activityLog.entityId], {
-      entityId: activityLog.entityId,
-      action: activityLog.action,
-      agentId: activityLog.agentId,
-      runId: activityLog.runId,
-      details: activityLog.details,
-      createdAt: activityLog.createdAt,
-    })
+  const fields = {
+    entityId: activityLog.entityId,
+    action: activityLog.action,
+    agentId: activityLog.agentId,
+    runId: activityLog.runId,
+    details: activityLog.details,
+    createdAt: activityLog.createdAt,
+  };
+  const query = typeof dbOrTx.selectDistinctOn === "function"
+    ? dbOrTx.selectDistinctOn([activityLog.entityId], fields)
+    : dbOrTx.select(fields);
+  return query
     .from(activityLog)
     .where(
       and(
