@@ -263,7 +263,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       .from(issueRecoveryActions)
       .where(and(
         eq(issueRecoveryActions.companyId, companyId),
-        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
       ))
       .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
   );
@@ -295,6 +295,8 @@ async function loadReviewLane(
         reviewPolicy: issues.reviewPolicy,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        createdByAgentId: issues.createdByAgentId,
+        lastStatusDecisionId: issues.lastStatusDecisionId,
         executionState: issues.executionState,
         executionPolicy: sql<Record<string, unknown> | null>`case when ${issues.monitorNextCheckAt} is not null then jsonb_build_object('monitor', ${issues.executionPolicy} -> 'monitor') else null end`,
         monitorNextCheckAt: issues.monitorNextCheckAt,
@@ -608,17 +610,21 @@ async function loadReviewAndInteractionPreLane(
         : Promise.resolve(new Map<string, Date>()),
       includeAllSources && reviewIssueIds.length > 0
         ? readDb
-            .select({ issueId: issueApprovals.issueId, approvalId: approvals.id })
+            .select({
+              issueId: issueApprovals.issueId,
+              approvalId: approvals.id,
+              status: approvals.status,
+            })
             .from(issueApprovals)
             .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
             .where(and(
               eq(issueApprovals.companyId, companyId),
               eq(approvals.companyId, companyId),
               sql`${issueApprovals.issueId} = any(${sql.param(reviewIssueIds)}::uuid[])`,
-              eq(approvals.status, "pending"),
+              sql`${approvals.status} IN ('pending', 'revision_requested')`,
             ))
             .orderBy(asc(approvals.createdAt), asc(approvals.id))
-        : Promise.resolve([] as Array<{ issueId: string; approvalId: string }>),
+        : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string }>),
       holdRunIds.length > 0
         ? providerHoldRuns(readDb, companyId, holdRunIds)
         : Promise.resolve(new Map<string, Awaited<ReturnType<typeof providerHoldRuns>> extends Map<string, infer V> ? V : never>()),
@@ -656,10 +662,15 @@ async function loadReviewAndInteractionPreLane(
     ).filter((row) => row.active);
 
     // Keep the oldest pending approval per task so each review joins the same
-    // approval card deterministically on every read.
+    // approval card deterministically on every read. Both `pending` and
+    // `revision_requested` approvals cover a review for liveness prefiltering.
     const pendingApprovalByIssueId = new Map<string, string>();
+    const coveredApprovalIssueIds = new Set<string>();
     for (const row of pendingReviewApprovalRows) {
-      if (!pendingApprovalByIssueId.has(row.issueId)) pendingApprovalByIssueId.set(row.issueId, row.approvalId);
+      coveredApprovalIssueIds.add(row.issueId);
+      if (row.status === "pending" && !pendingApprovalByIssueId.has(row.issueId)) {
+        pendingApprovalByIssueId.set(row.issueId, row.approvalId);
+      }
     }
 
     // Ask `listReviewAttention` only about reviews not already covered by facts
@@ -667,7 +678,7 @@ async function loadReviewAndInteractionPreLane(
     const monitorSafetyNowMs = Date.now() + REVIEW_MONITOR_PREFILTER_MARGIN_MS;
     const suspectReviewRows = filterSuspectReviews(companyId, reviewRows, {
       agents: companyAgentRows,
-      pendingApprovalIssueIds: pendingApprovalByIssueId.keys(),
+      pendingApprovalIssueIds: coveredApprovalIssueIds,
       pendingInteractionIssueIds,
       activeRecoveryIssueIds: allActiveRecoveryIssueIds,
       monitorSafetyNowMs,
@@ -679,6 +690,7 @@ async function loadReviewAndInteractionPreLane(
       reviewRows,
       reviewIssueIds,
       companyAgentMap,
+      preloadedAgents: needsCompanyAgents ? companyAgentRows : undefined,
       visibleInteractionRows,
       pendingApprovalByIssueId,
       holdRuns,
@@ -731,11 +743,47 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
 
     // Start review liveness as soon as the review pre-lane completes, in parallel
     // with blocker graph traversal and consolidated issue subject hydration.
-    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(({ suspectReviewRows }) =>
+    // `reviewRows` already passed `scopedExecutionIssueCondition(idleExternalChatIssueIds)`
+    // (`conversationAgentId IS NULL` and non-waiting Slack/Speko state) and
+    // `filterSuspectReviews` already excluded active recovery actions and
+    // pending/revision_requested approvals, so pass those verified facts to
+    // avoid redundant re-fetches and correlated Slack subqueries.
+    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(({
+      suspectReviewRows,
+      preloadedAgents,
+    }) =>
       suspectReviewRows.length > 0
-        ? timing.time("lane_review_liveness", () =>
-            issueService(readDb).listReviewAttention(companyId, suspectReviewRows),
-          )
+        ? timing.time("lane_review_liveness", (setAttrs) => {
+            setAttrs({ "attention.read.review_liveness.input_count": suspectReviewRows.length });
+            return issueService(readDb).listReviewAttention(companyId, suspectReviewRows, readDb, {
+              traceSubPhase: timing.traceReviewLiveness,
+              preloaded: {
+                reviewIssues: suspectReviewRows.map((row) => ({
+                  id: row.id,
+                  companyId: row.companyId,
+                  identifier: row.identifier,
+                  title: row.title,
+                  status: row.status,
+                  assigneeAgentId: row.assigneeAgentId,
+                  assigneeUserId: row.assigneeUserId,
+                  createdByAgentId: row.createdByAgentId,
+                  conversationAgentId: null,
+                  conversationUserId: null,
+                  conversationState: null,
+                  executionPolicy: row.executionPolicy,
+                  executionState: row.executionState,
+                  monitorNextCheckAt: row.monitorNextCheckAt,
+                  monitorAttemptCount: row.monitorAttemptCount,
+                  lastStatusDecisionId: row.lastStatusDecisionId,
+                  updatedAt: row.updatedAt,
+                  externalConversationState: null,
+                })),
+                agents: preloadedAgents,
+                noActiveRecoveryActions: true,
+                noPendingOrRevisionRequestedApprovals: true,
+              },
+            });
+          })
         : new Map<string, { state: string }>(),
     );
 

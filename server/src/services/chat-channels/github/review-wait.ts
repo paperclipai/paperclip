@@ -181,7 +181,9 @@ async function inheritedSourceComment(db: Db, run: WaitRun): Promise<{ kind: "re
  * run is checked with the statements of one batch, not with separate reads
  * for each run. */
 async function inheritedSourceComments(db: Db, runs: WaitRun[]) {
+  if (runs.length === 0) return [];
   const candidates = runs.filter(run => run.activeIdentityContextId && run.nativeIssueId);
+  if (candidates.length === 0) return runs.map(() => null);
   const checked = await chatRunSourceMessageIds(db, candidates, { provider: "github" });
   const sources = new Map(candidates.map((run, index) => [run, checked[index]!]));
   return runs.map((run): Awaited<ReturnType<typeof inheritedSourceComment>> => {
@@ -244,6 +246,7 @@ export async function readInheritedGitHubReviewWait(db: Db, run: WaitRun): Promi
  * one statement each, so the number of statements does not follow the number
  * of runs. */
 export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): Promise<InheritedGitHubReviewWait[]> {
+  if (runs.length === 0) return [];
   const sources = await inheritedSourceComments(db, runs);
   const results: InheritedGitHubReviewWait[] = sources.map(source => source && !("commentId" in source) ? source : null);
   const byCompany = new Map<string, Array<{ index: number; run: WaitRun; commentId: string }>>();

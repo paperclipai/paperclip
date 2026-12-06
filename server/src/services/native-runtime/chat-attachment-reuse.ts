@@ -645,27 +645,6 @@ function boundRunPolicyReads(
   };
 }
 
-/** Read-only policy reads that the runs of one batch share. The batch reads
- * each distinct resource and principal one time. */
-function sharedBoundRunPolicyReads(reads: BoundRunPolicyReads): BoundRunPolicyReads {
-  const resources = new Map<string, Promise<AuthorizationResource | null>>();
-  const principals = new Map<string, Promise<boolean>>();
-  const once = <T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>) => {
-    let value = cache.get(key);
-    if (!value) {
-      value = read();
-      cache.set(key, value);
-    }
-    return value;
-  };
-  return {
-    resource: (endpoint, resourceId) =>
-      once(resources, `${endpoint.id}:${resourceId}`, () => reads.resource(endpoint, resourceId)),
-    principal: (endpoint, principalId) =>
-      once(principals, `${endpoint.id}:${principalId}`, () => reads.principal(endpoint, principalId)),
-  };
-}
-
 /** Apply the bound-run policy to the inbound message rows of one run. */
 async function authorizeBoundRunLinks(
   links: BoundRunLink[],
@@ -727,10 +706,11 @@ export async function authorizeChatConversationForBoundRun(
 
 /**
  * The read mode of `authorizeChatConversationForBoundRun` for several runs of
- * one company. One statement reads the inbound messages of all the runs, and
- * the runs share their resource and principal reads. Each run gets the same
- * outcome as a separate read-mode call: its conversation, or null for a
- * policy denial. Other errors are thrown. This takes no locks.
+ * one company. Inbound messages, endpoint resources, external principals,
+ * identity links, and company memberships are each read in one batched
+ * statement across the page rather than per-resource or per-principal. Each
+ * run gets the same outcome as a separate read-mode call: its conversation, or
+ * null for a policy denial. Other errors are thrown. This takes no locks.
  */
 export async function authorizeChatConversationsForBoundRuns(
   db: Db,
@@ -740,6 +720,7 @@ export async function authorizeChatConversationsForBoundRuns(
   if (runs.some((run) => run.binding.companyId !== companyId)) {
     throw new Error("paperclip_runner_chat_authorization_batch_company_mismatch");
   }
+  if (runs.length === 0) return [];
   const deniedAsNull = (error: unknown) => {
     if (isBoundChatAuthorizationDenial(error)) return null;
     throw error;
@@ -762,19 +743,277 @@ export async function authorizeChatConversationsForBoundRuns(
     sql`${chatEndpoints.provider} = any(${sql.param(unique(pending.map((run) => run.provider)))}::text[])`,
     sql`${chatEndpoints.assignedAgentId} = any(${sql.param(unique(pending.map((run) => run.binding.agentId)))}::uuid[])`,
   )!);
-  const reads = sharedBoundRunPolicyReads(boundRunPolicyReads(db, companyId, "read"));
-  return Promise.all(requests.map(async (request, index) => {
-    if (!request) return null;
+
+  const rowsByBindingKey = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const key = `${row.issueId}:${row.assignedAgentId}:${row.endpoint.provider}`;
+    const list = rowsByBindingKey.get(key);
+    if (list) list.push(row);
+    else rowsByBindingKey.set(key, [row]);
+  }
+
+  type StructuralCandidate = {
+    index: number;
+    conversation: AuthorizationConversation;
+    endpoint: AuthorizationEndpoint;
+    principalIds: string[];
+  };
+  const outcomes: Array<AuthorizedConversation | null> = new Array(runs.length).fill(null);
+  const candidates: StructuralCandidate[] = [];
+  const resourceIds: string[] = [];
+  const resourceEndpointIds: string[] = [];
+  const allPrincipalIds: string[] = [];
+  const nonSpekoEndpointIds: string[] = [];
+  const nonSpekoPrincipalIds: string[] = [];
+
+  for (let index = 0; index < requests.length; index += 1) {
+    const request = requests[index];
+    if (!request) continue;
     const { binding } = runs[index]!;
     const comments = new Set(request.commentIds);
-    // The equality filters of the single-run statement, for this run's rows.
-    const links = rows.filter((row) =>
-      row.issueId === binding.issueId &&
-      row.assignedAgentId === binding.agentId &&
-      row.endpoint.provider === request.provider &&
-      row.commentId !== null && comments.has(row.commentId));
-    return authorizeBoundRunLinks(links, request.commentIds, reads).catch(deniedAsNull);
-  }));
+    const bucket = rowsByBindingKey.get(`${binding.issueId}:${binding.agentId}:${request.provider}`);
+    if (!bucket) continue;
+    const links = bucket.filter((row) => row.commentId !== null && comments.has(row.commentId));
+    const linkedCommentIds = new Set(links.map((row) => row.commentId));
+    const conversationIds = new Set(links.map((row) => row.conversation.id));
+    const endpointIds = new Set(links.map((row) => row.endpoint.id));
+    if (
+      links.length === 0 ||
+      conversationIds.size !== 1 ||
+      endpointIds.size !== 1 ||
+      !request.commentIds.every((id) => linkedCommentIds.has(id)) ||
+      links.some((row) => !row.principalId)
+    ) {
+      continue;
+    }
+    const conversation = links[0]!.conversation;
+    const endpoint = links[0]!.endpoint;
+    if (!currentSetupTestAcceptsBoundDeliveries(endpoint, links)) {
+      continue;
+    }
+    const principalIds = unique(links.map((row) => row.principalId!));
+    candidates.push({ index, conversation, endpoint, principalIds });
+    if (!conversation.isDirectMessage && conversation.resourceId) {
+      resourceIds.push(conversation.resourceId);
+      resourceEndpointIds.push(endpoint.id);
+    }
+    for (const principalId of principalIds) {
+      allPrincipalIds.push(principalId);
+      if (endpoint.provider !== "speko") {
+        nonSpekoEndpointIds.push(endpoint.id);
+        nonSpekoPrincipalIds.push(principalId);
+      }
+    }
+  }
+
+  if (candidates.length === 0) return outcomes;
+
+  const uniqueResourceIds = unique(resourceIds);
+  const uniqueResourceEndpointIds = unique(resourceEndpointIds);
+  const uniqueAllPrincipalIds = unique(allPrincipalIds);
+  const uniqueNonSpekoEndpointIds = unique(nonSpekoEndpointIds);
+  const uniqueNonSpekoPrincipalIds = unique(nonSpekoPrincipalIds);
+
+  const [resourceRows, principalRows, identityLinkRows] = await Promise.all([
+    uniqueResourceIds.length > 0
+      ? db
+          .select({
+            id: chatEndpointResources.id,
+            endpointId: chatEndpointResources.endpointId,
+            availability: chatEndpointResources.availability,
+            type: chatEndpointResources.type,
+            enabled: chatEndpointResources.enabled,
+          })
+          .from(chatEndpointResources)
+          .where(and(
+            eq(chatEndpointResources.companyId, companyId),
+            sql`${chatEndpointResources.id} = any(${sql.param(uniqueResourceIds)}::uuid[])`,
+            sql`${chatEndpointResources.endpointId} = any(${sql.param(uniqueResourceEndpointIds)}::uuid[])`,
+          ))
+      : Promise.resolve([]),
+    uniqueAllPrincipalIds.length > 0
+      ? db
+          .select({
+            id: chatExternalPrincipals.id,
+            provider: chatExternalPrincipals.provider,
+            providerAccountId: chatExternalPrincipals.providerAccountId,
+            externalId: chatExternalPrincipals.externalId,
+          })
+          .from(chatExternalPrincipals)
+          .where(and(
+            eq(chatExternalPrincipals.companyId, companyId),
+            sql`${chatExternalPrincipals.id} = any(${sql.param(uniqueAllPrincipalIds)}::uuid[])`,
+          ))
+      : Promise.resolve([]),
+    uniqueNonSpekoPrincipalIds.length > 0
+      ? db
+          .select({
+            endpointId: chatIdentityLinks.endpointId,
+            principalId: chatIdentityLinks.principalId,
+            status: chatIdentityLinks.status,
+            userId: chatIdentityLinks.paperclipUserId,
+          })
+          .from(chatIdentityLinks)
+          .where(and(
+            eq(chatIdentityLinks.companyId, companyId),
+            sql`${chatIdentityLinks.endpointId} = any(${sql.param(uniqueNonSpekoEndpointIds)}::uuid[])`,
+            sql`${chatIdentityLinks.principalId} = any(${sql.param(uniqueNonSpekoPrincipalIds)}::uuid[])`,
+          ))
+      : Promise.resolve([]),
+  ]);
+
+  const resourceByKey = new Map<string, AuthorizationResource>();
+  for (const row of resourceRows) {
+    resourceByKey.set(`${row.endpointId}:${row.id}`, {
+      availability: row.availability,
+      type: row.type,
+      enabled: row.enabled,
+    });
+  }
+  const principalById = new Map(principalRows.map((row) => [row.id, row]));
+  const identityLinkByKey = new Map(
+    identityLinkRows.map((row) => [`${row.endpointId}:${row.principalId}`, row]),
+  );
+
+  const destinationValid: StructuralCandidate[] = [];
+  const neededMembershipUserIds = new Set<string>();
+  const spekoChecks = new Map<string, { endpoint: AuthorizationEndpoint; externalId: string }>();
+
+  for (const candidate of candidates) {
+    const resource = !candidate.conversation.isDirectMessage && candidate.conversation.resourceId
+      ? (resourceByKey.get(`${candidate.endpoint.id}:${candidate.conversation.resourceId}`) ?? null)
+      : null;
+    if (!destinationAllowed(candidate.endpoint, candidate.conversation, resource)) {
+      continue;
+    }
+    let allPrincipalsPresent = true;
+    const candidateNeededUserIds: string[] = [];
+    const candidateSpekoChecks: Array<{ key: string; endpoint: AuthorizationEndpoint; externalId: string }> = [];
+    for (const principalId of candidate.principalIds) {
+      const principal = principalById.get(principalId);
+      if (
+        !principal ||
+        principal.provider !== candidate.endpoint.provider ||
+        principal.providerAccountId !== (candidate.endpoint.providerAccountId ?? "")
+      ) {
+        allPrincipalsPresent = false;
+        break;
+      }
+      if (candidate.endpoint.provider === "speko") {
+        candidateSpekoChecks.push({
+          key: `${candidate.endpoint.id}:${principalId}`,
+          endpoint: candidate.endpoint,
+          externalId: principal.externalId,
+        });
+        continue;
+      }
+      const link = identityLinkByKey.get(`${candidate.endpoint.id}:${principalId}`);
+      if (link?.status === "linked") {
+        if (!link.userId) {
+          allPrincipalsPresent = false;
+          break;
+        }
+        candidateNeededUserIds.push(link.userId);
+      } else if (!candidate.endpoint.allowUnlinkedPeople) {
+        allPrincipalsPresent = false;
+        break;
+      } else if (candidate.endpoint.sponsorUserId) {
+        candidateNeededUserIds.push(candidate.endpoint.sponsorUserId);
+      }
+    }
+    if (!allPrincipalsPresent) continue;
+    destinationValid.push(candidate);
+    for (const userId of candidateNeededUserIds) neededMembershipUserIds.add(userId);
+    for (const check of candidateSpekoChecks) {
+      if (!spekoChecks.has(check.key)) {
+        spekoChecks.set(check.key, { endpoint: check.endpoint, externalId: check.externalId });
+      }
+    }
+  }
+
+  if (destinationValid.length === 0) return outcomes;
+
+  const activeMemberUserIds = new Set<string>();
+  const spekoAuthorizedByKey = new Map<string, boolean>();
+  const membershipUserIdList = [...neededMembershipUserIds];
+  await Promise.all([
+    membershipUserIdList.length > 0
+      ? db
+          .select({
+            principalId: companyMemberships.principalId,
+            status: companyMemberships.status,
+            role: companyMemberships.membershipRole,
+          })
+          .from(companyMemberships)
+          .where(and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            sql`${companyMemberships.principalId} = any(${sql.param(membershipUserIdList)}::text[])`,
+          ))
+          .then((membershipRows) => {
+            for (const row of membershipRows) {
+              if (row.status === "active" && row.role !== "viewer") {
+                activeMemberUserIds.add(row.principalId);
+              }
+            }
+          })
+      : Promise.resolve(),
+    spekoChecks.size > 0
+      ? Promise.all(
+          [...spekoChecks.entries()].map(async ([key, { endpoint, externalId }]) => {
+            try {
+              await voiceSessionStore(db, {
+                allowLocalBoard: loadConfig().deploymentMode === "local_trusted",
+                nonblockingAuthority: false,
+              }).authorizePrincipal(db as unknown as VoiceTransaction, endpoint.companyId, endpoint.id, externalId);
+              spekoAuthorizedByKey.set(key, true);
+            } catch (error) {
+              if (error instanceof HttpError && [403, 404].includes(error.status)) {
+                spekoAuthorizedByKey.set(key, false);
+                return;
+              }
+              throw error;
+            }
+          }),
+        )
+      : Promise.resolve(),
+  ]);
+
+  for (const candidate of destinationValid) {
+    let authorized = true;
+    for (const principalId of candidate.principalIds) {
+      if (candidate.endpoint.provider === "speko") {
+        if (!spekoAuthorizedByKey.get(`${candidate.endpoint.id}:${principalId}`)) {
+          authorized = false;
+          break;
+        }
+        continue;
+      }
+      const link = identityLinkByKey.get(`${candidate.endpoint.id}:${principalId}`);
+      if (link?.status === "linked") {
+        if (!link.userId || !activeMemberUserIds.has(link.userId)) {
+          authorized = false;
+          break;
+        }
+      } else if (!candidate.endpoint.allowUnlinkedPeople) {
+        authorized = false;
+        break;
+      } else if (
+        candidate.endpoint.sponsorUserId &&
+        !activeMemberUserIds.has(candidate.endpoint.sponsorUserId)
+      ) {
+        authorized = false;
+        break;
+      }
+    }
+    if (authorized) {
+      outcomes[candidate.index] = {
+        conversationId: candidate.conversation.id,
+        endpointId: candidate.endpoint.id,
+      };
+    }
+  }
+  return outcomes;
 }
 
 function externalChatWaitCandidate(
