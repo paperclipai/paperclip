@@ -879,6 +879,9 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
   return selectorMatches(selectors, ctx);
 }
 
+/** How many times one keyless call may be repeated after it finished, per scope and request. */
+export const MAX_KEYLESS_REPEATS = 25;
+
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
   // Policy administration includes authorized self-targeted changes. It cannot
   // resolve governed action requests or modify principal permission grants.
@@ -1922,7 +1925,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   async function recordInvocation(
     input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; repeatAfter?: string },
   ) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
@@ -1937,12 +1940,34 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const idempotencyKey = unscopedIdempotencyKey && sessionOpener
       ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
       : unscopedIdempotencyKey;
+    // A keyless call repeated after a finished one is saved under `${key}:after:${n}`, n counting
+    // the repeats, whether the finished one was found by the current key or a legacy one. The
+    // newest is read with one lookup over the MAX_KEYLESS_REPEATS possible keys, so a call costs
+    // the same however often it was repeated. Replay the newest, unless it is the call the caller
+    // asked to repeat and the cap leaves room for another.
+    let nextRepeat = 1;
+    const replayLatest = async (row: typeof toolInvocations.$inferSelect) => {
+      if (input.request.idempotencyKey == null) {
+        const prefix = `${idempotencyKey}:after:`;
+        const repeats = await db.select().from(toolInvocations).where(and(
+          eq(toolInvocations.companyId, input.companyId),
+          inArray(toolInvocations.idempotencyKey, Array.from({ length: MAX_KEYLESS_REPEATS }, (_, n) => `${prefix}${n + 1}`)),
+        ));
+        const made = (repeat: typeof row) => Number(repeat.idempotencyKey!.slice(prefix.length));
+        const newest = repeats.reduce<typeof row | null>((best, repeat) => !best || made(repeat) > made(best) ? repeat : best, null);
+        if (newest) row = newest;
+        nextRepeat = newest ? made(newest) + 1 : 1;
+      }
+      return row.id === recordOptions?.repeatAfter && nextRepeat <= MAX_KEYLESS_REPEATS
+        ? null : { invocation: row, replayed: true, actionRequest: null };
+    };
     if (idempotencyKey) {
       const [existing] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),
         eq(toolInvocations.idempotencyKey, idempotencyKey),
       ));
-      if (existing) return { invocation: existing, replayed: true, actionRequest: null };
+      const replay = existing && await replayLatest(existing);
+      if (replay) return replay;
     }
     const unattributedEarlierOperation = () => conflict(
       "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
@@ -1955,7 +1980,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ));
       if (unscoped) {
         const opener = invocationOpener(unscoped);
-        if (opener === sessionOpener) return { invocation: unscoped, replayed: true, actionRequest: null };
+        const replay = opener === sessionOpener && await replayLatest(unscoped);
+        if (replay) return replay;
         if (opener === null) throw unattributedEarlierOperation();
       }
     }
@@ -1985,7 +2011,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         // Its digest covers the full request when it differs from its preview.
         if (legacy.argumentsSummary?.sha256 && legacy.argumentsHash === requestIdentityHash
             && legacy.argumentsHash !== legacy.argumentsSummary.sha256) {
-          return { invocation: legacy, replayed: true, actionRequest: null };
+          const replay = await replayLatest(legacy);
+          if (replay) return replay;
+          continue;
         }
         const [actionRequest] = await db.select({ signedArguments: toolActionRequests.signedArguments })
           .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, input.companyId),
@@ -1999,7 +2027,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: legacy.id },
         );
         if (canonicalToolArguments(original.arguments) === canonicalToolArguments(input.request.arguments)) {
-          return { invocation: legacy, replayed: true, actionRequest: null };
+          const replay = await replayLatest(legacy);
+          if (replay) return replay;
         }
       }
     }
@@ -2012,7 +2041,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           : "denied";
     const [invocation] = await db.insert(toolInvocations).values({
       companyId: ctx.companyId,
-      idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null : idempotencyKey,
+      idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null
+        : recordOptions?.repeatAfter ? `${idempotencyKey}:after:${nextRepeat}` : idempotencyKey,
       actorType: ctx.actorType,
       actorId: ctx.actorId,
       agentId: ctx.agentId,
