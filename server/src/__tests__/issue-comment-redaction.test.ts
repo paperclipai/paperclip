@@ -515,7 +515,6 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
       authorUserId: "board-user-1",
       body: "ordinary comment",
     });
-    // Agents sometimes pass the short display prefix of a comment id.
     const shortPrefix = commentId.slice(0, 8);
 
     await expect(issueService(db).getComment(shortPrefix)).resolves.toBeNull();
@@ -540,7 +539,6 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
     );
     expect(heartbeatContext.body.wakeComment).toBeNull();
 
-    // The full id still resolves, including an uppercase spelling.
     const exact = await issueService(db).getComment(commentId.toUpperCase());
     expect(exact?.id).toBe(commentId);
   });
