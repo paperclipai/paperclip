@@ -559,7 +559,7 @@
     "packages/shared/src/validators/partial.ts": "fa60ec7481fc14175365e9e500c814b159f1ab53",
     "packages/shared/src/validators/plugin.test.ts": "18ed32b80e6d1a0547188ef0320ff3228bb4dae7",
     "packages/shared/src/validators/plugin.ts": "d1538168a6ad800cf537a1449aa7d457c6701d60",
-    "packages/shared/src/validators/project.ts": "6ea168f5faf3161e6004ea47274f60634c77b219",
+    "packages/shared/src/validators/project.ts": "8ec600c7b11d1932803617302be597c16c752f7a",
     "packages/shared/src/validators/provider-trace.ts": "b38b6200a2e51513f5dca0f8b008f2fe68175e82",
     "packages/shared/src/validators/recent-tasks.ts": "8664fd1e88ec1c8060ef1a867cef925fb961982d",
     "packages/shared/src/validators/resource-memberships.ts": "b124ac8a8f24b4dbb03ae82bcc87541f6b4ecdfd",

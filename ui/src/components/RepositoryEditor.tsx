@@ -23,13 +23,14 @@ function RepoRow({ repo, onRemove }: { repo: ProjectRepository; onRemove: () => 
 }
 
 /** Shared by both review surfaces, ready to extract after design approval. */
-export function RepositoryEditor({ selected, onChange, state = "ready", available = [], onRetry, onConnect, disabled = false }: {
+export function RepositoryEditor({ selected, onChange, state = "ready", available = [], onRetry, onConnect, disabled = false, compactSourceButton = false }: {
   selected: ProjectRepository[];
   onChange: (repos: ProjectRepository[]) => void;
   state?: "ready" | "loading" | "disconnected" | "empty" | "error";
   available?: ProjectRepository[];
   onRetry: () => void;
   disabled?: boolean;
+  compactSourceButton?: boolean;
   onConnect: () => void;
 }) {
   const [showPicker, setShowPicker] = useState(false);
@@ -41,7 +42,8 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
     key: repo.id, value: repo.id, label: repo.fullName,
     searchText: repo.connections.join(" "), repo,
   }));
-  const addClassName = selected.length ? "self-start" : "h-24 w-full flex-col gap-2";
+  const addClassName = selected.length ? "self-start"
+    : compactSourceButton ? "w-full justify-start" : "h-24 w-full flex-col gap-2";
   const addLabel = selected.length ? "Add another repo" : "Add GitHub repo";
   return (
     <fieldset disabled={disabled} className="flex min-w-0 flex-col gap-3">

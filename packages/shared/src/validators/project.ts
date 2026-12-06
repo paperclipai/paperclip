@@ -125,6 +125,9 @@ const projectFields = {
   archivedAt: z.string().datetime().optional().nullable(),
 };
 
+const gitlabRepositoryIdSchema = z.string().regex(/^[1-9]\d{0,15}$/);
+const gitlabRepositoryIdsSchema = z.array(gitlabRepositoryIdSchema).max(10);
+
 export const createProjectSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(255).optional(),
   ...projectFields,
@@ -133,6 +136,8 @@ export const createProjectSchema = z.object({
   workspace: createProjectWorkspaceSchema.optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
+  gitlabRepositoryId: gitlabRepositoryIdSchema.optional(),
+  gitlabRepositoryIds: gitlabRepositoryIdsSchema.optional(),
 });
 
 export type CreateProject = z.infer<typeof createProjectSchema>;
