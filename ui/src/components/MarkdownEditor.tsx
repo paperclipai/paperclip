@@ -95,6 +95,7 @@ interface MarkdownEditorProps {
   className?: string;
   contentClassName?: string;
   onBlur?: () => void;
+  onEscape?: () => void;
   imageUploadHandler?: (file: File) => Promise<string>;
   /** Called when a non-image file is dropped onto the editor (e.g. .zip). */
   onDropFile?: (file: File) => Promise<void>;
@@ -769,6 +770,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   className,
   contentClassName,
   onBlur,
+  onEscape,
   imageUploadHandler,
   onDropFile,
   fileDropTarget = "editor",
@@ -790,6 +792,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       && !event.shiftKey
       && !event.altKey
       && (submitKey === "enter" || event.metaKey || event.ctrlKey);
+  }
+  function handleEscape(event: KeyboardEvent<HTMLElement>) {
+    if (!onEscape || readOnly || event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) onEscape();
+    return true;
   }
   const { slashCommands: sharedSlashCommands } = useEditorAutocomplete();
   const slashCommands = useMemo(
@@ -1417,6 +1426,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           }}
           onBlur={() => onBlur?.()}
           onKeyDown={(event) => {
+            if (handleEscape(event)) return;
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
               event.stopPropagation();
@@ -1558,6 +1568,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             }
           }
         }
+
+        if (targetInsideEditable && handleEscape(e)) return;
 
         // Leave an unselected slash menu's Enter with the editor.
         if (

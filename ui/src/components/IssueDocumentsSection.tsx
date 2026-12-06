@@ -41,7 +41,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Check, Copy, Diff, Download, FilePenLine, FileText, Lock, MoreHorizontal, Plus, Trash2, Unlock, X } from "lucide-react";
+import { Check, Copy, Diff, Download, FilePenLine, FileText, Lock, MoreHorizontal, Plus, Trash2, Unlock } from "lucide-react";
 import { DocumentDiffModal } from "./DocumentDiffModal";
 import { DocumentFrameHeader, type DocumentFrameHeaderRevisionActor } from "./DocumentFrameHeader";
 import { SourceTrustBadge } from "./SourceTrustBadge";
@@ -903,19 +903,74 @@ function AccountIssueDocumentsSection({
     await commitDraft(draft, { clearAfterSave: true, trackAutosave: true });
   };
 
-  const handleDraftKeyDown = async (event: React.KeyboardEvent) => {
+  const requestCancelDraft = () => {
+    if (!draft || upsertDocument.isPending || autosaveState === "saving") return;
+    const existing = sortedDocuments.find((document) => document.key === draft.key);
+    const dirty = draft.isNew
+      ? Boolean(draft.key || draft.title || draft.body)
+      : !existing || documentHasUnsavedChanges(existing, draft) || documentConflict?.key === draft.key;
+    if (dirty && !window.confirm("Discard unsaved changes?")) return;
+    cancelDraft();
+  };
+
+  const saveFromEditor = async () => {
+    if (!draft || upsertDocument.isPending || autosaveState === "saving") return;
+    if (autosaveDebounceRef.current) {
+      clearTimeout(autosaveDebounceRef.current);
+    }
+    await commitDraft(draft, { clearAfterSave: false, trackAutosave: true });
+  };
+
+  const handleDraftKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.target as Node) || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      cancelDraft();
+      event.stopPropagation();
+      if (!event.repeat) requestCancelDraft();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
+      && (event.key === "Enter" || event.key.toLowerCase() === "s")) {
       event.preventDefault();
-      if (autosaveDebounceRef.current) {
-        clearTimeout(autosaveDebounceRef.current);
-      }
-      await commitDraft(draft, { clearAfterSave: false, trackAutosave: true });
+      if (!event.repeat) void saveFromEditor();
     }
+  };
+
+  const renderDraftActions = (current: DraftState, conflicted: boolean) => {
+    const saving = upsertDocument.isPending || autosaveState === "saving";
+    const tracksDraft = autosaveDocumentKey === current.key.trim().toLowerCase();
+    const stalled = tracksDraft && autosaveState === "stalled";
+    const status = saving ? "Saving…" : conflicted ? "Out of date" : error
+      ?? (tracksDraft ? autosave.label : null);
+    return (
+      <div
+        aria-label="Document editing actions"
+        className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-background py-2"
+        role="group"
+      >
+        <span
+          className={cn(
+            "min-w-0 flex-1 basis-32 text-xs text-muted-foreground",
+            conflicted && "text-amber-700 dark:text-amber-300",
+            !conflicted && !saving && (error || (tracksDraft && autosaveState === "error")) && "text-destructive",
+          )}
+          role="status"
+        >
+          {status}
+        </span>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {stalled && !saving ? (
+            <Button type="button" size="sm" variant="ghost" onClick={autosave.resendNow}>Retry saving</Button>
+          ) : null}
+          <Button type="button" variant="outline" size="sm" onClick={requestCancelDraft} disabled={saving} aria-keyshortcuts="Escape">
+            Cancel
+          </Button>
+          <Button type="button" size="sm" onClick={() => void saveFromEditor()} disabled={saving || conflicted} aria-keyshortcuts="Control+S Meta+S">
+            {current.isNew ? "Create document" : "Save"}
+          </Button>
+        </div>
+      </div>
+    );
   };
 
   useEffect(() => {
@@ -1119,6 +1174,8 @@ function AccountIssueDocumentsSection({
     });
   }, []);
 
+  const draftDocumentLocked = draft && !draft.isNew && sortedDocuments.some(doc => doc.key === draft.key && doc.lockedAt);
+
   return (
     <div className="space-y-3">
       {isEmpty && !draft?.isNew ? (
@@ -1144,14 +1201,16 @@ function AccountIssueDocumentsSection({
         </div>
       )}
 
-      {error && <p className="text-xs text-destructive">{error}</p>}
+      {error && (!draft || draftDocumentLocked) && <p role="alert" className="text-xs text-destructive">{error}</p>}
 
       {draft?.isNew && (
         <div
-          className="space-y-3 rounded-lg border border-border bg-accent/10 p-3"
+          className="flex flex-col gap-3 rounded-lg border border-border bg-accent/10 p-3"
+          data-document-edit-surface
           onBlurCapture={handleDraftBlur}
           onKeyDown={handleDraftKeyDown}
         >
+          {renderDraftActions(draft, false)}
           <Input
             autoFocus
             value={draft.key}
@@ -1183,21 +1242,9 @@ function AccountIssueDocumentsSection({
             contentClassName="min-h-(--sz-220px) text-sm leading-7"
             mentions={mentions}
             imageUploadHandler={imageUploadHandler}
-            onSubmit={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
+            onSubmit={saveFromEditor}
+            onEscape={requestCancelDraft}
           />
-          <div className="flex items-center justify-end gap-2">
-            <Button variant="outline" size="sm" onClick={cancelDraft}>
-              <X className="mr-1.5 h-3.5 w-3.5" />
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => void commitDraft(draft, { clearAfterSave: false, trackAutosave: false })}
-              disabled={upsertDocument.isPending}
-            >
-              {upsertDocument.isPending ? "Saving..." : "Create document"}
-            </Button>
-          </div>
         </div>
       )}
 
@@ -1381,7 +1428,8 @@ function AccountIssueDocumentsSection({
 
               {!isFolded ? (
                 <div
-                  className="mt-3 space-y-3"
+                  className={activeDraft && !isHistoricalPreview ? "mt-3 flex flex-col gap-3" : "mt-3 space-y-3"}
+                  data-document-edit-surface={activeDraft && !isHistoricalPreview ? "" : undefined}
                   onBlurCapture={!isHistoricalPreview
                     ? async (event) => {
                         if (activeDraft) {
@@ -1397,6 +1445,7 @@ function AccountIssueDocumentsSection({
                       }
                     : undefined}
                 >
+                  {activeDraft && !isHistoricalPreview ? renderDraftActions(activeDraft, Boolean(activeConflict)) : null}
                   {waitingForLinkedRevision ? (
                     <p role="status" className="text-sm text-muted-foreground">
                       {error ?? "Loading reviewed revision…"}
@@ -1511,9 +1560,7 @@ function AccountIssueDocumentsSection({
                     />
                   )}
                   <div
-                    className={`${documentBodyShellClassName} ${
-                      activeDraft || isHistoricalPreview ? "" : "rounded-md hover:bg-accent/10"
-                    }`}
+                    className={cn(!activeDraft && documentBodyShellClassName, !activeDraft && !isHistoricalPreview && "rounded-md hover:bg-accent/10")}
                   >
                     {(() => {
                       // Loading and error copy must never become editor input
@@ -1538,7 +1585,8 @@ function AccountIssueDocumentsSection({
                           contentClassName={documentBodyContentClassName}
                           mentions={mentions}
                           imageUploadHandler={imageUploadHandler}
-                          onSubmit={() => void commitDraft(activeDraft ?? draft, { clearAfterSave: false, trackAutosave: true })}
+                          onSubmit={saveFromEditor}
+                          onEscape={requestCancelDraft}
                         />
                       ) : (
                         renderFoldableBody(displayedBody, documentBodyContentClassName, externalReferences, { documentKey: doc.key, revisionId: galleryRevisionId, currentIssueId: issue?.id })
@@ -1568,30 +1616,11 @@ function AccountIssueDocumentsSection({
                       ) : renderedDocumentBody;
                     })()}
                   </div>
-                  <div className="flex min-h-4 items-center justify-end px-1">
-                    <span
-                      className={`text-(length:--text-micro) transition-opacity duration-150 ${
-                        isHistoricalPreview
-                          ? "text-amber-700 dark:text-amber-300"
-                          : activeConflict
-                          ? "text-amber-700 dark:text-amber-300"
-                          : autosaveState === "error"
-                            ? "text-destructive"
-                            : "text-muted-foreground"
-                      } ${activeDraft || isHistoricalPreview ? "opacity-100" : "opacity-0"}`}
-                    >
-                      {isHistoricalPreview
-                        ? "Viewing historical revision"
-                        : activeDraft
-                          ? activeConflict
-                          ? "Out of date"
-                          : autosaveDocumentKey === doc.key
-                            ? autosave.label ?? ""
-                            : ""
-                          : ""}
-                    </span>
-                    {activeDraft && autosaveDocumentKey === doc.key && autosaveState === "stalled" ? <Button type="button" size="sm" variant="ghost" onClick={autosave.resendNow}>Retry saving</Button> : null}
-                  </div>
+                  {isHistoricalPreview ? (
+                    <p className="flex min-h-4 items-center justify-end px-1 text-(length:--text-micro) text-amber-700 dark:text-amber-300">
+                      Viewing historical revision
+                    </p>
+                  ) : null}
                   {canVoteOnDocument && doc.latestRevisionId ? (
                     <OutputFeedbackButtons
                       activeVote={feedbackVoteByTargetId.get(doc.latestRevisionId) ?? null}
