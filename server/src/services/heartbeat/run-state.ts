@@ -1311,7 +1311,13 @@ export function createHeartbeatRunState(db: Db) {
   ) {
     const conditions = [
       eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.sessionIdAfter, sessionId),
+      or(
+        sql`${heartbeatRuns.usageJson}->>'rawUsageSessionId' = ${sessionId}`,
+        and(sql`${heartbeatRuns.usageJson}->>'rawUsageSessionId' is null`, eq(heartbeatRuns.sessionIdAfter, sessionId)),
+      )!,
+      sql`(coalesce(${heartbeatRuns.usageJson}->'rawInputTokens', ${heartbeatRuns.usageJson}->'inputTokens', '0'::jsonb) > '0'::jsonb
+        or coalesce(${heartbeatRuns.usageJson}->'rawCachedInputTokens', ${heartbeatRuns.usageJson}->'cachedInputTokens', '0'::jsonb) > '0'::jsonb
+        or coalesce(${heartbeatRuns.usageJson}->'rawOutputTokens', ${heartbeatRuns.usageJson}->'outputTokens', '0'::jsonb) > '0'::jsonb)`,
     ];
     if (opts?.excludeRunId) {
       conditions.push(sql`${heartbeatRuns.id} <> ${opts.excludeRunId}`);
@@ -1368,7 +1374,11 @@ export function createHeartbeatRunState(db: Db) {
     const previousRun = await getLatestRunForSession(agentId, sessionId, {
       excludeRunId: runId,
     });
-    const previousRawUsage = readRawUsageTotals(previousRun?.usageJson);
+    let previousRawUsage = readRawUsageTotals(previousRun?.usageJson);
+    const previousUsageJson = previousRun?.usageJson;
+    if (previousRawUsage && previousUsageJson?.rawInputTokens !== undefined && previousUsageJson.rawInputIncludesCached !== false) {
+      previousRawUsage = { ...previousRawUsage, inputTokens: Math.max(0, previousRawUsage.inputTokens - previousRawUsage.cachedInputTokens) };
+    }
     return {
       normalizedUsage: normalizeAdapterRunUsage(rawUsage, previousRawUsage, usageBasis),
       previousRawUsage,

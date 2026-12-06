@@ -56,6 +56,8 @@ import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configur
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
 import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
+import { priceAnthropicReceipt } from "../anthropic-pricing.js";
+import { priceCodexReceipt } from "../codex-pricing.js";
 import { forgetSessionsOfDeletedRun } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
@@ -544,15 +546,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       previousLegacySessionId: runtimeForAdapter.sessionId,
     });
     const rawUsage = normalizeUsageTotals(adapterResult.usage);
+    const usageSessionId = adapterResult.usageSessionId ?? nextSessionState.displayId ?? nextSessionState.legacySessionId;
     const sessionUsageResolution = await resolveNormalizedUsageForSession({
       agentId: agent.id,
       runId: run.id,
-      sessionId:
-        nextSessionState.displayId ?? nextSessionState.legacySessionId,
+      sessionId: usageSessionId,
       rawUsage,
       usageBasis: adapterResult.usageBasis ?? null,
     });
     const normalizedUsage = sessionUsageResolution.normalizedUsage;
+    const billed: AdapterExecutionResult = adapterResult.usageBasis === "session_cumulative" && normalizedUsage
+      ? { ...adapterResult, ...priceAnthropicReceipt(priceCodexReceipt({ ...adapterResult, usage: normalizedUsage, usageBasis: "per_run", complete: adapterResult.usageComplete !== false })) }
+      : adapterResult;
     const runErrorMessage =
       outcome === "cancelled"
         ? redactCurrentUserText(withoutSqlStatementText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled"), currentUserRedactionOptions)
@@ -662,11 +667,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ? "timed_out"
             : "failed";
 
-    const cacheAdjustedCostUsd = adapterResult.costUsdExact != null && adapterResult.cacheAdjustedCostUsd == null
-      ? null : resolveCacheAdjustedCostUsd(adapterResult);
+    const cacheAdjustedCostUsd = billed.costUsdExact != null && billed.cacheAdjustedCostUsd == null
+      ? null : resolveCacheAdjustedCostUsd(billed);
     const usageJson: Record<string, unknown> = {
       accountingReceiptReady: adapterResult.usageComplete !== false,
-      costUsdExact: adapterResult.costUsdExact ?? null,
+      costUsdExact: billed.costUsdExact ?? null,
       providerRequestId: adapterResult.providerRequestId ?? null,
       ...(normalizedUsage ?? {}),
       ...(adapterResult.usageByModel ? { usageByModel: adapterResult.usageByModel } : {}),
@@ -676,6 +681,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             rawInputIncludesCached: false,
             rawCachedInputTokens: rawUsage.cachedInputTokens,
             rawOutputTokens: rawUsage.outputTokens,
+            ...(adapterResult.usageSessionId ? { rawUsageSessionId: adapterResult.usageSessionId } : {}),
           }
         : {}),
       ...(sessionUsageResolution.derivedFromSessionTotals
@@ -705,15 +711,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         readNonEmptyString(adapterResult.provider) ?? "unknown",
       biller: resolveLedgerBiller(adapterResult),
       model: readNonEmptyString(adapterResult.model) ?? "unknown",
-      ...(adapterResult.costUsd != null
-        ? { costUsd: adapterResult.costUsd }
+      ...(billed.costUsd != null
+        ? { costUsd: billed.costUsd }
         : {}),
       ...(cacheAdjustedCostUsd != null
         ? { cacheAdjustedCostUsd }
         : {}),
-      pricingProvenance: adapterResult.pricingProvenance,
-      costStatus: adapterResult.costStatus ?? resolveLedgerCostStatus({
-        costUsd: cacheAdjustedCostUsd ?? (adapterResult.costUsdExact != null ? Number(adapterResult.costUsdExact) : null),
+      pricingProvenance: billed.pricingProvenance,
+      costStatus: billed.costStatus ?? resolveLedgerCostStatus({
+        costUsd: cacheAdjustedCostUsd ?? (billed.costUsdExact != null ? Number(billed.costUsdExact) : null),
         billingType: normalizeLedgerBillingType(adapterResult.billingType),
         inputTokens: normalizedUsage?.inputTokens ?? 0,
         cachedInputTokens: normalizedUsage?.cachedInputTokens ?? 0,
