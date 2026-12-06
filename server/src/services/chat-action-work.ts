@@ -88,6 +88,7 @@ type ChatActionService = {
   processPendingSlackTaskStarts(): Promise<unknown>;
   processPendingReceiptReactions(): Promise<unknown>;
   processPendingSlackSessionStops(): Promise<unknown>;
+  processPendingSlackProgressCleanups(): Promise<unknown>;
   processPendingVerificationMessages(): Promise<unknown>;
   nextChatActionAt(kind: ScheduledChatAction): Promise<number | null>;
   nextVerificationMessageAt(): Promise<number | null>;
@@ -108,6 +109,7 @@ export function registerChatActionWork(
     { kind: "slash_task_start", run: service.processPendingSlackTaskStarts },
     { kind: "receipt_reaction", run: service.processPendingReceiptReactions },
     { kind: "slack_session_stop", run: service.processPendingSlackSessionStops },
+    { kind: "slack_progress_cleanup", run: service.processPendingSlackProgressCleanups },
   ] as const;
   const workers = actions.map(({ kind, run }) => registerChatQueueWork(coordinator, {
     queue: CHAT_ACTION_QUEUES[kind], run, next: () => service.nextChatActionAt(kind),

@@ -64,6 +64,9 @@ export function completedSlackAction(a: string): string {
         AND (${a}.result->>'outcome' <> 'updated' OR ${a}.result->>'sessionStatus' <> 'processing'))
       OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('slack_session_no_published_state', 'slack_session_destination_changed'))
       OR (${a}.status = 'failed' AND ${a}.result->>'code' = 'slack_session_sync_rejected')))
+    OR (${a}.kind = 'slack_progress_cleanup' AND ${a}.status = 'processed'
+      AND ${a}.result->>'code' = 'slack_progress_cleanup'
+      AND ${a}.result->>'outcome' IN ('deleted', 'already_absent', 'retained', 'unconfirmed'))
     OR (${a}.kind = 'slash_task_start' AND ${a}.status = 'processed'
       AND length(${a}.result->>'providerMessageId') > 0 AND length(${a}.result->>'threadId') > 0)
     OR (${a}.kind = 'slack_file_upload_receipt' AND ${a}.status = 'processed'

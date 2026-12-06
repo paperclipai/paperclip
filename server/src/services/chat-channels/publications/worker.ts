@@ -1,5 +1,6 @@
 import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
-import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion } from "../slack/public-progress.js";
+import { slackAnswerNeedsFreshReply } from "../slack/public-progress.js";
+import { stageSlackProgressCleanup } from "../slack/progress-cleanup.js";
 import { notifyChatNativeProgress } from "../../chat-native-progress-notifications.js";
 import type { ChatPublicationPreparationWait } from "./preparation.js";
 import { notifyChatResponseAvailability } from "../../chat-response-availability.js";
@@ -915,7 +916,6 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                     "Chat publication ownership changed before commit",
                   );
                 }
-                if (freshSlackAnswer) await enqueueSlackProgressCompletion(tx, publication);
                 await stageSlackForm?.(tx);
                 if (telegramDraft) {
                   const completedDraft = await tx
@@ -1025,6 +1025,19 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                         sql`coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::integer, 0) = ${currentPublicationRuntimeContext.generation}`,
                       ),
                     );
+                }
+                if (freshSlackAnswer) {
+                  await stageSlackProgressCleanup(tx, {
+                    endpoint: authorizationClaim.endpoint,
+                    publication: {
+                      ...publication,
+                      payload,
+                      state: "published",
+                      providerMessageId: sent.id,
+                      publishedAt: committedAt,
+                    },
+                    runtimeContext: currentPublicationRuntimeContext,
+                  });
                 }
                 if (authorizationActionId) {
                   const processedAuthorization = await tx
