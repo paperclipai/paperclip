@@ -3301,7 +3301,7 @@ describe("agent issue mutation checkout ownership", () => {
 
     it("rolls back the handoff comment when the stop settlement lookup throws", async () => {
       mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
-      mockHeartbeatService.getRun.mockImplementation(async (_id: string, opts?: { includeExecutionEvidence?: boolean }) => {
+      mockHeartbeatService.getRun.mockImplementation(async (_id?: string, opts?: { includeExecutionEvidence?: boolean }) => {
         if (opts?.includeExecutionEvidence) throw new Error("run lookup failed");
         return runningRun;
       });
