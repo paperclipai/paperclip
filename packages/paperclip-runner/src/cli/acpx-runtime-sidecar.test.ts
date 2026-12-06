@@ -45,6 +45,44 @@ describe("live sidecar pending request snapshots", () => {
     expect(project(undefined, null)).toEqual({ cost: null, breakdown: null });
   });
 
+  it("passes unified rate-limit windows when top-level utilization is absent", () => {
+    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
+    const start = source.indexOf("function safeRateLimit(");
+    const end = source.indexOf("function safeUsage(", start);
+    const record = (value: unknown) =>
+      value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+    const safeNonNegativeNumber = (value: unknown) =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+    const project = new Function("record", "safeNonNegativeNumber",
+      `${stripTypeScriptTypes(source.slice(start, end))}; return safeRateLimit;`)(
+      record,
+      safeNonNegativeNumber,
+    );
+    expect(project({
+      tag: "usage_update",
+      _meta: { "_claude/rateLimit": { unifiedWindows: {
+        five_hour: { utilization: 0.56, resetsAt: 1_793_893_200, status: "allowed" },
+        "bad-key!": { utilization: 1 },
+        seven_day: { utilization: 11, status: "nope" },
+      } } },
+    })).toEqual({
+      rateLimit: {
+        status: null,
+        rateLimitType: null,
+        utilization: null,
+        resetsAt: null,
+        unifiedWindows: {
+          five_hour: { utilization: 0.56, resetsAt: 1_793_893_200, status: "allowed" },
+          seven_day: { utilization: 10 },
+        },
+      },
+    });
+    expect(project({ tag: "usage_update", _meta: { "_claude/rateLimit": { utilization: 0.4, status: "allowed" } } })).toEqual({
+      rateLimit: { status: "allowed", rateLimitType: null, utilization: 0.4, resetsAt: null },
+    });
+    expect(project({ tag: "message" })).toEqual({});
+  });
+
   it("attests current callback identities after the live status barrier without exposing forms", async () => {
     const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
     const start = source.indexOf('  if (request.command === "session.snapshot") {');

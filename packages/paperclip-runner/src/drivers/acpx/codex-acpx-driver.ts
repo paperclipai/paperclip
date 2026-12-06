@@ -1852,7 +1852,6 @@ class CodexAcpxSession implements HarnessSession {
     }
   }
 
-  /** Claude reports rate limits on raw `_meta` or on the sidecar-sanitized `rateLimit` field. */
   #observeRateLimits(event: { _meta?: unknown; rateLimit?: unknown }, turnId: string): void {
     const raw = event as Record<string, unknown>;
     const sanitized = raw.rateLimit;

@@ -290,8 +290,6 @@ fn claude_window_from_bucket(kind: &str, bucket: &Map<String, Value>) -> Value {
     })
 }
 
-/// Normalize Claude's sanitized `_claude/rateLimit` (SDK rate_limit_info).
-/// Current CLIs report per-window utilization in `unifiedWindows` (0..1).
 pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Value> {
     let info = info.as_object()?;
     let mut windows: Vec<Value> = info
@@ -494,6 +492,33 @@ mod tests {
         let mut same = second.clone();
         same["observedAt"] = json!("2026-11-05T16:00:00Z");
         assert!(!rate_limit_snapshot_changed(Some(&second), &same));
+    }
+
+    #[test]
+    fn codex_snapshot_clears_used_percent_when_reset_advances_without_percent() {
+        let first = codex_rate_limit_snapshot(
+            &json!({"rateLimits": {"limitId": "codex",
+                "primary": {"usedPercent": 78, "windowDurationMins": 300, "resetsAt": RESETS}}}),
+            None,
+            T0,
+        )
+        .unwrap();
+        assert_eq!(first["windows"][0]["usedPercent"], 78.0);
+
+        let later_reset = RESETS + 3_600;
+        let second = codex_rate_limit_snapshot(
+            &json!({"rateLimits": {"limitId": "codex",
+                "primary": {"windowDurationMins": 300, "resetsAt": later_reset}}}),
+            Some(&first),
+            T0,
+        )
+        .unwrap();
+        assert!(second["windows"][0]["usedPercent"].is_null());
+        assert_eq!(second["windows"][0]["windowMinutes"], 300);
+        assert_eq!(
+            second["windows"][0]["resetsAt"],
+            "2026-11-05T16:40:00Z"
+        );
     }
 
     #[test]

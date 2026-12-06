@@ -147,7 +147,7 @@ export function mergeProviderRateLimitSnapshots(
   const at = Date.parse(next.observedAt);
   if (at < Date.parse(stored.observedAt)) return stored;
   // Claude reports one window per event and Codex updates are sparse: a null
-  // field never clears a known value, except a newer reset without a fresh percent.
+  // field never clears a known value.
   const windows = new Map(stored.windows.map((window) => [window.id, window]));
   for (const window of next.windows) {
     const prior = windows.get(window.id);
