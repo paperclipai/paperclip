@@ -318,6 +318,12 @@
       "darkAsset": "/brands/apps/linear-dark.svg"
     },
     {
+      "slug": "linkedin",
+      "provider": "LinkedIn",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/linkedin.svg"
+    },
+    {
       "slug": "local-falcon",
       "provider": "Local Falcon",
       "catalogVisible": false,
@@ -751,6 +757,19 @@
       "provider": "Tailscale",
       "catalogVisible": false,
       "localAsset": "/brands/apps/tailscale.png"
+    },
+    {
+      "slug": "spreadjam",
+      "provider": "SpreadJam",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/spreadjam.svg"
+    },
+    {
+      "slug": "okara",
+      "provider": "Okara",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/okara.svg",
+      "darkAsset": "/brands/apps/okara-dark.svg"
     }
   ]
 }

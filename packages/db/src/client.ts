@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import postgres from "postgres";
+import { connectPostgres as postgres } from "./postgres-connection.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -31,7 +31,8 @@ type RegisteredPostgresClient = ReturnType<typeof postgres>;
  */
 function hostPortKey(url: string): string {
   const parsed = new URL(url);
-  return `${parsed.hostname}:${parsed.port || "5432"}`;
+  const host = parsed.searchParams.get("host") || parsed.hostname;
+  return `${host}:${parsed.port || "5432"}`;
 }
 
 /**
@@ -152,6 +153,13 @@ export interface DatabaseClientOptions {
   /** postgres.js `connect_timeout` in seconds (driver default: 30). */
   connectTimeoutSeconds?: number;
   /**
+   * Time in milliseconds that one connection attempt gives each address of the
+   * database host before it tries the next one (Node's
+   * `autoSelectFamilyAttemptTimeout`, default 250). The whole attempt is still
+   * bounded by `connectTimeoutSeconds`.
+   */
+  connectAttemptTimeoutMs?: number;
+  /**
    * postgres.js `max_lifetime` in seconds. Bounds how long one pooled
    * connection is reused before the client replaces it (driver default: a
    * random value between 30 and 60 minutes).
@@ -183,6 +191,16 @@ export interface DatabaseClientOptions {
 export const DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS = 60;
 /** `application_name` reported to PostgreSQL unless `DATABASE_APPLICATION_NAME` overrides it. */
 export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
+/**
+ * Each address of the database host gets this many milliseconds unless
+ * `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS` says otherwise. Node's own default of
+ * 250 ms is shorter than the first SYN retransmission (1 s on Linux). When the
+ * host name also has AAAA records and this machine has no IPv6 route, the last
+ * address fails at once, so a connection failed after about 750 ms when one
+ * packet was dropped, long before `connect_timeout`. 2 s lets each address
+ * answer a retransmitted SYN.
+ */
+export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
 
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
@@ -235,6 +253,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (idleTimeoutSeconds !== undefined) options.idleTimeoutSeconds = idleTimeoutSeconds;
   const connectTimeoutSeconds = envPositiveInteger(env, "DATABASE_CONNECT_TIMEOUT_SECONDS");
   if (connectTimeoutSeconds !== undefined) options.connectTimeoutSeconds = connectTimeoutSeconds;
+  const connectAttemptTimeoutMs = envPositiveInteger(env, "DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS");
+  if (connectAttemptTimeoutMs !== undefined) options.connectAttemptTimeoutMs = connectAttemptTimeoutMs;
   const maxLifetimeSeconds = envPositiveInteger(env, "DATABASE_MAX_LIFETIME_SECONDS");
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
@@ -248,15 +268,17 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
 
 /**
  * Fills in Paperclip's defaults for the options the caller left unset: idle
- * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, and the
- * pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`. Everything
- * else stays at the driver default. An explicit value (including
+ * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each
+ * address of the database host gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`,
+ * and the pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`.
+ * Everything else stays at the driver default. An explicit value (including
  * `idleTimeoutSeconds: 0`) always wins over the default.
  */
 export function resolveDatabaseClientOptions(options: DatabaseClientOptions): DatabaseClientOptions {
   return {
     ...options,
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+    connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
   };
 }
@@ -267,6 +289,10 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   if (options.maxConnections !== undefined) driverOptions.max = options.maxConnections;
   if (options.idleTimeoutSeconds !== undefined) driverOptions.idle_timeout = options.idleTimeoutSeconds;
   if (options.connectTimeoutSeconds !== undefined) driverOptions.connect_timeout = options.connectTimeoutSeconds;
+  // Read by the patched postgres.js connect (patches/postgres@3.4.9.patch).
+  if (options.connectAttemptTimeoutMs !== undefined) {
+    driverOptions.auto_select_family_attempt_timeout = options.connectAttemptTimeoutMs;
+  }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
@@ -926,6 +952,10 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0511_simple_the_hunter.sql",
   "0512_stormy_the_hood.sql",
   "0513_closed_wither.sql",
+  "0516_exotic_spectrum.sql",
+  "0517_happy_luminals.sql",
+  "0519_serious_earthquake.sql",
+  "0520_fuzzy_rafael_vega.sql",
 ]);
 
 async function applyPendingMigrationsManually(

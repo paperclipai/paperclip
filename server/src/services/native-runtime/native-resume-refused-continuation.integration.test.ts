@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions,
-  issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
+  issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
+import { executeEnvironmentTask } from "../environment-task-runtime.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 
 const provider = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => ({
@@ -132,5 +136,68 @@ describe("native run whose environment refuses to resume its saved session", () 
       resultJson: { cancelledByActorType: "user" } });
     expect(refused.retries).toHaveLength(0);
     expect(refused.coordinator.failureDetail).not.toHaveProperty("successorRunId");
+  }, 120_000);
+
+  it("continues a resumed session refused through executeEnvironmentTask even after runnerTaskResumeFrom is cleared", async () => {
+    const issueId = randomUUID(), runId = randomUUID(), priorRunId = randomUUID();
+    const environmentId = randomUUID(), pluginId = randomUUID(), priorLeaseId = randomUUID(), leaseId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Resume via executeEnvironmentTask", status: "in_progress",
+      workMode: "standard", assigneeAgentId: agentId, createdByUserId: "board-user", responsibleUserId: "board-user" });
+    await db.insert(environments).values({ id: environmentId, name: `Env ${environmentId}`, driver: "plugin",
+      config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: `fixture-${pluginId}`, version: "1.0.0",
+      status: "ready", manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }] } as never });
+    await db.insert(heartbeatRuns).values([
+      { id: priorRunId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+        responsibleUserId: "board-user", invocationSource: "automation", triggerDetail: "system" },
+      { id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+        responsibleUserId: "board-user", invocationSource: "automation", triggerDetail: "system",
+        contextSnapshot: { issueId, wakeCommentId: "original-message" } },
+    ]);
+    const pin = { driver: "plugin", pluginId, driverKey: "tasks", environmentId, runnerTaskLease: true,
+      runnerTaskProjectAuthValidation: { configurationId: "fixture", provider: "openai", projectIds: [] } };
+    const priorRunner = { runnerId: "runner", leaseId: priorLeaseId, runId: priorRunId, sessionId: "session", turnId: "turn-1", itemId: "item-1", harness: "codex" as const, protocolMin: 1, protocolMax: 1 };
+    const priorLease = { id: priorLeaseId, companyId, issueId, environmentId, heartbeatRunId: priorRunId, provider: "plugin:fixture:tasks", providerLeaseId: "prior-task" };
+    await db.insert(environmentLeases).values([
+      { ...priorLease, status: "released", cleanupStatus: "success", releasedAt: new Date(), metadata: {
+        ...pin, runnerTaskDispatched: true, runnerTaskExecutionStopped: true, runnerTaskSessionRetained: true,
+        runnerTaskIdentity: priorRunner,
+        remoteExecutionTermination: remoteTerminationReceipt(priorLease, { providerLeaseId: "prior-task", state: "stopped" }),
+      } },
+      { id: leaseId, companyId, issueId, environmentId, heartbeatRunId: runId, provider: priorLease.provider,
+        providerLeaseId: "attempt-task", status: "active", metadata: pin },
+    ]);
+    const workers = {
+      getWorker: () => ({ supportedMethods: ["environmentTask"] }),
+      call: vi.fn(async () => ({ kind: "admission_rejected", taskId: "attempt-task", reason: "session_state_unavailable" })),
+    } as unknown as PluginWorkerManager;
+
+    const result = await executeEnvironmentTask(db, workers, {
+      companyId,
+      leaseId,
+      operation: {
+        kind: "submit",
+        preparedLaunchId: "fixture",
+        projectIds: [],
+        bootstrapTicket: "fixture",
+        runner: { ...priorRunner, runId },
+        resumeFrom: "prior-task",
+      },
+    });
+    expect(result).toMatchObject({ kind: "admission_rejected", reason: "session_state_unavailable" });
+
+    const [leaseAfter] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(leaseAfter?.metadata?.runnerTaskResumeFrom).toBeUndefined();
+    expect(leaseAfter?.metadata?.runnerTaskAdmissionRejection).toEqual({
+      taskId: "attempt-task",
+      reason: "session_state_unavailable",
+      resumeFrom: "prior-task",
+    });
+
+    const continuation = await db.transaction(tx =>
+      materializeNativeResumeRefusedContinuation({ tx: tx as unknown as typeof db, companyId, issueId, runId, agentId }),
+    );
+    expect(continuation).toMatchObject({ reason: "session_state_unavailable" });
+    expect(continuation?.retryId).toBeTruthy();
   }, 120_000);
 });

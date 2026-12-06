@@ -29,6 +29,7 @@ export function readBrowserErrorState() {
     ready_state?: "loading" | "interactive" | "complete";
     visibility_state?: "visible" | "hidden";
     translation_marker?: boolean;
+    translation_wrapper?: boolean;
     automation?: boolean;
   } = {};
   if (typeof document !== "undefined") {
@@ -46,6 +47,9 @@ export function readBrowserErrorState() {
     } catch { /* diagnostic unavailable */ }
     try {
       browserState.translation_marker = readPageTranslationMarker();
+    } catch { /* diagnostic unavailable */ }
+    try {
+      browserState.translation_wrapper = document.getElementsByTagName("font").length > 0;
     } catch { /* diagnostic unavailable */ }
     try {
       browserState.automation = navigator.webdriver === true;

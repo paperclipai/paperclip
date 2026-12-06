@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import {
   agentSkillSyncSchema,
   createAgentSchema,
@@ -89,6 +89,8 @@ interface AgentInstructionsFilePutOptions extends BaseClientOptions {
   path: string;
   content?: string;
   contentFile?: string;
+  baseRevisionId?: string;
+  baseHash?: string;
   clearLegacyPromptTemplate?: boolean;
 }
 
@@ -298,7 +300,7 @@ export function registerAgentCommands(program: Command): void {
     agent
       .command("list")
       .description("List agents for a company")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .action(async (opts: AgentListOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
@@ -771,6 +773,8 @@ export function registerAgentCommands(program: Command): void {
       .requiredOption("--path <path>", "Bundle-relative file path")
       .option("--content <text>", "File content")
       .option("--content-file <path>", "Read file content from disk")
+      .option("--base-revision-id <id>", "Required when writing the entry file. Use revision.id from the instructions-file:get response you based the edit on, or null if the entry file is absent")
+      .addOption(new Option("--base-hash <hash>", "Required when writing another file in a managed bundle. Use contentHash from the instructions-file:get response, or null for a new file").conflicts("baseRevisionId"))
       .option("--clear-legacy-prompt-template", "Clear legacy prompt template")
       .action(async (agentId: string, opts: AgentInstructionsFilePutOptions) => {
         try {
@@ -779,6 +783,8 @@ export function registerAgentCommands(program: Command): void {
           const payload = upsertAgentInstructionsFileSchema.parse({
             path: opts.path,
             content,
+            baseRevisionId: opts.baseRevisionId === "null" ? null : opts.baseRevisionId,
+            baseHash: opts.baseHash === "null" ? null : opts.baseHash,
             clearLegacyPromptTemplate: Boolean(opts.clearLegacyPromptTemplate),
           });
           const result = await ctx.api.put(apiPath`/api/agents/${agentId}/instructions-bundle/file`, payload);
@@ -853,7 +859,7 @@ export function registerAgentCommands(program: Command): void {
         "Create an agent API key, install local Paperclip skills for Codex/Claude, and print shell exports",
       )
       .argument("<agentRef>", "Agent ID or shortname/url-key")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .option("--key-name <name>", "API key label", "local-cli")
       .option(
         "--no-install-skills",

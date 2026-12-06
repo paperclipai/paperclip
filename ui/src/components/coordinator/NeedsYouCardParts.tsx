@@ -136,10 +136,10 @@ export function NeedsYouReceiptCard({ receipt, userLabelMap, onDismiss, onOpen, 
   const href = receipt.href ?? receipt.issue?.href ?? null;
   const negative = receipt.outcome === "rejected" || receipt.outcome === "withdrawn";
   return <article className="coordinator-decision-card space-y-3" data-attention-receipt={receipt.outcome} aria-label={attentionReceiptLine(receipt, userLabelMap)}>
-    <div className="flex items-center justify-between gap-4">
+    <div className="flex flex-wrap items-center justify-between gap-4">
       <span className="text-xs leading-4.5 text-muted-foreground">View a request update</span>
-      <div className="flex shrink-0 items-center gap-3 text-xs leading-4.5 text-muted-foreground">
-        <span className="inline-flex items-center gap-1"><Avatar size="xs" aria-hidden="true"><AvatarFallback>{deriveInitials(actor)}</AvatarFallback></Avatar>from {actor}</span>
+      <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs leading-4.5 text-muted-foreground">
+        <span className="inline-flex min-w-0 items-center gap-1"><Avatar size="xs" aria-hidden="true"><AvatarFallback>{deriveInitials(actor)}</AvatarFallback></Avatar><span>from {actor}</span></span>
         <time dateTime={receipt.createdAt} title={new Date(receipt.createdAt).toLocaleString()}>{timeAgo(receipt.createdAt)}</time>
       </div>
     </div>

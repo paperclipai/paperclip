@@ -300,6 +300,68 @@ describe("stripSecretBearingUrlParts", () => {
   });
 });
 
+describe("flattened credential paths", () => {
+  it("redacts an api_key connector setup body whose credential fields are dotted config paths", () => {
+    const out = redactSensitive({
+      galleryKey: "tailscale",
+      connectionMethodKey: "oauth_client",
+      credentialValues: {
+        "credentials.oauthClientId": "client-id-canary",
+        "credentials.oauthClientSecret": "client-secret-canary",
+      },
+      configValues: { tailnet: "-", agentTag: "tag:paperclip-agent" },
+    }) as Record<string, unknown>;
+
+    expect(out.galleryKey).toBe("tailscale");
+    expect(out.connectionMethodKey).toBe("oauth_client");
+    expect(out.configValues).toEqual({ tailnet: "-", agentTag: "tag:paperclip-agent" });
+    expect(out.credentialValues).toBe("[REDACTED]");
+    expect(JSON.stringify(out)).not.toContain("canary");
+  });
+
+  it("redacts dotted credential paths that appear outside a known envelope", () => {
+    const out = redactSensitive({
+      "credentials.oauthClientId": "client-id-canary",
+      "credentials.oauthClientSecret": "client-secret-canary",
+      "credentials.authorization": "authorization-canary",
+      "headers.X-Api-Key": "header-canary",
+      "config.tailnet": "-",
+      settings: { "credentials.token": "nested-token-canary", tailnet: "-" },
+    }) as Record<string, unknown>;
+
+    expect(out).toEqual({
+      "credentials.oauthClientId": "[REDACTED]",
+      "credentials.oauthClientSecret": "[REDACTED]",
+      "credentials.authorization": "[REDACTED]",
+      "headers.X-Api-Key": "[REDACTED]",
+      "config.tailnet": "-",
+      settings: { "credentials.token": "[REDACTED]", tailnet: "-" },
+    });
+    expect(JSON.stringify(out)).not.toContain("canary");
+  });
+
+  it("collects dotted-path credential values for provider echo scrubbing", () => {
+    const values = collectSensitiveStringValues({
+      "credentials.oauthClientSecret": "client-secret-canary",
+      "config.tailnet": "-",
+    });
+    expect(values).toContain("client-secret-canary");
+    expect(values).not.toContain("-");
+  });
+
+  it("redacts OAuth client secret leaves outside an envelope", () => {
+    const out = redactSensitive({
+      oauthClientId: "client-id",
+      oauthClientSecret: "client-secret-canary",
+      oauth_client_secret: "snake-secret-canary",
+    }) as Record<string, unknown>;
+
+    expect(out.oauthClientId).toBe("client-id");
+    expect(out.oauthClientSecret).toBe("[REDACTED]");
+    expect(out.oauth_client_secret).toBe("[REDACTED]");
+  });
+});
+
 it("redacts Grok routine URL and key in setup failure logs", () => {
   const payload = { webhookUrl: "https://bot.example/routine/url-canary", webhookKey: "key-canary" };
   expect(JSON.stringify(redactSensitive(payload))).not.toContain("canary");
