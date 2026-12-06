@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { issuesApi } from "@/api/issues";
@@ -20,7 +20,7 @@ import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 export { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 
-export function TextAttachmentPreview({ title, text, markdown, html = false, csv = false, patch = isPatchFile(title), downloadUrl }: {
+export function TextAttachmentPreview({ title, text, markdown, html = false, csv = false, patch = isPatchFile(title), downloadUrl, actions }: {
   title: string;
   text: string;
   markdown: boolean;
@@ -28,6 +28,7 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
   csv?: boolean;
   patch?: boolean;
   downloadUrl: string;
+  actions?: ReactNode;
 }) {
   const [mode, setMode] = useState<FilePreviewMode>("rendered");
   useEffect(() => setMode("rendered"), [title]);
@@ -38,6 +39,7 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
       <header className="flex min-w-0 items-center gap-2 border-b border-border px-3 py-2">
         <h2 className="min-w-0 flex-1 truncate text-sm font-medium" title={title}>{title}</h2>
         {markdown || html || csv ? <FilePreviewModeToggle mode={mode} onChange={setMode} label={html ? "HTML view" : csv ? "CSV view" : "Markdown view"} /> : null}
+        {actions}
         <Button asChild variant="ghost" size="icon-sm">
           <a href={downloadUrl} download aria-label={`Download ${title}`} title={`Download ${title}`}><Download aria-hidden /></a>
         </Button>
@@ -54,21 +56,46 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
   );
 }
 
-export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string; attachmentId: string }) {
+interface AttachmentAuthoring {
+  owner: string;
+  open: (title: string, text: string) => void;
+  verify: () => Promise<void>;
+  draft: ReactNode;
+  status: ReactNode;
+}
+
+function canEditMarkdown(text: string) {
+  return Boolean(text.trim()) && !/^(?:---|\+\+\+)\r?\n|\r|!\[|\]\[|^\s*\[[^\]]+\]:|<[^>]+>/m.test(text)
+    && [...text.matchAll(/\]\(\s*<?([^\s)>]+)/g)].every((link) => /^https?:\/\//i.test(link[1] ?? ""));
+}
+
+export function TaskAttachmentPanel({ issueId, attachmentId, authoring }: {
+  issueId: string;
+  attachmentId: string;
+  authoring?: AttachmentAuthoring;
+}) {
   const attachments = useQuery({
-    queryKey: queryKeys.issues.attachments(issueId),
+    queryKey: authoring ? [...queryKeys.issues.attachments(issueId), authoring.owner] : queryKeys.issues.attachments(issueId),
     queryFn: () => issuesApi.listAttachments(issueId),
   });
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
   const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
+  const markdown = Boolean(attachment && isMarkdownAttachment(attachment));
+  const authorizedMarkdown = markdown && authoring;
   const content = useQuery({
-    queryKey: ["task-text-attachment", issueId, attachmentId],
-    queryFn: async ({ signal }) => readTextPreview(await fetch(
-      `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
-      { signal, credentials: "same-origin" },
-    )),
+    queryKey: ["task-text-attachment", issueId, attachmentId, ...(authoring ? [authoring.owner] : [])],
+    queryFn: async ({ signal }) => {
+      const text = await readTextPreview(await fetch(
+        '/api/attachments/' + encodeURIComponent(attachmentId) + '/content',
+        { signal, credentials: "same-origin", ...(authorizedMarkdown ? { cache: "no-store" } : {}) },
+      ));
+      if (authorizedMarkdown) await authorizedMarkdown.verify();
+      return text;
+    },
     enabled: Boolean(eligible),
+    refetchOnMount: authorizedMarkdown ? "always" : undefined,
+    retry: authorizedMarkdown ? false : undefined,
   });
   const attachmentsView = useQueryView(attachments);
   const contentView = useQueryView(content);
@@ -86,15 +113,32 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   }
   if (!attachment) return <p className="p-4 text-sm" role="status">File no longer available. Close this tab or choose another file.</p>;
   const downloadUrl = attachmentDownloadPath(attachment);
-  if (!eligible || contentView.kind === "error") {
+  if (!eligible || contentView.kind === "error" || (authorizedMarkdown && content.isError)) {
     return (
       <div className="space-y-3 p-4" role="alert">
-        <p className="text-sm">{contentView.kind === "error" ? "Could not preview this file. Retry or download it." : "This file is too large or is not supported for text preview. Download it instead."}</p>
+        <p className="text-sm">{eligible ? "Could not preview this file. Retry or download it." : "This file is too large or is not supported for text preview. Download it instead."}</p>
         {eligible ? <Button onClick={() => void content.refetch()}>Retry</Button> : null}
         <Button asChild variant="outline"><a href={downloadUrl} download>Download file</a></Button>
       </div>
     );
   }
-  if (content.data === undefined) return <p className="p-4 text-sm" role="status">Loading file…</p>;
-  return <TextAttachmentPreview key={attachment.id} title={attachment.originalFilename ?? attachment.id} text={content.data} patch={isPatchFile(attachment.originalFilename, attachment.contentType)} csv={isCsvFile(attachment.originalFilename ?? "", attachment.contentType)} markdown={isMarkdownAttachment(attachment)} html={isHtmlPreview(attachment.contentType, attachment.originalFilename)} downloadUrl={downloadUrl} />;
+  if (content.data === undefined || (authorizedMarkdown && content.isFetching)) {
+    return <p className="p-4 text-sm" role="status">Loading file…</p>;
+  }
+  const name = attachment.originalFilename ?? attachment.id;
+  const text = content.data;
+  if (authorizedMarkdown && authorizedMarkdown.draft) return <div className="h-full overflow-auto p-3">{authorizedMarkdown.draft}</div>;
+  const action = authorizedMarkdown && contentView.kind === "ready" && canEditMarkdown(text)
+    ? <Button type="button" variant="outline" size="sm" onClick={() => authorizedMarkdown.open(name, text)}>Continue editing</Button>
+    : null;
+  return <div className="flex h-full min-h-0 flex-col">
+    {authoring?.status}
+    <div className="min-h-0 flex-1">
+      <TextAttachmentPreview key={attachment.id} title={name} text={text}
+        patch={isPatchFile(attachment.originalFilename, attachment.contentType)}
+        csv={isCsvFile(attachment.originalFilename ?? "", attachment.contentType)}
+        markdown={markdown} html={isHtmlPreview(attachment.contentType, attachment.originalFilename)}
+        actions={action} downloadUrl={downloadUrl} />
+    </div>
+  </div>;
 }

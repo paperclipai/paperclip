@@ -2,6 +2,7 @@ import { CoordinatorConversationTasksPanel } from "@/components/coordinator/Coor
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
+import { TaskAttachmentAuthoring } from "./TaskAttachmentAuthoring";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
 import { useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
@@ -431,7 +432,7 @@ function TaskSidePanelForScope({
     intentTab.current = controller.activeTabId && editIntent ? { tabId: controller.activeTabId, intent: editIntent } : null;
   }, [controller.activeTabId, editIntent]);
   const [authoringMounted, setAuthoringMounted] = useState(false);
-  if (!authoringMounted && documentEditor && (activeKind === "artifacts" || editIntent)) setAuthoringMounted(true);
+  if (!authoringMounted && documentEditor && (activeKind === "artifacts" || activeKind === "attachment" || editIntent)) setAuthoringMounted(true);
   const [authoringSlot, setAuthoringSlot] = useState<HTMLDivElement | null>(null);
   const hasSharedEditor = Boolean(documentEditor && authoringMounted);
   const showsArtifact = activeKind === "artifacts" || activeKind === "issue-document"
@@ -912,7 +913,9 @@ function TaskSidePanelForScope({
       </div>
     ) : documentBody;
   } else if (activeTab.payload.kind === "attachment") {
-    content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
+    content = hasSharedEditor
+      ? <div className="h-full min-h-0" ref={setAuthoringSlot} />
+      : <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
   } else if (activeTab.payload.kind === "skill") {
     content = <TaskSkillPanel companyId={issue.companyId} skillId={activeTab.payload.skillId} />;
   } else if (activeTab.payload.kind === "files-browser") {
@@ -977,6 +980,14 @@ function TaskSidePanelForScope({
               documentKey={documentTab.documentKey} surfaces={surfaces}
               reader={<TaskDocumentPanel companyId={issue.companyId} issueId={issue.id} documentKey={documentTab.documentKey}
                 initialDocument={documentByKey.get(documentTab.documentKey)} />} />
+          ) : activeTab?.payload.kind === "attachment" ? (
+            <TaskAttachmentAuthoring key={activeTab.payload.attachmentId} issueId={issue.id}
+              companyId={issue.companyId} attachmentId={activeTab.payload.attachmentId}
+              onOpenDocument={(document) => {
+                surfaces.openAttachmentDocument(document);
+                controller.openTab(taskPanelDocumentTab(document.key, document.title || document.key));
+              }}
+            />
           ) : null, authoringSlot) : null
         } />
       ) : null}

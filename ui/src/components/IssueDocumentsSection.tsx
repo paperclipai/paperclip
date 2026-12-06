@@ -322,6 +322,7 @@ export interface IssueDocumentEditorSurfaces {
   editingKey: string | null;
   loaded: boolean;
   beginPanelEdit: (document: IssueDocument) => boolean;
+  openAttachmentDocument: (document: IssueDocument) => void;
 }
 
 function AccountIssueDocumentsSection({
@@ -1673,6 +1674,12 @@ function AccountIssueDocumentsSection({
     document: render,
     editingKey: draft && !draft.isNew ? draft.key : null,
     loaded: documents !== undefined,
+    openAttachmentDocument: (candidate) => {
+      if (!issue || candidate.issueId !== issue.id || candidate.companyId !== issue.companyId) return;
+      syncDocumentCaches(candidate);
+      invalidateIssueDocuments();
+      if (!candidate.lockedAt && !draftRef.current) beginEdit(candidate.key, candidate);
+    },
     beginPanelEdit: (candidate) => {
       if (!issue || !draftOwner || draftOwner === "signed-out" || draftOwner === "detached") return false;
       const current = sortedDocuments.find((doc) => doc.key === candidate.key);
