@@ -159,6 +159,20 @@ async function readAtifMetrics(
  * subtracted before the input rate is applied: the catalog publishes only
  * In/Out rates, and cached reads are never billed at the full input rate.
  */
+/**
+ * Paperclip's UsageSummary counts cache reads only in cachedInputTokens, but
+ * ATIF prompt counts include them. Subtract cached reads from input so a run
+ * is not counted twice (total = input + cachedInput + output).
+ */
+export function toUsageSummary(metrics: TranscriptMetrics): UsageSummary {
+  const cachedInputTokens = Math.max(0, metrics.cachedTokens);
+  return {
+    inputTokens: Math.max(0, metrics.inputTokens - cachedInputTokens),
+    outputTokens: metrics.outputTokens,
+    cachedInputTokens,
+  };
+}
+
 export function computeCostUsd(
   metrics: TranscriptMetrics,
   cost: ParsedModelCost | null,
@@ -338,11 +352,7 @@ export async function resolveRunUsageAndCost(options: {
     ];
     return {
       sessionId,
-      usage: {
-        inputTokens: metrics.inputTokens,
-        outputTokens: metrics.outputTokens,
-        cachedInputTokens: metrics.cachedTokens,
-      },
+      usage: toUsageSummary(metrics),
       usageBasis: 'per_run',
       costUsd: null,
       cacheAdjustedCostUsd: null,
@@ -421,11 +431,7 @@ export async function resolveRunUsageAndCost(options: {
   // instead of shipping a partial sum.
   const costUsd = anyUnknown ? null : Number(total.toFixed(6));
 
-  const usage: UsageSummary = {
-    inputTokens: metrics.inputTokens,
-    outputTokens: metrics.outputTokens,
-    cachedInputTokens: metrics.cachedTokens,
-  };
+  const usage = toUsageSummary(metrics);
 
   let billingType: RunUsageAndCost['billingType'];
   if (anyUnknown) {

@@ -312,6 +312,39 @@ describe('execute', () => {
     expect(opts.env.PAPERCLIP_RUN_ID).toBe('run-1');
   });
 
+  it('resolves the model with the env the child receives', async () => {
+    await execute(baseCtx({ config: { env: { PATH: '/opt/devin/bin', XDG_CONFIG_HOME: '/srv/devin-account' } } }) as never);
+    const [, , discoveryEnv] = resolveDevinModelUid.mock.calls[0];
+    expect(discoveryEnv).toMatchObject({ PATH: '/opt/devin/bin', XDG_CONFIG_HOME: '/srv/devin-account' });
+    const [, , , opts] = runChildProcess.mock.calls[0];
+    expect(opts.env.XDG_CONFIG_HOME).toBe('/srv/devin-account');
+  });
+
+  it('passes granted runtime tools and the managed agent identity to the child', async () => {
+    await execute({
+      ...baseCtx({ config: { env: { PAPERCLIP_RUNTIME_TOOLS_TOKEN: 'config-override' } } }),
+      agentIdentity: { keyId: 'key-1', publicKeyPem: 'PUBLIC', privateKeyPem: 'PRIVATE' },
+      runtimeTools: {
+        version: 1,
+        guidance: 'Use connection tools.',
+        mcpEndpoint: 'https://paperclip.test/mcp',
+        rest: {
+          connectionsSearch: 'https://paperclip.test/search',
+          connectionRequest: 'https://paperclip.test/request',
+        },
+        bearerToken: 'tools-token',
+        expiresAt: '2026-12-06T02:00:00.000Z',
+        tools: ['connections_search', 'connection_request'],
+      },
+    } as never);
+    const [, , , opts] = runChildProcess.mock.calls[0];
+    expect(opts.env.PAPERCLIP_RUNTIME_TOOLS_TOKEN).toBe('tools-token');
+    expect(opts.env.PAPERCLIP_RUNTIME_TOOLS_CONNECTIONS_SEARCH_URL).toBe('https://paperclip.test/search');
+    expect(opts.env.PAPERCLIP_RUNTIME_TOOLS_CONNECTION_REQUEST_URL).toBe('https://paperclip.test/request');
+    expect(opts.env.PAPERCLIP_AGENT_KEY_ID).toBe('key-1');
+    expect(opts.env.PAPERCLIP_AGENT_PRIVATE_KEY).toBe('PRIVATE');
+  });
+
   it('resumes a stored session when cwd matches', async () => {
     const ctx = baseCtx({
       runtime: {

@@ -361,8 +361,9 @@ function Setup({
     && envs.isSuccess && settings.isSuccess && experimental.isSuccess && general.isSuccess && !environmentError;
   const accountModelScope = JSON.stringify([companyId, environmentId, aiBinding]);
   const antigravityPickerGroup = useMemo(() => antigravityModelGroup(aiBinding?.method), [aiBinding?.method]);
+  const modelsQueryKey = queryKeys.agents.adapterModels(companyId, brandType, environmentId, accountBoundCatalog ? JSON.stringify(aiBinding ?? null) : aiBinding?.provider);
   const models = useQuery({
-    queryKey: queryKeys.agents.adapterModels(companyId, brandType, environmentId, accountBoundCatalog ? JSON.stringify(aiBinding ?? null) : aiBinding?.provider),
+    queryKey: modelsQueryKey,
     queryFn: () => agentsApi.adapterModels(companyId, isKimi || accountBoundCatalog ? "paperclip_runner" : brandType, isKimi
       ? { provider: "acpx", acpxAgent: "kimi", environmentId } : accountBoundCatalog
       ? { provider: "acpx", acpxAgent: runnerProvider, aiConnection: aiBinding, environmentId }
@@ -1363,12 +1364,11 @@ function Setup({
                                     const refreshed = await agentsApi.adapterModels(
                                       companyId,
                                       brandType,
-                                      { refresh: true, provider: aiBinding?.provider },
+                                      { refresh: true, provider: aiBinding?.provider, environmentId },
                                     );
-                                    cache.setQueryData(
-                                      queryKeys.agents.adapterModels(companyId, brandType, null, aiBinding?.provider),
-                                      refreshed,
-                                    );
+                                    // Write to the key the picker reads, so a refresh
+                                    // replaces its catalog and clears an earlier error.
+                                    cache.setQueryData(modelsQueryKey, refreshed);
                                   }}
                                   refreshingModels={models.isFetching}
                                   onDraftStatusChange={(status) => {

@@ -114,8 +114,9 @@ describe('resolveRunUsageAndCost', () => {
       requestedModel: 'swe-1-7',
     });
     expect(result.sessionId).toBe('session-abc');
+    // ATIF prompt counts include cache reads; UsageSummary input excludes them.
     expect(result.usage).toEqual({
-      inputTokens: 100,
+      inputTokens: 90,
       outputTokens: 50,
       cachedInputTokens: 10,
     });
@@ -157,7 +158,7 @@ describe('resolveRunUsageAndCost', () => {
       },
     });
     expect(result.usage).toEqual({
-      inputTokens: 40,
+      inputTokens: 35,
       outputTokens: 20,
       cachedInputTokens: 5,
     });
@@ -319,7 +320,7 @@ describe('resolveRunUsageAndCost', () => {
     expect(result.billingType).toBe('unknown');
     // Usage totals still come from the authoritative final_metrics.
     expect(result.usage).toEqual({
-      inputTokens: 2_000_000,
+      inputTokens: 1_500_000,
       outputTokens: 1_000_000,
       cachedInputTokens: 500_000,
     });

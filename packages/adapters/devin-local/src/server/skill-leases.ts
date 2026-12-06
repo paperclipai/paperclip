@@ -168,6 +168,34 @@ async function readSymlinkTarget(target: string): Promise<string | null> {
 }
 
 /**
+ * The workspace controls `<cwd>/.devin`, so a checked-in symlink there could
+ * redirect staging (and pruning) outside the workspace. Every component under
+ * the cwd must be a real directory, or absent, and resolve inside the cwd.
+ * Returns a reason when staging must be skipped.
+ */
+export async function unsafeSkillsHomeReason(
+  cwd: string,
+  skillsHome: string,
+): Promise<string | null> {
+  const devinDir = path.dirname(skillsHome);
+  for (const component of [devinDir, skillsHome]) {
+    const stat = await fs.lstat(component).catch(() => null);
+    if (!stat) return null;
+    if (stat.isSymbolicLink()) return `${component} is a symlink`;
+    if (!stat.isDirectory()) return `${component} is not a directory`;
+  }
+  const [realCwd, realHome] = await Promise.all([
+    fs.realpath(cwd),
+    fs.realpath(skillsHome),
+  ]);
+  const relative = path.relative(realCwd, realHome);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return `${skillsHome} resolves outside the workspace`;
+  }
+  return null;
+}
+
+/**
  * Links desired skills into <cwd>/.devin/skills for the duration of one run.
  * Concurrent runs sharing a cwd coordinate through lease files in the OS temp
  * dir; release() removes exactly the links no remaining live lease still
@@ -231,12 +259,23 @@ export async function acquireDevinSkillLinks(opts: {
     const leaseDir = leaseDirFor(cwd);
     const leaseFile = leaseFileFor(leaseDir, runId);
 
+    const unsafeHome = await unsafeSkillsHomeReason(cwd, skillsHome);
+    if (unsafeHome) {
+      await onLog(
+        'stderr',
+        `[paperclip] Devin skills were not staged: ${unsafeHome}. Skill staging writes only to a real directory inside the workspace.\n`,
+      );
+      return { recordChildPid: async () => {}, release: async () => {} };
+    }
+
     const linkDesiredSkills = async () => {
       linkingAttempted = true;
       if (desiredEntries.length > 0) {
         const stat = await fs.lstat(skillsHome).catch(() => null);
         createdSkillsDir = !stat;
         await fs.mkdir(skillsHome, { recursive: true });
+        const unsafe = await unsafeSkillsHomeReason(cwd, skillsHome);
+        if (unsafe) throw new Error(`Refusing to stage Devin skills: ${unsafe}`);
       }
       for (const entry of desiredEntries) {
         const target = path.join(skillsHome, entry.runtimeName);

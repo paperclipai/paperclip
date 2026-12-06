@@ -43,6 +43,10 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
         const ui = JSON.parse(await readFile(path.resolve(here, '../../ui/package.json'), 'utf8'));
         for (const [name, specifier] of Object.entries(ui.dependencies)) {
           const entry = reviewed.importers.ui.dependencies[name];
+          // Pull requests cannot commit lockfile edits, so a newly added
+          // workspace package appears only after the master lockfile refresh.
+          // A workspace link has no registry package or snapshot to review.
+          if (!entry && String(specifier).startsWith('workspace:')) continue;
           expect(entry.specifier).toBe(specifier);
           if (entry.version.startsWith('link:')) continue;
           expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);

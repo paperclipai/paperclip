@@ -392,16 +392,37 @@ function buildBaseModels(details: Map<string, DetailedModel>): {
   return { baseModels, baseById, variantIndex, variantsByFamily };
 }
 
+/**
+ * Environment values that change which Devin binary or account a discovery
+ * call reaches. They are part of the catalog cache key, so a run whose
+ * configured env selects another binary or login never reuses another
+ * environment's catalog.
+ */
+function discoveryCacheKey(command: string, env: Record<string, string | undefined>): string {
+  const relevant = Object.entries(env)
+    .filter(([key]) => key === 'PATH' || key === 'HOME' || key === 'XDG_CONFIG_HOME' || key.startsWith('DEVIN_'))
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([command, relevant]);
+}
+
 export async function discoverDevinModels(
   command = 'devin',
   cacheTtlMs = CACHE_TTL_MS,
+  envOverrides: Record<string, string> = {},
 ): Promise<DiscoveredModels> {
   const now = Date.now();
-  const cached = modelCacheByCommand.get(command);
+  const discoveryEnv = ensurePathInEnv({
+    ...devinCliEnv(),
+    ...envOverrides,
+    NO_COLOR: '1',
+    FORCE_COLOR: '0',
+  });
+  const cacheKey = discoveryCacheKey(command, discoveryEnv);
+  const cached = modelCacheByCommand.get(cacheKey);
   if (cached && now - cached.at < cacheTtlMs) {
     return cached.value;
   }
-  const inFlight = refreshPromiseByCommand.get(command);
+  const inFlight = refreshPromiseByCommand.get(cacheKey);
   if (inFlight) {
     return inFlight;
   }
@@ -414,11 +435,7 @@ export async function discoverDevinModels(
         ['models', 'list', '--format', 'json'],
         {
           timeout: 30_000,
-          env: ensurePathInEnv({
-            ...devinCliEnv(),
-            NO_COLOR: '1',
-            FORCE_COLOR: '0',
-          }),
+          env: discoveryEnv,
         },
       );
       const parsed = JSON.parse(stdout) as DevinModelsJson;
@@ -442,12 +459,12 @@ export async function discoverDevinModels(
     }
 
     const discovered = buildDiscoveredModels(families);
-    modelCacheByCommand.set(command, { at: now, value: discovered });
+    modelCacheByCommand.set(cacheKey, { at: now, value: discovered });
     return discovered;
   })().finally(() => {
-    refreshPromiseByCommand.delete(command);
+    refreshPromiseByCommand.delete(cacheKey);
   });
-  refreshPromiseByCommand.set(command, refreshPromise);
+  refreshPromiseByCommand.set(cacheKey, refreshPromise);
   return refreshPromise;
 }
 
@@ -704,12 +721,13 @@ export interface DevinModelSelection {
 export async function resolveDevinModelUid(
   selection: DevinModelSelection,
   command = 'devin',
+  envOverrides: Record<string, string> = {},
 ): Promise<string> {
   const model = (selection.model ?? '').trim();
   if (!model) return '';
   const error = fusionSelectionError(model);
   if (error) throw new Error(error);
-  const discovered = await discoverDevinModels(command);
+  const discovered = await discoverDevinModels(command, CACHE_TTL_MS, envOverrides);
   return resolveModelUidFrom(discovered, selection);
 }
 

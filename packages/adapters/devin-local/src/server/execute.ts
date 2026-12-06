@@ -9,6 +9,7 @@ import type {
 import {
   runChildProcess,
   buildPaperclipEnv,
+  buildRuntimeToolsEnv,
   renderTemplate,
   renderPaperclipWakePrompt,
   redactEnvForLogs,
@@ -260,6 +261,19 @@ export async function execute(
   const respectWorkspaceTrust = asBoolean(config.respectWorkspaceTrust, false);
   let clearSession = false;
 
+  // Operator-configured env that the child receives. Model discovery runs with
+  // the same values, so a configured PATH or Devin login applies to both.
+  const configEnv: Record<string, string> = {};
+  const rawConfigEnv =
+    config.env && typeof config.env === 'object'
+      ? (config.env as Record<string, unknown>)
+      : {};
+  for (const [k, v] of Object.entries(rawConfigEnv)) {
+    if (v === undefined || v === null) continue;
+    if (isForbiddenConfigEnvKey(k)) continue;
+    configEnv[k] = String(v);
+  }
+
   let model = '';
   if (modelSelection) {
     try {
@@ -272,6 +286,7 @@ export async function execute(
           priority,
         },
         command,
+        configEnv,
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -390,17 +405,14 @@ export async function execute(
     }
   }
 
-  const env = buildPaperclipEnv({ id: agent.id, companyId: agent.companyId });
+  const env: Record<string, string> = {
+    ...buildPaperclipEnv({ id: agent.id, companyId: agent.companyId }, ctx.agentIdentity),
+    ...buildRuntimeToolsEnv(ctx.runtimeTools),
+  };
   env.PAPERCLIP_RUN_ID = runId;
-  const cfgEnv =
-    config.env && typeof config.env === 'object'
-      ? (config.env as Record<string, unknown>)
-      : {};
-  for (const [k, v] of Object.entries(cfgEnv)) {
-    if (v === undefined || v === null) continue;
-    if (isForbiddenConfigEnvKey(k)) continue;
+  for (const [k, v] of Object.entries(configEnv)) {
     if (isPaperclipRuntimeEnvKey(k) && k in env) continue;
-    env[k] = String(v);
+    env[k] = v;
   }
   if (typeof authToken === 'string' && authToken.trim().length > 0) {
     env.PAPERCLIP_API_KEY = authToken;

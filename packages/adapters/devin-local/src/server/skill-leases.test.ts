@@ -158,6 +158,38 @@ describe('acquireDevinSkillLinks', () => {
     expect(await exists(path.join(cwd, '.devin'))).toBe(true);
   });
 
+  it.each([
+    ['.devin', (cwd: string) => path.join(cwd, '.devin')],
+    ['.devin/skills', (cwd: string) => path.join(cwd, '.devin', 'skills')],
+  ])('refuses to stage through a workspace-controlled %s symlink', async (_label, linkPath) => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, 'work');
+    const outside = path.join(root, 'outside');
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+    const link = linkPath(cwd);
+    await fs.mkdir(path.dirname(link), { recursive: true });
+    await fs.symlink(outside, link);
+    const reviewSource = await writeSkillSource(root, 'review');
+    const logs: string[] = [];
+
+    const handle = await acquireDevinSkillLinks({
+      config: injectConfig(
+        cwd,
+        [{ key: 'company/review', runtimeName: 'review', source: reviewSource }],
+        ['company/review'],
+      ),
+      cwd,
+      runId: 'run-symlink',
+      onLog: async (_stream, chunk) => { logs.push(chunk); },
+    });
+
+    expect(await fs.readdir(outside)).toEqual([]);
+    expect(logs.some((line) => line.includes('Devin skills were not staged') && line.includes('symlink'))).toBe(true);
+    await handle.release();
+    expect(await fs.readdir(outside)).toEqual([]);
+  });
+
   it('keeps a shared link while another live lease holds it', async () => {
     const root = await makeTempRoot();
     const cwd = path.join(root, 'work');

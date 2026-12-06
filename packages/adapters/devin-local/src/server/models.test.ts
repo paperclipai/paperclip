@@ -536,6 +536,23 @@ describe("discoverDevinModels cache", () => {
     expect(first).toBe(second);
     expect(execFileMock).toHaveBeenCalledTimes(1);
   });
+
+  it("discovers with the run env and keeps a separate cache per Devin account", async () => {
+    execFileMock.mockImplementation(
+      (_command: unknown, _args: unknown, _options: unknown, callback: (err: Error | null, result?: { stdout: string; stderr: string }) => void) => {
+        callback(null, { stdout: JSON.stringify({ families: [] }), stderr: "" });
+      },
+    );
+
+    await discoverDevinModels("devin", 60_000, { XDG_CONFIG_HOME: "/srv/account-a" });
+    await discoverDevinModels("devin", 60_000, { XDG_CONFIG_HOME: "/srv/account-a" });
+    await discoverDevinModels("devin", 60_000, { XDG_CONFIG_HOME: "/srv/account-b" });
+
+    expect(execFileMock).toHaveBeenCalledTimes(2);
+    const options = execFileMock.mock.calls.map((call) => (call[2] as { env: Record<string, string> }).env);
+    expect(options[0].XDG_CONFIG_HOME).toBe("/srv/account-a");
+    expect(options[1].XDG_CONFIG_HOME).toBe("/srv/account-b");
+  });
 });
 
 const FUSION_RATE =

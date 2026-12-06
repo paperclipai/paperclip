@@ -118,6 +118,11 @@ and unrecognized links are always preserved, and a name occupied by an
 external installation produces a warning instead of an overwrite. The
 operational Paperclip skill remains selected when available.
 
+The workspace controls `<cwd>/.devin`, so staging writes only to real
+directories inside the workspace. If `.devin` or `.devin/skills` is a symlink,
+is not a directory, or resolves outside the working directory, the run skips
+skill staging and logs why instead of following the link.
+
 `listSkills` / `syncSkills` report a configured-for-run view (`ephemeral`
 mode): the desired set is stored in the agent config and materializes in the
 workspace for the duration of each run. They never touch the filesystem.
@@ -126,7 +131,10 @@ workspace for the duration of each run. They never touch the filesystem.
 
 Usage is read from the ATIF file written by `--export`. Cost is computed per
 step at each step's own model rates (the ATIF's per-step `generation_model`),
-then summed; cached tokens are never billed at the full input rate. When step
+then summed; cached tokens are never billed at the full input rate. ATIF
+prompt counts include cache reads, so the reported `inputTokens` subtracts
+them and `cachedInputTokens` carries them (total = input + cached + output).
+When step
 coverage is partial, the run reports `costUsd: null` with a `devinCoverageGap`
 marker rather than a partial sum. Free-lane models report `costUsd: 0` with
 `billingType: subscription_included`. A per-model breakdown lands in
@@ -159,7 +167,10 @@ the token value never appears in prompts or transcripts.
 
 ## Model Discovery
 
-The model catalog is refreshed live from `devin models list --format json`. If
+The model catalog is refreshed live from `devin models list --format json`.
+At run time, discovery uses the agent's configured `env` (for example `PATH`
+or `XDG_CONFIG_HOME`), the same values the Devin child receives, and caches
+each environment's catalog separately. If
 the CLI is unavailable or unauthenticated, the board shows a visible load error
 with a Retry/Refresh affordance (which calls the adapter's `refreshModels` hook
 to bypass the cache); a previously chosen model ID is preserved and can still
