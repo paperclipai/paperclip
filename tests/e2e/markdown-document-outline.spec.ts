@@ -184,3 +184,33 @@ test.describe("touch", () => {
     });
   }
 });
+
+test("mobile Classic keeps the heading and Contents button below the sticky breadcrumb", async ({ browser, request }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const page = await context.newPage();
+  const { url, company } = await documentFixture(page, request, "main");
+  try {
+    await page.goto(url);
+    const doc = page.locator("#document-notes");
+    const contents = doc.getByRole("button", { name: "Document contents", exact: true });
+    await contents.tap();
+    await popup(page).getByRole("button", { name: "Section 18", exact: true }).tap();
+    const target = doc.getByRole("heading", { name: "Section 18", exact: true });
+    await expect(target).toBeFocused();
+    await expect.poll(() => target.evaluate(el => {
+      const header = document.querySelector(".app-breadcrumb")!.getBoundingClientRect();
+      return el.getBoundingClientRect().top - header.bottom;
+    })).toBeGreaterThanOrEqual(12);
+    await expect.poll(() => contents.evaluate(el => {
+      const header = document.querySelector(".app-breadcrumb")!.getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      return box.top >= header.bottom && Boolean(hit && el.contains(hit));
+    })).toBe(true);
+    await contents.tap();
+    await expect(popup(page).getByRole("button", { name: "Section 18", exact: true })).toHaveAttribute("aria-current", "location");
+  } finally {
+    await context.close();
+    await request.delete(`/api/companies/${company.id}`);
+  }
+});
