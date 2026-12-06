@@ -18,7 +18,7 @@ import {
   firstTurnWakePayloadFields,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { getNativeSessionSteeringState } from "../../../services/native-runtime/native-session-executor.js";
-import { queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
@@ -150,7 +150,7 @@ async function queueCommentsForWake(
   wake: Pick<IssueQueueWake, "companyId" | "payload"> | null,
   response: QueuedInteractionResponse | null,
 ) {
-  if (wake && queuedInteractionId(wake.payload)) return response ? [response.comment] : [];
+  if (wake && queuedInteractionId(wake.payload)) return response && !response.toolActionOutcome ? [response.comment] : [];
   const ids = queuedCommentIdsFromWakePayload(wake?.payload);
   if (ids.length === 0) return [];
   const rows = await executor
@@ -241,7 +241,8 @@ export async function readBoardQueuedComments(input: {
   });
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
-    queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard: false }] : [];
+    const entry = response ? queuedInteractionEntry(response, input.actor) : null;
+    queue.entries = entry ? [entry] : [];
   } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
     // A starting run (a booting sandbox, say) cannot be steered yet, but its
     // first turn takes these messages. The view shows them as sent.

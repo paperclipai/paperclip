@@ -153,6 +153,33 @@ describe("adapter routes", () => {
       expect(typeof adapter.capabilities.supportsAcp).toBe("boolean");
     }
   });
+
+  it("exposes Claude catalog refresh only when the active adapter can discover models", async () => {
+    const app = createApp();
+    const refreshable = async () => {
+      const response = await request(app).get("/api/adapters").expect(200);
+      return response.body.find((adapter: { type: string }) => adapter.type === "claude_local").modelCatalogRefreshable;
+    };
+    try {
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", undefined);
+      vi.stubEnv("ANTHROPIC_BEDROCK_BASE_URL", undefined);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", undefined);
+      vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+      unregisterServerAdapter("claude_local");
+      expect(await refreshable()).toBe(false);
+      vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      expect(await refreshable()).toBe(false);
+      registerServerAdapter({ ...overridingConfigSchemaAdapter, listModels: async () => [] });
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", JSON.stringify({ claude_local: [{ id: "declared" }] }));
+      expect(await refreshable()).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("omits candidateHarnesses when no candidate grant is active", async () => {
     const local = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
     const scoped = await request(local).get("/api/adapters?companyId=company-1");
@@ -196,6 +223,16 @@ describe("adapter routes", () => {
     expect(pluginRunner).toMatchObject({ type: "paperclip_runner", loaded: true, disabled: false });
     expect(pluginRunner.supportedRunners.length).toBeGreaterThan(0);
     expect(pluginRunner.candidateHarnesses).toBeUndefined();
+    expect(pluginRunner.supportedAdapters).toBeUndefined();
+  });
+  it("offers paperclip_runner with the driver's list when it lists only a wrapper choice", async () => {
+    const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, supportedAdapters: ["copilot_runtime"] }) }))
+      .get("/api/adapters?companyId=company-1&environmentId=plugin-tasks");
+    expect(response.status).toBe(200);
+    const pluginRunner = response.body.find((adapter: any) => adapter.type === "paperclip_runner");
+    expect(pluginRunner.supportedRunners.length).toBeGreaterThan(0);
+    expect(pluginRunner.supportedAdapters).toEqual(["copilot_runtime"]);
+    expect(response.body.find((adapter: any) => adapter.type === "claude_local").supportedRunners).toEqual([]);
   });
   it("keeps ordinary adapter discovery available after candidate startup authority expires", async () => {
     mockCandidateForRunnerTarget.mockImplementation(() => { throw new Error("ACPX candidate startup authorization expired"); });

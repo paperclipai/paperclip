@@ -74,9 +74,8 @@ const INBOX_CATEGORY_OPTIONS: ReadonlyArray<[InboxCategoryFilter, string]> = [
 ];
 
 const INBOX_APPROVAL_STATUS_OPTIONS: ReadonlyArray<[InboxApprovalFilter, string]> = [
-  ["all", "All approval statuses"],
   ["actionable", "Needs action"],
-  ["resolved", "Resolved"],
+  ["resolved", "Resolved (history)"],
 ];
 
 const SEARCHABLE_FILTER_THRESHOLD = 6;

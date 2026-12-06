@@ -135,7 +135,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
       expect(host.querySelector("h2")?.textContent).toBe("Connect Antigravity");
     });
     await vi.waitFor(() => {
-      expect(host.querySelector('input[aria-label="Antigravity redirect URL"]')).not.toBeNull();
+      expect(host.querySelector('input[aria-label="Antigravity authorization code or callback URL"]')).not.toBeNull();
     });
     expect(host.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
     expect(host.textContent).toContain("Sign in to Antigravity");
