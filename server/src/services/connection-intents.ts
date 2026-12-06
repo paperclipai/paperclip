@@ -386,7 +386,10 @@ export function connectionIntentService(db: Db) {
     agentSetup?: true;
     agentSetupOperationId?: string;
     inventory?: Awaited<ReturnType<typeof connectionInventory>>;
-    discoveryGrants?: ReadonlyMap<string, DiscoveryGrant[]>;
+    discovery?: {
+      matching: readonly ToolConnection[];
+      grantsByConnection: ReadonlyMap<string, DiscoveryGrant[]>;
+    };
   }) {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId }) : null;
     if (managed) {
@@ -401,11 +404,14 @@ export function connectionIntentService(db: Db) {
       const inboxes = await assignedAgentmailInboxes(db, input.companyId, input.agentId);
       return inboxes[0] ? access.getConnection(inboxes[0].connectionId, input.companyId) : null;
     }
-    const inventory = input.inventory ?? await connectionInventory(input.companyId);
-    const matching = inventory.connections.filter((connection) =>
-      sourceSlugForConnection(connection, inventory.applicationsById) === input.serviceSlug
-      && connection.status !== "archived" && connection.connectionPurpose !== "ai"
-    );
+    let matching = input.discovery?.matching;
+    if (!matching) {
+      const inventory = input.inventory ?? await connectionInventory(input.companyId);
+      matching = inventory.connections.filter((connection) =>
+        sourceSlugForConnection(connection, inventory.applicationsById) === input.serviceSlug
+        && connection.status !== "archived" && connection.connectionPurpose !== "ai"
+      );
+    }
     if (matching.length === 0) return null;
     const effective = await access.getConnectionAssignmentsForAgent(input.companyId, input.agentId, matching.map(connection => connection.id));
     const installedIds = new Set(effective.installedConnections.map((connection) => connection.id));
@@ -424,7 +430,7 @@ export function connectionIntentService(db: Db) {
     const installed = matching.filter((connection) => installedIds.has(connection.id));
     const grantsByConnection = await Promise.all(installed.map(async (connection) => ({
       connection,
-      grants: input.discoveryGrants ? input.discoveryGrants.get(connection.id) ?? []
+      grants: input.discovery ? input.discovery.grantsByConnection.get(connection.id) ?? []
         : (await access.listConnectionGrants(connection.id, input.companyId)).grants,
     })));
 
@@ -558,7 +564,9 @@ export function connectionIntentService(db: Db) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
       throw notFound("Configured connection was not found");
     }
-    const configured = isUuidLike(id) ? discovery?.configured : undefined;
+    const preloaded = discovery?.configured;
+    const configured = isUuidLike(id) && preloaded?.connection.id === id && preloaded.connection.companyId === companyId
+      ? preloaded : undefined;
     const connection = configured?.connection ?? await access.getConnection(id, companyId);
     if (connection.connectionPurpose === "ai" && purpose !== "ai") throw notFound("AI authentication is not a tool connection");
     const grants = configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
@@ -612,16 +620,16 @@ export function connectionIntentService(db: Db) {
     const services = [...APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
       && discoveryMethods(app).length).map((app) => app.slug),
       ...[...connectionsByService.keys()].filter(service => service.startsWith("connection:"))];
-    const serviceConnections = services.map(service => {
+    const serviceConnections = new Map(services.map(service => {
       const definition = getAppStoreDefinition(service);
       const methods = definition ? discoveryMethods(definition) : [];
       const aiOnly = definition && methods.every(method => method.purpose === "ai");
       const matching = (connectionsByService.get(service) ?? []).filter(connection =>
         aiOnly ? connection.connectionPurpose === "ai" : connection.connectionPurpose !== "ai");
-      return { service, definition, methods, aiOnly, matching };
-    });
+      return [service, { definition, methods, aiOnly, matching }] as const;
+    }));
     const { grantsByConnection, catalogsByConnection: authorizedCatalogs } = await loadDiscoveryIndex(
-      run.companyId, userId, agent.id, serviceConnections.flatMap(({ matching }) => matching.map(connection => connection.id)),
+      run.companyId, userId, agent.id, [...serviceConnections.values()].flatMap(({ matching }) => matching.map(connection => connection.id)),
     );
     let effectiveAssignments: ReturnType<typeof access.getEffectiveToolAssignmentsForAgent> | undefined;
     const denials = new Map<string, Promise<boolean>>();
@@ -634,7 +642,7 @@ export function connectionIntentService(db: Db) {
       return denial;
     }
 
-    for (const { service, definition, methods: availableMethods, aiOnly, matching } of serviceConnections) {
+    for (const [service, { definition, methods: availableMethods, aiOnly, matching }] of serviceConnections) {
       const custom = service.startsWith("connection:");
       const connection = custom ? matching[0] : undefined;
       if (custom && !connection) continue;
@@ -674,8 +682,8 @@ export function connectionIntentService(db: Db) {
       if (!score) continue;
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
-        responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined, inventory,
-        discoveryGrants: grantsByConnection });
+        responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
+        discovery: { matching, grantsByConnection } });
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
       const methods = await Promise.all(app.methods.map(async method => {
         const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
@@ -814,8 +822,9 @@ export function connectionIntentService(db: Db) {
           if (await deniedForService(provider)) continue;
           const app = await resolveService(provider, run.companyId, userId, agent.id, undefined, { settings });
           if (!app.available || !app.methods.length) continue;
+          const providerConnections = serviceConnections.get(provider);
           const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id, responsibleUserId: userId, serviceSlug: provider, inventory,
-            discoveryGrants: grantsByConnection });
+            discovery: providerConnections ? { matching: providerConnections.matching, grantsByConnection } : undefined });
           alternatives.push({
             service: `via:${provider}:${targetService}`, name: `${targetName} through ${app.name}`,
             source: "aggregator", state: "available", description: `Connect ${targetName} through ${app.name}, an external service.`,
