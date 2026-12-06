@@ -3620,6 +3620,163 @@ describe("gemini ACP flag selection", () => {
     expect(result.resultJson).toMatchObject({ acpObservedEventCount: 0, acpPendingToolCount: 0, acpToolInventoryComplete: true });
     expect(result.resultJson).not.toHaveProperty("acpLastEventAgeMs");
   }, 15_000);
+
+  it("preserves explicit signal abort reasons in acpx.error and result.errorMessage on cancelled turns", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+
+    const cancelReasons: string[] = [];
+    const logs: string[] = [];
+    const controller = new AbortController();
+    let markTurnStarted: () => void = () => {};
+    const turnStarted = new Promise<void>((resolve) => {
+      markTurnStarted = resolve;
+    });
+    let releaseTurn: (() => void) | null = null;
+    const turnCancelled = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ensureSession: async () => ({
+          backendSessionId: "backend-session",
+          agentSessionId: "agent-session",
+          runtimeSessionName: "runtime-session",
+        }),
+        startTurn: () => {
+          markTurnStarted();
+          return {
+            events: (async function* () {
+              await turnCancelled;
+            })(),
+            result: turnCancelled.then(() => ({ status: "cancelled", stopReason: "cancelled" })),
+            cancel: async ({ reason }: { reason: string }) => {
+              cancelReasons.push(reason);
+              releaseTurn?.();
+            },
+          };
+        },
+        close: async () => {},
+      }) as never,
+    });
+
+    const execution = execute({
+      runId: "run-abort-reason-1",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd },
+      context: {},
+      signal: controller.signal,
+      onLog: async (_stream: string, text: string) => {
+        logs.push(text);
+      },
+      onMeta: async () => {},
+    } as never);
+
+    await turnStarted;
+    controller.abort(new Error("Legacy controller lease lost (renewal_deadline)"));
+
+    const result = await execution;
+    const errorEvent = logs
+      .map((line) => {
+        try {
+          return JSON.parse(line.trim());
+        } catch {
+          return null;
+        }
+      })
+      .find((event) => event?.type === "acpx.error");
+
+    expect(cancelReasons).toEqual(["Legacy controller lease lost (renewal_deadline)"]);
+    expect(result.errorMessage).toBe("Legacy controller lease lost (renewal_deadline)");
+    expect(errorEvent?.message).toBe("Legacy controller lease lost (renewal_deadline)");
+  });
+
+  it("records a non-null fallback message in acpx.error and result.errorMessage on cancelled turns without an explicit abort reason", async () => {
+    const cases = [
+      { abortBare: true, stopReason: "cancelled", expectedMessage: "Cancelled by control plane" },
+      { abortBare: false, stopReason: "idle_watchdog", expectedMessage: "Turn cancelled (idle_watchdog)" },
+      { abortBare: false, stopReason: "cancelled", expectedMessage: "Turn cancelled by ACP runtime" },
+    ] as const;
+
+    for (const testCase of cases) {
+      const root = await makeTempRoot();
+      const stateDir = path.join(root, "state");
+      const cwd = path.join(root, "worktree");
+      await fs.mkdir(cwd, { recursive: true });
+
+      const logs: string[] = [];
+      const controller = new AbortController();
+      let markTurnStarted: () => void = () => {};
+      const turnStarted = new Promise<void>((resolve) => {
+        markTurnStarted = resolve;
+      });
+      let releaseTurn: (() => void) | null = null;
+      const turnCancelled = new Promise<void>((resolve) => {
+        releaseTurn = resolve;
+      });
+
+      const execute = createAcpxEngineExecutor({
+        createRuntime: () => ({
+          ensureSession: async () => ({
+            backendSessionId: "backend-session",
+            agentSessionId: "agent-session",
+            runtimeSessionName: "runtime-session",
+          }),
+          startTurn: () => {
+            markTurnStarted();
+            return {
+              events: (async function* () {
+                if (testCase.abortBare) await turnCancelled;
+              })(),
+              result: testCase.abortBare
+                ? turnCancelled.then(() => ({ status: "cancelled", stopReason: testCase.stopReason }))
+                : Promise.resolve({ status: "cancelled", stopReason: testCase.stopReason }),
+              cancel: async () => {
+                releaseTurn?.();
+              },
+            };
+          },
+          close: async () => {},
+        }) as never,
+      });
+
+      const execution = execute({
+        runId: `run-cancel-fallback-${testCase.stopReason}`,
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd },
+        context: {},
+        ...(testCase.abortBare ? { signal: controller.signal } : {}),
+        onLog: async (_stream: string, text: string) => {
+          logs.push(text);
+        },
+        onMeta: async () => {},
+      } as never);
+
+      if (testCase.abortBare) {
+        await turnStarted;
+        controller.abort();
+      }
+
+      const result = await execution;
+      const errorEvent = logs
+        .map((line) => {
+          try {
+            return JSON.parse(line.trim());
+          } catch {
+            return null;
+          }
+        })
+        .find((event) => event?.type === "acpx.error");
+
+      expect(result.errorMessage).toBe(testCase.expectedMessage);
+      expect(errorEvent?.message).toBe(testCase.expectedMessage);
+    }
+  });
 });
 
 describe("ACP activity diagnostics", () => {

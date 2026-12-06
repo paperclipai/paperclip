@@ -680,6 +680,39 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       source: "controller_lease", expected: false, initiator: { type: "system" }, reason: "Legacy controller lease lost (renewal_deadline)" } } });
   });
 
+  it("records the controller abort reason on the run error when adapterResult.errorMessage is null", async () => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, { exitCode: null, errorCode: "cancelled", errorMessage: null });
+    f.controller.abort(new LegacyControllerLeaseLostError("renewal_deadline"));
+    await f.completion.completeRun(f.input);
+    expect(await read(f.run.id)).toMatchObject({
+      status: "cancelled",
+      error: "Legacy controller lease lost (renewal_deadline)",
+    });
+
+    const f3 = await fixture();
+    Object.assign(f3.input.adapterResult, {
+      exitCode: 1,
+      errorCode: null,
+      errorMessage: "Legacy controller lease lost",
+    });
+    f3.controller.abort(new LegacyControllerLeaseLostError("renewal_deadline"));
+    await f3.completion.completeRun(f3.input);
+    expect(await read(f3.run.id)).toMatchObject({
+      status: "cancelled",
+      error: "Legacy controller lease lost (renewal_deadline)",
+    });
+
+    const f2 = await fixture();
+    Object.assign(f2.input.adapterResult, { exitCode: null, errorCode: "cancelled", errorMessage: null });
+    f2.controller.abort(new Error("Stale run watchdog killed idle run"));
+    await f2.completion.completeRun(f2.input);
+    expect(await read(f2.run.id)).toMatchObject({
+      status: "cancelled",
+      error: "Stale run watchdog killed idle run",
+    });
+  });
+
   it("attributes a lost controller lease when the adapter throws the abort reason", async () => {
     const f = await fixture();
     f.controller.abort(new LegacyControllerLeaseLostError("renewal_rejected"));

@@ -157,6 +157,7 @@ import {
   type SettlementDispositionReport,
 } from "./run-coordinator.js";
 import {
+  abortReasonMessage,
   runTurn as runTurnSequence,
   type StartedTurn,
   type TurnFinalizeInput,
@@ -3469,6 +3470,24 @@ function resultErrorMessage(result: AcpRuntimeTurnResult): string | null {
   return result.error.message;
 }
 
+function cancelledResultMessage(
+  terminal: AcpRuntimeTurnResult,
+  signal: AbortSignal | undefined,
+  forcedStop: boolean,
+): string | null {
+  if (terminal.status !== "cancelled") return null;
+  if (signal?.aborted) {
+    return (
+      abortReasonMessage(signal.reason) ??
+      (forcedStop ? "Cancelled after stop deadline exceeded" : "Cancelled by control plane")
+    );
+  }
+  const stopReason = typeof terminal.stopReason === "string" ? terminal.stopReason.trim() : "";
+  return stopReason && stopReason !== "cancelled"
+    ? `Turn cancelled (${stopReason})`
+    : "Turn cancelled by ACP runtime";
+}
+
 // A capacity / session-cap / usage-limit failure — e.g. "You've hit your
 // session limit · resets 11pm". It shares the `acpx_turn_failed` code with a
 // transport stall but must NOT be retried on a short backoff: the wall clears
@@ -5600,7 +5619,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             ? channelLostMessage
             : toolStalled
               ? toolStalledMessage
-              : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
+              : terminal.status === "cancelled"
+                ? cancelledResultMessage(terminal, ctx.signal, forcedStop)
+                : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
         const terminalStopReason = terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
         // Adapter-specific classification wins; the engine-level transport-stall
         // fallback only labels a failure nothing else claimed.
