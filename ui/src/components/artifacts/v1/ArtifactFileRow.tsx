@@ -1,3 +1,4 @@
+import { isLocalAttachmentContentPath } from "@/lib/artifact-card-data";
 import { useQueryView } from "@/components/QueryView";
 import { Download, ExternalLink } from "lucide-react";
 import { useContext, useState, type ReactNode } from "react";
@@ -50,7 +51,7 @@ export function ArtifactFileRow({
   const textTab = Boolean(openTextAttachment && attachmentId && isTextAttachment({ contentType, originalFilename: filename }));
   const csv = contentType.split(";")[0] === "text/csv" || /\.csv$/i.test(filename);
   const tooLarge = byteSize !== null && byteSize > CSV_PREVIEW_MAX_BYTES;
-  const localCsv = csv && /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(contentPath);
+  const localCsv = csv && isLocalAttachmentContentPath(contentPath);
   const data = useQuery({
     queryKey: ["artifact-csv", id, contentPath, updatedAtLabel],
     queryFn: ({ signal }) => loadArtifactCsv(contentPath, signal),
