@@ -605,6 +605,12 @@ type IssueCommentRunLogAttributionRun = {
   logContent: string;
 };
 
+/**
+ * Any value Postgres accepts as a hyphenated uuid, regardless of version.
+ * `isUuidLike` only accepts versions 1-5, so it would hide valid v7 ids.
+ */
+const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 type DerivedIssueCommentAttribution = {
   derivedAuthorAgentId: string;
   derivedCreatedByRunId: string;
@@ -13434,6 +13440,10 @@ export function issueService(db: Db) {
     },
 
     getComment: async (commentId: string) => {
+      // Callers pass ids from URLs and wake queries, sometimes as a short
+      // display prefix. A non-uuid value cannot match, and Postgres would
+      // reject it with a 500, so report it as not found.
+      if (!CANONICAL_UUID_PATTERN.test(commentId)) return null;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
       const comment = await db
         .select()
