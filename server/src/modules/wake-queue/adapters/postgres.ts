@@ -53,7 +53,8 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
-import { HttpError } from "../../../errors.js";
+import { conflict, HttpError } from "../../../errors.js";
+import { assertProjectRunAdmissionOpen } from "../../../services/project-run-admission.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
@@ -1363,7 +1364,13 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           lockedIssue = issue ?? null;
           return lockedIssue;
         };
-        await lockIssue();
+        const [currentIssue] = await tx.select({ projectId: issues.projectId }).from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+        await assertProjectRunAdmissionOpen(tx as unknown as Db, companyId, currentIssue?.projectId);
+        const admittedIssue = await lockIssue();
+        if (admittedIssue && admittedIssue.projectId !== currentIssue?.projectId) {
+          throw conflict("The task changed projects while the run was being queued. Retry the request.");
+        }
         const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
           updateWait({ requestId, agentId, condition, publications }) {
             return writeDeferredExecutionWait(tx as unknown as Db, {

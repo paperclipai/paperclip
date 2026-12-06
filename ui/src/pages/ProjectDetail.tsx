@@ -35,6 +35,7 @@ import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { useDeleteProject } from "./project-detail/useDeleteProject";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -522,6 +523,8 @@ export function ProjectDetail() {
     },
   });
 
+  const deleteProject = useDeleteProject(projectLookupRef, resolvedCompanyId, lookupCompanyId);
+
   const uploadImage = useMutation({
     mutationFn: async (file: File) => {
       if (!resolvedCompanyId) throw new Error("No organization selected");
@@ -953,6 +956,8 @@ export function ProjectDetail() {
             getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
             onArchive={(archived) => archiveProject.mutate(archived)}
             archivePending={archiveProject.isPending}
+            onDelete={(deleteFiles) => deleteProject.mutate(deleteFiles)}
+            deletePending={deleteProject.isPending}
           />
         </div>
       )}

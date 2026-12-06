@@ -21,7 +21,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AdapterRuntimeServiceReport } from "@paperclipai/adapter-utils";
 import type { Db } from "@paperclipai/db";
-import { executionWorkspaces, issueComments, issues, projectWorkspaces, workspaceRuntimeServices } from "@paperclipai/db";
+import { executionWorkspaces, issueComments, issues, projects, projectWorkspaces, workspaceRuntimeServices } from "@paperclipai/db";
 import {
   DEFAULT_TAILSCALE_HTTPS_EXPOSURE,
   readRemoteWorkspaceAuthority,
@@ -7918,12 +7918,14 @@ async function withRuntimeStartMutexes<T>(
 async function withRuntimeServiceSourceLocks<T>(input: {
   db?: Db; workspace: RealizedExecutionWorkspace; agent: ExecutionWorkspaceAgentRef;
   issue: ExecutionWorkspaceIssueRef | null; adapterEnv: Record<string, string>; services: Record<string, unknown>[];
-}, action: () => Promise<T>): Promise<T> {
+  projectId?: string | null;
+}, action: (tx?: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>): Promise<T> {
   if (!input.db || input.services.length === 0) return action();
   const paths = [...localWorkspaceSourcePaths({ cwd: input.workspace.cwd, providerRef: input.workspace.worktreePath }),
     input.workspace.baseCwd, ...input.services.map(service =>
     resolveRuntimeServiceReuseIdentity({ ...input, service, scopeType: "project_workspace", scopeId: input.workspace.workspaceId }).serviceCwd)];
-  const projectIds: string[] = [], issueIds: string[] = [];
+  const projectIds = input.projectId ? [input.projectId] : [];
+  const issueIds: string[] = [];
   for (const cwd of new Set(paths)) {
     const identities = await workspaceSourceIdentities(input.agent.companyId, cwd);
     projectIds.push(...identities.projectIds);
@@ -8401,10 +8403,24 @@ export async function startRuntimeServicesForWorkspaceControl(
     agent: input.actor,
     adapterEnv: input.adapterEnv,
   });
+  const projectId = input.workspace.projectId;
   try {
     return await withRuntimeStartMutexes(
       mutexPlan.ownerKeys,
-      () => withRuntimeServiceSourceLocks({ ...input, agent: input.actor, services }, async () => {
+      () => withRuntimeServiceSourceLocks({ ...input, agent: input.actor, services, projectId }, async (tx) => {
+        if (tx && projectId) {
+          // Hold the source lock through startup and persistence so the deletion
+          // claim cannot commit until the new service is visible to the drain.
+          const [project] = await tx.select({ status: projects.status, deletionClaimToken: projects.deletionClaimToken })
+            .from(projects)
+            .where(and(eq(projects.id, projectId), eq(projects.companyId, input.actor.companyId)));
+          if (!project || project.status === "deleting" || project.deletionClaimToken) {
+            throw conflict("Project is being deleted; workspace runtime services cannot start.", {
+              code: "project_deleting",
+              projectId,
+            });
+          }
+        }
         if (!input.db || !input.executionWorkspaceId) return startRuntimeServicesForWorkspaceControlInvocation(input);
         // Startup and direct callers can bypass the HTTP operation recorder.
         // Keep migration fenced through provision/bind/persistence, including the

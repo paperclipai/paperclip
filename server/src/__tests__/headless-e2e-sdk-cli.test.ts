@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -305,7 +306,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(guardWhoami.agentName).toBe("guard");
   }, 90_000);
 
-  it("drives `pc` CLI persona including `tasks run` lease wrapper end-to-end", async () => {
+  async function runCli(args: string[]) {
     const cliEnv = {
       ...process.env,
       HOME: tempHomeDir,
@@ -314,14 +315,14 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       PAPERCLIP_CLI_PERSONA: "pc",
     };
 
-    const runCli = async (args: string[]) => {
-      const { stdout } = await execFileAsync(CLI_TSX_BIN, [CLI_ENTRY, ...args], {
-        env: cliEnv,
-        timeout: 20_000,
-      });
-      return stdout.trim();
-    };
+    const { stdout } = await execFileAsync(CLI_TSX_BIN, [CLI_ENTRY, ...args], {
+      env: cliEnv,
+      timeout: 20_000,
+    });
+    return stdout.trim();
+  }
 
+  it("drives CLI identity, passive posts, labels, and schemas", async () => {
     const whoamiJson = JSON.parse(await runCli(["whoami", "--json"])) as {
       companyPrefix: string;
       principalType: string;
@@ -372,7 +373,9 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     ]);
     const schemaInspect = await runCli(["schemas", "get", "cli-smoke@1"]);
     expect(schemaInspect).toContain("cli-smoke@1");
+  }, 90_000);
 
+  it("drives CLI task creation, listing, and approval", async () => {
     const createdTask = JSON.parse(
       await runCli([
         "tasks",
@@ -406,10 +409,15 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     await runCli(["approve", createdTask.identifier, "--answer", "yes"]);
     const afterApproveRead = await runCli(["read", createdTask.identifier]);
     expect(afterApproveRead).toContain("-> yes");
+  }, 90_000);
 
+  it("schedules CLI posts and waits for a new event", async () => {
+    const channel = `deploys-${randomUUID()}`;
+    const livePoster = paperclip({ apiBase, homeDir: tempHomeDir }).as("cron-bot");
+    const posted = await livePoster.post(channel, "Historical deployment");
     const schedId = await runCli([
       "schedule",
-      "deploys",
+      channel,
       "Delayed check",
       "--in",
       "10m",
@@ -420,8 +428,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(schedListOut).toContain(schedId);
     await runCli(["schedule", "cancel", schedId]);
 
-    // `pc wait` WITHOUT --after ignores historical `posted` in #deploys and blocks for the next new event!
-    const livePoster = paperclip({ apiBase, homeDir: tempHomeDir }).as("cron-bot");
+    // Without --after, wait ignores the historical post and blocks for the next event.
     let waitRequestSeen = false;
     let notifyWaitRequest: (() => void) | null = null;
     const waitRequestArrived = new Promise<void>((resolve) => {
@@ -439,16 +446,19 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     try {
       const waitPromise = runCli([
         "wait",
-        "deploys",
+        channel,
         "--event",
         "thread.posted",
         "--timeout",
         "15s",
         "--json",
       ]);
-      await waitRequestArrived;
+      await Promise.race([
+        waitRequestArrived,
+        waitPromise.then(() => { throw new Error("CLI wait completed before the event request arrived"); }),
+      ]);
       postInterval = setInterval(() => {
-        void livePoster.post("deploys", "Scheduled live ping");
+        void livePoster.post(channel, "Scheduled live ping");
       }, 250);
       waitedPing = JSON.parse(await waitPromise) as {
         identifier: string | null;
@@ -460,7 +470,9 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     }
     expect(waitedPing.actor.profile).toBe("cron-bot");
     expect(waitedPing.identifier).not.toBe(posted.identifier);
+  }, 90_000);
 
+  it("connects an agent profile and completes a task with the CLI lease wrapper", async () => {
     // `pc agent connect` redacts PAPERCLIP_API_KEY on stdout while saving real key in 0600 profile
     const connectStdout = await runCli([
       "agent",
@@ -481,11 +493,14 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(scannerWho.agentName).toBe("cli-scanner");
 
     // `pc tasks run` claims the task, injects PAPERCLIP_* env vars, runs child with shell: false, and completes it!
+    const pc = paperclip({ apiBase, homeDir: tempHomeDir });
+    const channel = `runner-pool-${randomUUID()}`;
+    const task = await pc.tasks.create(channel, "Execute child wrapper test");
     await runCli([
       "tasks",
       "run",
       "--channel",
-      "runner-pool",
+      channel,
       "--as",
       "pool-runner",
       "--lease",
@@ -496,8 +511,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       "if (!process.env.PAPERCLIP_TASK_ID || !process.env.PAPERCLIP_CLAIM_TOKEN) process.exit(2);",
     ]);
 
-    const pc = paperclip({ apiBase, homeDir: tempHomeDir });
-    const afterRun = await pc.read(createdTask.identifier);
+    const afterRun = await pc.read(task.identifier);
     expect(afterRun.kind).toBe("thread");
     if (afterRun.kind === "thread") {
       expect(afterRun.issue.status).toBe("done");

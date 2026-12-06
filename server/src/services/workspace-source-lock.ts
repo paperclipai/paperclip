@@ -14,6 +14,10 @@ const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
 export class IsolatedRepositorySourceBusy extends Error {}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
+export function managedProjectSourceLockKey(companyId: string, projectId: string): string {
+  return `managed_project_source:${companyId}:${projectId}`;
+}
+
 async function acquireQueuedSourceLocks(db: Db, transaction: SourceTransaction, keys: string[], wait: WorkspaceSourceLockWait) {
   wait.signal?.throwIfAborted();
   const deadline = performance.now() + wait.waitMs;
@@ -84,7 +88,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     throw new Error("workspace_source_wait_invalid");
   const keys = [...new Set([
     ...(input.issueIds ?? []).map(id => `isolated_repository_source:${input.companyId}:${id}`),
-    ...(input.projectIds ?? []).map(id => `managed_project_source:${input.companyId}:${id}`),
+    ...(input.projectIds ?? []).map(id => managedProjectSourceLockKey(input.companyId, id)),
   ])].sort();
   if (keys.length > WORKSPACE_SOURCE_KEY_LIMIT) throw new Error("workspace_source_scope_limit");
   const held = heldScope();
@@ -176,7 +180,7 @@ export async function assertCurrentWorkspaceSourceHeld(cwd: string): Promise<voi
   const scope = heldScope();
   if (!scope) throw new Error("workspace_source_admission_scope_required");
   const identities = await workspaceSourceIdentities(scope.companyId, cwd);
-  if (identities.projectIds.some(id => !scope.keys.has(`managed_project_source:${scope.companyId}:${id}`))
+  if (identities.projectIds.some(id => !scope.keys.has(managedProjectSourceLockKey(scope.companyId, id)))
     || identities.issueIds.some(id => !scope.keys.has(`isolated_repository_source:${scope.companyId}:${id}`))) {
     throw new IsolatedRepositorySourceBusy("workspace_source_busy");
   }
