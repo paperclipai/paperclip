@@ -27,7 +27,7 @@ describe("released Antigravity admission ignores candidate grants", () => {
   it("admits released Antigravity without candidate authority and ignores candidate env values", () => {
     for (const value of [undefined, "malformed", JSON.stringify(admission()), JSON.stringify(targetAdmission("linux-x64"))]) {
       vi.stubEnv(ANTIGRAVITY_CANDIDATE_ADMISSION_ENV, value);
-      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(3);
       expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).toBeUndefined();
       expect(resolveAntigravityCandidateAdmission({ companyId, model })).toBeUndefined();
       expect(resolveAntigravityCandidateAdmission({ companyId, model, target: ANTIGRAVITY_REMOTE_TARGET })).toBeUndefined();
@@ -49,7 +49,7 @@ describe("released Antigravity admission ignores candidate grants", () => {
     }
   });
 
-  it("declares verified closures for macOS ARM and both Linux architectures", () => {
-    expect(verifiedTargets.sort()).toEqual(["darwin-arm64", "linux-arm64", "linux-x64"]);
+  it("declares verified closures for macOS and Linux architectures", () => {
+    expect(verifiedTargets.sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
   });
 });

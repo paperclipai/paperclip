@@ -179,6 +179,7 @@ export type AssignedWorkFacts = {
   /** A saved-work recovery the recovery queue still owes this task: the
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
+  workspaceWriterRefused?: boolean;
   agent: { status: string; invokable: boolean; updatedAt?: Date } | null;
   companyPaused: boolean;
   pauseHold: boolean;

@@ -5,7 +5,8 @@ import { beginRunPhase } from "./execution-preparation-timing.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
@@ -19,6 +20,12 @@ import { instanceSettingsService } from "./instance-settings.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
+  // Child creation routes (POST /issues/:id/children, accepted-plan
+  // decompositions) log only `issue.child_created`. Bridge it so plugins
+  // subscribed to `issue.created` observe every new issue, not just top-level
+  // creations. The activity row carries entityType "issue" and the new child
+  // issue id, so the bridged payload matches a top-level creation.
+  issue_child_created: "issue.created",
   issue_comment_added: "issue.comment.created",
   issue_comment_created: "issue.comment.created",
   issue_document_created: "issue.document.created",
@@ -74,7 +81,15 @@ export interface LogActivityInput {
 }
 
 
-export async function createActivityDetailsRedactor(db: Db) {
+export type ActivityDetailsRedactor = (
+  details: Record<string, unknown> | null,
+) => Record<string, unknown> | null;
+
+export interface PersistActivityOptions {
+  redactor?: ActivityDetailsRedactor;
+}
+
+export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDetailsRedactor> {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
@@ -171,31 +186,45 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-export async function persistActivity(db: Db, input: LogActivityInput, receipt?: { id: string }) {
-  const redactedDetails = await redactActivityDetails(db, input.authorization ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) } : input.details ?? null);
+async function prepareActivityRow(
+  db: Db,
+  input: LogActivityInput,
+  redactor?: ActivityDetailsRedactor,
+) {
+  const rawDetails = input.authorization
+    ? {
+        ...input.details,
+        permissionDecision: input.authorization,
+        ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
+      }
+    : (input.details ?? null);
+  const redactedDetails = redactor
+    ? redactor(rawDetails)
+    : await redactActivityDetails(db, rawDetails);
   const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
-  const insert = (runner: Db) => runner.insert(activityLog).values({
-    ...(receipt ? { id: receipt.id } : {}),
-    companyId: input.companyId,
-    actorType: input.actorType,
-    actorId: input.actorId,
-    action: input.action,
-    entityType: input.entityType,
-    entityId: input.entityId,
-    agentId: input.agentId ?? null,
-    runId: input.runId ?? null,
-    responsibleUserId,
-    details: redactedDetails,
-  }).returning({ id: activityLog.id });
-  const [activity] = input.entityType === "issue"
-    ? await db.transaction(async tx => {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
-      if (input.runId && input.action === "issue.updated" && ["done", "cancelled"].includes(String(input.details?.status)))
-        await notifyActiveRunSilence(tx, { companyId: input.companyId, runId: input.runId });
-      return insert(tx as unknown as Db);
-    })
-    : await insert(db);
+  return { input, redactedDetails, responsibleUserId };
+}
 
+async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
+  if (input.entityType !== "issue") return;
+  await notifyDeliveryWork(runner, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+  if (
+    input.runId &&
+    input.action === "issue.updated" &&
+    ["done", "cancelled"].includes(String(input.details?.status))
+  ) {
+    await notifyActiveRunSilence(runner, {
+      companyId: input.companyId,
+      runId: input.runId,
+    });
+  }
+}
+
+function buildActivityPublication(
+  input: LogActivityInput,
+  redactedDetails: Record<string, unknown> | null,
+  responsibleUserId: string | null,
+): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
     actorType: input.actorType,
@@ -227,14 +256,67 @@ export async function persistActivity(db: Db, input: LogActivityInput, receipt?:
         },
       }
     : null;
+  return {
+    companyId: input.companyId,
+    payload,
+    pluginEvent,
+  };
+}
+
+function buildActivityLogRow(
+  prepared: Awaited<ReturnType<typeof prepareActivityRow>>,
+  receipt?: { id: string },
+) {
+  const { input, redactedDetails, responsibleUserId } = prepared;
+  return {
+    ...(receipt ? { id: receipt.id } : {}),
+    companyId: input.companyId,
+    actorType: input.actorType,
+    actorId: input.actorId,
+    action: input.action,
+    entityType: input.entityType,
+    entityId: input.entityId,
+    agentId: input.agentId ?? null,
+    runId: input.runId ?? null,
+    responsibleUserId,
+    details: redactedDetails,
+  };
+}
+
+export async function persistActivity(
+  db: Db,
+  input: LogActivityInput,
+  receipt?: { id: string },
+  options?: PersistActivityOptions,
+) {
+  const prepared = await prepareActivityRow(
+    db,
+    input,
+    options?.redactor,
+  );
+  const insert = (runner: Db) =>
+    runner
+      .insert(activityLog)
+      .values(buildActivityLogRow(prepared, receipt))
+      .returning({ id: activityLog.id });
+  const insertIssueActivity = async (runner: Db) => {
+    await notifyIssueActivitySideEffects(runner, input);
+    return insert(runner);
+  };
+  const [activity] =
+    input.entityType === "issue"
+      ? is(db, PgTransaction)
+        ? await insertIssueActivity(db)
+        : await db.transaction(async (tx) => insertIssueActivity(tx as unknown as Db))
+      : await insert(db);
 
   return {
     activity,
-    publication: {
-      companyId: input.companyId,
-      payload,
-      pluginEvent,
-    } satisfies ActivityPublication,
+    publication: buildActivityPublication(
+      input,
+      prepared.redactedDetails,
+      prepared.responsibleUserId,
+    ),
   };
 }
 
@@ -242,12 +324,62 @@ export async function logActivity(
   db: Db,
   input: LogActivityInput,
   postCommitPublications?: ActivityPublication[],
+  options?: PersistActivityOptions,
 ) {
-  const { activity, publication } = await persistActivity(db, input);
+  const { activity, publication } = await persistActivity(db, input, undefined, options);
   if (postCommitPublications) {
     postCommitPublications.push(publication);
   } else {
     publishActivity(publication);
   }
   return activity;
+}
+
+export async function logActivitiesBatch(
+  db: Db,
+  inputs: LogActivityInput[],
+  postCommitPublications?: ActivityPublication[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  if (inputs.length === 1) {
+    const single = await logActivity(db, inputs[0]!, postCommitPublications, options);
+    return single ? [single] : [];
+  }
+
+  const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
+  const preparedRows = await Promise.all(
+    inputs.map((input) => prepareActivityRow(db, input, redactor)),
+  );
+
+  const insertBatch = async (runner: Db) => {
+    for (const { input } of preparedRows) {
+      await notifyIssueActivitySideEffects(runner, input);
+    }
+    return runner
+      .insert(activityLog)
+      .values(preparedRows.map((prepared) => buildActivityLogRow(prepared)))
+      .returning({ id: activityLog.id });
+  };
+
+  const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
+  const insertedActivities =
+    hasIssueEntity && !is(db, PgTransaction)
+      ? await db.transaction(async (tx) => insertBatch(tx as unknown as Db))
+      : await insertBatch(db);
+
+  for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
+    const publication = buildActivityPublication(
+      input,
+      redactedDetails,
+      responsibleUserId,
+    );
+    if (postCommitPublications) {
+      postCommitPublications.push(publication);
+    } else {
+      publishActivity(publication);
+    }
+  }
+
+  return insertedActivities;
 }

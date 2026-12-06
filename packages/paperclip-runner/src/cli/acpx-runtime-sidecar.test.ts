@@ -2122,7 +2122,7 @@ describe("qualified ACPX runtime sidecar", () => {
     const sidecar = startSidecar();
     const model = "caller-exact-model";
     const profile = resolveQualifiedAcpxProfile("antigravity", model);
-    expect(profile.agentProfileVersion).toBe(2);
+    expect(profile.agentProfileVersion).toBe(3);
     expect(profile.qualificationStatus).toBeUndefined();
     sidecar.write(initializeRequest(1, "antigravity", model));
     expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ id: 1, ok: true, result: { profile } });

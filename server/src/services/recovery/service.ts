@@ -1,4 +1,6 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
+import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
@@ -28,6 +30,7 @@ import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -70,7 +73,8 @@ import {
   hasCommittedNativeBoardResponseWait,
   readNativeBoardResponseWaitSource,
 } from "../native-runtime/native-board-response-wait.js";
-import { authorizeChatConversationForBoundRun } from "../native-runtime/chat-attachment-reuse.js";
+import { authorizeChatConversationForBoundRun, resolveExternalChatResponseWaitAuthorization } from "../native-runtime/chat-attachment-reuse.js";
+import { EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST } from "../native-runtime/status-arbiter.js";
 import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
@@ -180,6 +184,7 @@ import {
   DOT_CONFIGURATION_INCOMPLETE_REASONS,
   SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
   PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
+  REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
@@ -196,7 +201,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { readWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
@@ -256,6 +261,7 @@ const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON =
   "execution_review_participant_recovery";
 const STRANDED_BOARD_ESCALATION_POLICY = "board_escalation_no_takeover_v1";
+const EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE = "issue.external_chat_wait_recovery";
 const DISPOSITION_REPAIR_IDEMPOTENCY_INDEX =
   "agent_wakeup_requests_disposition_repair_idempotency_uq";
 const RESOLVED_DEPENDENCY_WAKE_BACKSTOP_CANDIDATE_LIMIT = 500;
@@ -286,6 +292,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    withoutSuccessorOfRunId?: string;
   };
   allowRunCoalescing?: boolean;
 };
@@ -652,6 +659,9 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   REUSABLE_SANDBOX_RESUME_FAILED_CODE,
   REMOTE_WORKSPACE_RESTORE_FAILED_CODE,
   PLUGIN_WORKER_UNAVAILABLE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   "low_trust_isolation_unavailable",
@@ -675,11 +685,14 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 // item. Treat an accepted interaction as stranded only once its accept-time
 // wake has had time to appear.
 const INTERACTION_CONTINUATION_RECOVERY_GRACE_MS = 2 * 60_000;
+const SOURCE_BLOCK_UPDATE_RETRY_MS = 5 * 60_000;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
+
+export const ISSUE_TERMINAL_MIN_RUN_AGE_MS = 60_000;
 
 const PROVIDER_QUOTA_ERROR_RE =
   /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
@@ -779,6 +792,25 @@ type ContinuationRetryClassification = {
   baseBackoffMs: number;
   errorCode: string | null;
 };
+
+export async function hasPendingWakeInteraction(db: Db, companyId: string, issueId: string) {
+  return db
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.status, "pending"),
+        inArray(issueThreadInteractions.continuationPolicy, [
+          "wake_assignee",
+          "wake_assignee_on_accept",
+        ]),
+      ),
+    )
+    .limit(1)
+    .then((rows) => Boolean(rows[0]));
+}
 
 export function classifyContinuationFailure(
   latestRun: LatestIssueRun,
@@ -1388,25 +1420,6 @@ export function recoveryService(
     return newlyFinalizedBlocker.length === 0;
   }
 
-  async function hasPendingWakeInteraction(companyId: string, issueId: string) {
-    return db
-      .select({ id: issueThreadInteractions.id })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, companyId),
-          eq(issueThreadInteractions.issueId, issueId),
-          eq(issueThreadInteractions.status, "pending"),
-          inArray(issueThreadInteractions.continuationPolicy, [
-            "wake_assignee",
-            "wake_assignee_on_accept",
-          ]),
-        ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
-  }
-
   /**
    * Pausing an agent does not turn an already committed passive response into
    * stranded work. This only preserves the exact current wait; it grants no
@@ -1991,6 +2004,48 @@ export function recoveryService(
       .then((rows) => Boolean(rows[0]));
   }
 
+  /**
+   * Continue a settled external-chat turn whose response wait was lost
+   * although its requester and destination are still allowed. No provider
+   * message owns its next wake, so the task would otherwise idle in progress.
+   * A wait lost because access was revoked stays parked: revocation never
+   * starts work. Returns null when the turn is not such a wait.
+   *
+   * Bounded to one continuation per turn: the successor run owns the task, so
+   * the wait is no longer authorized; the queue rechecks for a successor under
+   * the issue lock, so overlapping sweeps cannot both queue one.
+   */
+  async function continueUnregisteredExternalChatWait(
+    issue: RecoveryIssue,
+    latestRun: LatestIssueRun,
+    agentId: string,
+  ): Promise<"queued" | "skipped" | null> {
+    if (
+      issue.status !== "in_progress" || latestRun?.status !== "succeeded" ||
+      latestRun.agentId !== agentId || latestRun.agentId !== issue.assigneeAgentId ||
+      !isExternalChatPresentationContext(latestRun.contextSnapshot) ||
+      parseObject(latestRun.resultJson).finalizationReasonCode !== EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST
+    ) return null;
+    // The caller already proved the invocation budget clear for this task.
+    const [authorization, queuedWake] = await Promise.all([
+      resolveExternalChatResponseWaitAuthorization({ db, binding: {
+        companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId,
+      } }),
+      hasQueuedIssueWake(issue.companyId, issue.id, agentId),
+    ]);
+    if (authorization !== "authorized") return null;
+    if (queuedWake) return "skipped";
+    const queued = await enqueueStrandedIssueRecovery({
+      issueId: issue.id,
+      agentId,
+      reason: "issue_continuation_needed",
+      retryReason: "issue_continuation_needed",
+      source: EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE,
+      retryOfRunId: latestRun.id,
+    });
+    return queued ? "queued" : "skipped";
+  }
+
   async function hasQueuedIssueWake(
     companyId: string,
     issueId: string,
@@ -2261,7 +2316,16 @@ export function recoveryService(
               assigneeAgentId: input.agentId,
             },
           }
-        : {}),
+        : input.source === EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE && input.retryOfRunId
+          ? {
+              // One continuation per settled turn, even across overlapping sweeps.
+              issueStateGuard: {
+                statuses: ["in_progress"],
+                assigneeAgentId: input.agentId,
+                withoutSuccessorOfRunId: input.retryOfRunId,
+              },
+            }
+          : {}),
       payload: withRecoveryContext(
         {
           issueId: input.issueId,
@@ -2820,6 +2884,8 @@ export function recoveryService(
                       ? "Retry the task."
                       : readConfigurationIncompletePayload(input.latestRun)?.reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE
                       ? PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION
+                      : readConfigurationIncompletePayload(input.latestRun)?.reason === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE
+                      ? REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION
                       : readConfigurationIncompletePayload(input.latestRun)
                         ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
                       ? `The plugin that starts this agent's sandbox is not running. To fix it, ${sandboxProviderPluginRemedy(
@@ -3714,6 +3780,7 @@ export function recoveryService(
       .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
 
+    let sourceBlockRetryAt: number | null = null;
     const result = {
       requeued: 0,
       escalated: 0,
@@ -3796,15 +3863,25 @@ export function recoveryService(
             issue.companyId,
             issue.id,
           );
-          await issuesSvc.update(issue.id, {
-            status: "blocked",
-            blockedByIssueIds: [
-              ...new Set([
-                ...blockerIds,
-                ...healthyChildren.map((child) => child.id),
-              ]),
-            ],
-          });
+          try {
+            await issuesSvc.update(issue.id, {
+              status: "blocked",
+              blockedByIssueIds: [
+                ...new Set([
+                  ...blockerIds,
+                  ...healthyChildren.map((child) => child.id),
+                ]),
+              ],
+            });
+          } catch (err) {
+            logger.warn(
+              { err, issueId: issue.id, actionId: action.id },
+              "recovery: cannot block source on its children, skipping",
+            );
+            result.skipped += 1;
+            sourceBlockRetryAt ??= Date.now() + SOURCE_BLOCK_UPDATE_RETRY_MS;
+            continue;
+          }
         }
         const resolved = await recoveryActionsSvc.resolveActiveForIssue({
           companyId: action.companyId,
@@ -3871,7 +3948,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -5150,7 +5227,7 @@ export function recoveryService(
         continue;
       }
 
-      if (await hasPendingWakeInteraction(issue.companyId, issue.id)) {
+      if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
         result.skipped += 1;
         continue;
       }
@@ -5308,6 +5385,14 @@ export function recoveryService(
         } else {
           result.skipped += 1;
         }
+        continue;
+      }
+      const externalChatWait = await continueUnregisteredExternalChatWait(issue, latestRun, agentId);
+      if (externalChatWait) {
+        if (externalChatWait === "queued") {
+          result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+        } else result.skipped += 1;
         continue;
       }
       if (
@@ -6052,7 +6137,8 @@ export function recoveryService(
         // escalates it as before.
         preparationRetry = latestRun!.agentId === agentId
           && await failedRunOwnsPreparationRetry(issue.companyId, latestRun!.id);
-        const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId);
+        const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
+          && !(await failedRunWorkspaceHoldRefusesStart(db, { ...latestRun!, companyId: issue.companyId }));
         if (classification.kind === "non_retryable" && sweepOwnsFailure) {
           result.skipped += 1;
           continue;
@@ -6382,7 +6468,7 @@ export function recoveryService(
           continue;
         }
 
-        if (await hasPendingWakeInteraction(companyId, candidate.id)) {
+        if (await hasPendingWakeInteraction(db, companyId, candidate.id)) {
           result.interactionSkipped += 1;
           continue;
         }
@@ -6510,6 +6596,16 @@ export function recoveryService(
       result.enqueueFailed += stalls.failed;
       if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
     }
+    if (opts?.blockerIssueId) {
+      try {
+        await wakeReadyPoolDependentsForBlocker(db, opts.blockerIssueId);
+      } catch (err) {
+        logger.warn(
+          { err, blockerIssueId: opts.blockerIssueId, source },
+          "failed to wake unassigned pool dependents after blocker finality",
+        );
+      }
+    }
     return result;
   }
 
@@ -6621,6 +6717,24 @@ export function recoveryService(
         .then((rows) => rows[0]?.status ?? null);
       if (issueStatus === "done") issueTerminalStatus = "succeeded";
       else if (issueStatus === "cancelled") issueTerminalStatus = "cancelled";
+    }
+
+    if (issueTerminalStatus) {
+      const startedMs = (run.startedAt ?? run.createdAt).getTime();
+      const ageMs = Number.isFinite(startedMs) ? Date.now() - startedMs : null;
+      if (ageMs !== null && ageMs < ISSUE_TERMINAL_MIN_RUN_AGE_MS) {
+        logger.warn(
+          {
+            runId: run.id,
+            issueId,
+            ageMs,
+            minAgeMs: ISSUE_TERMINAL_MIN_RUN_AGE_MS,
+          },
+          "skipped issue-terminal terminalization: run is younger than the grace period and is most likely a fresh reassignment hand-off",
+        );
+        options?.onDeferredDeadline?.(startedMs + ISSUE_TERMINAL_MIN_RUN_AGE_MS);
+        issueTerminalStatus = null;
+      }
     }
 
     // Process-death authority. The run is live while either its adapter process

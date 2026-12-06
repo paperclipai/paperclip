@@ -13,7 +13,7 @@ import {
   isRetiredComposioConnection,
   RETIRED_COMPOSIO_MESSAGE,
 } from "@paperclipai/shared";
-import { AssistantConnectionCard, useAssistantConnections } from "./AssistantConnection";
+import { AssistantConnectionTile, useAssistantConnections } from "./AssistantConnection";
 import { TailscaleConnectorCard } from "./TailscaleConnector";
 import { useTailscaleConnections } from "@/hooks/useTailscaleConnections";
 import type { TailscaleConnection } from "@/api/tailscale";
@@ -51,9 +51,9 @@ import {
   normalizeConnectionQuery,
   nativeConnectorRequiresCustomerOAuthApp,
 } from "@paperclipai/shared";
-import { useNavigate, useParams } from "@/lib/router";
+import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { PLUGIN_CATEGORIES, PLUGIN_CATEGORY_ORDER, PLUGIN_GRID, PluginCategories, PluginShelf, PluginTile, isPluginCategoryId, pluginCategoryId, pluginCategorySectionId, type PluginCategoryId, type PluginTileState } from "./PluginMarketplace";
-import { aggregatorPluginCategory } from "./plugin-categories";
+import { aggregatorPluginCategory, groupPluginsByCategory } from "./plugin-categories";
 import { PluginSkills } from "./PluginSkills";
 import { ONE_CLICK_PARAM, isOneClickOAuthApp, reserveOneClickPopup } from "@/features/connections/one-click-oauth";
 import { PluginPermissions } from "./PluginPermissions";
@@ -64,6 +64,7 @@ import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { appCopyFor } from "@/lib/app-gallery-copy";
+import { RequestPluginDialog } from "./RequestPluginDialog";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
@@ -362,6 +363,13 @@ export function pluginTileState(row: ConnectorRowModel, connectionById?: Readonl
   return needsAttention ? "attention" : "connected";
 }
 
+/** Why a chat connection is asking for the user, or null when it is fine. */
+export function chatEndpointAttention(endpoint: Pick<ChatEndpoint, "status" | "setup">): string | null {
+  if (endpoint.status === "revoked") return "Access revoked";
+  if (endpoint.status === "attention") return "Needs attention";
+  return chatEndpointNeedsSetup(endpoint as ChatEndpoint) ? "Setup not finished" : null;
+}
+
 function connectorAction(
   row: ConnectorRowModel,
   chatConnectorsEnabled: boolean,
@@ -445,6 +453,7 @@ function accountActionHref(
  * account; unconnected providers retain the same catalog setup flows.
  */
 export function Browse({ renderAccountDetails = (connection) => connection.connectionPurpose === "ai" && !aiConnectionRouterPluginKey(connection) ? <ManagedAiConnectionRow connection={connection} /> : null }: { renderAccountDetails?: (connection: ToolConnection) => ReactNode } = {}) {
+  const location = useLocation();
   const navigate = useNavigate();
   const { pluginKey, categoryId: categoryParam } = useParams<{ pluginKey?: string; categoryId?: string }>();
   const categoryId = isPluginCategoryId(categoryParam) ? categoryParam : null;
@@ -481,13 +490,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
 
   useEffect(() => { setQuery(""); setPage(1); setSource("all"); setArcadeToConfigure(null); setAggregatorToConnect(null); setAggregatorToManage(null); setInitialAggregatorProvider(undefined); setConnectionToRemove(null); }, [selectedCompanyId]);
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(location.search);
     if (params.get("source") === "installed") setSource("installed");
     if (params.get("source") === "composio") {
       setAggregatorToConnect((params.get("targetToolkit") ? findComposioCatalogApp(params.get("targetToolkit")!) : null) ?? null);
       setInitialAggregatorProvider("composio");
     }
-  }, [selectedCompanyId]);
+  }, [selectedCompanyId, location.search]);
 
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),
@@ -1043,7 +1052,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   function closeAggregatorSetup() {
     setAggregatorToConnect(null);
     void queryClient.invalidateQueries({ queryKey: ["tools", "aggregator-apps"] });
-    if (new URLSearchParams(window.location.search).get("source") === "composio") navigate("/apps", { replace: true });
+    if (new URLSearchParams(location.search).get("source") === "composio") navigate("/apps", { replace: true });
+  }
+  function navigateFromAggregatorSetup(href: string) {
+    setAggregatorToConnect(null);
+    navigate(href);
   }
   function connectAggregator(app: AggregatorAppCatalogEntry) {
     setInitialAggregatorProvider(undefined);
@@ -1065,10 +1078,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const noteworthyRows = marketplace ? fullRows(NOTEWORTHY_PLUGIN_SLUGS.flatMap((slug) => visibleRows.filter((row) => row.slug === slug && !row.entry?.featured)), 6) : [];
   const shelvedKeys = new Set([...featuredRows, ...noteworthyRows].map((row) => row.key));
   const categoryGroups = marketplace
-    ? PLUGIN_CATEGORY_ORDER.map((id) => {
-        const all = visibleRows.filter((row) => rowCategory(row) === id);
-        return { id, total: all.length, rows: all.filter((row) => !shelvedKeys.has(row.key)).slice(0, CATEGORY_BLOCK_SIZE) };
-      }).filter((group) => group.total > 0)
+    ? groupPluginsByCategory(visibleRows, PLUGIN_CATEGORY_ORDER, rowCategory, (row) => shelvedKeys.has(row.key), CATEGORY_BLOCK_SIZE)
     : [];
   const openCategory = (id: PluginCategoryId) => { navigate(`/apps/category/${id}`); catalogTop.current?.scrollIntoView?.({ block: "start" }); };
   const setupEnabledFor = (row: ConnectorRowModel) => connectorAvailability.enabled(row.entry ?? getConnectableAppDefinition(row.slug))
@@ -1205,7 +1215,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       ) : nothingMatches && !pluginKey ? (
         <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-6 text-sm text-muted-foreground">
           <p className="flex items-center gap-2"><Link2 className="h-4 w-4" />No connectors match “{query.trim()}”.</p>
-          <Button variant="outline" size="sm" onClick={() => changeQuery("")}>Clear search</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => changeQuery("")}>Clear search</Button>
+            <RequestPluginDialog searchedName={query} />
+          </div>
         </div>
       ) : (
         openRow ? (
@@ -1217,7 +1230,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
               </Button>
               <PluginPageHeader
                 name={openRow.name}
-                kind={`Connector · ${PLUGIN_CATEGORIES[pluginCategoryId(openRow.entry?.categories)].label}`}
+                kind={`Connector · ${PLUGIN_CATEGORIES[rowCategory(openRow)].label}`}
                 description={openRow.description}
                 brandKey={openRow.brandKey}
                 logoUrl={openRow.logoUrl}
@@ -1246,7 +1259,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
               onNavigate={navigate}
             />
             <PluginInformation
-              category={PLUGIN_CATEGORIES[pluginCategoryId(openRow.entry?.categories)].label}
+              category={PLUGIN_CATEGORIES[rowCategory(openRow)].label}
               signIn={pluginSignIn(openRow.entry?.methods)}
               host={pluginHost(openRow.entry?.methods)}
               docsUrl={openRow.entry?.docsUrl}
@@ -1256,13 +1269,6 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           <div className="flex flex-col items-start gap-3 rounded-2xl bg-muted/50 px-4 py-6 text-sm text-muted-foreground">
             <p>This plugin isn’t in the catalog anymore.</p>
             <Button variant="outline" size="sm" onClick={() => navigate("/apps")}>Back to Plugins</Button>
-          </div>
-        ) : source === "installed" && !categoryId ? (
-          <div className={cn("space-y-3", ANALYTICS_MASK_CLASS)} role="list" aria-label="Connector list">
-            {showAssistantConnection && <AssistantConnectionCard onNavigate={navigate} />}
-            {paginatedRows.map((row) => (
-              row.networkConnections ? <TailscaleConnectorCard key={row.key} onNavigate={navigate} /> : <div key={row.key} role="presentation" className="contents">{renderConnectorCard(row)}</div>
-            ))}
           </div>
         ) : marketplace ? (
           <div className={cn("flex flex-col gap-10", ANALYTICS_MASK_CLASS)} role="list" aria-label="Connector list">
@@ -1276,7 +1282,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           </div>
         ) : (
           <div className={cn("flex flex-col gap-3", ANALYTICS_MASK_CLASS)} role="list" aria-label="Connector list">
-            <div className={PLUGIN_GRID}>{paginatedRows.map(renderTile)}</div>
+            <div className={PLUGIN_GRID}>
+              {showAssistantConnection && !categoryId ? <AssistantConnectionTile onNavigate={navigate} /> : null}
+              {paginatedRows.map(renderTile)}
+            </div>
           </div>
         )
       )}
@@ -1292,7 +1301,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         </div>
       </nav> : null}
 
-      {aggregatorToConnect && !loading && !loadFailed ? <AggregatorConnectDialog key={aggregatorToConnect.slug} app={aggregatorToConnect} initialProvider={initialAggregatorProvider} connections={aggregatorConnections} onClose={closeAggregatorSetup} onNavigate={navigate} /> : null}
+      {aggregatorToConnect && !loading && !loadFailed ? <AggregatorConnectDialog key={aggregatorToConnect.slug} app={aggregatorToConnect} initialProvider={initialAggregatorProvider} connections={aggregatorConnections} onClose={closeAggregatorSetup} onNavigate={navigateFromAggregatorSetup} /> : null}
       {aggregatorToManage ? <AggregatorAppManager key={aggregatorToManage.app.slug} {...aggregatorToManage} initialConnectionId={aggregatorToManage.connectionId} connections={aggregatorGateways.filter(connection => aggregatorToManage.app.routes.some(route => route.provider === appConnectionSourceSlug(connection)))} onClose={() => setAggregatorToManage(null)} /> : null}
 
       {executorToConfigure ? <ExecutorManagementSetup connection={executorToConfigure} onClose={() => setExecutorToConfigure(null)} /> : null}
@@ -1584,15 +1593,23 @@ export function ConnectorCard({
                     <AgentAvatar agent={chatAgentById?.get(endpoint.assignedAgentId) ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName }}
                       size={40} label={`${endpoint.assignedAgentName} avatar`} />
                     <div className="min-w-0">
-                      <button
-                        type="button"
-                        className="block max-w-full truncate text-left text-sm font-medium hover:underline"
-                        onClick={() =>
-                          onNavigate(`/apps/chat/${endpoint.id}/settings`)
-                        }
-                      >
-                        {endpoint.assignedAgentName} · {endpoint.provider === "agentmail" ? "Email" : endpoint.provider === "github" ? "Code review bot" : "Chat"}
-                      </button>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          className="block min-w-0 truncate text-left text-sm font-medium hover:underline"
+                          onClick={() =>
+                            onNavigate(`/apps/chat/${endpoint.id}/settings`)
+                          }
+                        >
+                          {endpoint.assignedAgentName} · {endpoint.provider === "agentmail" ? "Email" : endpoint.provider === "github" ? "Code review bot" : "Chat"}
+                        </button>
+                        {chatEndpointAttention(endpoint) ? (
+                          <span className="shrink-0 text-(--status-task-icon-todo)" title={chatEndpointAttention(endpoint) ?? undefined} data-testid="account-attention">
+                            <AlertTriangle className="size-3.5" aria-hidden="true" />
+                            <span className="sr-only">{chatEndpointAttention(endpoint)}</span>
+                          </span>
+                        ) : null}
+                      </div>
                       <p className="truncate text-xs text-muted-foreground">
                         {endpoint.providerAccountLabel ??
                           endpoint.botLabel ??
@@ -1723,7 +1740,12 @@ function ConnectionAccountRow({
                 : "Reconnect"
               : "Finish setup"}
           </Button>
-        ) : null}
+        ) : state.kind === "draft" ? null : (
+          <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" aria-label={`${accountName} settings`} onClick={() => onNavigate(`/apps/${connection.id}/permissions`)}>
+            Settings
+            <ChevronRight aria-hidden />
+          </Button>
+        )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button

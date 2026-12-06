@@ -112,7 +112,7 @@ export function softlyHeldSql(now?: Date) {
 
 function alwaysHeldSql() {
   return sql`(${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
-      'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', 'runnerTaskSourceConsumer', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}]
+      'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}]
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
     or coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false)
@@ -190,8 +190,8 @@ export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date |
  * - the run is terminal;
  * - always held: an active operation on the sandbox (a native export resume,
  *   a stop-and-retain intent, an in-flight cleanup claim, a workspace restore
- *   recovery, a pending legacy shutdown fence, a bound source-recovery
- *   consumer) or another live lease on the same provider resource;
+ *   recovery, a pending legacy shutdown fence) or another live lease on the
+ *   same provider resource;
  * - always held: a pending native workspace export or preservation fence;
  * - held while the stop receipt is still a usable workspace source (the
  *   lease's provider-attested `expiresAt` has not passed): an open recovery
@@ -258,7 +258,6 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.pendingCleanupInFlight === true) return "cleanup_claim_in_flight";
   if (metadata.workspaceRestoreRecovery !== undefined) return "workspace_restore_recovery";
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
-  if (metadata.runnerTaskSourceConsumer !== undefined) return "source_recovery_consumer";
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined) return "kept_after_replacement";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
   if (shutdown?.state === "pending") return "legacy_shutdown_fence";

@@ -115,15 +115,19 @@ for (const journey of [
       "Use connection-reviews.config.ts for controlled server restart",
     );
     let suppressReviewEvents = journey === "decline";
+    let initialSnapshotReturned = false;
     if (journey === "decline") {
       // Reproduce a review arriving between the initial fetch and subscription:
       // return an empty first snapshot and drop its live creation notification.
-      const initialSnapshots = new Set<string>();
-      await page.route("**/api/issues/*/interactions", async (route) => {
-        const url = route.request().url();
-        if (route.request().method() === "GET" && !initialSnapshots.has(url)) {
-          initialSnapshots.add(url);
-          await route.fulfill({ json: [] });
+      await page.route(/\/api\/issues\/[^/?]+\/(?:interactions|chat-bootstrap)(?:\?.*)?$/, async (route) => {
+        const url = new URL(route.request().url());
+        if (route.request().method() === "GET" && !initialSnapshotReturned) {
+          initialSnapshotReturned = true;
+          if (url.pathname.endsWith("/chat-bootstrap")) {
+            const response = await route.fetch();
+            const snapshot = await response.json() as Json;
+            await route.fulfill({ response, json: { ...snapshot, interactions: [] } });
+          } else await route.fulfill({ json: [] });
         } else await route.continue();
       });
       await page.routeWebSocket("**/api/companies/*/events/ws", (socket) => {
@@ -218,6 +222,7 @@ for (const journey of [
       await expect(
         page.getByRole("button", { name: "Approve & run", exact: true }),
       ).toBeVisible({ timeout: 45_000 });
+      if (journey === "decline") expect(initialSnapshotReturned).toBe(true);
       suppressReviewEvents = false;
       const originatingReviews = await json<Array<{ id: string; sourceRunId: string | null }>>(await request.get(`/api/issues/${issue.id}/interactions`));
       const originatingReview = originatingReviews[0];
@@ -254,7 +259,7 @@ for (const journey of [
         queue = await context.newPage();
         await queue.goto(`/${seed.prefix}/apps/review`);
         await expect(
-          queue.getByRole("button", { name: "Decline", exact: true }),
+          queue.getByRole("button", { name: "Deny", exact: true }),
         ).toBeVisible({ timeout: 20_000 });
       }
       if (journey === "restart") {
@@ -290,7 +295,7 @@ for (const journey of [
       if (journey === "decline") {
         // Resolve from Connections and observe the still-open task tab update.
         await queue!
-          .getByRole("button", { name: "Decline", exact: true })
+          .getByRole("button", { name: "Deny", exact: true })
           .click();
 
       } else {
@@ -339,7 +344,7 @@ for (const journey of [
       ).not.toBeVisible();
       if (queue) {
         await expect(
-          queue.getByRole("button", { name: "Decline", exact: true }),
+          queue.getByRole("button", { name: "Deny", exact: true }),
         ).not.toBeVisible({ timeout: 20_000 });
       }
       await page.bringToFront();

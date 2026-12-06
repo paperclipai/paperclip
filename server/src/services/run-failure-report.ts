@@ -19,12 +19,23 @@ import { readRunFailureReportingMode, type RunFailureReportingMode } from "../se
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED } from "./plugin-runner-ai-connection.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "./project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "./remote-workspace-environment-reason.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-receipt-limit.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
+import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
+import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { readProviderFailure } from "@paperclipai/shared";
+import {
+  emitAgentTaskRun,
+  isNewTerminalRunFailure,
+  isPendingNativeRetry,
+  isRunFailureStatus,
+} from "./agent-task-run-telemetry.js";
+
+export { isNewTerminalRunFailure, isPendingNativeRetry, isRunFailureStatus };
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -44,29 +55,31 @@ const pendingRunFailureReports = new Set<Promise<void>>();
 /** Bounds the shutdown wait, so one stuck report cannot hang the process exit. */
 const PENDING_REPORT_DRAIN_TIMEOUT_MS = 5_000;
 
-function isRunFailureStatus(status: string): status is RunFailureStatus {
-  return status === "failed" || status === "timed_out" || status === "cancelled";
-}
-
-type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
-
 /**
- * A native run that waits for a same-run retry is stored as `failed` with
- * `nativePhase: "retryable_failure"`. That is not terminal: the retry or the
- * workspace copy-back retry can still finish the run as succeeded.
+ * Emits post-commit terminal failure telemetry (`agent.task_run`) and, unless
+ * disabled with `failureReport: false`, reports the failure to Sentry.
+ * Skips pending native retries (`failed` with `nativePhase: "retryable_failure"`).
+ * When `before` is provided, emits only when `isNewTerminalRunFailure(before, run)`
+ * is true. Always fire-and-forget; never blocks or throws.
  */
-function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
-  return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
-}
-
-/**
- * Whether a status write is a new terminal failure to pass to `reportRunFailure`.
- * A status change counts. A run that leaves a pending native retry but stays
- * `failed` also counts, because `reportRunFailure` skipped its earlier write.
- */
-export function isNewTerminalRunFailure(before: RunFailureTransitionState, after: RunFailureTransitionState): boolean {
-  if (after.status !== before.status) return true;
-  return isPendingNativeRetry(before) && !isPendingNativeRetry(after);
+export function emitTerminalRunFailure(
+  db: Db,
+  run: HeartbeatRun,
+  options?: {
+    before?: Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase"> | null;
+    failureReport?: RunFailureReportOptions | false;
+  },
+): boolean {
+  if (options?.before !== undefined) {
+    if (!options.before || !isNewTerminalRunFailure(options.before, run)) return false;
+  } else if (!isRunFailureStatus(run.status) || isPendingNativeRetry(run)) {
+    return false;
+  }
+  void emitAgentTaskRun(db, run);
+  if (options?.failureReport !== false) {
+    void reportRunFailure(db, run, options?.failureReport);
+  }
+  return true;
 }
 
 function readTaskId(run: HeartbeatRun): string | null {
@@ -179,8 +192,12 @@ function isPluginRunnerAiConnectionRequiredBlocker(run: HeartbeatRun, options: R
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
+const WORKSPACE_STORAGE_ENVIRONMENT_REASONS: ReadonlySet<unknown> = new Set([
+  PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE, REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+]);
+
 /** The source project's storage cannot serve the agent's environment, refused before dispatch; the task notice names the owner action. */
-function isProjectStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+function isWorkspaceStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   if (
     run.status !== "failed" || run.errorCode !== "configuration_incomplete" ||
     run.executionStage !== "preparing" || options.phase !== "setup" ||
@@ -188,7 +205,7 @@ function isProjectStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailu
   ) return false;
   const configuration = asRecord(run.resultJson?.configurationIncomplete);
   const recovery = asRecord(run.resultJson?.executionRecovery);
-  return configuration?.reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE &&
+  return WORKSPACE_STORAGE_ENVIRONMENT_REASONS.has(configuration?.reason) &&
     recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
@@ -359,6 +376,24 @@ function isScheduledSandboxResumeRetry(run: HeartbeatRun, options: RunFailureRep
     options.sandboxResumeRetry === "scheduled";
 }
 
+/**
+ * The workspace provider reported a retryable pre-dispatch storage failure
+ * (`workspace_storage_pending`, `workspace_storage_incomplete` or
+ * `workspace_runtime_updating`), and setup scheduled the bounded retry of the
+ * same workspace. The retry owns recovery;
+ * an exhausted or unscheduled retry stays reportable.
+ */
+function isScheduledWorkspaceStorageRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && typeof run.errorCode === "string"
+    && WORKSPACE_STORAGE_RETRY_CODES.has(run.errorCode)
+    && options.workspaceStorageRetry === "scheduled";
+}
+
+function isScheduledRepositoryCatalogRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE &&
+    options.repositoryCatalogRetry === "scheduled";
+}
+
 const providerAuthErrorCodes = new Set(["claude_auth_required", "acpx_auth_required"]);
 
 /**
@@ -413,14 +448,15 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   // The terminal write that ends the retry reports instead (`isNewTerminalRunFailure`).
   if (isPendingNativeRetry(run)) return Promise.resolve();
   // The setup path reports this run again once it has decided the retry.
-  if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending") return Promise.resolve();
+  if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
+    || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending") return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
     isAiConnectionSelectionBlocker(run, options) ||
     isLocalPathWorkspaceConfigurationBlocker(run, options) ||
     isRestrictedWorkspaceSourceBlocker(run, options) ||
     isPluginRunnerAiConnectionRequiredBlocker(run, options) ||
-    isProjectStorageEnvironmentBlocker(run, options) ||
+    isWorkspaceStorageEnvironmentBlocker(run, options) ||
     isProjectAccessDenialBlocker(run, options) ||
     isGitConnectionFailure(run, options) ||
     isProviderQuotaFailure(run, options) ||
@@ -429,6 +465,8 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isAcpProviderAccessFailure(run, options) ||
     isScheduledReviewedChatRetry(run, options) ||
     isScheduledSandboxResumeRetry(run, options) ||
+    isScheduledWorkspaceStorageRetry(run, options) ||
+    isScheduledRepositoryCatalogRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;

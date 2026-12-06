@@ -201,7 +201,35 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     description: "Append a durable progress comment to the active task.",
     effect: "write",
     inputSchema: object(
-      { ...idempotency, body: text("Multiline progress update.") },
+      {
+        ...idempotency,
+        body: text("Multiline progress update. Fenced ```json schema=<name>@<version> blocks in body are automatically extracted and validated against company and built-in JSON schemas."),
+        kvLabels: {
+          type: "array",
+          description: "Optional key-value metadata attached to the progress comment (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          maxItems: 64,
+          items: object(
+            {
+              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
+              value: { type: "string", minLength: 1, maxLength: 256 },
+            },
+            ["key", "value"],
+          ),
+        },
+        schemaBlocks: {
+          type: "array",
+          description: "Optional structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+          maxItems: 64,
+          items: object(
+            {
+              schema: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", minLength: 1, maxLength: 64, description: "Schema name without @version (for example 'test-report')." },
+              version: { type: "integer", minimum: 1, description: "Positive integer schema version (for example 1)." },
+              dataJson: { type: "string", minLength: 2, maxLength: 65_536, description: "JSON-encoded object matching the schema." },
+            },
+            ["schema", "version", "dataJson"],
+          ),
+        },
+      },
       ["idempotencyKey", "body"],
     ),
     outputSchema: operationReceipt,
@@ -423,6 +451,23 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         uniqueItems: true,
       },
       limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      cursor: {
+        type: "string",
+        pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        description: "The nextCursor from the previous page. Keep query, statuses, labelFilter, and channel unchanged. Omit for the first page.",
+      },
+      labelFilter: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+        description: "Optional task label filter: 'key=value', 'key=v1|v2', or 'key' (exists on kvLabels or tag labels).",
+      },
+      channel: {
+        type: "string",
+        minLength: 1,
+        maxLength: 140,
+        description: "Optional channel path (for example 'build/auth'), subtree prefix ('build/*' or 'build/'), or channel UUID.",
+      },
     }),
   }),
   descriptor({
@@ -585,6 +630,30 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),
+        kvLabels: {
+          type: "array",
+          description: "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          maxItems: 64,
+          items: object(
+            {
+              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
+              value: { type: "string", minLength: 1, maxLength: 256 },
+            },
+            ["key", "value"],
+          ),
+        },
+        resultSchemaRef: {
+          type: ["string", "null"],
+          pattern: "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",
+          maxLength: 80,
+          description: "Optional required completion schema reference (<name>@<version>, for example 'test-report@1').",
+        },
+        channel: {
+          type: ["string", "null"],
+          minLength: 1,
+          maxLength: 140,
+          description: "Optional channel path (for example 'build/auth') or channel UUID.",
+        },
       },
       ["idempotencyKey", "title"],
     ),

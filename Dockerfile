@@ -3,7 +3,7 @@ FROM node:24-trixie-slim AS base
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 
@@ -400,7 +400,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # the lockfile alone neither re-copies 2.9 GB onto the parent layer nor pushes
 # or pulls them again. The build stage writes nothing under the root
 # node_modules, so the rest of /app is copied without it.
-COPY --link --chown=node:node --from=deps /app/node_modules /app/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
 
 # Large provider binaries first, linked so the layer does not depend on the

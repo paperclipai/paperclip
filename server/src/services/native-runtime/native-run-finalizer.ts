@@ -16,6 +16,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
+import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -76,7 +77,6 @@ import {
   type NativeAuthoritativeIssueStatus,
   gateDoneOnConfiguredReview,
 } from "./status-arbiter.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
@@ -903,7 +903,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     }))
   )
     return null;
-  await issueService(db).addComment(
+  const comment = await issueService(db).addComment(
     run.nativeIssueId,
     summary,
     { agentId: run.agentId, runId },
@@ -912,6 +912,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     },
     dbOrTx,
   );
+  await persistValidFencedSchemaBlocksOnComment(dbOrTx, run.companyId, comment.id, summary);
   return run;
 }
 
@@ -1201,6 +1202,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
+        await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...resolved.decision, commentId: comment.id,
@@ -1307,6 +1309,9 @@ async function recoverCommittedNativeChatResponseInScope(
             existingComment?.body.trim() !== preferredText?.trim(),
         });
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
+          if (existingComment?.body) {
+            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
+          }
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
           await tx.update(heartbeatRuns).set({
@@ -1335,6 +1340,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
           { authorizationReason: replyAuthorization, completionReply: true }, tx);
+        await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...resolved.decision, commentId: comment.id,
@@ -1384,6 +1390,7 @@ async function recoverCommittedNativeChatResponseInScope(
         { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, completionReply: true },
         tx,
       );
+      await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
       const presentationDecision = {
         ...resolved.decision,
         commentId: comment.id,
@@ -1821,21 +1828,6 @@ export async function finalizeNativeRun(input: {
     const reviewStage = isConversation(authoritativeIssue) || reviewContext
       ? { kind: "none" as const } : completionReviewStageEntry(authoritativeIssue, run.agentId);
     await cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id));
-    const namedBlockerAgentId = assessment.blocker?.ownerAgentId && assessment.blocker.ownerAgentId !== run.agentId
-      ? assessment.blocker.ownerAgentId : null;
-    const blockerHandoffLocked = namedBlockerAgentId !== null && !(await evaluateBlockerAgentHandoff(input.db, {
-      companyId: run.companyId,
-      issue: authoritativeIssue,
-      runId: run.id,
-      actorAgentId: run.agentId,
-      responsibleUserId: run.responsibleUserId,
-      driverKind: run.driverKind,
-      contextSnapshot: run.contextSnapshot,
-      runnerProfileJson: run.runnerProfileJson,
-      targetAgentId: namedBlockerAgentId,
-      unblockAction: assessment.blocker!.unblockAction,
-      requireTaskOwner: true,
-    })).allowed;
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
       executionStageApprovedByRun: await executionStageApprovedByRun(input.db, run, authoritativeIssue),
@@ -1857,7 +1849,6 @@ export async function finalizeNativeRun(input: {
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && result.reportedWorkDisposition === "blocked",
-      blockerHandoffLocked,
       hasQueuedChatRequest: terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
         && await hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }),
       failureRetryCount: executionFailureRetryCount(run),
@@ -1924,6 +1915,31 @@ export async function finalizeNativeRun(input: {
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     }
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
+      if (authoritativeIssue.resultSchemaRef) {
+        const priorRunComments = await input.db
+          .select({
+            id: issueComments.id,
+            body: issueComments.body,
+            schemaBlocks: issueComments.schemaBlocks,
+          })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, run.companyId),
+            eq(issueComments.issueId, authoritativeIssue.id),
+            eq(issueComments.createdByRunId, run.id),
+            isNull(issueComments.deletedAt),
+          ));
+        const schemaCache = new Map<string, Record<string, unknown> | null>();
+        for (const rc of priorRunComments) {
+          await persistValidFencedSchemaBlocksOnComment(
+            input.db,
+            run.companyId,
+            rc.id,
+            rc.body,
+            { existingSchemaBlocks: rc.schemaBlocks, schemaCache },
+          );
+        }
+      }
       const continuation = record(run.contextSnapshot?.executionContinuation);
       const objective = typeof continuation.objective === "string" ? continuation.objective
         : [authoritativeIssue.title, authoritativeIssue.description].filter(Boolean).join("\n");
@@ -2199,6 +2215,7 @@ export async function finalizeNativeRun(input: {
         void reportRunFailure(input.db, projection.after);
       } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
         && isNewTerminalRunFailure(projection.before, projection.after)) {
+        void emitAgentTaskRun(input.db, projection.after);
         void reportRunFailure(input.db, projection.after);
       }
       if (input.projectRunStatus)
