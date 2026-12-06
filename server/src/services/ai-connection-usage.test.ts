@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { probeAiConnectionUsage } from "./ai-connection-usage.js";
+import { createUsageObservationCache, parseUsageRetryAfter, probeAiConnectionUsage } from "./ai-connection-usage.js";
 
 const auth = JSON.stringify({ tokens: { access_token: "selected-access-secret", account_id: "selected-account" } });
 function fixture(body: unknown, status = 200) {
@@ -243,5 +243,63 @@ describe("connection usage probes", () => {
   it("bounds provider response bytes", async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(" ".repeat(256 * 1024 + 1)));
     expect(await probeAiConnectionUsage({ provider: "anthropic", method: "subscription" }, "token", { request })).toMatchObject({ status: "error", errorCode: "invalid_response" });
+  });
+});
+
+describe("usage observation cache", () => {
+  const meta = { provider: "anthropic", method: "subscription" } as const;
+  const epoch = Date.parse("2026-12-05T13:00:00Z");
+  it("parses Retry-After dates and delta seconds", async () => {
+    expect(parseUsageRetryAfter("600", epoch)).toBe("2026-12-05T13:10:00.000Z");
+    expect(parseUsageRetryAfter("Sat, 05 Dec 2026 13:15:00 GMT", epoch)).toBe("2026-12-05T13:15:00.000Z");
+    expect(parseUsageRetryAfter("0", epoch)).toBeUndefined();
+    expect(parseUsageRetryAfter("bad", epoch)).toBeUndefined();
+    const request = vi.fn<typeof fetch>().mockResolvedValue(new Response("fixture", {status:429,headers:{"Retry-After":"600"}}));
+    const r = await probeAiConnectionUsage(meta, "fixture", {request});
+    expect(r.status).toBe("error");
+    expect(r.errorCode).toBe("rate_limited");
+    expect(Date.parse(r.retryAt!) - Date.parse(r.checkedAt)).toBeGreaterThanOrEqual(600000);
+  });
+  it("deduplicates concurrent probes and honors rate-limit cooldown", async () => {
+    let now = epoch;
+    const cache = createUsageObservationCache(() => now);
+    const rate = await probeAiConnectionUsage(meta, "fixture", {request:fixture({},429)});
+    const check = vi.fn().mockResolvedValue({...rate,retryAt:new Date(epoch+600000).toISOString()});
+    const result = await Promise.all([cache("a",check),cache("a",check)]);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(result[0]).toMatchObject({status:"error",errorCode:"rate_limited",limits:[],retryAt:"2026-12-05T13:10:00.000Z"});
+    now+=599000;
+    await cache("a",check);
+    expect(check).toHaveBeenCalledTimes(1);
+    now+=1000;
+    await cache("a",check);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect((await cache("a",check)).retryAt).toBe("2026-12-05T13:20:00.000Z");
+    await cache("b",check);
+    expect(check).toHaveBeenCalledTimes(3);
+  });
+  it("keeps check timestamps and separates authorized account keys", async () => {
+    let now=epoch;
+    const cache=createUsageObservationCache(()=>now);
+    const observed=await probeAiConnectionUsage(meta,"fixture",{request:fixture({five_hour:{utilization:2,resets_at:new Date(epoch+2000).toISOString()}})});
+    const check=vi.fn().mockResolvedValue(observed);
+    await cache("a",check);
+    now+=1000;
+    expect(await cache("a",check)).toEqual(observed);
+    expect(check).toHaveBeenCalledTimes(1);
+    await cache("b",check);
+    expect(check).toHaveBeenCalledTimes(2);
+    now+=1000;
+    await cache("a",check);
+    expect(check).toHaveBeenCalledTimes(3);
+  });
+  it("uses a bounded five minute initial backoff with no Retry-After header", async () => {
+    let now=epoch;
+    const cache=createUsageObservationCache(()=>now);
+    const rate=await probeAiConnectionUsage(meta,"fixture",{request:fixture({},429)});
+    const check=vi.fn().mockResolvedValue(rate);
+    expect((await cache("a",check)).retryAt).toBe("2026-12-05T13:05:00.000Z");
+    now+=300000;
+    expect((await cache("a",check)).retryAt).toBe("2026-12-05T13:15:00.000Z");
   });
 });
