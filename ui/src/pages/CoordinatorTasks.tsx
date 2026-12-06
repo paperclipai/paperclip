@@ -3,6 +3,7 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
 import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TaskCancellationDismissedError, useTaskCancellation } from "@/hooks/useTaskCancellation";
 import { ListChecks, SearchX } from "lucide-react";
@@ -41,6 +42,15 @@ import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
 
+type TaskLayout = "list" | "board";
+
+function loadTaskLayout(key: string | null): TaskLayout {
+  try {
+    if (key && localStorage.getItem(key) === "board") return "board";
+  } catch {}
+  return "list";
+}
+
 /** Coordinator's existing IA and attention feed, rendered with the production
  * components reviewed in Design proposals / Pages / Tasks. */
 export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = {}) {
@@ -53,7 +63,22 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const location = useLocation();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const [layout, setLayout] = useState<"list" | "board">("list");
+  const layoutKey = companyId && userId
+    ? JSON.stringify(["paperclip:coordinator-task-layout:v1", companyId, userId])
+    : null;
+  const [layoutPreference, setLayoutPreference] = useState(() => ({
+    key: layoutKey,
+    layout: loadTaskLayout(layoutKey),
+  }));
+  const layout = layoutPreference.key === layoutKey
+    ? layoutPreference.layout
+    : loadTaskLayout(layoutKey);
+  const setLayout = (nextLayout: TaskLayout) => {
+    setLayoutPreference({ key: layoutKey, layout: nextLayout });
+    try {
+      if (layoutKey) localStorage.setItem(layoutKey, nextLayout);
+    } catch {}
+  };
   const urlAssignee = JSON.stringify(params.getAll("assignee"));
   const urlStatuses = JSON.stringify(params.getAll("status"));
   const urlLabels = JSON.stringify(params.getAll("label").filter(Boolean));
@@ -291,6 +316,11 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const pending = (needsAttention ? attention.isPending || (records.length === 0 && attentionTasks.some(task => task.isPending)) : tasks.isPending)
     || (view === "unread" && parentIds.length > 0 && parentContext.isPending)
     || (collection.filters.liveOnly && liveRuns.isPending);
+  // The coordinator task list is loaded once its first page of rows (or error/empty
+  // state) renders; do not wait for sidebar summary or visible-row enrichment reads.
+  usePageContentReady(
+    !companyId || (archivedView && identitySettled && !userId) || !pending || Boolean(error),
+  );
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     companyId, listRef,

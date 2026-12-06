@@ -66,7 +66,7 @@ afterEach(() => {
   host.remove();
 });
 
-function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | "codex_local", localEnvironment: boolean, presentation: boolean | "other-models" = false, onComplete = vi.fn()) {
+function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | "codex_local", localEnvironment: boolean, presentation: boolean | "other-models" | "connect-page" = false, onComplete = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const provider = adapterType === "antigravity_runtime" ? "google" : adapterType === "claude_local" ? "anthropic" : "openai";
   flushSync(() => {
@@ -84,6 +84,7 @@ function renderConnection(adapterType: "antigravity_runtime" | "claude_local" | 
           managedAccount={{
             defaultAccountDialog: presentation === true,
             providerDialog: presentation === "other-models",
+            connectPage: presentation === "connect-page",
             intent: {
               provider,
               method: "subscription",
@@ -105,6 +106,7 @@ describe("Connect account dialog", () => {
     ["claude_local", "Waiting for code…", true],
     ["codex_local", "Waiting…", true],
     ["codex_local", "Waiting…", "other-models"],
+    ["claude_local", "Waiting for code…", "connect-page"],
   ] as const)("keeps %s sign-in in the panel", async (adapter, waiting, presentation) => {
     mocks.healthGet.mockResolvedValue({ localAiLoginSupported: true });
     mocks.checkLocalLogin.mockResolvedValue({

@@ -77,6 +77,8 @@ export function AgentProviderConnection({
   /** Connections supplies its access intent; presentation and login controllers stay shared. */
   managedAccount?: {
     defaultAccountDialog?: boolean;
+    /** The Plugins connect page shares the dialog's inline sign-in card. */
+    connectPage?: boolean;
     providerDialog?: boolean;
     accessSettings?: ReactNode;
     preparingEnvironment?: boolean;
@@ -306,7 +308,7 @@ export function AgentProviderConnection({
     onBeforeRetry: () => setError(null),
   });
   const localLoginAction = localLoginPrimary.action;
-  const wizardCard = managedAccount?.defaultAccountDialog;
+  const wizardCard = managedAccount?.defaultAccountDialog || managedAccount?.connectPage;
   const inlineLogin = Boolean((wizardCard || managedAccount?.providerDialog) && opened && method === "subscription");
   const localReady = inlineLogin && !needsLogin && canUseLocalLogin && localLogin.status === "ready";
   const autoSaved = useRef(false);
@@ -419,7 +421,7 @@ export function AgentProviderConnection({
                 revealTogether={wizardCard}
                 instruction={wizardCard ? <span className="grid gap-1">
                   <span>Provide your {provider} API key to connect.</span>
-                  <span>This will be your default {provider} account.</span>
+                  {managedAccount?.defaultAccountDialog && <span>This will be your default {provider} account.</span>}
                 </span> :
                   savedKeys.options.length
                     ? "Choose a saved API key or enter a new one"
@@ -536,7 +538,7 @@ export function AgentProviderConnection({
                   ? "Use your saved Claude subscription for this agent."
                   : canLogin
                     ? "Use the existing provider connection for this environment."
-                    : "This environment does not support browser sign-in. Choose a sign-in environment or connect with an API key."}
+                    : "This environment does not support browser sign-in. Connect with an API key instead."}
               </p>
             )}
           </div>
@@ -559,7 +561,7 @@ export function AgentProviderConnection({
       {managedAccount?.accessSettings && <div className="mt-6">{managedAccount.accessSettings}</div>}
       {managedAccount?.advancedProviders && <div className="pt-2">{managedAccount.advancedProviders}</div>}
       {(!inlineLogin || (localReady && error)) && <FooterNav
-        onBack={managedAccount?.onOtherModels || managedAccount?.defaultAccountDialog || managedAccount?.providerDialog ? undefined : () => {
+        onBack={managedAccount?.onOtherModels || wizardCard || managedAccount?.providerDialog ? undefined : () => {
           if (opened && !advancedConnection) {
             localLoginPrimary.resetSubmitting();
             cancel();

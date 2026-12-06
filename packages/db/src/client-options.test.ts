@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_DATABASE_APPLICATION_NAME,
+  DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
   databaseClientOptionsFromEnv,
   postgresJsOptions,
@@ -43,6 +44,7 @@ describe("databaseClientOptionsFromEnv", () => {
         DATABASE_POOL_MAX: "25",
         DATABASE_IDLE_TIMEOUT_SECONDS: "60",
         DATABASE_CONNECT_TIMEOUT_SECONDS: "10",
+        DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS: "1500",
         DATABASE_MAX_LIFETIME_SECONDS: "1800",
         DATABASE_APPLICATION_NAME: " paperclip-web ",
       }),
@@ -50,6 +52,7 @@ describe("databaseClientOptionsFromEnv", () => {
       maxConnections: 25,
       idleTimeoutSeconds: 60,
       connectTimeoutSeconds: 10,
+      connectAttemptTimeoutMs: 1500,
       maxLifetimeSeconds: 1800,
       applicationName: "paperclip-web",
     });
@@ -67,6 +70,9 @@ describe("databaseClientOptionsFromEnv", () => {
     expect(() => databaseClientOptionsFromEnv({ DATABASE_POOL_MAX: "-3" })).toThrow(/DATABASE_POOL_MAX/);
     expect(() => databaseClientOptionsFromEnv({ DATABASE_CONNECT_TIMEOUT_SECONDS: "1.5" })).toThrow(
       /DATABASE_CONNECT_TIMEOUT_SECONDS/,
+    );
+    expect(() => databaseClientOptionsFromEnv({ DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS: "0" })).toThrow(
+      /DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS/,
     );
     expect(() => databaseClientOptionsFromEnv({ DATABASE_IDLE_TIMEOUT_SECONDS: "-1" })).toThrow(
       /DATABASE_IDLE_TIMEOUT_SECONDS/,
@@ -89,6 +95,7 @@ describe("databaseClientOptionsFromEnv", () => {
         maxConnections: 25,
         idleTimeoutSeconds: 60,
         connectTimeoutSeconds: 10,
+        connectAttemptTimeoutMs: 1500,
         maxLifetimeSeconds: 1800,
         applicationName: "paperclip-web",
       }),
@@ -97,6 +104,7 @@ describe("databaseClientOptionsFromEnv", () => {
       max: 25,
       idle_timeout: 60,
       connect_timeout: 10,
+      auto_select_family_attempt_timeout: 1500,
       max_lifetime: 1800,
       connection: { application_name: "paperclip-web", timezone: "UTC" },
     });
@@ -114,13 +122,15 @@ describe("databaseClientOptionsFromEnv", () => {
 });
 
 describe("resolveDatabaseClientOptions", () => {
-  it("reaps idle connections and names the pool when the environment sets nothing", () => {
+  it("reaps idle connections, bounds each address attempt and names the pool when the environment sets nothing", () => {
     expect(resolveDatabaseClientOptions({})).toEqual({
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+      connectAttemptTimeoutMs: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
     });
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({})))).toEqual({
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+      auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME, timezone: "UTC" },
     });
   });
@@ -130,9 +140,10 @@ describe("resolveDatabaseClientOptions", () => {
       resolveDatabaseClientOptions({
         maxConnections: 3,
         idleTimeoutSeconds: 0,
+        connectAttemptTimeoutMs: 500,
         applicationName: "paperclip-cli",
       }),
-    ).toEqual({ maxConnections: 3, idleTimeoutSeconds: 0, applicationName: "paperclip-cli" });
+    ).toEqual({ maxConnections: 3, idleTimeoutSeconds: 0, connectAttemptTimeoutMs: 500, applicationName: "paperclip-cli" });
     expect(postgresJsOptions(resolveDatabaseClientOptions({ idleTimeoutSeconds: 0 }))).toMatchObject({
       idle_timeout: 0,
     });
