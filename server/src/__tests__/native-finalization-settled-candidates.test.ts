@@ -9,26 +9,33 @@ import {
   issues,
   nativeRunFinalizations,
   statusDecisionEffects,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
-// The pass records its candidate count on its timing object, then starts the
-// per-row loop with phase("candidates"). The mock captures the count and stops
-// the pass there, so these tests check candidate selection only.
-const captured = vi.hoisted(() => ({ counts: [] as number[] }));
+const captured = vi.hoisted(() => ({ counts: [] as number[], stopAfterScan: true, fakeCommit: false }));
 class StopAfterCandidateScan extends Error {}
 vi.mock("../services/native-runtime/native-reconciliation-timing.js", () => ({
   createNativeReconciliationPassTiming: () => ({
     phase: (name: string) => {
-      if (name === "candidates") throw new StopAfterCandidateScan();
+      if (name === "candidates" && captured.stopAfterScan) throw new StopAfterCandidateScan();
     },
     candidates: (count: number) => { captured.counts.push(count); },
     finish: () => undefined,
   }),
 }));
+vi.mock("../services/native-runtime/native-run-finalizer.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/native-runtime/native-run-finalizer.js")>();
+  return {
+    ...actual,
+    finalizeNativeRun: (input: Parameters<typeof actual.finalizeNativeRun>[0]) => captured.fakeCommit
+      ? Promise.resolve({ runId: input.runId, phase: "committed" })
+      : actual.finalizeNativeRun(input),
+  };
+});
 
 const {
   NATIVE_SETTLED_COMMITTED_UPKEEP_PER_PASS,
@@ -60,6 +67,8 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
 
   beforeEach(async () => {
     captured.counts = [];
+    captured.stopAfterScan = true;
+    captured.fakeCommit = false;
     resetSettledCommittedUpkeepForTests();
     companyId = randomUUID();
     agentId = randomUUID();
@@ -73,6 +82,7 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
   });
 
   afterEach(async () => {
+    await db.delete(workspaceOperations);
     await db.delete(statusDecisionEffects);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
@@ -85,7 +95,9 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
     await temporary?.cleanup();
   });
 
-  async function committedRun(options: { status?: string; finishedAgoMs?: number | null; decisionId?: string } = {}) {
+  async function committedRun(
+    options: { status?: string; finishedAgoMs?: number | null; decisionId?: string; phase?: string } = {},
+  ) {
     const runId = randomUUID();
     const finishedAgoMs = options.finishedAgoMs === undefined ? 2 * HOUR_MS : options.finishedAgoMs;
     await db.insert(heartbeatRuns).values({
@@ -96,13 +108,10 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
       finishedAt: finishedAgoMs === null ? null : new Date(Date.now() - finishedAgoMs),
       contextSnapshot: { issueId },
     });
-    // Result, assessment and decision rows need full contract chains. These
-    // tests check candidate selection only, so foreign-key triggers are off
-    // for this insert; check constraints still apply.
     await db.transaction(async (tx) => {
       await tx.execute(sql`set local session_replication_role = replica`);
       await tx.insert(nativeRunFinalizations).values({
-        runId, companyId, issueId, phase: "committed",
+        runId, companyId, issueId, phase: options.phase ?? "committed",
         resultId: randomUUID(),
         ...(options.decisionId ? { assessmentId: randomUUID(), decisionId: options.decisionId } : {}),
       });
@@ -117,7 +126,6 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
     const counts = [];
     for (let pass = 0; pass < 4; pass++) counts.push(await candidateCount(reconcileNativeFinalizations(db)));
 
-    // Two full upkeep pages, the remainder, then the rotation wraps.
     expect(counts).toEqual([
       NATIVE_SETTLED_COMMITTED_UPKEEP_PER_PASS,
       NATIVE_SETTLED_COMMITTED_UPKEEP_PER_PASS,
@@ -126,8 +134,6 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
     ]);
   });
 
-  // More settled rows than one upkeep page, so the page is full and a
-  // protected row can only be a candidate through its own protection.
   async function fillUpkeepPage() {
     for (let index = 0; index < NATIVE_SETTLED_COMMITTED_UPKEEP_PER_PASS + 2; index++) await committedRun();
   }
@@ -152,7 +158,6 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
     for (let index = 0; index < protectedRows; index++) {
       const decisionId = randomUUID();
       await committedRun({ decisionId });
-      // As above, the decision row is not created; foreign-key triggers are off.
       await db.transaction(async (tx) => {
         await tx.execute(sql`set local session_replication_role = replica`);
         await tx.insert(statusDecisionEffects).values({
@@ -171,5 +176,49 @@ describeEmbeddedPostgres("native finalization candidate selection", () => {
     await committedRun();
 
     expect(await candidateCount(reconcileNativeFinalizations(db, [runId]))).toBe(1);
+  });
+
+  async function reconcileWithSucceededExport(runId: string, runIds?: string[]) {
+    await db.insert(workspaceOperations).values({
+      companyId, heartbeatRunId: runId, issueId, phase: "workspace_finalize", status: "succeeded",
+    });
+    captured.stopAfterScan = false;
+    const onWorkspaceSettled = vi.fn(async () => undefined);
+    const results = await reconcileNativeFinalizations(db, runIds, {
+      onWorkspaceSettled,
+      skipUnsafeWorkspaceExports: true,
+      skipObsoletePolicyReviews: true,
+      skipAutomaticCompletionReviews: true,
+      skipNativeReviewResponse: true,
+      skipNativeStatusReassessment: true,
+      skipNativeResponsePresentation: true,
+      skipNativeRunProjection: true,
+      skipExternalConversationSettlement: true,
+      skipExternalAgentSettlement: true,
+      skipNativeRecoveryNotices: true,
+    });
+    expect(results).toEqual([expect.objectContaining({ runId, phase: "committed" })]);
+    return onWorkspaceSettled;
+  }
+
+  it("does not settle the agent again for a settled committed row in upkeep", async () => {
+    const runId = await committedRun({ decisionId: randomUUID() });
+
+    expect(await reconcileWithSucceededExport(runId)).not.toHaveBeenCalled();
+  });
+
+  it("settles the agent when a row commits in the unscoped pass", async () => {
+    const runId = await committedRun({ phase: "retryable_failure" });
+    captured.fakeCommit = true;
+
+    expect(await reconcileWithSucceededExport(runId))
+      .toHaveBeenCalledExactlyOnceWith({ runId, companyId, agentId, succeeded: true });
+  });
+
+  it("settles the agent for a committed row that a pass names explicitly", async () => {
+    const runId = await committedRun({ decisionId: randomUUID() });
+
+    expect(await reconcileWithSucceededExport(runId, [runId]))
+      .toHaveBeenCalledExactlyOnceWith({ runId, companyId, agentId, succeeded: true });
   });
 });

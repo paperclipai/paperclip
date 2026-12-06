@@ -1,9 +1,8 @@
-import { Readable } from "node:stream";
-import type { IncomingMessage } from "node:http";
+import { Readable, type Stream } from "node:stream";
 import express from "express";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { StorageService } from "../storage/types.js";
+import type { PutFileInput, StorageService } from "../storage/types.js";
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -68,6 +67,7 @@ function registerRouteMocks() {
       reportRunActivity: vi.fn(async () => undefined),
       getRun: vi.fn(async () => null),
       getActiveRunForAgent: vi.fn(async () => null),
+      getQueuedAssignmentRunForIssue: vi.fn(async () => null),
       cancelRun: vi.fn(async () => null),
     }),
     instanceSettingsService: () => ({
@@ -115,13 +115,7 @@ function registerRouteMocks() {
 
 type TestStorageService = StorageService & {
   __calls: {
-    putFile?: {
-      companyId: string;
-      namespace: string;
-      originalFilename?: string;
-      contentType: string;
-      body: Buffer;
-    };
+    putFile?: PutFileInput;
   };
 };
 
@@ -136,7 +130,7 @@ function createStorageService(body = Buffer.from("test")): TestStorageService {
       provider: "local_disk",
       objectKey: `${input.namespace}/${input.originalFilename ?? "upload"}`,
       contentType: input.contentType,
-      byteSize: input.body.length,
+      byteSize: "byteSize" in input ? input.byteSize : input.body.length,
       sha256: "sha256-sample",
       originalFilename: input.originalFilename,
       };
@@ -154,11 +148,15 @@ function createStorageService(body = Buffer.from("test")): TestStorageService {
   };
 }
 
-async function createApp(storage: StorageService, options?: { companyIds?: string[]; source?: string }) {
-  const [{ errorHandler }, { issueRoutes }] = await Promise.all([
+function loadRouteModules() {
+  return Promise.all([
     vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
     vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
   ]);
+}
+
+async function createApp(storage: StorageService, options?: { companyIds?: string[]; source?: string }) {
+  const [{ errorHandler }, { issueRoutes }] = await loadRouteModules();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -197,7 +195,7 @@ function makeAttachment(contentType: string, originalFilename: string) {
   };
 }
 
-function parseBinaryResponse(res: IncomingMessage, callback: (error: Error | null, body?: Buffer) => void) {
+function parseBinaryResponse(res: Stream, callback: (error: Error | null, body?: Buffer) => void) {
   const chunks: Buffer[] = [];
   res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
   res.on("end", () => callback(null, Buffer.concat(chunks)));
@@ -224,7 +222,7 @@ describe("MAX_ATTACHMENT_BYTES", () => {
 });
 
 describe("issue attachment routes", () => {
-  beforeAll(() => {
+  beforeAll(async () => {
     vi.resetModules();
     vi.doUnmock("@paperclipai/shared/telemetry");
     vi.doUnmock("../telemetry.js");
@@ -235,6 +233,7 @@ describe("issue attachment routes", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerRouteMocks();
+    await loadRouteModules();
   });
 
   beforeEach(() => {
@@ -293,6 +292,30 @@ describe("issue attachment routes", () => {
       }),
     );
     expect(res.body.contentType).toBe("application/zip");
+  });
+
+  it("records task-level uploads and leaves composer uploads unmarked", async () => {
+    const storage = createStorageService();
+    mockIssueService.getById.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      identifier: "PAP-1",
+    });
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("image/png", "list.png"));
+    const app = await createApp(storage);
+    const upload = () => request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", Buffer.from("png"), { filename: "list.png", contentType: "image/png" });
+
+    expect([200, 201]).toContain((await upload().field("issueLevel", "true")).status);
+    expect(mockIssueService.createAttachment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ issueCommentId: null, issueLevel: true }),
+    );
+    expect([200, 201]).toContain((await upload()).status);
+    expect(mockIssueService.createAttachment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ issueCommentId: null, issueLevel: false }),
+    );
+    expect((await upload().field("issueLevel", "yes")).status).toBe(400);
   });
 
   it("removes a newly stored object when attachment registration is rejected", async () => {
@@ -792,6 +815,7 @@ describe("issue attachment routes", () => {
           originalFilename: "clip.mp4",
         },
       }),
+      null,
     );
   });
 
@@ -885,6 +909,7 @@ describe("issue attachment routes", () => {
           originalFilename: "clip.webm",
         },
       }),
+      null,
     );
   });
 });

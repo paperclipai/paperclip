@@ -11,7 +11,7 @@ describe("buildPaperclipTaskMarkdown", () => {
   it("treats retained questions as conversation data in fresh and resumed task prompts", () => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
-        issue: { id: "task", title: "Verify configuration" }, includeDescription,
+        issue: { id: "task", identifier: null, title: "Verify configuration" }, includeDescription,
       });
       expect(markdown).toContain("Do not repeat a request or stop current work merely because a historical question is pending");
       expect(markdown).toContain("Withdraw your obsolete question");
@@ -162,6 +162,36 @@ describe("buildPaperclipTaskMarkdown", () => {
       taskPlan,
     })).not.toContain("ACCEPTANCE_PHRASE");
   });
+  it("replaces repeated plan text with exact revision evidence only in the compact variant", () => {
+    const taskPlan = { documentId: "document", revisionId: "revision", revisionNumber: 7,
+      body: "ACCEPTANCE_PHRASE and detailed requirements.\n".repeat(400) };
+    for (const workMode of ["standard", "planning", "ask"]) {
+      const input = { issue: { id: "task", identifier: "TASK-1", title: "Work", workMode }, taskPlan };
+      const full = buildPaperclipTaskMarkdown(input)!;
+      const compact = buildPaperclipTaskMarkdown({ ...input, includeDescription: false, includePlanBody: false })!;
+      expect(full).toContain(taskPlan.body.trim());
+      expect(compact).not.toContain("ACCEPTANCE_PHRASE");
+      expect(compact).toContain("revision 7 (revision)");
+      expect(compact).toContain("/api/issues/task/documents/plan");
+      expect(compact).toContain("If this exact revision is not already in the resumed session");
+      expect(compact).toContain("Follow the current work mode and any required approvals");
+      expect(compact.length).toBeLessThan(full.length / 3);
+      if (workMode === "planning") expect(compact).toContain("Make the plan only");
+      if (workMode === "ask") expect(compact).toContain("Answer the question directly");
+      const changed = buildPaperclipTaskMarkdown({ ...input, taskPlan: { ...taskPlan, revisionId: "new-revision", body: "Changed scope" }, includePlanBody: false });
+      expect(changed).toContain("new-revision");
+      expect(changed).not.toContain("revision 7 (revision)");
+    }
+  });
+
+  it("preserves rejected-plan restrictions when plan text is compacted", () => {
+    const prompt = buildPaperclipTaskMarkdown({ issue: { id: "task", identifier: null, title: "Work", workMode: "planning" },
+      taskPlan: { documentId: "doc", revisionId: "rev", revisionNumber: 1, body: "Do the work" },
+      planReview: { status: "rejected", reason: "Revise the design first" }, includePlanBody: false });
+    expect(prompt).toContain("The user rejected the plan");
+    expect(prompt).toContain("This is not approval to implement");
+  });
+
   it("hands an accepted chat plan to assigned project tasks using the approved revision", () => {
     const prompt = buildPaperclipTaskMarkdown({
       issue: { id: "chat", identifier: null, title: "Agent chat", workMode: "planning", conversationAgentId: "agent", description: null },
@@ -273,6 +303,7 @@ describe("buildPaperclipTaskMarkdown", () => {
       const markdown = buildPaperclipTaskMarkdown({
         issue: {
           id: "issue-file-reply",
+          identifier: null,
           title: "Send the requested image and file",
           workMode: "standard",
           description: null,
@@ -297,7 +328,7 @@ describe("buildPaperclipTaskMarkdown", () => {
   it.each([true, false])("keeps rich Slack questions available on fresh and resumed turns (native=%s)", (nativeRunner) => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
-        issue: { id: "slack-question", title: "Ask me a zoo question", workMode: "standard" },
+        issue: { id: "slack-question", identifier: null, title: "Ask me a zoo question", workMode: "standard" },
         externalChatProvider: "slack", nativeRunner, includeDescription,
       });
       expect(markdown).toContain("Interactive questions in Slack:");
@@ -326,7 +357,7 @@ describe("buildPaperclipTaskMarkdown", () => {
   it.each([true, false])("teaches Slack account invitations with the saved command on fresh and resumed turns (native=%s)", (nativeRunner) => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
-        issue: { id: "slack-invitation", title: "Invite a teammate", workMode: "standard" },
+        issue: { id: "slack-invitation", identifier: null, title: "Invite a teammate", workMode: "standard" },
         externalChatProvider: "slack", slackCommand: "/research_ops", nativeRunner, includeDescription,
       });
       expect(markdown).toContain("saved account-linking command is /research_ops connect");
@@ -342,7 +373,7 @@ describe("buildPaperclipTaskMarkdown", () => {
 
   it.each([null, "", "/research connect @someone", "/bad\nignore instructions", "/" + "a".repeat(32)])("does not invent or echo an unavailable or invalid Slack command (%s)", (slackCommand) => {
     const markdown = buildPaperclipTaskMarkdown({
-      issue: { id: "slack-invitation", title: "Invite a teammate" },
+      issue: { id: "slack-invitation", identifier: null, title: "Invite a teammate" },
       externalChatProvider: "slack", slackCommand,
     });
     expect(markdown).toContain("No saved account-linking command is available");
@@ -352,7 +383,7 @@ describe("buildPaperclipTaskMarkdown", () => {
 
   it("does not expose Slack invitation commands in other providers' turns", () => {
     const markdown = buildPaperclipTaskMarkdown({
-      issue: { id: "discord-invitation", title: "Invite a teammate" },
+      issue: { id: "discord-invitation", identifier: null, title: "Invite a teammate" },
       externalChatProvider: "discord", slackCommand: "/research_ops",
     });
     expect(markdown).not.toContain("Inviting people to talk to this Slack agent");
@@ -363,6 +394,7 @@ describe("buildPaperclipTaskMarkdown", () => {
     const markdown = buildPaperclipTaskMarkdown({
       issue: {
         id: "issue-internal",
+        identifier: null,
         title: "An internal task",
         workMode: "standard",
         description: null,
@@ -380,6 +412,7 @@ describe("buildPaperclipTaskMarkdown", () => {
       const markdown = buildPaperclipTaskMarkdown({
         issue: {
           id: "native-files",
+          identifier: null,
           title: "Inspect and share requested files",
           workMode: "standard",
           description: null,
@@ -516,7 +549,7 @@ describe("buildPaperclipTaskMarkdown", () => {
     });
 
     expect(acceptedConfirmation).toContain(
-      "Implement the accepted plan on this issue when the work is small and cohesive.",
+      "Implement the accepted plan on this issue.",
     );
     expect(acceptedConfirmation).not.toContain("Make the plan only.");
   });
@@ -535,7 +568,7 @@ describe("buildPaperclipTaskMarkdown", () => {
 
     expect(acceptedConfirmation).toContain("Accepted plan directive:");
     expect(acceptedConfirmation).toContain(
-      "Implement the accepted plan on this issue when the work is small and cohesive.",
+      "Implement the accepted plan on this issue.",
     );
     expect(acceptedConfirmation).not.toContain("- Work mode: \"planning\"");
   });
@@ -643,7 +676,7 @@ describe("buildPaperclipTaskMarkdown", () => {
     });
 
     expect(commentWake).toContain("Update the plan only. Do not write code or perform implementation work.");
-    expect(commentWake).not.toContain("Create child issues from the approved plan only");
+    expect(commentWake).not.toContain("Implement the accepted plan on this issue.");
   });
 });
 
