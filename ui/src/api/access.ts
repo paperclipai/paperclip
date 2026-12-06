@@ -416,6 +416,6 @@ export const accessApi = {
   setUserCompanyAccess: (userId: string, companyIds: string[]) =>
     api.put<UserCompanyAccessResponse>(`/admin/users/${userId}/company-access`, { companyIds }),
 
-  getCurrentBoardAccess: () =>
-    api.get<CurrentBoardAccess>("/cli-auth/me"),
+  getCurrentBoardAccess: (options?: import("./client").RequestOptions) =>
+    api.get<CurrentBoardAccess>("/cli-auth/me", options),
 };
