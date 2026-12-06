@@ -1,4 +1,5 @@
 import { assertSupportedConnection } from "../connections/setup-policy.js";
+import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
@@ -8,7 +9,7 @@ import { oauthConfig } from "../oauth/metadata.js";
 import { projectedConnectionHeaders } from "../connection-methods.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
-import { listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
+import { googleWorkspaceCatalogToolTitle, listGoogleWorkspaceRest, probeGoogleWorkspaceRest } from "../../google-workspace-rest-dispatch.js";
 import { GOOGLE_WORKSPACE_SERVICES, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceGranted, googleWorkspaceToolName, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, type GoogleWorkspaceService } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "../../connection-permission-errors.js";
 import { mcpDiscoveryHttpFailure, withMcpConnectionFailure } from "../../mcp-connection-failure.js";
@@ -63,6 +64,9 @@ import type { OAuthCredentialStore } from "../oauth/credential-store.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import type { ToolRemoteHttp } from "../remote-http.js";
 import { normalizeToolDescriptor, type McpToolDescriptor } from "./descriptors.js";
+import { listPluginConnectionTools, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "../../plugin-connector-runtime.js";
+import { findPluginWorkerUnavailableError } from "../../plugin-worker-unavailable-error.js";
+import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { googleWorkspaceServicesUnavailable, unsupportedToolConnectionTransport } from "./failures.js";
 
 const URL_CREDENTIAL_PARAMETER = /token|secret|passw|api[-_]?key|^key$|auth|signature|^sig$|session|credential/i;
@@ -168,7 +172,15 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         const tools = GOOGLE_WORKSPACE_TOOL_TRANSPORT[service] === "paperclip_rest"
           ? await googleWorkspaceRestTools(connection, service, headers, scopes, actor)
           : await remoteTools(connection, headers, actor, profile.serverUrl, [], listOptions);
-        return tools.map((tool) => ({ ...tool, name: googleWorkspaceToolName(service, tool.name) }))
+        return tools.map((tool) => {
+          const name = googleWorkspaceToolName(service, tool.name);
+          return {
+            ...tool,
+            name,
+            title: googleWorkspaceCatalogToolTitle("google-workspace", name, tool.title),
+            upstreamTitle: tool.title ?? null,
+          };
+        })
           .filter((tool) => isGoogleWorkspaceToolGranted(tool.name, scopes));
       }));
       for (const [index, catalog] of catalogs.entries()) {
@@ -341,6 +353,14 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     if (isInsufficientConnectionScope(response)) {
       await response.body?.cancel().catch(() => undefined);
       throw unprocessable(INSUFFICIENT_CONNECTION_SCOPE_MESSAGE, { code: "oauth_insufficient_scope", connectionId: connection.id });
+    }
+    if (response.status === 401 && isAwsMcpConnection(connection)) {
+      // A refused AWS token: mint a fresh one and list again (listing has no side effects).
+      headers = {
+        ...projectedConnectionHeaders(connection),
+        ...(await resolveCredentialHeaders(connection, actor, { forceRefresh: true })),
+      };
+      response = await relistAfterCredentialRefresh();
     }
     if (
       response.status === 401 &&
@@ -612,6 +632,25 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     await agentmailApi(key).whoami();
   }
 
+  /**
+   * The credential a dynamic plugin connector may need to list its tools: the
+   * connection's default grant, resolved for this one call only.
+   */
+  async function pluginListingCredential(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
+    if (connection.authKind !== "api_key") return undefined;
+    // The same grant selection (and owner checks) as every other credential
+    // read for this connection and caller.
+    const grant = await credentials.vaultGrantForConnection(connection, actor);
+    const ref = grant?.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
+    if (!grant || !ref) return undefined;
+    const { value } = await resolveConnectionGrantSecret(db, connection, grant, ref, {
+      consumerType: "tool_connection", consumerId: connection.id,
+      actorType: actor?.actorType === "agent" ? "agent" : actor?.actorType === "user" ? "user" : "system",
+      actorId: actor?.actorId ?? null, responsibleUserId: grant.subjectUserId,
+    });
+    return { kind: "api_key" as const, value };
+  }
+
   async function discoverTools(
     connection: typeof toolConnections.$inferSelect,
     credentialHeaders?: Record<string, string>,
@@ -642,6 +681,16 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     if (isAgentMailConnection(connection)) {
       await validateAgentMailConnection(connection);
       return [];
+    }
+    if (connection.transport === "plugin") {
+      try {
+        return await listPluginConnectionTools(db, connection, await pluginListingCredential(connection, actor));
+      } catch (error) {
+        if (findPluginWorkerUnavailableError(error)) {
+          throw unprocessable(error instanceof Error ? error.message : "This connector's plugin is not running right now.", { code: PLUGIN_CONNECTOR_UNAVAILABLE_CODE, retryable: true });
+        }
+        throw error;
+      }
     }
     if (connection.transport === "mcp_remote")
       return remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, listOptions);

@@ -4,6 +4,8 @@ import golden from "../services/posthog-direct/__fixtures__/loader-golden.json" 
 import { UNKNOWN_ENUM_FALLBACKS } from "../services/posthog-direct/enum-fallbacks.generated.js";
 import {
   buildPostHogDirectEvent,
+  deterministicEventId,
+  eventIdToPostHogUuid,
   resolveDistinctId,
 } from "../services/posthog-direct/event-shape.js";
 
@@ -59,6 +61,7 @@ describe("Cloud direct PostHog event shape", () => {
       const intended = {
         distinct_id: "workspace:stack-123",
         stack_id: "stack-123",
+        attributed_via: "none",
         environment: "staging",
         $groups: { workspace: "stack-123" },
         ...("agent_id" in inputDims ? { agent_id: inputDims.agent_id } : {}),
@@ -85,6 +88,7 @@ describe("Cloud direct PostHog event shape", () => {
       distinct_id: "user-1",
       user_id: "user-1",
       company_id: "company-1",
+      attributed_via: "request",
       $session_id: "sess-1",
       $window_id: "win-1",
       $groups: { workspace: "stack-123" },
@@ -96,6 +100,33 @@ describe("Cloud direct PostHog event shape", () => {
     expect(resolveDistinctId(config, undefined)).toBe("workspace:stack-123");
     expect(resolveDistinctId(config, { companyId: "company-1", sessionId: "sess-1" })).toBe("workspace:stack-123");
     expect(resolveDistinctId(config, { userId: "user-9" })).toBe("user-9");
+  });
+
+  it("gives same-name events for different tasks different uuids, and keeps the uuid without a task", () => {
+    const event: TelemetryEvent = {
+      name: "task.completed",
+      occurredAt: "2026-11-17T11:58:06.000Z",
+      dimensions: { completed_by_kind: "agent", is_subtask: false },
+    };
+    const build = (taskId?: string) =>
+      buildPostHogDirectEvent(event, { companyId: "company-1", ...(taskId ? { taskId } : {}) }, meta, config)!;
+    const taskA = build("00000000-0000-4000-8000-00000000000a");
+    const taskB = build("00000000-0000-4000-8000-00000000000b");
+    const noTask = build();
+
+    expect(taskA.properties.task_id).toBe("00000000-0000-4000-8000-00000000000a");
+    expect(taskB.properties.task_id).toBe("00000000-0000-4000-8000-00000000000b");
+    expect(taskA.uuid).not.toBe(taskB.uuid);
+    expect(build("00000000-0000-4000-8000-00000000000a").uuid).toBe(taskA.uuid);
+
+    // Without a task scope the uuid is the unchanged backend formula.
+    expect(noTask.properties).not.toHaveProperty("task_id");
+    expect(noTask.uuid).toBe(eventIdToPostHogUuid(deterministicEventId({
+      app: meta.app,
+      installId: meta.installId,
+      event: { name: event.name, occurredAt: event.occurredAt, dimensions: event.dimensions },
+    })));
+    expect(noTask.uuid).not.toBe(taskA.uuid);
   });
 
   it("keeps every generated fallback rule tied to an enum in the shared contract", () => {

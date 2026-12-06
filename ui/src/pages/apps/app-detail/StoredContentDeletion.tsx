@@ -18,6 +18,7 @@ import {
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { relativeTime } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 function plural(count: number, one: string, many: string) {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
@@ -38,6 +39,9 @@ export function storedContentSummary(content: ToolConnectionStoredContent, appNa
 
 export function storedContentStatus(content: ToolConnectionStoredContent): string | null {
   const deletion = content.deletion;
+  if (deletion?.status === "pending" && deletion.reason !== "requested") {
+    return "Access to this app ended, so Paperclip is deleting this data automatically. It waits for runs that are still working, and keeps trying until every step succeeds.";
+  }
   if (deletion?.status === "pending") {
     return deletion.retrying
       ? "Deleting was interrupted. Paperclip keeps trying until it finishes."
@@ -123,7 +127,7 @@ export function StoredContentDeletionDialog({
 
   return (
     <AlertDialog open onOpenChange={(next) => { if (!next) onClose(); }}>
-      <AlertDialogContent>
+      <AlertDialogContent className={ANALYTICS_MASK_CLASS}>
         <AlertDialogHeader>
           <AlertDialogTitle>{`Delete data read through ${appName}?`}</AlertDialogTitle>
           <AlertDialogDescription>

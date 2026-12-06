@@ -161,6 +161,7 @@ async function readAllForDescending(input: ListEventsArgs, window: EventWindow, 
 export const listEvents = defineTool({
   definition: {
     name: "list_events",
+    title: "List events",
     description: "Lists events on one calendar that match all the given filters. Recurring events are returned as their individual occurrences. Set startTime or endTime only when the user asks about a specific time. For open-ended keyword or topic searches on the primary calendar, use search_events instead.",
     inputSchema: {
       type: "object",
@@ -201,6 +202,7 @@ export const listEvents = defineTool({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   args,
+  whenTooLarge: "Ask for fewer events with a smaller pageSize or a narrower time range.",
   async run(input, http) {
     assertTimeZone(input.timeZone);
     const page = decodePageToken(input.pageToken, input.orderBy);

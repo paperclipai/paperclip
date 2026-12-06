@@ -4,7 +4,7 @@ import type { AppDefinition, ConnectionMethodDef, FieldDef } from "./types/app-d
 import type { ToolConnectionOwnership } from "./types/tool-access.js";
 
 export const CONNECTABLE_APP_SLUGS = new Set([
-  "anthropic", "openai", "openrouter", "xai", "google", "bedrock",
+  "anthropic", "openai", "openrouter", "xai", "antigravity", "bedrock",
   "responses-api", "messages-api", "chat-completions-api", "local",
   "agentmail",
   "browser-use-cloud",
@@ -23,8 +23,12 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "notion",
   "paperclip-notebook",
   "railway",
+  "aws",
   "posthog",
   "linear",
+  "linkedin",
+  "okara",
+  "spreadjam",
   "google-sheets",
   "context7",
   "shopify",
@@ -40,6 +44,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "google-workspace",
   "github",
   "github-code-review-bot",
+  "github-copilot",
   "discord",
   "speko",
   "microsoft-teams",
@@ -217,6 +222,7 @@ export function connectionMethodRequiresConfiguration(method: ConnectionMethodDe
     || visibleTenantFields.length
     || visibleExtensionFields.length
     || method.configRequirements?.atLeastOneOf?.length
+    || Object.keys((method.settingsSchema?.properties as Record<string, unknown> | undefined) ?? {}).length
     // "Use your own OAuth app" is an advanced alternative when DCR/CIMD is
     // available, not a required setup field. Only customer-client-only methods
     // must stop on the configuration screen.
@@ -299,6 +305,17 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // classifyRisk) and require Ask first so new token connections do not ship
   // that action as Allowed.
   if (app.slug === "enterpret") {
+    return {
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    };
+  }
+  // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
+  // workspace role (including publishing, credit-spending, billing allocation,
+  // and delete actions), and Okara's mcp:write scope allows mutations across
+  // all accessible projects. Start write and destructive actions on Ask first
+  // on new connections while keeping read actions immediately usable.
+  if (app.slug === "spreadjam" || app.slug === "okara") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],

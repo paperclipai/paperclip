@@ -52,6 +52,7 @@ async function readDrafts(ids: string[], view: DraftView | undefined, http: Goog
 export const listDrafts = defineTool({
   definition: {
     name: "list_drafts",
+    title: "List drafts",
     description: "Lists the signed-in user's Gmail drafts one page at a time, optionally filtered by a Gmail search query. Returns recipients, subject and bodies by default.",
     inputSchema: {
       type: "object",
@@ -76,6 +77,7 @@ export const listDrafts = defineTool({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   args,
+  whenTooLarge: "Ask for fewer drafts with a smaller pageSize, or use view DRAFT_VIEW_METADATA_ONLY, then read single drafts with get_draft.",
   async run(input, http) {
     const list = await http.send<GmailDraftList>(listDraftsRequest(input));
     const drafts = await readDrafts(draftIds(list), input.view, http);

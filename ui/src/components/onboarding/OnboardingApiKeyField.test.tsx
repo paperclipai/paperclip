@@ -1,0 +1,61 @@
+// @vitest-environment jsdom
+
+import { createRoot, type Root } from "react-dom/client";
+import { flushSync } from "react-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { OnboardingApiKeyField } from "./OnboardingApiKeyField";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+describe("OnboardingApiKeyField", () => {
+  let root: Root | null = null;
+  let container: HTMLDivElement | null = null;
+
+  afterEach(() => {
+    if (root) flushSync(() => root!.unmount());
+    root = null;
+    container?.remove();
+    container = null;
+  });
+
+  function render(props: Parameters<typeof OnboardingApiKeyField>[0]) {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() => root!.render(<OnboardingApiKeyField {...props} />));
+  }
+
+  it("offers a 1-click provider switch when an Anthropic key is pasted into OpenAI", () => {
+    const onSwitchProvider = vi.fn();
+    render({
+      adapterType: "codex_local",
+      value: "sk-ant-api03-abcdef1234",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider,
+    });
+
+    expect(container!.textContent).toContain("That looks like an Anthropic API key.");
+    const switchButton = container!.querySelector("button");
+    expect(switchButton?.textContent).toBe("Switch to Anthropic");
+    flushSync(() => switchButton!.click());
+    expect(onSwitchProvider).toHaveBeenCalledWith("claude_local");
+  });
+
+  it("shows provider API key recovery guidance and link when rejected", () => {
+    render({
+      adapterType: "codex_local",
+      value: "sk-proj-invalid123456",
+      rejected: true,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider: () => {},
+    });
+
+    const link = container!.querySelector("a");
+    expect(link?.getAttribute("href")).toBe("https://platform.openai.com/api-keys");
+    expect(link?.textContent).toBe("Open OpenAI API keys");
+  });
+});

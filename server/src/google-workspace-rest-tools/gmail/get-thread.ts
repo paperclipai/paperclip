@@ -35,6 +35,7 @@ export function getThreadResult(thread: GmailRestFullThread, input: GetThreadArg
 export const getThread = defineTool({
   definition: {
     name: "get_thread",
+    title: "Read a thread",
     description: "Gets one email thread from the signed-in user's Gmail by thread ID, with its messages oldest first.",
     inputSchema: {
       type: "object",
@@ -58,6 +59,7 @@ export const getThread = defineTool({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   args,
+  whenTooLarge: "Read it with messageFormat METADATA_ONLY or MINIMAL, which leave out the bodies, then read single messages with get_message.",
   async run(input, http) {
     const thread = await http.send<GmailRestFullThread>(readThreadRequest(input));
     const bodies = messageDetail(input.messageFormat) === "full" ? await readMessageBodies(thread.messages ?? [], http) : undefined;

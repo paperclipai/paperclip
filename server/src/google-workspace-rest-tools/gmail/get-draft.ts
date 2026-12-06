@@ -61,6 +61,7 @@ export function getDraftResult(draft: GmailRestDraftFull, input: GetDraftArgs, b
 export const getDraft = defineTool({
   definition: {
     name: "get_draft",
+    title: "Read a draft",
     description: "Gets one draft email from the signed-in user's Gmail by draft ID. Draft IDs come from list_drafts.",
     inputSchema: {
       type: "object",
@@ -78,6 +79,7 @@ export const getDraft = defineTool({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   args,
+  whenTooLarge: "Read it with view DRAFT_VIEW_METADATA_ONLY, which leaves out the body.",
   async run(input, http) {
     const draft = await http.send<GmailRestDraftFull>(readDraftRequest(input.draftId, input.view));
     return getDraftResult(draft, input, await readDraftBodies([draft], input.view, http));

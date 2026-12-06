@@ -14,6 +14,7 @@ export function getEventResult(event: RestEvent): CallToolResult {
 export const getEvent = defineTool({
   definition: {
     name: "get_event",
+    title: "Read an event",
     description: "Gets one event from a calendar by event ID.",
     inputSchema: {
       type: "object",
@@ -27,6 +28,7 @@ export const getEvent = defineTool({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   args,
+  whenTooLarge: "This tool cannot return part of an event.",
   async run(input, http) {
     return getEventResult(await http.send<RestEvent>(getEventRequest(input.calendarId, input.eventId)));
   },

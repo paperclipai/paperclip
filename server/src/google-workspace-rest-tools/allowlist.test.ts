@@ -39,12 +39,20 @@ describe("tool allowlist", () => {
       .map((tool) => (tool.inputSchema.properties as Record<string, { description?: string }> | undefined)?.query?.description)
       .filter((text): text is string => typeof text === "string");
     expect(queries.length).toBeGreaterThanOrEqual(3);
-    expect(queries.filter((item) => item.includes("label:"))).toHaveLength(2);
+    expect(queries.filter((item) => item.includes("label:"))).toHaveLength(3);
     for (const text of queries.filter((item) => item.includes("label:"))) {
       expect(text).toMatch(/`label:` takes a label name/);
     }
     const everything = JSON.stringify(listGoogleWorkspaceRestTools("gmail"));
     expect(everything).not.toMatch(/label:`? takes label IDs/i);
+  });
+
+  it("gives every tool a short human title", () => {
+    for (const service of GOOGLE_WORKSPACE_REST_SERVICES) {
+      for (const tool of listGoogleWorkspaceRestTools(service)) {
+        expect(tool.title, tool.name).toMatch(/^[A-Z][a-z]+( [a-z]+)*$/);
+      }
+    }
   });
 
   it("implements no send tool", () => {
@@ -75,4 +83,64 @@ describe("tool allowlist", () => {
     expect(googleWorkspaceToolTarget(googleWorkspaceToolName("calendar", "unlisted_tool"))).toBeNull();
     expect(listGoogleWorkspaceRestTools("calendar").map((tool) => tool.name).sort()).toEqual([...allowlisted].sort());
   });
+
+  it("implements every allowlisted Drive tool (8 of 8), with only create_file and copy_file writing", () => {
+    const allowlisted = ["download_file_content", "get_file_metadata", "get_file_permissions", "list_recent_files", "read_file_content", "search_files", "copy_file", "create_file"];
+    for (const name of allowlisted) expect(googleWorkspaceToolTarget(googleWorkspaceToolName("drive", name)), name).not.toBeNull();
+    const tools = listGoogleWorkspaceRestTools("drive");
+    expect(tools.map((tool) => tool.name).sort()).toEqual([...allowlisted].sort());
+    expect(tools.filter((tool) => tool.annotations?.readOnlyHint !== true).map((tool) => tool.name).sort()).toEqual(["copy_file", "create_file"]);
+  });
+
+  it("implements no Drive tool that updates, deletes, trashes, moves or shares a file", () => {
+    const names = listGoogleWorkspaceRestTools("drive").map((tool) => tool.name);
+    expect(names.filter((name) => /update|delete|trash|move|share|permission_|rename|empty/i.test(name))).toEqual([]);
+    for (const name of ["update_file", "trash_file", "share_file", "delete_file"]) {
+      expect(googleWorkspaceToolTarget(googleWorkspaceToolName("drive", name)), name).toBeNull();
+    }
+  });
+
+  it.each([
+    ["docs", ["read_doc", "update_doc"], ["update_doc"]],
+    ["slides", ["read_presentation", "update_presentation"], ["update_presentation"]],
+  ] as const)("implements every allowlisted %s tool (2 of 2), writing only through its update tool", (service, allowlisted, writes) => {
+    for (const name of allowlisted) expect(googleWorkspaceToolTarget(googleWorkspaceToolName(service, name)), name).not.toBeNull();
+    expect(listGoogleWorkspaceRestTools(service).map((tool) => tool.name).sort()).toEqual([...allowlisted].sort());
+    expect(listGoogleWorkspaceRestTools(service).filter((tool) => tool.annotations?.readOnlyHint !== true).map((tool) => tool.name)).toEqual(writes);
+  });
+
+  it("marks the Docs and Slides update tools destructive and not idempotent, and the reads read-only", () => {
+    const annotations = Object.fromEntries((["docs", "slides"] as const).flatMap((service) => listGoogleWorkspaceRestTools(service).map((tool) => [tool.name, tool.annotations])));
+    expect(annotations).toEqual({
+      read_doc: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      update_doc: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      read_presentation: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      update_presentation: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    });
+  });
+
+  it("marks the Calendar tools that overwrite or remove data destructive", () => {
+    const annotations = Object.fromEntries(listGoogleWorkspaceRestTools("calendar")
+      .filter((tool) => tool.annotations?.readOnlyHint !== true)
+      .map((tool) => [tool.name, tool.annotations]));
+    expect(annotations).toEqual({
+      create_event: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      update_event: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      delete_event: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      respond_to_event: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    });
+  });
+
+  it("adds no create, delete, share or permission tool for Docs or Slides", () => {
+    const names = (["docs", "slides"] as const).flatMap((service) => listGoogleWorkspaceRestTools(service).map((tool) => tool.name));
+    expect(names.filter((name) => /create|delete|share|permission|copy|trash/i.test(name))).toEqual([]);
+  });
+
+  it("implements every allowlisted Sheets tool (6 of 6)", () => {
+    const allowlisted = ["get_values", "get_spreadsheet", "update_spreadsheet", "update_values", "update_formulas", "insert_dimension"];
+    for (const name of allowlisted) expect(googleWorkspaceToolTarget(googleWorkspaceToolName("sheets", name)), name).not.toBeNull();
+    expect(googleWorkspaceToolTarget(googleWorkspaceToolName("sheets", "delete_spreadsheet"))).toBeNull();
+    expect(listGoogleWorkspaceRestTools("sheets").map((tool) => tool.name).sort()).toEqual([...allowlisted].sort());
+  });
 });
+
