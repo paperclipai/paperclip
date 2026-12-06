@@ -95,6 +95,22 @@ or follow the link to inspect the commit on GitHub.
 Opening the menu refreshes `/api/health` so the label reflects recent deploys.
 The label is hidden on other hosts and when commit metadata is unavailable.
 
+## Solo board checklist
+
+Canonical local board checklist. Fail the PR verification if any step breaks when
+you can run it:
+
+1. `pnpm dev` (embedded DB; leave `DATABASE_URL` unset)
+2. Create company + company goal
+3. Hire an agent (board UI) and assign a goal-linked issue
+4. Watch live status and Attention (not raw transcripts)
+5. Confirm spend/budget visible on the dashboard
+6. Trigger or confirm hard-stop pause surfaces a clear next action / Attention card; recover from the board / Attention UI (no external chat required)
+7. Wall-clock first completed task under **5 minutes** of scripted setup; **no board key**
+
+For the API path after hire, see
+[`docs/api/headless-operator.md`](../docs/api/headless-operator.md).
+
 ## One-Command Local Run
 
 For a first-time local install, you can bootstrap and run in one command:
