@@ -69,9 +69,57 @@ describe("parseOpenCodeJsonl", () => {
     expect(parsed.toolErrors).toEqual(["File not found: e2b-adapter-result.txt"]);
   });
 
+  it("marks only the text of the message that finished with stop as the final response", () => {
+    const event = (type: string, part: Record<string, unknown>) => JSON.stringify({ type, sessionID: "s", part });
+    const stdout = [
+      event("text", { messageID: "msg_1", text: "I'll fetch the task list first." }),
+      event("tool_use", { messageID: "msg_1", state: { status: "completed" } }),
+      event("step_finish", { messageID: "msg_1", reason: "tool-calls" }),
+      event("text", { messageID: "msg_2", text: "Here is what I found." }),
+      event("text", { messageID: "msg_2", text: "Two tasks are stale." }),
+      event("step_finish", { messageID: "msg_2", reason: "stop" }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonl(stdout);
+    expect(parsed.summary).toBe("I'll fetch the task list first.\n\nHere is what I found.\n\nTwo tasks are stale.");
+    expect(parsed.finalResponseText).toBe("Here is what I found.\n\nTwo tasks are stale.");
+
+    const progressOnly = [
+      event("text", { messageID: "msg_1", text: "I'll fetch the task list first." }),
+      event("step_finish", { messageID: "msg_1", reason: "tool-calls" }),
+    ].join("\n");
+    expect(parseOpenCodeJsonl(progressOnly).finalResponseText).toBeNull();
+
+    const unmatched = [
+      event("text", { messageID: "msg_1", text: "I'll fetch the task list first." }),
+      event("step_finish", { messageID: "msg_2", reason: "stop" }),
+    ].join("\n");
+    expect(parseOpenCodeJsonl(unmatched).finalResponseText).toBeNull();
+  });
+
   it("detects unknown session errors", () => {
     expect(isOpenCodeUnknownSessionError("Session not found: s_123", "")).toBe(true);
     expect(isOpenCodeUnknownSessionError("", "unknown session id")).toBe(true);
     expect(isOpenCodeUnknownSessionError("all good", "")).toBe(false);
+  });
+});
+
+describe("OpenCode price availability", () => {
+  it("distinguishes missing cost from reported zero and counts cache writes", () => {
+    const event = { type: "step_finish", part: { tokens: { input: 10, output: 3, cache: { read: 100, write: 20 } } } };
+    expect(parseOpenCodeJsonl(JSON.stringify(event))).toMatchObject({ costUsd: null, usage: { inputTokens: 30, cachedInputTokens: 100, outputTokens: 3 } });
+    expect(parseOpenCodeJsonl(JSON.stringify({ ...event, part: { ...event.part, cost: 0 } })).costUsd).toBe(0);
+    expect(parseOpenCodeJsonl([event, { ...event, part: { ...event.part, cost: 1 } }].map((row) => JSON.stringify(row)).join("\n")).costUsd).toBeNull();
+  });
+});
+
+describe("OpenCode reported usage completeness", () => {
+  it.each([undefined, {}, { input: 1 }, { input: -1, output: 2 }, { input: 1, output: 0.5 }, { input: 1, output: 2, cache: { read: -1 } }, { input: 1, output: 2, cache: { read: null } }, { input: 1, output: 2, reasoning: null }])("preserves unknown usage for incomplete counters %j", tokens => {
+    expect(parseOpenCodeJsonl(JSON.stringify({ type: "step_finish", part: { tokens } }))).toMatchObject({ usageReported: false, usageComplete: false, costUsd: null });
+  });
+  it("accepts explicit zeros but keeps a later missing step incomplete", () => {
+    const line = JSON.stringify({ type: "step_finish", part: { tokens: { input: 0, output: 0 } } });
+    expect(parseOpenCodeJsonl(line)).toMatchObject({ usageReported: true, usageComplete: true, usage: { inputTokens: 0, outputTokens: 0 }, costUsd: null });
+    expect(parseOpenCodeJsonl(line + '\n' + JSON.stringify({ type: "step_finish" }))).toMatchObject({ usageReported: true, usageComplete: false });
   });
 });

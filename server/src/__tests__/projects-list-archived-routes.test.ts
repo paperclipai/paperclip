@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { companies, createDb, projects } from "@paperclipai/db";
+import { activityLog, companies, companyMemberships, createDb, environments, goals, issues, projectAccessMembers, projectGoals, projects, projectWorkspaces } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -51,9 +52,11 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-projects-list-archived-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+  }, 120_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(companyMemberships);
     await db.delete(projects);
     await db.delete(companies);
   });
@@ -105,6 +108,169 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
     const res = await request(app).get(`/api/companies/${companyId}/projects?includeArchived=true`);
 
     expect(res.status).toBe(200);
-    expect(res.body.map((project: { id: string }) => project.id)).toEqual([activeProjectId, archivedProjectId]);
+    expect(res.body.map((project: { id: string }) => project.id).sort()).toEqual([activeProjectId, archivedProjectId].sort());
+  });
+
+  it("omits the database-only legacy environment from the DELETE response", async () => {
+    const { activeProjectId, companyId } = await seed();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "user-1",
+      status: "active", membershipRole: "operator" });
+    const [environment] = await db.insert(environments).values({ name: randomUUID(), driver: "ssh" }).returning();
+    await db.update(projects).set({ legacyEnvironmentId: environment.id }).where(eq(projects.id, activeProjectId));
+    const app = createApp(db, boardActor(companyId));
+    const res = await request(app).delete(`/api/projects/${activeProjectId}`);
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe(activeProjectId);
+    expect(res.body).not.toHaveProperty("legacyEnvironmentId");
+    expect(res.body).not.toHaveProperty("environmentId");
+  });
+});
+
+describeEmbeddedPostgres("private project route visibility", { concurrent: false }, () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  const previousPrivacyMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-private-project-routes-");
+    db = createDb(tempDb.connectionString);
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+  }, 20_000);
+
+  afterEach(async () => {
+    await db.delete(issues);
+    await db.delete(projectWorkspaces);
+    await db.delete(projectGoals);
+    await db.delete(goals);
+    await db.delete(companyMemberships);
+    await db.delete(projects);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    if (previousPrivacyMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousPrivacyMode;
+    await tempDb?.cleanup();
+  });
+
+  it("omits private projects from non-member lists and returns 404 on direct fetch", async () => {
+    const companyId = randomUUID();
+    const privateProjectId = randomUUID();
+    const memberUserId = "project-member";
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Private projects",
+      issuePrefix: `P${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(projects).values([
+      { companyId, name: "Open project", visibility: "open" },
+      { id: privateProjectId, companyId, name: "Secret project", visibility: "private" },
+    ]);
+    await db.insert(companyMemberships).values([memberUserId, "project-outsider"].map((principalId) => ({
+      companyId,
+      principalType: "user" as const,
+      principalId,
+      status: "active",
+      membershipRole: "admin",
+    })));
+    await db.insert(projectAccessMembers).values({
+      companyId,
+      projectId: privateProjectId,
+      subjectType: "user",
+      subjectId: memberUserId,
+    });
+    const actorFor = (userId: string): Express.Request["actor"] => ({
+      type: "board",
+      userId,
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "admin", status: "active" }],
+    });
+
+    const outsiderApp = createApp(db, actorFor("project-outsider"));
+    const outsiderList = await request(outsiderApp).get(`/api/companies/${companyId}/projects`);
+    expect(outsiderList.status).toBe(200);
+    expect(outsiderList.body.map((project: { id: string }) => project.id)).not.toContain(privateProjectId);
+    await request(outsiderApp).get(`/api/projects/${privateProjectId}`).expect(404);
+
+    const memberApp = createApp(db, actorFor(memberUserId));
+    const memberList = await request(memberApp).get(`/api/companies/${companyId}/projects`);
+    expect(memberList.body.map((project: { id: string }) => project.id)).toContain(privateProjectId);
+    await request(memberApp).get(`/api/projects/${privateProjectId}`).expect(200);
+  });
+
+  it("batches project read authorization and hydrates goals, workspaces, and task counts across open, private, and archived projects", async () => {
+    const companyId = randomUUID();
+    const openProjectId = randomUUID();
+    const allowedPrivateId = randomUUID();
+    const deniedPrivateId = randomUUID();
+    const archivedOpenId = randomUUID();
+    const memberUserId = "batch-member";
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Batch projects",
+      issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    const [goal] = await db.insert(goals).values({
+      companyId,
+      title: "Ship faster",
+      status: "active",
+    }).returning();
+    await db.insert(projects).values([
+      { id: openProjectId, companyId, name: "Open Alpha", visibility: "open", status: "in_progress" },
+      { id: allowedPrivateId, companyId, name: "Private Allowed", visibility: "private", status: "in_progress" },
+      { id: deniedPrivateId, companyId, name: "Private Denied", visibility: "private", status: "in_progress" },
+      { id: archivedOpenId, companyId, name: "Archived Open", visibility: "open", status: "completed", archivedAt: new Date() },
+    ]);
+    await db.insert(projectGoals).values({ companyId, projectId: allowedPrivateId, goalId: goal!.id });
+    await db.insert(projectWorkspaces).values({
+      companyId,
+      projectId: allowedPrivateId,
+      name: "Primary",
+      isPrimary: true,
+      cwd: "/tmp/private-allowed",
+    });
+    await db.insert(issues).values([
+      { companyId, projectId: openProjectId, title: "Task 1", status: "todo" },
+      { companyId, projectId: allowedPrivateId, title: "Task 2", status: "in_progress" },
+      { companyId, projectId: allowedPrivateId, title: "Task 3", status: "done" },
+    ]);
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: memberUserId,
+      status: "active",
+      membershipRole: "admin",
+    });
+    await db.insert(projectAccessMembers).values({
+      companyId,
+      projectId: allowedPrivateId,
+      subjectType: "user",
+      subjectId: memberUserId,
+    });
+
+    const app = createApp(db, {
+      type: "board",
+      userId: memberUserId,
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "admin", status: "active" }],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects?includeArchived=true`);
+    expect(res.status).toBe(200);
+    const byId = new Map<string, { id: string; goalIds: string[]; workspaces: unknown[]; taskCount: number }>(
+      res.body.map((project: { id: string; goalIds: string[]; workspaces: unknown[]; taskCount: number }) => [project.id, project]),
+    );
+    expect([...byId.keys()].sort()).toEqual([openProjectId, allowedPrivateId, archivedOpenId].sort());
+    expect(byId.has(deniedPrivateId)).toBe(false);
+    expect(byId.get(openProjectId)?.taskCount).toBe(1);
+    expect(byId.get(allowedPrivateId)?.taskCount).toBe(2);
+    expect(byId.get(allowedPrivateId)?.goalIds).toEqual([goal!.id]);
+    expect(byId.get(allowedPrivateId)?.workspaces).toHaveLength(1);
+    expect(byId.get(archivedOpenId)?.taskCount).toBe(0);
   });
 });

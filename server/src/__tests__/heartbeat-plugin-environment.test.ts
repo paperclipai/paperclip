@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   environments,
   executionWorkspaces,
@@ -20,6 +22,10 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
+import {
+  createCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "../services/cloud-trial-inference.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
 
 const adapterExecute = vi.hoisted(() => vi.fn(async () => ({
@@ -59,14 +65,26 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
   let stopDb: (() => Promise<void>) | null = null;
   let db!: ReturnType<typeof createDb>;
   const tempRoots: string[] = [];
+  const heartbeats: ReturnType<typeof heartbeatService>[] = [];
+
+  async function grantResponsibleUser(companyId: string, userId: string) {
+    await db.insert(authUsers).values({
+      id: userId, name: "Responsible user", email: `${userId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member",
+    });
+  }
 
   beforeAll(async () => {
     const started = await startEmbeddedPostgresTestDatabase("heartbeat-plugin-environment");
-    stopDb = started.stop;
+    stopDb = started.cleanup;
     db = createDb(started.connectionString);
   }, 20_000);
 
   afterEach(async () => {
+    for (const heartbeat of heartbeats.splice(0)) await heartbeat.drainActiveRunExecutions();
     adapterExecute.mockClear();
     while (tempRoots.length > 0) {
       const root = tempRoots.pop();
@@ -78,6 +96,239 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     await db.$client.end();
     await stopDb?.();
   });
+
+  it("refuses a plugin Runner-task run without a managed AI connection before any plugin call", async () => {
+    const companyId = randomUUID(), projectId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceId = randomUUID();
+    const environmentId = randomUUID(), pluginId = randomUUID(), pluginKey = `test.tasks.${pluginId}`;
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-heartbeat-")); tempRoots.push(root);
+    await db.insert(companies).values({ id: companyId, name: "Task fixture", issuePrefix: "TASK", defaultResponsibleUserId: "task-user" });
+    await grantResponsibleUser(companyId, "task-user");
+    await db.insert(projects).values({ id: projectId, companyId, name: "Task fixture", status: "active",
+      executionWorkspacePolicy: { enabled: true, storageProviderPluginId: pluginId } });
+    const pluginOnlyCwd = path.join(root, "plugin-only", "project");
+    await db.insert(projectWorkspaces).values([
+      { id: sourceId, companyId, projectId, name: "Primary", cwd: pluginOnlyCwd, isPrimary: true },
+      { companyId, projectId, name: "Extra", cwd: null, repoUrl: "/unavailable-controller-repository.git", isPrimary: false },
+    ]);
+    await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@test/tasks", version: "1.0.0", apiVersion: 1,
+      categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
+        displayName: "Tasks", description: "Task fixture", author: "Paperclip", categories: ["automation"],
+        capabilities: ["environment.drivers.register", "workspaces.manage", "events.subscribe"], resourceLifecycle: ["project"],
+        workspaceProvider: { modes: ["shared_workspace", "isolated_workspace", "operator_branch"], strategies: ["project_primary", "git_worktree"] },
+        entrypoints: { worker: "worker.js" },
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", supportsTasks: true, warmTaskVersion: 1, configSchema: { type: "object" } }] } });
+    await db.insert(environments).values({ id: environmentId, name: "Tasks", driver: "plugin", status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Task agent", role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol", lifecycleMode: "warm" }, runtimeConfig: {},
+      defaultEnvironmentId: environmentId, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, projectId, projectWorkspaceId: sourceId, title: "Task-only dispatch", status: "in_progress",
+      assigneeAgentId: agentId, issueNumber: 1, identifier: "TASK-1" });
+    const call = vi.fn(async (_id: string, method: string) => { throw new Error(`Unexpected task provider call: ${method}`); });
+    const workerManager = { isRunning: () => true, getWorker: () => ({ supportedMethods: ["workspaceOperation", "environmentTask", "environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }), call } as unknown as PluginWorkerManager;
+    const entered = vi.fn(() => { throw new Error("synthetic_native_boundary_reached"); });
+    const heartbeat = heartbeatService(db, { pluginWorkerManager: workerManager, nativeSessionBackendFactory: entered });
+    heartbeats.push(heartbeat);
+    const run = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", contextSnapshot: { issueId, projectId } });
+    expect(run).not.toBeNull();
+    await vi.waitFor(async () => { expect((await heartbeat.getRun(run!.id))?.status).toBe("failed"); }, { timeout: 10_000 });
+    await heartbeat.drainActiveRunExecutions();
+    const failed = await heartbeat.getRun(run!.id);
+    expect(failed).toMatchObject({ errorCode: "configuration_incomplete", error: expect.stringContaining("requires a managed AI connection"),
+      resultJson: { configurationIncomplete: { reason: "ai_connection_required", actionUrl: `/agents/${agentId}/runtime` } } });
+    // No workspace, lease, task, or native Runner work starts.
+    expect(call).not.toHaveBeenCalled();
+    expect(entered).not.toHaveBeenCalled();
+    expect(adapterExecute).not.toHaveBeenCalled();
+    await expect(stat(pluginOnlyCwd)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 20_000);
+
+  it("allows Cloud starter-trial agents through plugin Runner heartbeat admission with proxy settings while still refusing preconfigured home", async () => {
+    const companyId = randomUUID();
+    const userId = randomUUID();
+    const environmentId = randomUUID();
+    const pluginId = randomUUID();
+    const pluginKey = `acme.trial-tasks.${pluginId}`;
+    const trialAgentId = randomUUID();
+    const preconfiguredAgentId = randomUUID();
+    const issueId = randomUUID();
+    const preconfiguredIssueId = randomUUID();
+    const pluginOnlyCwd = path.join(os.tmpdir(), `paperclip-trial-plugin-only-${randomUUID()}`);
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Trial Owner",
+      email: `trial-${userId.slice(0, 8)}@example.com`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Trial tasks Co",
+      issuePrefix: `TT${companyId.slice(0, 4).toUpperCase()}`,
+      defaultResponsibleUserId: userId,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@acme/trial-tasks", version: "1.0.0", apiVersion: 1,
+      categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
+        displayName: "Trial Tasks", description: "Trial task fixture", author: "Paperclip", categories: ["automation"],
+        capabilities: ["environment.drivers.register", "workspaces.manage", "events.subscribe"], resourceLifecycle: ["project"],
+        workspaceProvider: { modes: ["shared_workspace", "isolated_workspace", "operator_branch"], strategies: ["project_primary", "git_worktree"] },
+        entrypoints: { worker: "worker.js" },
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", supportsTasks: true, warmTaskVersion: 1, configSchema: { type: "object" } }] } });
+    await db.insert(environments).values({ id: environmentId, name: "Trial Tasks Env", driver: "plugin", status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(agents).values([
+      {
+        id: trialAgentId,
+        companyId,
+        name: "Trial Chief of Staff",
+        role: "ceo",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna", lifecycleMode: "warm" },
+        runtimeConfig: { cloudTrialInference: true },
+        defaultEnvironmentId: environmentId,
+        permissions: {},
+      },
+      {
+        id: preconfiguredAgentId,
+        companyId,
+        name: "Preconfigured Trial Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna", homeMode: "preconfigured", lifecycleMode: "warm" },
+        runtimeConfig: { cloudTrialInference: true },
+        defaultEnvironmentId: environmentId,
+        permissions: {},
+      },
+    ]);
+    await db.insert(issues).values([
+      {
+        id: issueId,
+        companyId,
+        title: "First chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: trialAgentId,
+        issueNumber: 1,
+        identifier: "TT-1",
+      },
+      {
+        id: preconfiguredIssueId,
+        companyId,
+        title: "Preconfigured task",
+        status: "in_progress",
+        assigneeAgentId: preconfiguredAgentId,
+        issueNumber: 2,
+        identifier: "TT-2",
+      },
+    ]);
+
+    const trialController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-heartbeat-trial-key",
+        PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+      },
+      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ data: { limit: 1, usage: 0, limit_remaining: 1 } }), { status: 200 })),
+    });
+    const prepareSpy = vi.spyOn(trialController, "prepareCloudTrialRuntime");
+    setDefaultCloudTrialInferenceController(trialController);
+
+    try {
+      // 1. Eligible starter-trial agent passes plugin Runner admission and reaches execution with proxy env injected.
+      const callEligible = vi.fn(async (_id: string, method: string) => {
+        if (method === "workspaceOperation") return { workspacePath: pluginOnlyCwd };
+        if (method === "environmentAcquireLease") return { providerLeaseId: "trial-lease-1", metadata: { remoteCwd: "/workspace/trial" } };
+        if (method === "environmentReleaseLease") return undefined;
+        throw new Error(`Unexpected task provider call: ${method}`);
+      });
+      const enteredEligible = vi.fn(() => { throw new Error("synthetic_native_boundary_reached"); });
+      const workerManagerEligible = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["workspaceOperation", "environmentTask", "environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+        call: callEligible,
+      } as unknown as PluginWorkerManager;
+      const heartbeatEligible = heartbeatService(db, { pluginWorkerManager: workerManagerEligible, nativeSessionBackendFactory: enteredEligible });
+      heartbeats.push(heartbeatEligible);
+
+      const eligibleRun = await heartbeatEligible.wakeup(trialAgentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        contextSnapshot: { issueId, responsibleUserId: userId },
+      });
+      expect(eligibleRun).not.toBeNull();
+      await vi.waitFor(async () => {
+        const current = await heartbeatEligible.getRun(eligibleRun!.id);
+        expect(current?.status).not.toBe("queued");
+        expect(current?.status).not.toBe("running");
+      }, { timeout: 10_000 });
+      await heartbeatEligible.drainActiveRunExecutions();
+      const finishedEligible = await heartbeatEligible.getRun(eligibleRun!.id);
+      // Must NOT fail with configuration_incomplete / ai_connection_required; reaches execution with proxy settings.
+      expect(finishedEligible?.errorCode).not.toBe("configuration_incomplete");
+      expect(prepareSpy).toHaveBeenCalledOnce();
+      const preparedRuntime = await prepareSpy.mock.results[0]!.value;
+      expect(preparedRuntime.env).toMatchObject({
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: expect.stringMatching(/^pctrial_/),
+      });
+      expect(enteredEligible).toHaveBeenCalled();
+
+      // 2. Preconfigured home on a plugin Runner environment STILL fails before any plugin call.
+      const callPreconfigured = vi.fn(async (_id: string, method: string) => {
+        throw new Error(`Unexpected task provider call: ${method}`);
+      });
+      const enteredPreconfigured = vi.fn(() => { throw new Error("synthetic_native_boundary_reached"); });
+      const workerManagerPreconfigured = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["workspaceOperation", "environmentTask", "environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+        call: callPreconfigured,
+      } as unknown as PluginWorkerManager;
+      const heartbeatPreconfigured = heartbeatService(db, { pluginWorkerManager: workerManagerPreconfigured, nativeSessionBackendFactory: enteredPreconfigured });
+      heartbeats.push(heartbeatPreconfigured);
+
+      const preconfiguredRun = await heartbeatPreconfigured.wakeup(preconfiguredAgentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        contextSnapshot: { issueId: preconfiguredIssueId, responsibleUserId: userId },
+      });
+      expect(preconfiguredRun).not.toBeNull();
+      await vi.waitFor(async () => {
+        expect((await heartbeatPreconfigured.getRun(preconfiguredRun!.id))?.status).toBe("failed");
+      }, { timeout: 10_000 });
+      await heartbeatPreconfigured.drainActiveRunExecutions();
+      const failedPreconfigured = await heartbeatPreconfigured.getRun(preconfiguredRun!.id);
+      expect(failedPreconfigured).toMatchObject({
+        errorCode: "configuration_incomplete",
+        resultJson: {
+          configurationIncomplete: {
+            reason: "ai_connection_required",
+            homeMode: "preconfigured",
+            actionUrl: `/agents/${preconfiguredAgentId}/runtime`,
+          },
+        },
+      });
+      expect(callPreconfigured).not.toHaveBeenCalled();
+      expect(enteredPreconfigured).not.toHaveBeenCalled();
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+    }
+  }, 25_000);
 
   it("acquires plugin environment leases through the heartbeat execution path", async () => {
     const companyId = randomUUID();
@@ -116,6 +367,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    await grantResponsibleUser(companyId, "responsible-user");
     await db.insert(projects).values({
       id: projectId,
       companyId,
@@ -165,7 +417,6 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     } as any);
     await db.insert(environments).values({
       id: environmentId,
-      companyId,
       name: "Plugin Sandbox",
       driver: "plugin",
       status: "active",
@@ -195,6 +446,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     });
 
     const heartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+    heartbeats.push(heartbeat);
     const run = await heartbeat.wakeup(agentId, {
       source: "on_demand",
       triggerDetail: "manual",
@@ -208,6 +460,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     }, { timeout: 5_000 });
 
     expect(workerManager.call).toHaveBeenNthCalledWith(1, pluginId, "environmentAcquireLease", {
+      creationOperationId: expect.any(String),
       driverKey: "sandbox",
       companyId,
       environmentId,
@@ -360,6 +613,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
         updatedAt: new Date(),
       },
     ]);
+    await grantResponsibleUser(companyAId, "responsible-user-a");
+    await grantResponsibleUser(companyBId, "responsible-user-b");
     await db.insert(projects).values([
       {
         id: projectAId,
@@ -432,6 +687,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     ]);
 
     const heartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+    heartbeats.push(heartbeat);
     const sharedRun = await heartbeat.wakeup(agentAId, {
       source: "on_demand",
       triggerDetail: "manual",
@@ -454,7 +710,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       expect(latestOverride?.status).toBe("succeeded");
     }, { timeout: 5_000 });
 
-    const acquireCalls = workerManager.call.mock.calls
+    const acquireCalls = vi.mocked(workerManager.call).mock.calls
       .filter(([, method]) => method === "environmentAcquireLease");
     const acquirePayloads = acquireCalls.map(([, , payload]) => payload);
 
@@ -523,6 +779,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    await grantResponsibleUser(companyId, "responsible-user");
     await db.insert(projects).values({
       id: projectId,
       companyId,
@@ -573,7 +830,6 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     await db.insert(environments).values([
       {
         id: oldEnvironmentId,
-        companyId,
         name: "QA SSH",
         driver: "plugin",
         status: "active",
@@ -589,7 +845,6 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       },
       {
         id: newEnvironmentId,
-        companyId,
         name: "QA E2B",
         driver: "plugin",
         status: "active",
@@ -657,6 +912,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     });
 
     const heartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+    heartbeats.push(heartbeat);
     const run = await heartbeat.wakeup(agentId, {
       source: "assignment",
       triggerDetail: "manual",
@@ -670,6 +926,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     }, { timeout: 5_000 });
 
     expect(workerManager.call).toHaveBeenNthCalledWith(1, pluginId, "environmentAcquireLease", {
+      creationOperationId: expect.any(String),
       driverKey: "sandbox",
       companyId,
       environmentId: newEnvironmentId,

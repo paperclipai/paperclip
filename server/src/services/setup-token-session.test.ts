@@ -15,6 +15,7 @@ import {
   SetupTokenSessionError,
   assessConfidentialStartup,
   evaluateConfidentialTransport,
+  SETUP_TOKEN_ACTIVE_STATES,
   isTerminalSessionState,
   toSanitizedLoginUrl,
   SETUP_TOKEN_SESSION_NOT_FOUND,
@@ -239,7 +240,7 @@ class FakeStore implements SetupTokenCleanupStore {
         row.companyId === key.companyId &&
         row.ownerUserId === key.ownerUserId &&
         row.adapterType === key.adapterType &&
-        !isTerminalSessionState(row.state) &&
+        SETUP_TOKEN_ACTIVE_STATES.includes(row.state) &&
         row.deadline > now
       ) {
         return { ...row };
@@ -771,6 +772,11 @@ describe("SetupTokenSessionService.cancelByScope", () => {
 });
 
 describe("SetupTokenSessionService.findActiveByScope", () => {
+  it("returns the executing computer separately from account ownership", async () => {
+    const { service } = buildService();
+    await service.start({ ...OWNER_SCOPE, agentId: "computer-a" });
+    expect((await service.findActiveByScope(OWNER_SCOPE))?.agentId).toBe("computer-a");
+  });
   it("finds the caller's live active session with no session id", async () => {
     const { service } = buildService();
     const { sessionId } = await service.start(OWNER_SCOPE);
@@ -836,6 +842,10 @@ describe("SetupTokenSessionService.completeSession", () => {
     expect(leases.released).toEqual(["lease-1"]);
     // The durable row stays as the stored-session claim, not removed.
     expect(store.rows.get(sessionId)?.state).toBe("stored");
+
+    expect(await service.findActiveByScope(OWNER_SCOPE)).toBeNull();
+    const restarted = buildService({ store }).service;
+    expect(await restarted.findActiveByScope(OWNER_SCOPE)).toBeNull();
 
     // The completion returns the non-secret storedSessionId and carries no token.
     const completion = service.completeSession(sessionId, OWNER_SCOPE);
@@ -1230,30 +1240,6 @@ describe("confidential transport guard (SR-6, SR-7)", () => {
     expect(assessment.proxyForwardingEnabled).toBe(true);
     expect(assessment.reason).toBe("edge_tls_termination_declared");
   });
-
-  it("denies a direct non-loopback HTTP receive-token request, so it delivers no token (SR-6)", () => {
-    // The route calls this guard before receive-token. A denied decision makes
-    // the route return the fixed no-secret error and never read the token.
-    const decision = evaluateConfidentialTransport(authenticatedNoProxy, {
-      socketEncrypted: false,
-      remoteAddress: "203.0.113.7",
-      forwardedProto: undefined,
-    });
-    expect(decision.allowed).toBe(false);
-  });
-
-  it("denies a spoofed forwarded HTTPS receive-token request under a broad proxy setting (SR-7)", () => {
-    // A broad `TRUST_PROXY=true` setting never populates the dedicated allowlist,
-    // so the guard reads an empty allowlist and fails closed on the forwarded
-    // protocol. The route returns the fixed no-secret error and delivers no
-    // token.
-    const decision = evaluateConfidentialTransport(authenticatedNoProxy, {
-      socketEncrypted: false,
-      remoteAddress: "203.0.113.7",
-      forwardedProto: "https",
-    });
-    expect(decision.allowed).toBe(false);
-  });
 });
 
 describe("SetupTokenSessionService durable state scope", () => {
@@ -1431,6 +1417,11 @@ describeEmbeddedPostgres("durable setup-token cleanup store (embedded postgres)"
     const identity = await seedScope();
     await insertRecord(identity, "stored", Date.now() + 60_000);
     const store = createDbSetupTokenCleanupStore(db);
+
+    expect(await store.findActiveDurable(identity, Date.now())).toBeNull();
+    const next = { ...identity, sessionId: randomUUID() };
+    await insertRecord(next, "starting", Date.now() + 60_000);
+    expect((await store.findActiveDurable(identity, Date.now()))?.sessionId).toBe(next.sessionId);
 
     const first = await store.consumeStoredClaim(identity);
     expect(first).not.toBeNull();

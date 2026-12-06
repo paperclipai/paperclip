@@ -1,8 +1,16 @@
+import { groupImageResources } from "./image-resources";
+import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
+import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
-import { useMemo, type ReactNode } from "react";
+import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
+import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { motionTokenMs } from "./motion-tokens";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import type {
   TaskChatInteractionItem,
@@ -17,17 +25,25 @@ import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
+import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
-import { TaskMessageScroller } from "./TaskMessageScroller";
+import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
+import { compactAdjacentErrors, isRetryableFailureMarker } from "./adjacent-errors";
+import { CoordinatorChatTaskHandoff } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
+import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
+import { CoordinatorChatPendingQuestion } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 
 const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 
 interface TaskChatThreadViewProps {
+  scrollingHistory?: ScrollingHistory;
+  onboardingWelcomeAnimation?: WelcomeAnimation;
+  historyVisible?: boolean;
   items: TaskChatItem[];
   /**
    * Content rendered above the first message INSIDE the scroll viewport (the
@@ -53,6 +69,13 @@ interface TaskChatThreadViewProps {
    */
   renderBrief?: () => ReactNode;
   /**
+   * Session replay: mask every header, item and tail row, except the brief
+   * (the task description), which is work content and shows only when the
+   * company holds no Google or Slack data. The live thread sets it because
+   * its own container carries no mask.
+   */
+  replayMask?: boolean;
+  /**
    * Renders the copy/👍/👎 action cluster prepended to an agent bubble's footer
    * line (PAP-413). The live thread binds it to the feedback-vote API; harness
    * fixtures omit it and the bubbles render actionless.
@@ -74,6 +97,47 @@ interface TaskChatThreadViewProps {
   scroll?: boolean;
   attachments?: IssueAttachment[];
   onOpenSkill?: (skillId: string, name: string) => void;
+  onOpenBrowser?: (browserId: string) => void;
+}
+
+function TypewrittenWelcome({ item, historyVisible, onComplete }: {
+  item: TaskChatMessageItem;
+  historyVisible: boolean;
+  onComplete: () => void;
+}) {
+  const { element, playing } = useVisibleWelcomeEntry(true, historyVisible);
+  const reducedMotion = usePrefersReducedMotion();
+  const [entranceStarted, setEntranceStarted] = useState(false);
+  const [entranceFinished, setEntranceFinished] = useState(false);
+  const [shown, setShown] = useState(0);
+  const ends = useMemo(() => Array.from(
+    new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(item.text),
+    ({ index, segment }) => index + segment.length,
+  ), [item.text]);
+  const finished = shown >= ends.length;
+  useLayoutEffect(() => {
+    if (!playing || !entranceStarted || reducedMotion || finished) return;
+    const step = Math.max(1, Math.ceil(ends.length / 120));
+    const interval = motionTokenMs("--motion-welcome-character-interval");
+    if (interval <= 0) {
+      setShown(ends.length);
+      return;
+    }
+    const timer = window.setInterval(() => setShown(count => Math.min(ends.length, count + step)), interval);
+    return () => window.clearInterval(timer);
+  }, [playing, entranceStarted, reducedMotion, finished, ends.length]);
+  useLayoutEffect(() => {
+    if (!playing || !(reducedMotion || (finished && entranceFinished))) return;
+    return afterVisibleConversationPaint(onComplete);
+  }, [playing, reducedMotion, finished, entranceFinished, onComplete]);
+
+  const text = reducedMotion || finished ? item.text : item.text.slice(0, ends[shown - 1] ?? 0);
+  return <div ref={element} data-testid="onboarding-welcome-animation" aria-busy={!reducedMotion && !finished}
+    className={playing ? "tc-onboarding-welcome" : "invisible"}
+    onAnimationStart={event => { if (event.target === event.currentTarget) setEntranceStarted(true); }}
+    onAnimationEnd={event => { if (event.target === event.currentTarget) setEntranceFinished(true); }}>
+    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false} />
+  </div>;
 }
 
 function renderItem(
@@ -95,10 +159,16 @@ function renderItem(
   retryFailedRunId?: string | null,
   attachments: IssueAttachment[] = [],
   onOpenSkill?: (skillId: string, name: string) => void,
+  onOpenBrowser?: (browserId: string) => void,
 ) {
   switch (item.kind) {
+    case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
+    case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
+    case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
+    case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
     case "project_created": return <TaskChatProjectCreatedCard item={item} />;
     case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
+    case "task_created": return <TaskChatTaskCreatedCard item={item} />;
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -138,11 +208,16 @@ function renderItem(
               undefined,
               attachments,
               onOpenSkill,
+              onOpenBrowser,
             )
           }
         />
       ) : undefined;
-      return (
+      // MCP Apps views ride with the reply, outside the folded tool history.
+      const appViews = item.author === "agent" && item.sourceRunId
+        ? <McpAppTurnViews runId={item.sourceRunId} notBeforeMs={item.createdAtIso ? Date.parse(item.createdAtIso) : undefined} />
+        : null;
+      const bubble = (
         <TaskChatBubble
           item={item}
           // Hydration and live-to-durable reconciliation may move a logical
@@ -156,7 +231,7 @@ function renderItem(
                 : actions
           }
           queuedAction={renderQueuedAction?.(item)}
-          beforeTurn={item.attachedTurn?.standaloneHeader ? turn : undefined}
+          beforeTurn={item.attachedTurn?.standaloneHeader ? <>{turn}{appViews}</> : undefined}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
           hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
@@ -166,6 +241,7 @@ function renderItem(
           attachments={attachments}
         />
       );
+      return appViews && !item.attachedTurn?.standaloneHeader ? <>{appViews}{bubble}</> : bubble;
     }
     case "marker":
       return (
@@ -221,6 +297,8 @@ function renderItem(
       );
     case "brief":
       return renderBrief ? renderBrief() : null;
+    case "subagent_group":
+      return <TaskChatSubagentTree subagents={item.subagents} />;
     case "turn":
       return (
         <TaskChatTurn
@@ -242,6 +320,7 @@ function renderItem(
               undefined,
               attachments,
               onOpenSkill,
+              onOpenBrowser,
             )
           }
         />
@@ -290,12 +369,16 @@ export function taskChatItemSpacingClass(
  * TaskChatItem[] onto the primitives inside the auto-follow scroller.
  */
 export function TaskChatThreadView({
+  scrollingHistory,
   items,
+  onboardingWelcomeAnimation,
+  historyVisible = true,
   header,
   onApprovalDecision,
   onRuntimeRequestDecision,
   renderInteraction,
   renderBrief,
+  replayMask = false,
   renderMessageActions,
   renderQueuedAction,
   onTryAgainNoLiveExecutionPath,
@@ -308,44 +391,47 @@ export function TaskChatThreadView({
   scroll = true,
   attachments = EMPTY_ATTACHMENTS,
   onOpenSkill,
+  onOpenBrowser,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
+  const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
+  const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
-      ? [...items]
+      ? [...visibleItems]
           .reverse()
           .find(
-            (item) =>
-              item.kind === "marker" &&
-              item.variant === "interrupted" &&
-              (item.label === "Run failed" ||
-                item.label === "Usage limit reached"),
+            (item) => {
+              const marker = item.kind === "marker" ? item : retryMarkers.get(item.id);
+              return !!marker && isRetryableFailureMarker(marker);
+            },
           )?.id
       : undefined;
   // Streaming tail and header updates must not rebuild settled markdown/tool trees.
   const history = useMemo(() => {
+    const renderVisibleItem = (item: TaskChatItem) => {
+      const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
+      const runId = marker?.retryable !== false ? marker?.runId : undefined;
+      const runRetry = !onTryAgainNoLiveExecutionPath && onRetryFailedRun && runId
+        ? () => onRetryFailedRun(runId)
+        : undefined;
+      if (item.kind === "message" && onboardingWelcomeAnimation?.phase === "welcome"
+        && item.id === onboardingWelcomeAnimation.commentId) {
+        return <TypewrittenWelcome item={item} historyVisible={historyVisible} onComplete={onboardingWelcomeAnimation.onComplete} />;
+      }
+      return renderItem(
+        item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions,
+        renderQueuedAction, onRuntimeRequestDecision, "classic",
+        runRetry ?? onTryAgainNoLiveExecutionPath,
+        runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
+        retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+      );
+    };
+    const replayClass = (item: TaskChatItem) => replayMask
+      ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
+      : undefined;
     const renderedItems = streamlined
-      ? items
-          .map((item) => ({
-            item,
-            content: renderItem(
-              item,
-              onApprovalDecision,
-              renderInteraction,
-              renderBrief,
-              renderMessageActions,
-              renderQueuedAction,
-              onRuntimeRequestDecision,
-              "classic",
-              onTryAgainNoLiveExecutionPath,
-              tryAgainNoLiveExecutionPathPending,
-              retryableMarkerId,
-              onRetryFailedRun,
-              retryFailedRunId,
-              attachments,
-              onOpenSkill,
-            ),
-          }))
+      ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
           .filter((entry) => entry.content !== null)
       : [];
     return (
@@ -356,13 +442,17 @@ export function TaskChatThreadView({
                 key={
                   item.kind === "message" ? (item.renderKey ?? item.id) : item.id
                 }
+                data-conversation-typography=""
                 data-thread-anchor={
                   item.kind === "message" ? (item.renderKey ?? item.id) : item.id
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
-                className={taskChatItemSpacingClass(
-                  item,
-                  renderedItems[index - 1]?.item ?? null,
+                className={cn(
+                  taskChatItemSpacingClass(
+                    item,
+                    renderedItems[index - 1]?.item ?? null,
+                  ),
+                  replayClass(item),
                 )}
                 data-thread-item-kind={
                   item.kind === "message" ? item.author : item.kind
@@ -371,11 +461,12 @@ export function TaskChatThreadView({
                 {content}
               </div>
             ))
-          : items.map((item, index) => (
+          : visibleItems.map((item, index) => (
               <div
                 key={
                   item.kind === "message" ? (item.renderKey ?? item.id) : item.id
                 }
+                data-conversation-typography=""
                 data-thread-anchor={
                   item.kind === "message" ? (item.renderKey ?? item.id) : item.id
                 }
@@ -385,33 +476,20 @@ export function TaskChatThreadView({
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
                     "-mt-3",
+                  replayClass(item),
                 )}
               >
-                {renderItem(
-                  item,
-                  onApprovalDecision,
-                  renderInteraction,
-                  renderBrief,
-                  renderMessageActions,
-                  renderQueuedAction,
-                  onRuntimeRequestDecision,
-                  "classic",
-                  onTryAgainNoLiveExecutionPath,
-                  tryAgainNoLiveExecutionPathPending,
-                  retryableMarkerId,
-                  onRetryFailedRun,
-                  retryFailedRunId,
-                  attachments,
-                )}
+                {renderVisibleItem(item)}
               </div>
             ))}
       </>
     );
   }, [
-    items, streamlined, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction,
+    visibleItems, retryMarkers, streamlined, onApprovalDecision, onRuntimeRequestDecision,
+    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
-    retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill,
+    retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+    replayMask,
   ]);
   const body = (
     <div
@@ -423,21 +501,21 @@ export function TaskChatThreadView({
     >
       {header ? (
         <div
-          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2")}
+          className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}
           data-testid="task-chat-thread-header"
         >
           {header}
         </div>
       ) : null}
       {history}
-      {tail ? streamlined ? <div className="mt-4">{tail}</div> : tail : null}
+      {tail ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 
   if (!scroll) return body;
 
   return (
-    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)}>
+    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} scrollingHistory={scrollingHistory}>
       {body}
     </TaskMessageScroller>
   );
@@ -445,7 +523,7 @@ export function TaskChatThreadView({
 
 // Cheap content signature so streaming growth (text lengthening without the
 // item count changing) still advances the auto-follow key. Shared by the
-// desktop scroller above and the mobile window-scroll follow (TaskChatThread).
+// shared message scroller on desktop and mobile (TaskChatThread).
 function signatureOf(it: TaskChatItem): number {
   if (it.kind === "message") return it.text.length + (it.attachedTurn ? 1 : 0);
   if (it.kind === "thinking") return it.lines.reduce((n, l) => n + l.length, 0);
