@@ -4,6 +4,7 @@ import type {
   UsageSummary,
 } from "@paperclipai/adapter-utils";
 import type { ConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
+import { sanitizeGitRemoteUrl } from "@paperclipai/adapter-utils/git-workspace-sync";
 import {
   asNumber,
   asString,
@@ -361,6 +362,9 @@ function buildInput(ctx: AdapterExecutionContext, paperclipApiUrl: string | null
       });
   const sessionHandoff = nonEmpty(ctx.context.paperclipSessionHandoffMarkdown);
   const issueWorkMode = readPaperclipIssueWorkModeFromContext(ctx.context);
+  const workspace = parseObject(ctx.context.paperclipWorkspace);
+  const repoUrl = sanitizeGitRemoteUrl(asString(workspace.repoUrl, ""));
+  const baseRef = nonEmpty(workspace.repoRef);
   const lines = [
     `You are ${ctx.agent.name}, an AI agent employee in a Paperclip-managed company.`,
     "",
@@ -371,6 +375,14 @@ function buildInput(ctx: AdapterExecutionContext, paperclipApiUrl: string | null
     ...(paperclipApiUrl ? [`- Paperclip API URL: ${paperclipApiUrl}`] : []),
     ...(issueWorkMode ? [`- Issue work mode: ${issueWorkMode}`] : []),
     "",
+    ...(repoUrl
+      ? [
+          "Repository for this task:",
+          `- Repository URL: ${JSON.stringify(repoUrl)}`,
+          ...(baseRef ? [`- Base ref: ${JSON.stringify(baseRef)}`] : []),
+          "",
+        ]
+      : []),
     ...(ctx.context.conversationMode === true || isPaperclipRecoveryWakePayload(ctx.context.paperclipWake)
       ? []
       : [

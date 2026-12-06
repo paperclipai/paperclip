@@ -15,6 +15,11 @@ and Paperclip should start `hermes chat` for each heartbeat. Choose
 another host, in Docker, or behind a private-network/TLS endpoint. The adapter
 type keys did not change during package consolidation.
 
+For repository-backed tasks, the default gateway task message includes the
+selected workspace's repository URL and base ref when available. The remote
+Hermes profile uses its own Git credentials and checks out the repository in
+its own environment.
+
 ## Key Features
 
 This adapter provides:
