@@ -9,6 +9,7 @@ import { isCsvFile } from "@/lib/csv-preview";
 import { PatchLines } from "@/components/PatchLines";
 import { isPatchFile } from "@/lib/patch";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { MarkdownDocumentOutline } from "@/components/MarkdownDocumentOutline";
 import { HtmlArtifactPreview } from "@/components/HtmlArtifactPreview";
 import { FilePreviewModeToggle, type FilePreviewMode } from "@/components/FilePreviewModeToggle";
 import { isHtmlPreview } from "@/lib/html-preview";
@@ -46,7 +47,11 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
         {text.length === 0 ? <p className="text-sm text-muted-foreground">File is empty.</p>
           : renderCsv ? <CsvPreview text={text} title={title} />
           : renderHtml ? <HtmlArtifactPreview html={text} title={title} />
-          : markdown && mode === "rendered" ? <MarkdownBody mediaMode="reference" replayContent="work">{text}</MarkdownBody>
+          : markdown && mode === "rendered" ? (
+              <MarkdownDocumentOutline key={downloadUrl}>
+                <MarkdownBody mediaMode="reference" replayContent="work">{text}</MarkdownBody>
+              </MarkdownDocumentOutline>
+            )
           : patch ? <pre className={cn("paperclip-patch-source m-0 min-w-0 whitespace-pre-wrap wrap-anywhere font-mono text-sm", ANALYTICS_WORK_CONTENT_CLASS)} aria-label={`${title} patch`}><code><PatchLines text={text} /></code></pre>
           : <pre className={cn("whitespace-pre-wrap wrap-anywhere font-mono text-sm", ANALYTICS_WORK_CONTENT_CLASS)} aria-label={`${title} raw text`}>{text}</pre>}
       </div>
