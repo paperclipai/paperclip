@@ -18,12 +18,8 @@ const expectedNewAgentGrantKeys: PermissionKey[] = ([
   "agents:suggest-changes",
   "skills:create",
   "skills:suggest-changes",
-  "tools:manage_connections",
-  "tools:manage_profiles",
   "tools:view_audit",
   "audit:view_agent_actions",
-  "tools:use",
-  "tools:manage_runtime",
   "inbox:manage",
   "tasks:assign",
   "tasks:assign_scope",
@@ -114,6 +110,7 @@ describeDatabase("new agent configuration defaults", () => {
     for (const permissionKey of [
       "agents:create", "environments:manage", "tools:admin", "users:invite",
       "users:manage_permissions", "joins:approve",
+      "tools:manage_connections", "tools:manage_profiles", "tools:use", "tools:manage_runtime",
     ] as const) {
       expect(await accessService(db).hasPermission(companyId, "agent", standard.id, permissionKey)).toBe(false);
     }
