@@ -118,11 +118,10 @@ export const WORKSPACE_STORAGE_PENDING_CODE = "workspace_storage_pending";
 
 /**
  * Setup failure code for a workspace provider that reported an incomplete
- * remote storage or runtime call, or did not answer in time, before any
- * provider work started. Preparation calls carry a deterministic `operationId`
- * and both failures are retryable for the same workspace, so setup retries
- * within the bounded bootstrap budget instead of blocking the task on the
- * first transient blip.
+ * remote storage or runtime call before any provider work started. Preparation
+ * calls carry a deterministic `operationId` and `remote_incomplete` is marked
+ * retryable for the same workspace, so setup retries within the bounded
+ * bootstrap budget instead of blocking the task on the first transient blip.
  */
 export const WORKSPACE_STORAGE_INCOMPLETE_CODE = "workspace_storage_incomplete";
 
@@ -154,13 +153,7 @@ const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOpe
   runtime_updating: WORKSPACE_RUNTIME_UPDATING_CODE,
 };
 
-/**
- * Classify a retryable pre-dispatch workspace provider failure to its transient setup code.
- * A provider worker that did not answer in time is retried like an incomplete remote call:
- * the retry repeats the same deterministic `operationId`, which providers must reconcile
- * before repeating effects. Other failures without a reply (a worker that exited, or a call
- * that failed for an unknown reason) keep the generic setup failure.
- */
+/** Classify a retryable pre-dispatch workspace provider reason to its transient setup code. */
 export function findRetryableWorkspaceStorageSetupCode(error: unknown): string | null {
   const failure = findWorkspaceProviderFailure(error);
   if (failure?.kind === "timeout") return WORKSPACE_STORAGE_INCOMPLETE_CODE;

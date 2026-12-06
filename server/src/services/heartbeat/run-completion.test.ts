@@ -1881,8 +1881,6 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
-  // The provider worker did not answer the preparation call within Core's RPC
-  // budget, as staging recorded when a polled submit took longer than 15 s.
   const providerTimeout = () => workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
     message: "private worker timeout text" }));
 
