@@ -291,6 +291,8 @@ describeEmbeddedPostgres(
         answerMode: shape === "multi_select" ? "multi_select" as const : shape === "text" || shape === "pattern" || shape === "oversized" ? "text" as const : "single_select" as const,
         ...(shape === "single_select" || shape === "multi_select" || shape === "custom" ? { options: [{ id: "codie", label: "Codie", description: "Native runner", recommended: true }, { id: "claude", label: "Claude", description: "Legacy runner" }] } : {}),
         ...(shape === "custom" ? { customAnswer: { enabled: true, label: "Another agent", placeholder: "Paste the agent link" } } : {}),
+        // Choice questions offer Other by default; these shapes cover the choice-only paths.
+        ...(shape === "single_select" || shape === "multi_select" ? { customAnswer: { enabled: false } } : {}),
         ...(shape === "pattern" ? { textValidation: { pattern: "^[A-Z]+$" } } : {}),
         ...(shape === "oversized" ? { initialText: "x".repeat(3001) } : {}),
       };

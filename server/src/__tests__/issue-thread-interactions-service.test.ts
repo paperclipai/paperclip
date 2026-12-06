@@ -320,7 +320,9 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const issue = { id: issueId, companyId };
     const created = await interactionsSvc.create(issue, input, { userId: "local-board" });
     if (created.kind !== "ask_user_questions") throw new Error("expected questions");
-    expect(created.payload.questionSet).toEqual(questionSet);
+    // Choice questions offer a written Other answer unless the author turns it off.
+    expect(created.payload.questionSet).toEqual({ ...questionSet, questions: questionSet.questions.map((question) =>
+      question.answerMode === "text" ? question : { ...question, customAnswer: { enabled: true } }) });
     expect(created.payload.questions.map((question) => question.id)).toEqual(["repo", "scope", "hosting"]);
     expect(await interactionsSvc.create(issue, input, { userId: "local-board" })).toEqual(created);
     await expect(interactionsSvc.answerQuestions(issue, created.id, { answers: [{ questionId: "repo", optionIds: [], otherText: "https://example.com/repo" }] }, { userId: "local-board" })).rejects.toThrow("requires an answer");
@@ -328,12 +330,14 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.question, notified);
     const answered = await interactionsSvc.answerQuestions(issue, created.id, { answers: [
       { questionId: "repo", optionIds: [], otherText: "https://example.com/repo" },
-      { questionId: "scope", optionIds: ["all"] },
+      { questionId: "scope", optionIds: ["paperclip_custom_answer"], otherText: "Only the docs" },
       { questionId: "hosting", optionIds: ["existing", "new"] },
     ] }, { userId: "local-board" });
     unsubscribe();
     expect(notified).toHaveBeenCalledTimes(1);
     expect(answered.status).toBe("answered");
+    if (answered.kind !== "ask_user_questions") throw new Error("expected questions");
+    expect(answered.result?.answers.find((answer) => answer.questionId === "scope")).toMatchObject({ otherText: "Only the docs" });
   });
 
   it("rejects canonical text and custom answers that violate constraints before resolution", async () => {
