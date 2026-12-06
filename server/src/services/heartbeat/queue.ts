@@ -204,6 +204,8 @@ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
+  evaluateErroredAgentRecoveryInvokability,
+  evaluateErroredAgentRecoveryInvokabilityFromDb,
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
@@ -1175,12 +1177,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ? evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents)
       : await getAgentInvokability(agent);
     if (!invokability.invokable) {
-      if (caseHandoffReceipt) return null;
-      await cancelRunInternal(
-        run.id,
-        `Cancelled because the agent is not invokable: ${invokability.reason}`,
-      );
-      return null;
+      // A person's own wake still runs on an errored agent: retry and
+      // connection recovery are how the error clears. Automatic starts stay
+      // refused, which is what stops a stuck agent looping on new runs. The
+      // waiver lifts only the agent's own error status; a reporting chain
+      // that went invalid while the run sat queued still stops dispatch.
+      const personRequested = invokability.reason === "error" && run.wakeupRequestId
+        ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null)) === "user"
+        : false;
+      const runInvokability = personRequested
+        ? (companyAgents
+          ? evaluateErroredAgentRecoveryInvokability(toAgentOrgRow(agent), companyAgents)
+          : await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent))
+        : invokability;
+      if (!runInvokability.invokable) {
+        if (caseHandoffReceipt) return null;
+        await cancelRunInternal(
+          run.id,
+          `Cancelled because the agent is not invokable: ${runInvokability.reason}`,
+        );
+        return null;
+      }
     }
     if (!run.startedAt && !await canStartNewExternalBotWork(agent)) return null;
 
@@ -2628,7 +2646,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agent = await getAgent(agentId);
       if (!agent) return [];
       const invokability = await getAgentInvokability(agent);
-      if (!invokability.invokable) {
+      // An errored agent still claims the runs a person asked for (retry and
+      // connection recovery); automatic queued work stays parked. The waiver
+      // lifts only the agent's own error status, so a reporting chain that
+      // went invalid while runs sat queued keeps every run parked.
+      const personRecoveryClaimsOnly = !invokability.invokable && invokability.reason === "error"
+        && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable;
+      if (!invokability.invokable && !personRecoveryClaimsOnly) {
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
           cancellationReason = `Cancelled because the agent is not invokable: ${invokability.reason}`;
@@ -2640,7 +2664,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
-      const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
+      let queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
+      if (personRecoveryClaimsOnly) {
+        const requestIds = [...new Set(queuedRuns.flatMap(run => run.wakeupRequestId ? [run.wakeupRequestId] : []))];
+        const personRequestIds = requestIds.length
+          ? new Set((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, agent.companyId), inArray(agentWakeupRequests.id, requestIds),
+            eq(agentWakeupRequests.requestedByActorType, "user")))).map(row => row.id))
+          : new Set<string>();
+        queuedRuns = queuedRuns.filter(run => Boolean(run.wakeupRequestId && personRequestIds.has(run.wakeupRequestId)));
+      }
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
@@ -3454,7 +3487,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // Setup delays execution, but must not discard work accepted by a caller.
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
-    if (!invokability.invokable) {
+    // A person's own wake still reaches an errored agent: retry and
+    // connection recovery are how the error clears. Automatic wakes stay
+    // refused, which is what stops a stuck agent looping on new runs. The
+    // waiver lifts only the agent's own error status; an invalid reporting
+    // chain still refuses the wake.
+    if (!invokability.invokable && !(invokability.reason === "error" && opts.requestedByActorType === "user"
+      && (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable)) {
       if (caseRequest) return null;
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.

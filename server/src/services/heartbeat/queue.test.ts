@@ -1520,6 +1520,55 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
   });
 
+  async function erroredAgentRecoveryFixture(chain: "healthy" | "terminated_manager") {
+    const f = await fixture("queued");
+    let manager = null;
+    if (chain === "terminated_manager") {
+      [manager] = await db.insert(agents).values({ companyId: f.company.id, name: "Queue manager",
+        role: "engineer", status: "terminated", adapterType: "process", adapterConfig: {} }).returning();
+    }
+    const [erroredAgent] = await db.update(agents)
+      .set({ status: "error", reportsTo: manager?.id ?? null })
+      .where(eq(agents.id, f.agent.id)).returning();
+    const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    // The person requested this wake themselves (Retry), which is what lifts
+    // the agent's own error status — and nothing else — at claim time.
+    const [wake] = await db.update(agentWakeupRequests)
+      .set({ requestedByActorType: "user", requestedByActorId: "queue-test-user" })
+      .where(eq(agentWakeupRequests.id, f.wake.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(erroredAgent);
+    deps.getAgentInvokability.mockResolvedValue({
+      invokable: false,
+      reason: "error",
+      message: "Agent is not invokable in its current state",
+      details: { agentId: erroredAgent.id, agentStatus: "error" },
+      invalidOrgChain: false,
+    });
+    return { ...f, manager, agent: erroredAgent, queued, wake, deps, queue: createHeartbeatQueue(db, deps) };
+  }
+
+  it("refuses a person-requested recovery once the errored agent's reporting chain went invalid", async () => {
+    const { queued, wake, deps, queue } = await erroredAgentRecoveryFixture("terminated_manager");
+    expect(await queue.claimQueuedRun(queued)).toBeNull();
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(deps.cancelRunInternal).toHaveBeenCalledExactlyOnceWith(
+      queued.id, expect.stringContaining("manager_terminated"));
+    // cancelRunInternal owns the terminal write; the claim must not touch the
+    // queued run or its wake itself.
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null, errorCode: null });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
+      .toMatchObject({ status: wake.status, runId: wake.runId });
+  });
+
+  it("still claims a person-requested recovery on an errored agent under a healthy chain", async () => {
+    const { queued, deps, queue } = await erroredAgentRecoveryFixture("healthy");
+    expect(await queue.claimQueuedRun(queued)).toMatchObject({ id: queued.id, status: "running" });
+    expect(deps.cancelRunInternal).not.toHaveBeenCalled();
+  });
+
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {
     // A claim commits a 60 s legacy controller lease that only the run's own
     // execution renews. A batch whose later claims are slow must not hold the

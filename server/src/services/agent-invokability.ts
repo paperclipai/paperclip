@@ -15,6 +15,7 @@ export type AgentInvokabilityBlockReason =
   | "paused"
   | "terminated"
   | "pending_approval"
+  | "error"
   | "unknown_status"
   | "manager_missing"
   | "manager_company_mismatch"
@@ -51,6 +52,7 @@ function statusBlockReason(status: AgentStatus): AgentInvokabilityBlockReason | 
   if (status === "paused") return "paused";
   if (status === "terminated") return "terminated";
   if (status === "pending_approval") return "pending_approval";
+  if (status === "error") return "error";
   return null;
 }
 
@@ -121,6 +123,28 @@ export async function evaluateAgentInvokabilityFromDb(
 ): Promise<AgentInvokability> {
   if (!agent || !isAgentStatusInvokable(agent.status)) return evaluateAgentInvokability(agent, []);
   return evaluateAgentInvokability(agent, await readAgentReportingChain(db, agent));
+}
+
+/**
+ * Invokability for the person-requested recovery path on an errored agent.
+ * The waiver lifts only the agent's own `error` status: a missing agent or a
+ * reporting chain that went invalid while the run sat queued still blocks
+ * dispatch, because the chain carries current execution authority.
+ */
+export function evaluateErroredAgentRecoveryInvokability(
+  agent: AgentOrgRow | null | undefined,
+  companyAgents: AgentOrgRow[],
+): AgentInvokability {
+  if (!agent || agent.status !== "error") return evaluateAgentInvokability(agent, companyAgents);
+  return evaluateAgentInvokability({ ...agent, status: "idle" }, companyAgents);
+}
+
+export async function evaluateErroredAgentRecoveryInvokabilityFromDb(
+  db: Db,
+  agent: AgentOrgRow | null | undefined,
+): Promise<AgentInvokability> {
+  if (!agent || agent.status !== "error") return evaluateAgentInvokabilityFromDb(db, agent);
+  return evaluateAgentInvokability({ ...agent, status: "idle" }, await readAgentReportingChain(db, agent));
 }
 
 export function listInvalidOrgChainDescendantIds(
