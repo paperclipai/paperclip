@@ -316,6 +316,15 @@ function makeIssueDocumentSubject(issue: Issue): DocumentSubjectConfig {
   };
 }
 
+export interface IssueDocumentEditorSurfaces {
+  list: () => ReactNode;
+  document: (key: string) => ReactNode;
+  editingKey: string | null;
+  loaded: boolean;
+  beginPanelEdit: (document: IssueDocument) => boolean;
+  openAttachmentDocument: (document: IssueDocument) => void;
+}
+
 function AccountIssueDocumentsSection({
   issue,
   subject,
@@ -335,6 +344,7 @@ function AccountIssueDocumentsSection({
   defaultAnnotationFocusedThreadIds,
   forceEditDocumentKey,
   externalReferences,
+  renderSurfaces,
 }: {
   issue?: Issue;
   subject?: DocumentSubjectConfig;
@@ -364,6 +374,7 @@ function AccountIssueDocumentsSection({
   defaultAnnotationFocusedThreadIds?: Readonly<Record<string, string>>;
   /** Force a doc into edit mode on mount (Storybook-only). */
   forceEditDocumentKey?: string | null;
+  renderSurfaces?: (surfaces: IssueDocumentEditorSurfaces) => ReactNode;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
   const queryClient = useQueryClient();
@@ -383,7 +394,13 @@ function AccountIssueDocumentsSection({
   }, [documentSubject]);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<DraftState | null>(null);
+  const [draft, setDraftState] = useState<DraftState | null>(null);
+  const draftRef = useRef<DraftState | null>(null);
+  const setDraft = useCallback((next: DraftState | null | ((current: DraftState | null) => DraftState | null)) => {
+    const value = typeof next === "function" ? next(draftRef.current) : next;
+    draftRef.current = value;
+    setDraftState(value);
+  }, []);
   const [documentConflict, setDocumentConflict] = useState<DocumentConflictState | null>(null);
   const draftOwner = useDraftOwner();
   const draftScope = draftOwner !== undefined ? `${draftOwner}:${documentSubject.id}` : null;
@@ -582,8 +599,8 @@ function AccountIssueDocumentsSection({
     setError(null);
   };
 
-  const beginEdit = (key: string) => {
-    const doc = sortedDocuments.find((entry) => entry.key === key);
+  const beginEdit = (key: string, freshDocument?: IssueDocument) => {
+    const doc = freshDocument ?? sortedDocuments.find((entry) => entry.key === key);
     if (!doc) return;
     const storedDraft = loadStoredDocumentDraft(draftScope, key);
     const conflictedDraft = documentConflict?.key === key
@@ -1119,9 +1136,9 @@ function AccountIssueDocumentsSection({
     });
   }, []);
 
-  return (
+  const render = (key?: string) => (
     <div className="space-y-3">
-      {isEmpty && !draft?.isNew ? (
+      {key ? null : isEmpty && !draft?.isNew ? (
         <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
           {extraActions}
           <Button variant="outline" size="sm" onClick={beginNewDocument} className="shrink-0">
@@ -1146,7 +1163,7 @@ function AccountIssueDocumentsSection({
 
       {error && <p className="text-xs text-destructive">{error}</p>}
 
-      {draft?.isNew && (
+      {!key && draft?.isNew && (
         <div
           className="space-y-3 rounded-lg border border-border bg-accent/10 p-3"
           onBlurCapture={handleDraftBlur}
@@ -1201,7 +1218,7 @@ function AccountIssueDocumentsSection({
         </div>
       )}
 
-      {!hasRealPlan && legacyPlanDocument ? (
+      {!key && !hasRealPlan && legacyPlanDocument ? (
         <div
           id="document-plan"
           className={cn(
@@ -1222,7 +1239,7 @@ function AccountIssueDocumentsSection({
       ) : null}
 
       <div className="space-y-3">
-        {sortedDocuments.map((doc) => {
+        {(key ? sortedDocuments.filter((doc) => doc.key === key) : sortedDocuments).map((doc) => {
           const isLocked = Boolean(doc.lockedAt);
           const activeDraft = !isLocked && draft?.key === doc.key && !draft.isNew ? draft : null;
           const activeConflict = !isLocked && documentConflict?.key === doc.key ? documentConflict : null;
@@ -1651,6 +1668,32 @@ function AccountIssueDocumentsSection({
       })()}
     </div>
   );
+  if (!renderSurfaces) return render();
+  return renderSurfaces({
+    list: render,
+    document: render,
+    editingKey: draft && !draft.isNew ? draft.key : null,
+    loaded: documents !== undefined,
+    openAttachmentDocument: (candidate) => {
+      if (!issue || candidate.issueId !== issue.id || candidate.companyId !== issue.companyId) return;
+      syncDocumentCaches(candidate);
+      invalidateIssueDocuments();
+      if (!candidate.lockedAt && !draftRef.current) beginEdit(candidate.key, candidate);
+    },
+    beginPanelEdit: (candidate) => {
+      if (!issue || !draftOwner || draftOwner === "signed-out" || draftOwner === "detached") return false;
+      const current = sortedDocuments.find((doc) => doc.key === candidate.key);
+      if (candidate.issueId !== issue.id || candidate.companyId !== issue.companyId || !candidate.latestRevisionId ||
+          candidate.lockedAt || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(candidate.key)) return false;
+      if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber ||
+          (current.latestRevisionNumber === candidate.latestRevisionNumber && current.latestRevisionId !== candidate.latestRevisionId))) return false;
+      const occupied = draftRef.current;
+      if (occupied) return !occupied.isNew && occupied.key === candidate.key;
+      syncDocumentCaches(candidate);
+      beginEdit(candidate.key, candidate);
+      return true;
+    },
+  });
 }
 
 export function IssueDocumentsSection(props: Parameters<typeof AccountIssueDocumentsSection>[0]) {
