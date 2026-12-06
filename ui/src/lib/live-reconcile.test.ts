@@ -31,6 +31,7 @@ describe("live reconcile scope", () => {
       queryKeys.health,
       queryKeys.companies.all,
       queryKeys.agents.list("company-1"),
+      ["issues", "comment-inputs", "chat-1", "batch", ["comment-1"]],
       queryKeys.projects.all("company-1"),
       ["plugins", "company-1"],
       ["instance-admin"],
