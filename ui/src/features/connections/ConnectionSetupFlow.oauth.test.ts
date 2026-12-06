@@ -5,6 +5,8 @@ import type { ToolApplication, ToolConnection } from "@paperclipai/shared";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
 import {
+  dialogOAuthBaselineFor,
+  hasDialogOAuthCompleted,
   isConnectionDefinitionUnavailable,
   isVercelConnectUnavailable,
   isMissingOAuthStateMessage,
@@ -457,5 +459,57 @@ describe("GitHub installation recovery from the sign-in window", () => {
       code: "oauth_state_expired",
       recovery: { installationUrl: "https://github.com/apps/paperclip-for-github/installations/new" },
     })).toBeNull();
+  });
+});
+
+describe("detached dialog OAuth completion proof", () => {
+  it("accepts a draft connection once it transitions to active", () => {
+    const baseline = dialogOAuthBaselineFor({
+      id: "conn-1",
+      status: "draft",
+      firstSignInPending: true,
+      config: {},
+    });
+    expect(
+      hasDialogOAuthCompleted(
+        { id: "conn-1", status: "draft", firstSignInPending: true, config: {} },
+        baseline,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      hasDialogOAuthCompleted(
+        {
+          id: "conn-1",
+          status: "active",
+          firstSignInPending: false,
+          config: { oauth: { connectedAt: "2026-01-02T00:00:00.000Z" } },
+        },
+        baseline,
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not finish an already-active reconnect before a fresh connectedAt is persisted", () => {
+    const existing = {
+      id: "conn-2",
+      status: "active" as const,
+      firstSignInPending: false,
+      config: { oauth: { connectedAt: "2026-01-01T00:00:00.000Z" } },
+    };
+    const baseline = dialogOAuthBaselineFor(existing);
+    expect(hasDialogOAuthCompleted(existing, baseline, false)).toBe(false);
+    expect(
+      hasDialogOAuthCompleted(
+        {
+          ...existing,
+          config: { oauth: { connectedAt: "2026-01-02T00:00:00.000Z" } },
+        },
+        baseline,
+        false,
+      ),
+    ).toBe(true);
+    expect(hasDialogOAuthCompleted(existing, baseline, true)).toBe(true);
   });
 });

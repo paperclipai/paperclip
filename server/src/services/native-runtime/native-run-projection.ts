@@ -128,6 +128,7 @@ export function recoveredExecutionFailureMetadata() {
 export async function projectCommittedRun(input: {
   db: Db;
   onlyWhenEffectsSettled?: boolean;
+  skipLockedRun?: boolean;
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "finishedAt" | "runtimeMode" | "nativePhase" | "nativeIssueId" | "contextSnapshot">;
   coordinator: Pick<typeof nativeRunFinalizations.$inferSelect, "resultId" | "issueId">;
 }) {
@@ -164,7 +165,7 @@ export async function projectCommittedRun(input: {
     const tx = transaction as unknown as Db;
     const [before] = await tx.select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
       nativePhase: heartbeatRuns.nativePhase, finishedAt: heartbeatRuns.finishedAt, resultJson: heartbeatRuns.resultJson })
-      .from(heartbeatRuns).where(needsRepair).for("update").limit(1);
+      .from(heartbeatRuns).where(needsRepair).for("update", input.skipLockedRun ? { skipLocked: true } : undefined).limit(1);
     if (!before) return null;
     await notifyExternalAgentSettlement(tx, { companyId: input.run.companyId, runId: input.run.id });
     await notifyNativeRecoveryNotices(tx, { companyId: input.run.companyId, runId: input.run.id });
@@ -220,6 +221,7 @@ export async function projectCommittedRun(input: {
     await emitAgentTaskRun(input.db, projected.after);
     void reportRunFailure(input.db, projected.after);
   } else if (projected && isNewTerminalRunFailure(projected.before, projected.after)) {
+    void emitAgentTaskRun(input.db, projected.after);
     void reportRunFailure(input.db, projected.after);
   }
 }
