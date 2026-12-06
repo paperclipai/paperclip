@@ -1,8 +1,55 @@
-import type { Issue, IssueStatus, IssueSummary } from "@paperclipai/shared";
+import type { Issue, IssueStatus, IssueSummary, RecentTaskRecord } from "@paperclipai/shared";
+import { RECENT_TASKS_MAX_ENTRIES } from "@paperclipai/shared";
+import { recentTasksApi } from "@/api/recentTasks";
 
+/**
+ * Sidebar Recents. The server keeps each person's list per company, so every
+ * browser and device shows the same tasks in the same order. This module holds
+ * the client mirror: the last server list, optimistic local changes that are
+ * still in flight, and display snapshots (title, status) that the navigation
+ * summaries and cached task details supply.
+ */
 export const RECENT_TASKS_UPDATED_EVENT = "paperclip:recent-tasks-updated";
-const STORAGE_PREFIX = "paperclip.recentTasks.v3:";
-const LEGACY_STORAGE_PREFIXES = ["paperclip.recentTasks.v2:", "paperclip.recentTasks:"];
+/** Asks mounted Recents to reload the server list after a change failed to save. */
+export const RECENT_TASKS_RESYNC_EVENT = "paperclip:recent-tasks-resync";
+/** One retry absorbs a brief network error before the client gives up. */
+const SAVE_RETRY_DELAY_MS = 2_000;
+
+interface RecentTasksResyncDetail {
+  storageKey: string;
+}
+
+/**
+ * A change that the server did not save must not look saved. The mirror goes
+ * back to the server list, so this tab shows what every other client shows.
+ */
+function requestResync(storageKey: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<RecentTasksResyncDetail>(RECENT_TASKS_RESYNC_EVENT, { detail: { storageKey } }));
+}
+
+class SupersededChangeError extends Error {}
+
+/**
+ * Sends a change and retries it once. The retry only runs while the change is
+ * still the latest one for its task: a newer visit or removal replaces it, and
+ * an old write must never undo the newer one.
+ */
+async function withRetry<T>(request: () => Promise<T>, isCurrent: () => boolean): Promise<T> {
+  try {
+    return await request();
+  } catch (error) {
+    if (!isCurrent()) throw error;
+    await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_DELAY_MS));
+    if (!isCurrent()) throw new SupersededChangeError();
+    return request();
+  }
+}
+/**
+ * Browser storage that held Recents before the server kept them, newest version
+ * first. Read once to import.
+ */
+const LEGACY_STORAGE_PREFIXES = ["paperclip.recentTasks.v3:", "paperclip.recentTasks.v2:", "paperclip.recentTasks:"];
 
 export interface RecentTaskEntry {
   id: string;
@@ -17,25 +64,8 @@ export interface RecentTaskEntry {
   isUnreadForMe?: boolean;
   recordedAt: number;
   // Server version of the title/status snapshot, independent of comment activity.
-  // Legacy entries have no version until a detail query refreshes them.
+  // Entries from the server list have no version until a summary refreshes them.
   snapshotUpdatedAt?: number;
-  /**
-   * A fresh visit whose read is not saved yet. The read state is what makes an
-   * opened automatic task eligible, so the entry is kept (but not shown) until
-   * the read finishes. Holds when the wait started, stored so every tab honors
-   * it. A wait older than AWAITING_READ_TTL_MS is abandoned (e.g. the tab
-   * closed before the read settled) and no longer protects the entry.
-   */
-  awaitingRead?: number;
-}
-
-/** Longest time a fresh visit may wait for its read before pruning can remove it. */
-export const AWAITING_READ_TTL_MS = 2 * 60 * 1000;
-
-function isAwaitingRead(entry: RecentTaskEntry, now: number) {
-  return typeof entry.awaitingRead === "number"
-    && Number.isFinite(entry.awaitingRead)
-    && now - entry.awaitingRead < AWAITING_READ_TTL_MS;
 }
 
 export type RecentTaskSource = Pick<
@@ -72,53 +102,52 @@ export function parseRecentActivityTimestamp(
   return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null;
 }
 
-export function getRecentTasksStorageKey(companyId: string, userId: string | null | undefined) {
-  // Old tabs still promote machine activity. Keep their writes out of v3.
-  return `${STORAGE_PREFIX}${companyId}:${userId ?? "__local_board__"}`;
+interface PendingChange {
+  /** Local time of the optimistic record; unused for removals. */
+  recordedAt: number;
+  /**
+   * The last server list fetch started before the server acknowledged this
+   * change, or null while it is in flight. A list from a fetch that started
+   * later already includes the change, so the change stops overriding it.
+   */
+  acknowledgedAfterFetch: number | null;
 }
 
-function isRecentTaskEntry(value: unknown, companyId: string): value is RecentTaskEntry {
-  if (!value || typeof value !== "object") return false;
-  const entry = value as Partial<RecentTaskEntry>;
-  return entry.companyId === companyId
-    && typeof entry.id === "string"
-    && entry.id.length > 0
-    && typeof entry.title === "string"
-    && (entry.identifier === null || typeof entry.identifier === "string")
-    && typeof entry.status === "string"
-    && typeof entry.recordedAt === "number"
-    && Number.isFinite(entry.recordedAt)
-    && (entry.snapshotUpdatedAt === undefined || (
-      typeof entry.snapshotUpdatedAt === "number" && Number.isFinite(entry.snapshotUpdatedAt)
-    ));
+interface RecentTasksScope {
+  entries: RecentTaskEntry[];
+  /** Optimistic records, by task ID. */
+  pendingRecords: Map<string, PendingChange>;
+  /** Optimistic removals, by task ID. */
+  pendingRemovals: Map<string, PendingChange>;
+  /** Counts server list fetches, so a list can be ordered against local changes. */
+  fetchCount: number;
+}
+
+const scopes = new Map<string, RecentTasksScope>();
+const importedScopes = new Set<string>();
+
+function scopeFor(storageKey: string): RecentTasksScope {
+  let scope = scopes.get(storageKey);
+  if (!scope) {
+    scope = { entries: [], pendingRecords: new Map(), pendingRemovals: new Map(), fetchCount: 0 };
+    scopes.set(storageKey, scope);
+  }
+  return scope;
+}
+
+/** Test helper: forget every client mirror. */
+export function resetRecentTasksForTests() {
+  scopes.clear();
+  importedScopes.clear();
+}
+
+/** Identifies one person's Recents for one company in this client. */
+export function getRecentTasksStorageKey(companyId: string, userId: string | null | undefined) {
+  return `${companyId}:${userId ?? "__local_board__"}`;
 }
 
 export function readRecentTasks(storageKey: string, companyId: string): RecentTaskEntry[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const keys = storageKey.startsWith(STORAGE_PREFIX)
-      ? [storageKey, ...LEGACY_STORAGE_PREFIXES.map(prefix => prefix + storageKey.slice(STORAGE_PREFIX.length))]
-      : [storageKey];
-    const raw = keys.map(key => window.localStorage.getItem(key)).find(value => value !== null);
-    const parsed = JSON.parse(raw ?? "[]") as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return normalizeRecentTasks(
-      parsed.filter((entry): entry is RecentTaskEntry => isRecentTaskEntry(entry, companyId)),
-    );
-  } catch {
-    return [];
-  }
-}
-
-export function migrateRecentTasks(storageKey: string, companyId: string) {
-  if (typeof window === "undefined") return;
-  try {
-    if (window.localStorage.getItem(storageKey) !== null) return;
-  } catch {
-    return;
-  }
-  // Persist even an empty list so an old tab cannot seed it again later.
-  writeRecentTasks(storageKey, readRecentTasks(storageKey, companyId));
+  return (scopes.get(storageKey)?.entries ?? []).filter((entry) => entry.companyId === companyId);
 }
 
 function normalizeRecentTasks(entries: RecentTaskEntry[]) {
@@ -129,27 +158,107 @@ function normalizeRecentTasks(entries: RecentTaskEntry[]) {
       if (seen.has(entry.id)) return false;
       seen.add(entry.id);
       return true;
-    });
+    })
+    .slice(0, RECENT_TASKS_MAX_ENTRIES);
 }
 
-function publishRecentTasks(storageKey: string, entries: RecentTaskEntry[]) {
+function sameEntries(left: RecentTaskEntry[], right: RecentTaskEntry[]) {
+  return left.length === right.length && left.every((entry, index) => entry === right[index]);
+}
+
+function writeRecentTasks(storageKey: string, entries: RecentTaskEntry[]) {
+  const scope = scopeFor(storageKey);
+  const normalized = normalizeRecentTasks(entries);
+  if (sameEntries(scope.entries, normalized)) return;
+  scope.entries = normalized;
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent<RecentTasksUpdatedDetail>(RECENT_TASKS_UPDATED_EVENT, {
-    detail: { storageKey, entries },
+    detail: { storageKey, entries: normalized },
   }));
 }
 
-export function writeRecentTasks(storageKey: string, entries: RecentTaskEntry[]) {
-  if (typeof window === "undefined") return;
-  const normalized = normalizeRecentTasks(entries);
-  try {
-    const serialized = JSON.stringify(normalized);
-    if (window.localStorage.getItem(storageKey) === serialized) return;
-    window.localStorage.setItem(storageKey, serialized);
-  } catch {
-    // The in-tab event still keeps mounted navigation current for this session.
+function placeholderEntry(companyId: string, issueId: string, recordedAt: number): RecentTaskEntry {
+  // The navigation summary supplies title and status before the row is shown.
+  return { id: issueId, companyId, title: "", identifier: null, status: "todo", recordedAt };
+}
+
+/** Call when a server list fetch starts; pass the result to applyServerRecentTasks. */
+export function beginRecentTasksFetch(storageKey: string) {
+  const scope = scopeFor(storageKey);
+  scope.fetchCount += 1;
+  return scope.fetchCount;
+}
+
+function settledBy(change: PendingChange, fetchToken: number) {
+  return change.acknowledgedAfterFetch !== null && change.acknowledgedAfterFetch < fetchToken;
+}
+
+/**
+ * Replaces the mirror with the server list. Snapshots already known for a task
+ * are kept, and local changes that the list cannot include yet stay applied.
+ * `fetchToken` comes from beginRecentTasksFetch when the list request started.
+ */
+export function applyServerRecentTasks(
+  storageKey: string,
+  companyId: string,
+  records: ReadonlyArray<RecentTaskRecord>,
+  fetchToken = Number.POSITIVE_INFINITY,
+) {
+  const scope = scopeFor(storageKey);
+  for (const [issueId, change] of scope.pendingRecords) {
+    if (settledBy(change, fetchToken)) scope.pendingRecords.delete(issueId);
   }
-  publishRecentTasks(storageKey, normalized);
+  for (const [issueId, change] of scope.pendingRemovals) {
+    if (settledBy(change, fetchToken)) scope.pendingRemovals.delete(issueId);
+  }
+  const known = new Map(scope.entries.map((entry) => [entry.id, entry]));
+  const next = new Map<string, RecentTaskEntry>();
+  for (const record of records) {
+    if (scope.pendingRemovals.has(record.issueId)) continue;
+    const recordedAt = new Date(record.recordedAt).getTime();
+    if (!Number.isFinite(recordedAt)) continue;
+    const existing = known.get(record.issueId);
+    const entry = existing
+      ? (existing.recordedAt === recordedAt ? existing : { ...existing, recordedAt })
+      : placeholderEntry(companyId, record.issueId, recordedAt);
+    next.set(record.issueId, entry);
+  }
+  for (const [issueId, { recordedAt }] of scope.pendingRecords) {
+    const existing = next.get(issueId) ?? known.get(issueId);
+    const entry = existing ?? placeholderEntry(companyId, issueId, recordedAt);
+    next.set(issueId, entry.recordedAt >= recordedAt ? entry : { ...entry, recordedAt });
+  }
+  writeRecentTasks(storageKey, [...next.values()]);
+}
+
+function trackRecord(storageKey: string, companyId: string, issueId: string, recordedAt: number, touch: boolean) {
+  const scope = scopeFor(storageKey);
+  const change: PendingChange = { recordedAt, acknowledgedAfterFetch: null };
+  scope.pendingRecords.set(issueId, change);
+  scope.pendingRemovals.delete(issueId);
+  const settle = (record: RecentTaskRecord | null, failed: boolean) => {
+    if (scope.pendingRecords.get(issueId) !== change) return;
+    // The next list fetch decides a failed record.
+    if (failed) {
+      scope.pendingRecords.delete(issueId);
+      requestResync(storageKey);
+      return;
+    }
+    change.acknowledgedAfterFetch = scope.fetchCount;
+    // Adopt server time so the order matches every other client.
+    const serverAt = record ? new Date(record.recordedAt).getTime() : NaN;
+    if (!Number.isFinite(serverAt)) return;
+    change.recordedAt = serverAt;
+    writeRecentTasks(storageKey, scope.entries.map((entry) =>
+      entry.id === issueId && entry.recordedAt !== serverAt ? { ...entry, recordedAt: serverAt } : entry));
+  };
+  void withRetry(
+    () => recentTasksApi.record(companyId, { issueId, touch }),
+    () => scope.pendingRecords.get(issueId) === change,
+  ).then(
+    (response) => settle(response?.entry ?? null, false),
+    () => settle(null, true),
+  );
 }
 
 type TaskSnapshot = Omit<IssueSummary, "externalConversationState"> & Pick<Issue, "externalConversationState">;
@@ -184,22 +293,27 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
   };
 }
 
+/**
+ * Records a task in Recents. With `recordedAt` (an explicit visit or action)
+ * the task moves to the top on every client. Without it, the task is only added
+ * below existing history when it is not there yet, and its snapshot refreshes.
+ */
 export function recordRecentTask(
   issue: RecentTaskSource,
   userId: string | null | undefined,
   recordedAt?: number,
-  options?: { awaitingRead?: boolean },
 ) {
   if (!isEligibleRecentTask(issue)) return;
   const storageKey = getRecentTasksStorageKey(issue.companyId, userId);
   const current = readRecentTasks(storageKey, issue.companyId);
   const existing = current.find((candidate) => candidate.id === issue.id);
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
-  // Passive opens never re-sort an existing entry. When seeding an unseen task
-  // passively, place it chronologically by its latest activity timestamp (or
-  // below existing history when no valid timestamp is available). Only explicit
-  // local user actions advance recency via `recordedAt`.
-  const activityAt = recordedAt !== undefined && Number.isFinite(recordedAt)
+  const touch = recordedAt !== undefined && Number.isFinite(recordedAt);
+  // Passive opens never re-sort an existing entry. An unseen task seeded
+  // passively goes where its latest activity puts it (or below existing
+  // history when that is unknown); the server confirms the time it chose.
+  // Only explicit user actions advance recency via `recordedAt`.
+  const activityAt = touch
     ? recordedAt
     : existing?.recordedAt
       ?? parseRecentActivityTimestamp(issue.lastActivityAt)
@@ -217,12 +331,8 @@ export function recordRecentTask(
     recordedAt: activityAt,
     ...(Number.isFinite(snapshotUpdatedAt) ? { snapshotUpdatedAt } : {}),
   };
-  const entry: RecentTaskEntry = {
-    ...snapshot,
-    // A comment can promote activity even when its task details are stale.
-    recordedAt: Math.max(activityAt, snapshot.recordedAt),
-    ...(options?.awaitingRead ? { awaitingRead: Date.now() } : {}),
-  };
+  const entry: RecentTaskEntry = { ...snapshot, recordedAt: Math.max(activityAt, snapshot.recordedAt) };
+  if (touch || !existing) trackRecord(storageKey, issue.companyId, issue.id, entry.recordedAt, touch);
   if (
     existing
     && existing.title === entry.title
@@ -233,7 +343,6 @@ export function recordRecentTask(
     && sameBlockerAttention(existing.blockerAttention, entry.blockerAttention)
     && existing.recordedAt === entry.recordedAt
     && existing.snapshotUpdatedAt === entry.snapshotUpdatedAt
-    && existing.awaitingRead === entry.awaitingRead
   ) return;
 
   writeRecentTasks(
@@ -260,39 +369,32 @@ export function recordStartedRoutineRunTask(
   const current = readRecentTasks(storageKey, companyId);
   const existing = current.find((candidate) => candidate.id === issueId);
   if (existing && existing.recordedAt >= recordedAt) return;
+  trackRecord(storageKey, companyId, issueId, recordedAt, true);
   const entry: RecentTaskEntry = existing
     ? { ...existing, recordedAt }
-    : { id: issueId, companyId, title: "", identifier: null, status: "todo", recordedAt };
+    : placeholderEntry(companyId, issueId, recordedAt);
   writeRecentTasks(storageKey, [entry, ...current.filter((candidate) => candidate.id !== issueId)]);
 }
 
-export function pruneRecentTasks(
-  storageKey: string,
-  companyId: string,
-  removeIds: ReadonlySet<string>,
-) {
-  if (removeIds.size === 0) return;
-  const current = readRecentTasks(storageKey, companyId);
-  // A visit waiting for its read cannot be judged yet; the read decides it.
-  // An abandoned wait expires so a deleted or inaccessible task is not kept.
-  const now = Date.now();
-  const next = current.filter((entry) => isAwaitingRead(entry, now) || !removeIds.has(entry.id));
-  if (next.length !== current.length) writeRecentTasks(storageKey, next);
-}
-
-/**
- * Ends the wait that a fresh visit started. Call it when the visit's read
- * settles; the next navigation summary then shows or prunes the entry.
- */
-export function settleRecentTaskVisit(companyId: string, issueId: string, userId: string | null | undefined) {
+/** Removes a task from Recents on every client. */
+export function removeRecentTask(companyId: string, issueId: string, userId: string | null | undefined) {
   const storageKey = getRecentTasksStorageKey(companyId, userId);
-  const current = readRecentTasks(storageKey, companyId);
-  if (!current.some((entry) => entry.id === issueId && entry.awaitingRead !== undefined)) return;
-  writeRecentTasks(storageKey, current.map((entry) => {
-    if (entry.id !== issueId) return entry;
-    const { awaitingRead: _awaitingRead, ...settled } = entry;
-    return settled;
-  }));
+  const scope = scopeFor(storageKey);
+  scope.pendingRecords.delete(issueId);
+  const change: PendingChange = { recordedAt: 0, acknowledgedAfterFetch: null };
+  scope.pendingRemovals.set(issueId, change);
+  writeRecentTasks(storageKey, scope.entries.filter((entry) => entry.id !== issueId));
+  void withRetry(
+    () => recentTasksApi.remove(companyId, issueId),
+    () => scope.pendingRemovals.get(issueId) === change,
+  ).then(
+    () => { if (scope.pendingRemovals.get(issueId) === change) change.acknowledgedAfterFetch = scope.fetchCount; },
+    () => {
+      if (scope.pendingRemovals.get(issueId) !== change) return;
+      scope.pendingRemovals.delete(issueId);
+      requestResync(storageKey);
+    },
+  );
 }
 
 export function updateRecentTaskSnapshots(
@@ -311,4 +413,68 @@ export function updateRecentTaskSnapshots(
     return nextEntry;
   });
   if (changed) writeRecentTasks(storageKey, next);
+}
+
+function legacyStorageKeys(companyId: string, userId: string | null | undefined) {
+  const suffix = `${companyId}:${userId ?? "__local_board__"}`;
+  return LEGACY_STORAGE_PREFIXES.map((prefix) => prefix + suffix);
+}
+
+function readLegacyRecords(companyId: string, keys: string[]) {
+  const latest = new Map<string, number>();
+  for (const key of keys) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(window.localStorage.getItem(key) ?? "[]");
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+    for (const value of parsed) {
+      if (!value || typeof value !== "object") continue;
+      const entry = value as Partial<RecentTaskEntry>;
+      if (entry.companyId !== companyId || typeof entry.id !== "string" || !entry.id) continue;
+      // Passive candidates were stored with times at or below zero.
+      const recordedAt = typeof entry.recordedAt === "number" && Number.isFinite(entry.recordedAt) && entry.recordedAt > 0
+        ? entry.recordedAt : 1;
+      if ((latest.get(entry.id) ?? -Infinity) < recordedAt) latest.set(entry.id, recordedAt);
+    }
+  }
+  return [...latest.entries()]
+    .sort((left, right) => right[1] - left[1])
+    .slice(0, RECENT_TASKS_MAX_ENTRIES)
+    .map(([issueId, recordedAt]) => ({ issueId, recordedAt: new Date(recordedAt).toISOString() }));
+}
+
+/**
+ * Imports the Recents that this browser kept before the server stored them,
+ * then removes the browser copy. Returns the server list after the import, or
+ * null when there was nothing to import.
+ */
+export async function importLegacyRecentTasks(companyId: string, userId: string | null | undefined) {
+  const storageKey = getRecentTasksStorageKey(companyId, userId);
+  if (typeof window === "undefined" || importedScopes.has(storageKey)) return null;
+  importedScopes.add(storageKey);
+  const keys = legacyStorageKeys(companyId, userId);
+  let present: string[];
+  try {
+    present = keys.filter((key) => window.localStorage.getItem(key) !== null);
+  } catch {
+    return null;
+  }
+  if (present.length === 0) return null;
+  // Only the newest version is the browser's history. Older keys may hold
+  // writes from tabs of earlier releases that promoted machine activity.
+  const entries = readLegacyRecords(companyId, present.slice(0, 1));
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const valid = entries.filter((entry) => UUID.test(entry.issueId));
+  try {
+    const result = valid.length ? await recentTasksApi.importEntries(companyId, { entries: valid }) : null;
+    for (const key of present) window.localStorage.removeItem(key);
+    return result;
+  } catch {
+    // Keep the browser copy so a later visit can try again.
+    importedScopes.delete(storageKey);
+    return null;
+  }
 }

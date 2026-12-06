@@ -1,3 +1,4 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
@@ -13,7 +14,8 @@ import { createConnectionCredentialValidation } from "./tool-access/connections/
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
-import { createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
+import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
+import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
 import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
 export { classifyRisk, isGmailToolPermanentlyBlocked, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
@@ -63,7 +65,7 @@ import { createConnectionTokenBroker } from "./tool-access/token-broker/service.
 import { createToolProfileService } from "./tool-access/profiles/service.js";
 import { createToolProfileResolver } from "./tool-access/profiles/resolution.js";
 import { toProfile, toProfileEntry, toProfileBinding } from "./tool-access/profiles/projection.js";
-import { lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
+import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
 export { lockToolConnectionRuntimeInputs } from "./tool-access/assignment-locks.js";
 import type { ActorInfo } from "./tool-access/types.js";
 import { normalizeKey, connectionUid } from "./tool-access/identifiers.js";
@@ -749,6 +751,12 @@ export function toolAccessService(
   const { assertOAuthEndpointUrl, safeOAuthEndpointUrl } = createOAuthEndpointPolicy(allowPrivateRemoteEndpoints);
   const { oauthEndpointsForConnection, discoverOAuthEndpoints, preflightConnectionMetadata } = createOAuthDiscovery({
     fetchRemoteHttpUrl, assertRemoteEndpointAllowed, assertOAuthEndpointUrl, safeOAuthEndpointUrl,
+  });
+  const probeGenericMcpEndpoint = createGenericMcpProbe({
+    assertRemoteEndpointAllowed,
+    requestRemoteHttpEndpoint,
+    discoverOAuthEndpoints,
+    remoteHttpEndpointLookup: options.remoteHttpEndpointLookup,
   });
   const { requestOAuthClientRegistration, exchangeOAuthToken } = createOAuthClientProtocol({
     fetchRemoteHttpUrl, assertOAuthEndpointUrl,
@@ -1992,6 +2000,20 @@ export function toolAccessService(
       existingApplication = null;
       retainedConnection = undefined;
     }
+    // Removal ends that connection. Its creator, grants, and deletion and
+    // revocation history stay on the archived row. Only an explicit reconnect
+    // of that row revives it. A fresh gallery click or "add another
+    // connection" for the same app creates a new connection, so another
+    // member never inherits the removed one's identity. An app named
+    // explicitly for a personal identity stays a reconnect of that identity,
+    // so the fixed personal-owner check below still applies to it.
+    if (
+      !requestedResumeConnection &&
+      retainedConnection?.status === "archived" &&
+      !(input.applicationId && retainedConnection.credentialPolicy === "per_user")
+    ) {
+      retainedConnection = undefined;
+    }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
     if (!existingApplication) {
@@ -2012,6 +2034,9 @@ export function toolAccessService(
           and(
             eq(toolConnections.companyId, companyId),
             eq(toolConnections.applicationId, existingApplication.id),
+            // A removed connection does not hold its name: the replacement
+            // for a removed connection keeps the app's plain name.
+            ne(toolConnections.status, "archived"),
           ),
         );
       name = nextAvailableConnectionName(
@@ -2026,13 +2051,9 @@ export function toolAccessService(
           ? "agent"
           : "organization"
       : null;
-    // An explicit resume/application reconnect continues the retained identity.
-    // A fresh gallery connect may still reuse an archived non-personal row for
-    // stable history, but an explicit Access choice is a new identity
-    // decision and must replace the archived policy. Without this distinction,
-    // removing a dedicated-agent connection and reconnecting the default personal
-    // account leaves `per_agent` behind and the OAuth callback cannot persist its
-    // user grant.
+    // An explicit resume or reconnect continues the retained identity. A fresh
+    // connect that only recovered an interrupted draft is a new identity
+    // decision: an explicit Access choice replaces the draft's policy.
     const retainsIdentity = Boolean(
       retainedConnection &&
       (retainedConnection.status === "draft" ||
@@ -2298,6 +2319,26 @@ export function toolAccessService(
             : {}),
         }
       : {};
+    const retainedCustomMcpHasSavedProfile = Boolean(
+      !galleryEntry
+      && retainedConnection
+      && retainedConnection.status !== "archived"
+      && (
+        retainedConnection.status === "active"
+        || asRecord(retainedConnection.config).mcpPreserveAccess === true
+        || (retainedConnection.status === "draft" && connectionHasOAuthCredential(retainedConnection, []))
+      )
+      && (await db
+        .select({ id: toolProfiles.id })
+        .from(toolProfiles)
+        .where(
+          and(
+            eq(toolProfiles.companyId, companyId),
+            eq(toolProfiles.profileKey, `app:${retainedConnection.id}`),
+          ),
+        )
+        .limit(1))[0],
+    );
     let config: Record<string, unknown> = galleryEntry
       ? {
           ...baseConfig,
@@ -2346,6 +2387,7 @@ export function toolAccessService(
           ...preservedAccessMarkers,
           quarantineNewEntries: false,
           unverifiedServer: true,
+          ...(retainedCustomMcpHasSavedProfile ? { mcpPreserveAccess: true } : {}),
           // Peer tool prefix, fixed when the identity is created. A retained
           // identity keeps whatever it had, so tool names that saved rules and
           // approvals refer to never change on reconnect or rename.
@@ -2708,9 +2750,8 @@ export function toolAccessService(
         ...credentialRefs,
         ...credentialSecretRefs,
       ]);
-      // Reconnecting an app revives its most recent archived connection instead
-      // of inserting a fresh row: keeps the connection id (and its activity
-      // history) stable and avoids the unique (company, name) constraint.
+      // An explicit reconnect revives the archived connection it names, and a
+      // resumed draft keeps its row. Everything else inserts a fresh row.
       // A personal credential never becomes the connection's shared secret: the
       // row carries the header shape only, and the secret refs go to the user
       // grant below. `ensureDefaultOrganizationGrant` copies this list, so
@@ -3426,27 +3467,39 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
-    if (connection.config.mcpPreserveAccess === true && isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)) {
+    const preservesCustomMcpAccess =
+      connection.config.mcpPreserveAccess === true
+      && connection.transport === "mcp_remote"
+      && !connection.config.sourceTemplateKey;
+    if (
+      connection.config.mcpPreserveAccess === true
+      && (
+        isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
+        || preservesCustomMcpAccess
+      )
+    ) {
       const [profile] = await db.select().from(toolProfiles).where(and(
         eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
       )).limit(1);
-      if (!profile) throw conflict("The saved connection permissions could not be found");
-      const config = { ...connection.config };
-      delete config.mcpPreserveAccess;
-      const updated = await db.transaction(async (tx) => {
-        await tx.select({ id: toolApplications.id }).from(toolApplications)
-          .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
-          .for("update");
-        await notifyGitHubCredentialChange(tx, connection);
-        await notifyToolConnectionHealth(tx, connection);
-        const [row] = await tx.update(toolConnections).set({ config, transportConfig: config, status: "active", enabled: true, ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}), updatedAt: new Date() })
-          .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId))).returning();
-        await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
-        return row;
-      });
-      const details = await profileDetails(profile.id, companyId);
-      const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
-      return { connection: toConnection(updated), profile: toProfile(profile), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+      if (profile || !preservesCustomMcpAccess) {
+        if (!profile) throw conflict("The saved connection permissions could not be found");
+        const config = { ...connection.config };
+        delete config.mcpPreserveAccess;
+        const updated = await db.transaction(async (tx) => {
+          await tx.select({ id: toolApplications.id }).from(toolApplications)
+            .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
+            .for("update");
+          await notifyGitHubCredentialChange(tx, connection);
+          await notifyToolConnectionHealth(tx, connection);
+          const [row] = await tx.update(toolConnections).set({ config, transportConfig: config, status: "active", enabled: true, ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}), updatedAt: new Date() })
+            .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId))).returning();
+          await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
+          return row;
+        });
+        const details = await profileDetails(profile.id, companyId);
+        const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
+        return { connection: toConnection(updated), profile: toProfile(profile), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+      }
     }
     const enabledIds = [
       ...new Set([
@@ -3545,6 +3598,7 @@ export function toolAccessService(
         )
         .for("update");
       if (!lockedConnection) throw notFound("Tool connection not found");
+      await lockConnectionManagedProfiles(tx, companyId, connection.id);
       const [existingProfile] = await tx
         .select()
         .from(toolProfiles)
@@ -3554,7 +3608,7 @@ export function toolAccessService(
             eq(toolProfiles.profileKey, profileKey),
           ),
         )
-        .limit(1).for("no key update");
+        .limit(1);
       await lockManagedAppPolicies(tx, companyId, connection.id);
       const existingBindings = existingProfile ? await tx.select().from(toolProfileBindings)
         .where(and(eq(toolProfileBindings.companyId, companyId), eq(toolProfileBindings.profileId, existingProfile.id))) : [];
@@ -3822,8 +3876,8 @@ export function toolAccessService(
               ? '{"agentAccessConfigured":true,"mcpAgentAccessConfigured":true}'
               : '{"agentAccessConfigured":true}';
             return {
-              config: sql`${toolConnections.config} || ${accessMarker}::jsonb`,
-              transportConfig: sql`${toolConnections.transportConfig} || ${accessMarker}::jsonb`,
+              config: sql`(${toolConnections.config} - 'mcpPreserveAccess') || ${accessMarker}::jsonb`,
+              transportConfig: sql`(${toolConnections.transportConfig} - 'mcpPreserveAccess') || ${accessMarker}::jsonb`,
             };
           })() : {}),
           ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
@@ -5007,12 +5061,16 @@ export function toolAccessService(
       companyId?: string,
       viewerUserId?: string,
     ): Promise<ToolConnection> => {
-      const connection = toConnection(
-        await getConnectionRow(connectionId, companyId),
-      );
+      const row = await getConnectionRow(connectionId, companyId);
+      const connection = toConnection(row);
       connection.installs = await listConnectionInstalls(
         connection.id,
         connection.companyId,
+      );
+      await firstSignInDrafts.annotateFirstSignInPending(
+        row.companyId,
+        [row],
+        [connection],
       );
       await annotateAiGrantHealth([connection]);
       await annotateGitHubAuthorization([connection], viewerUserId);
@@ -5092,6 +5150,7 @@ export function toolAccessService(
             return rows;
           })
         : await writeToolConnectionHealthChange(db, existing, async tx => {
+            if (existing.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, existing.companyId);
             if (input.enabled !== undefined || input.status !== undefined || input.config !== undefined || input.transportConfig !== undefined || input.credentialSecretRefs !== undefined || input.credentialRefs !== undefined) {
               await notifyGitHubCredentialChange(tx, existing);
               await notifyGitHubCredentialChange(tx, { companyId: existing.companyId, config });
@@ -5255,6 +5314,8 @@ export function toolAccessService(
       const connection = await getConnectionRow(connectionId, companyId);
       return toConnection(connection);
     },
+
+    probeGenericMcpEndpoint,
 
     ensureNoDuplicateNameError: (error: unknown) => {
       const maybeRecord =

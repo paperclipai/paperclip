@@ -25,6 +25,7 @@ import {
   type ToolConnection,
   type ToolConnectionCreateCapabilities,
   connectToolAppSchema,
+  probeGenericMcpSchema,
   createMachineSignInSchema,
   testMachineSignInSchema,
   rotateMachineSignInSchema,
@@ -1136,6 +1137,28 @@ function connectorEnrollmentPrincipal(req: Request): string {
     }
   });
 
+  router.post(
+    "/companies/:companyId/tools/apps/probe-mcp",
+    managementGuard("connections:configure", "POST /companies/:companyId/tools/apps/probe-mcp"),
+    validate(probeGenericMcpSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertToolAppMutationAccess(req, companyId);
+      assertNotThisPaperclip(req, req.body.link);
+      let redirectUri: string | null = null;
+      try {
+        redirectUri = oauthRedirectUri(req, true);
+      } catch {
+        redirectUri = null;
+      }
+      const result = await svc.probeGenericMcpEndpoint(companyId, {
+        link: req.body.link,
+        redirectUri,
+      });
+      res.json(result);
+    },
+  );
+
   // Machine sign-in (MCP OAuth client credentials): organization connections
   // that authenticate as a registered client, with no person signing in.
   router.post("/companies/:companyId/tools/machine-sign-in", managementGuard("connections:configure", "POST /companies/:companyId/tools/machine-sign-in"), validate(createMachineSignInSchema), async (req, res) => {
@@ -1475,6 +1498,20 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
         ? callbackError.details as Record<string, unknown>
         : null;
+      const cloudCallbackCode = typeof details?.code === "string"
+        ? details.code
+        : callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed";
+      const cloudCallbackStatus = callbackError instanceof HttpError ? callbackError.status : 500;
+      logger.error(
+        {
+          err: callbackError,
+          connectionId: pendingState.connectionId,
+          companyId: pendingState.companyId,
+          code: cloudCallbackCode,
+          status: cloudCallbackStatus,
+        },
+        "Cloud OAuth callback failed",
+      );
       await logActivity(db, {
         companyId: pendingState.companyId,
         actorType: "user",
@@ -1483,10 +1520,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
         entityType: "tool_connection",
         entityId: pendingState.connectionId,
         details: {
-          code: typeof details?.code === "string"
-            ? details.code
-            : callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed",
-          status: callbackError instanceof HttpError ? callbackError.status : 500,
+          code: cloudCallbackCode,
+          status: cloudCallbackStatus,
           message: callbackError instanceof HttpError
             ? callbackError.message
             : "OAuth callback failed unexpectedly.",
@@ -1695,6 +1730,17 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const callbackProviderError = safeOAuthProviderErrorCode(details?.providerError);
       const callbackFailureCode = callbackErrorCode
         ?? (callbackError instanceof HttpError ? `oauth_callback_http_${callbackError.status}` : "oauth_callback_failed");
+      logger.error(
+        {
+          err: callbackError,
+          connectionId: pendingState.connectionId,
+          companyId: pendingState.companyId,
+          code: callbackFailureCode,
+          ...(callbackProviderError ? { providerError: callbackProviderError } : {}),
+          status: callbackError instanceof HttpError ? callbackError.status : 500,
+        },
+        "OAuth callback failed",
+      );
       await logActivity(db, {
         companyId: pendingState.companyId,
         actorType: "user",

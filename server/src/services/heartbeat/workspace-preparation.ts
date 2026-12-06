@@ -737,7 +737,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       .filter((id): id is string => Boolean(id)))],
     recoverPluginTask: !priorVerificationLease && !portablePreparationLeaseId &&
       !(retryCandidate && restartRecovery?.kind === "bootstrap_incomplete") &&
-      (restartRecovery?.kind === "resume_dead_runner" || restartRecovery?.kind === "bootstrap_incomplete"),
+      (restartRecovery?.kind === "resume_dead_runner" || restartRecovery?.kind === "bootstrap_incomplete" ||
+        (Boolean(runOptions.nativeLeaseOwner) && !restartRecovery)),
     issueId: issueId ?? null,
     heartbeatRunId: run.id,
     agentId: agent.id,

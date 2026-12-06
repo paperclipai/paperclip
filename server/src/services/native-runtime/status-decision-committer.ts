@@ -8,7 +8,6 @@ import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
@@ -1181,6 +1180,16 @@ async function materializeDecisionEffect(input: {
           ),
         );
     }
+    const [existingRun] = await input.tx
+      .select({ resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.id, input.runId),
+          eq(heartbeatRuns.companyId, input.companyId),
+        ),
+      )
+      .for("update");
     await notifyExternalAgentSettlement(input.tx, { companyId: input.companyId, runId: input.runId });
     await notifyInstructionCollection(input.tx, { companyId: input.companyId, runId: input.runId });
     await notifyCancelledWorkspacePreservation(input.tx, { companyId: input.companyId, runId: input.runId });
@@ -1190,6 +1199,21 @@ async function materializeDecisionEffect(input: {
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
+        // Stamp the cancellation with attribution, like every other
+        // run-cancellation write. Without an errorCode and a resultJson
+        // marker the terminalised run is indistinguishable from agent
+        // stranding, and recovery can re-wake an agent that a status
+        // decision deliberately stopped.
+        errorCode: "native_cancelled_continuations",
+        error: "Cancelled by native status decision (cancel_continuations)",
+        resultJson: {
+          ...(existingRun?.resultJson ?? {}),
+          stopReason: "cancelled",
+          cancelledByActorType: "system",
+          cancelledByActorId: "native-status-committer",
+          cancelledWakeRequestIds: wakeRows.map((row) => row.id),
+          cancelledInteractionIds: interactionRows.map((row) => row.id),
+        },
         finishedAt: new Date(),
         updatedAt: new Date(),
       })
@@ -1201,6 +1225,25 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    await persistActivity(input.tx, {
+      companyId: input.companyId,
+      actorType: "system",
+      actorId: "native-status-committer",
+      action: "heartbeat.cancelled",
+      entityType: "heartbeat_run",
+      entityId: run.id,
+      agentId: run.agentId,
+      runId: run.id,
+      issueId: input.issue.id,
+      details: {
+        source: "native_status_decision",
+        decisionId: input.decisionId,
+        stopReason: "cancelled",
+        errorCode: "native_cancelled_continuations",
+        cancelledWakeRequestIds: wakeRows.map((row) => row.id),
+        cancelledInteractionIds: interactionRows.map((row) => row.id),
+      },
+    });
     input.terminalRunsToEmit?.push(run);
     return {
       effectKind: effect.kind,
@@ -1786,9 +1829,6 @@ export async function commitNativeStatusDecision(input: {
     const [originRun] = await tx.select({
       agentId: heartbeatRuns.agentId,
       responsibleUserId: heartbeatRuns.responsibleUserId,
-      driverKind: heartbeatRuns.driverKind,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
-      runnerProfileJson: heartbeatRuns.runnerProfileJson,
     }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     if (input.requireReassessmentSource) {
@@ -1917,30 +1957,6 @@ export async function commitNativeStatusDecision(input: {
           assigneeUserId: assessedUserId, texts: [input.decision.unblockDescriptor!.action], lock: true });
       } catch (error) {
         if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
-        throw error;
-      }
-    }
-    if (input.decision.handoffAgentId) {
-      try {
-        const handoff = await evaluateBlockerAgentHandoff(tx as unknown as Db, {
-          companyId: input.companyId,
-          issue,
-          runId: input.runId,
-          actorAgentId: originRun?.agentId ?? null,
-          responsibleUserId: originRun?.responsibleUserId ?? null,
-          driverKind: originRun?.driverKind ?? null,
-          contextSnapshot: originRun?.contextSnapshot,
-          runnerProfileJson: originRun?.runnerProfileJson,
-          targetAgentId: input.decision.handoffAgentId,
-          unblockAction: input.decision.unblockDescriptor?.action ?? "",
-          requireTaskOwner: true,
-          lockSources: true,
-        });
-        if (!handoff.allowed) throw new NativeStatusRaceError();
-      } catch (error) {
-        if (error instanceof NativeStatusRaceError || record(error).code === "55P03" || record(record(error).cause).code === "55P03") {
-          throw new NativeStatusRaceError();
-        }
         throw error;
       }
     }
@@ -2472,11 +2488,6 @@ export async function commitNativeStatusDecision(input: {
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,
-          // A blocker naming another agent hands it the task, so its blocker
-          // wake is delivered. Only the reporting assignee can hand it off.
-          ...(input.decision.handoffAgentId && !issue.assigneeUserId &&
-            originRun?.agentId && issue.assigneeAgentId === originRun.agentId
-            ? { assigneeAgentId: input.decision.handoffAgentId } : {}),
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2763,6 +2774,41 @@ export async function commitNativeStatusDecision(input: {
         toStatus: input.decision.toStatus,
         reasonCode,
         effectCount: materialized.length,
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId
+          ? {
+              previousAssigneeAgentId: issue.assigneeAgentId,
+              assigneeAgentId: updated.assigneeAgentId,
+            }
+          : {}),
+        ...(updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              previousAssigneeUserId: issue.assigneeUserId,
+              assigneeUserId: updated.assigneeUserId,
+            }
+          : {}),
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId ||
+        updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              changes: {
+                ...(updated.assigneeAgentId !== issue.assigneeAgentId
+                  ? {
+                      assigneeAgentId: {
+                        from: issue.assigneeAgentId,
+                        to: updated.assigneeAgentId,
+                      },
+                    }
+                  : {}),
+                ...(updated.assigneeUserId !== issue.assigneeUserId
+                  ? {
+                      assigneeUserId: {
+                        from: issue.assigneeUserId,
+                        to: updated.assigneeUserId,
+                      },
+                    }
+                  : {}),
+              },
+            }
+          : {}),
       },
     });
     publications.push(publication);

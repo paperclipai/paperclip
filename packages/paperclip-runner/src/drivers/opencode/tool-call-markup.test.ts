@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { containsToolCallMarkup, controlTokenStart, visibleBeforeModelScaffolding, visibleBeforeToolCallMarkup } from "./tool-call-markup.js";
+import { containsToolCallMarkup, controlTokenStart, toolCallMarkupNames, visibleBeforeModelScaffolding, visibleBeforeToolCallMarkup } from "./tool-call-markup.js";
 
 const dsml = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"paperclip_paperclip_finish\">\n<｜DSML｜ parameter name=\"summary\" string=\"true\">Done.</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
 const markupForms = {
@@ -109,5 +109,27 @@ describe("model control tokens", () => {
       shown = visible;
     }
     expect(shown).toBe("Riley changed it.");
+  });
+});
+
+describe("textual call names", () => {
+  it.each([
+    ["recorded DSML block", dsml, ["paperclip_paperclip_finish"]],
+    ["function_calls wrapper", markupForms["function_calls wrapper"], ["paperclip_finish"]],
+    ["tool_call wrapper", markupForms["tool_call wrapper"], ["paperclip_finish"]],
+    ["two DSML calls", `${dsml}\n<｜DSML｜ invoke name="paperclip_call_assigned_tool">\n</｜DSML｜ invoke>`, ["paperclip_paperclip_finish", "paperclip_call_assigned_tool"]],
+    ["closing tags only", markupForms["closing DSML tags only"], []],
+  ] as const)("reads every call in %s", (_label, markup, names) => {
+    expect(toolCallMarkupNames(markup)).toEqual(names);
+  });
+
+  it.each([
+    ["DeepSeek call tokens", markupForms["DeepSeek call tokens"]],
+    ["ASCII call tokens", markupForms["ASCII call tokens"]],
+    // An unreadable work call must not hide behind a readable completion call.
+    ["call tokens before a DSML finish", `<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>bash\n${dsml}`],
+    ["an invoke without a name", "<function_calls>\n<invoke>\n</invoke>\n</function_calls>"],
+  ])("returns null when a call in %s cannot be read", (_label, markup) => {
+    expect(toolCallMarkupNames(markup)).toBeNull();
   });
 });
