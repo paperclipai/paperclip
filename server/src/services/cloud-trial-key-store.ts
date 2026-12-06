@@ -1,9 +1,9 @@
-import { createPrivateKey, sign } from "node:crypto";
 import {
   CLOUD_TRIAL_DEFAULT_LIMIT_USD_CENTS,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   DEFAULT_ONBOARDING_VARIANT,
+  FAST_RESPONSE_DEFAULT_MODEL,
   FREE_INFERENCE_ONBOARDING_VARIANT,
   isFreeInferenceOnboardingVariant,
   normalizeOnboardingVariant,
@@ -19,6 +19,11 @@ import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getCloudStackContext, type CloudInstanceEnv } from "./cloud-instance.js";
 import { onCloudRuntimeIdentityChange } from "./cloud-runtime-identity.js";
+import {
+  buildCloudStackEd25519Headers,
+  readJsonRecord,
+  stripOpenRouterPrefix,
+} from "./cloud-stack-auth.js";
 import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
@@ -111,16 +116,7 @@ export interface CloudTrialKeyStoreOptions {
   onExhausted?: () => void;
 }
 
-export function readJsonRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-export function stripOpenRouterPrefix(model: string): string {
-  const trimmed = model.trim();
-  return trimmed.startsWith("openrouter/") ? trimmed.slice("openrouter/".length) : trimmed;
-}
+export { readJsonRecord, stripOpenRouterPrefix } from "./cloud-stack-auth.js";
 
 function buildCloudStackAuthHeaders(
   env: CloudInstanceEnv,
@@ -134,22 +130,13 @@ function buildCloudStackAuthHeaders(
       code: "cloud_inference_auth_unconfigured",
     });
   }
-  const raw = Buffer.from(signPrivateKey, "base64url");
-  if (raw.length !== 32) {
+  const headers = buildCloudStackEd25519Headers(env, method, pathname, stackId);
+  if (!headers) {
     throw new HttpError(502, "Cloud stack signing key is invalid", {
       code: "cloud_inference_auth_unconfigured",
     });
   }
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), raw]);
-  const key = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
-  const payload = Buffer.from(`${method}\n${pathname}\n${stackId}\n${timestamp}`, "utf8");
-  return {
-    accept: "application/json",
-    "x-paperclip-cloud-stack-id": stackId,
-    "x-paperclip-cloud-stack-timestamp": timestamp,
-    "x-paperclip-cloud-stack-signature": sign(null, payload, key).toString("base64url"),
-  };
+  return headers;
 }
 
 /**
@@ -364,6 +351,11 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
 
   function configuredDefaultModel(): string {
     return resolveCloudTrialModel(env.PAPERCLIP_CLOUD_TRIAL_MODEL);
+  }
+
+  function configuredFastResponseModel(): string {
+    const raw = env.PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL?.trim();
+    return raw ? stripOpenRouterPrefix(raw) : FAST_RESPONSE_DEFAULT_MODEL;
   }
 
   function configuredMigrationTargets(): CloudTrialMigrationTargetOverrides {
@@ -633,9 +625,11 @@ export function createCloudTrialKeyStore(opts: CloudTrialKeyStoreOptions = {}) {
     },
     upstreamBaseUrl,
     configuredDefaultModel,
+    configuredFastResponseModel,
     configuredMigrationTargets,
     fetchKeyFromCloudOrLocal,
     fetchOnboardingConfig,
+    fallbackOnboardingConfig,
     getCachedOnboardingConfig: () => cachedOnboardingConfig,
     getHeldIssues,
     holdIssue,

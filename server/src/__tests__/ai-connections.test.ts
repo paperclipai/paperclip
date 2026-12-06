@@ -1,6 +1,10 @@
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
+import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
+import { approvals, issueApprovals } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
@@ -24,6 +28,7 @@ import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHa
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import * as codexAdapter from "@paperclipai/adapter-codex-local/server";
@@ -107,6 +112,94 @@ describe("managed AI connections", () => {
       expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider });
     } finally { await runtime.cleanup(); }
     await expect(prepareManagedAiRuntime(db, { ...piInput, config: { ...piInput.config, env: { PAPERCLIP_PI_PROVIDERS: "{}" } } })).rejects.toThrow("routing is incompatible");
+  });
+
+  it.each([
+    { adapterType: "opencode_local", config: { model: "google/gemini-2.5-flash" } },
+    { adapterType: "paperclip_runner", config: { provider: "opencode", model: "google/gemini-2.5-flash" } },
+  ] as const)("prepares OpenCode ($adapterType) with an Antigravity Google API key in both GEMINI_API_KEY and GOOGLE_GENERATIVE_AI_API_KEY", async ({ adapterType, config }) => {
+    const owner = `opencode-google-${adapterType}`;
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const token = "fixture-antigravity-gemini-key";
+    const account = await service.save(companyId, owner, {
+      provider: "google",
+      method: "api_key",
+      ownership: "personal",
+      name: owner,
+      apiKey: token,
+      allAgents: true,
+      agentIds: [],
+    }, token);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType,
+      binding: { provider: "google", method: "api_key", mode: "delegated", ...account },
+      config: { ...config, env: { OPENAI_API_KEY: "stale-openai", OPENROUTER_API_KEY: "stale-openrouter" } },
+    });
+    try {
+      expect(runtime.config.env).toMatchObject({
+        GEMINI_API_KEY: token,
+        GOOGLE_GENERATIVE_AI_API_KEY: token,
+        OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+        OPENAI_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+      });
+      expect(runtime.attribution).toMatchObject({ connectionId: account.connectionId, grantId: account.grantId, provider: "google", method: "api_key" });
+    } finally {
+      await runtime.cleanup();
+    }
+  });
+
+  it("defaults OpenCode hires to the model-matching API-key connection while honoring direct and custom auth overrides", () => {
+    const manager = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
+    const router = { mode: "router", connectionId: randomUUID() } as const;
+
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash" }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("paperclip_runner", { provider: "opencode", model: "anthropic/claude-sonnet-4-5" }, manager)).toEqual({
+      provider: "anthropic",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GENERATIVE_AI_API_KEY: "explicit" } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { PAPERCLIP_OPENCODE_PROVIDERS: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: "{}" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "groq/llama-3.3-70b-versatile", env: { GROQ_API_KEY: "explicit" } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "user_secret_ref", key: "GEMINI_API_KEY", version: "latest" } } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "secret_ref", secretId: randomUUID(), version: "latest" } } }, manager)).toBeUndefined();
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { OPENCODE_AUTH_JSON: { type: "user_secret_ref", key: "OPENCODE_AUTH_JSON", version: "latest" } } }, router)).toBeUndefined();
+    expect(defaultAiConnectionForHire("codex_local", { model: "gpt-5", env: { OPENAI_API_KEY: { type: "user_secret_ref", key: "OPENAI_API_KEY", version: "latest" } } }, manager)).toBeUndefined();
+
+    // Non-OpenCode provider config keys and blank values must not drop inherited OpenCode connections.
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_GEMINI_BASE_URL: "https://generativelanguage.example.test" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key" } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: "", GOOGLE_GENERATIVE_AI_API_KEY: { type: "plain", value: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GEMINI_API_KEY: { type: "user_secret_ref", key: "   " } } }, manager)).toEqual({
+      provider: "google",
+      method: "api_key",
+      mode: "responsible_user",
+    });
+    expect(defaultAiConnectionForHire("opencode_local", { model: "anthropic/claude-sonnet-4-5", env: { ANTHROPIC_BASE_URL: "https://proxy.example.test", CLAUDE_CONFIG_DIR: "/tmp/claude" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "openai/gpt-5", env: { OPENAI_BASE_URL: "https://proxy.example.test", CODEX_HOME: "/tmp/codex" } }, router)).toEqual(router);
+    expect(defaultAiConnectionForHire("opencode_local", { model: "google/gemini-2.5-flash", env: { GOOGLE_API_KEY: "bare-google-key", GOOGLE_GEMINI_BASE_URL: "https://proxy.example.test" } }, router)).toEqual(router);
   });
 
   it.each([200, 401])("reverifies native Pi OpenRouter keys without requiring the Legacy Pi CLI (HTTP %s)", async status => {
@@ -2228,7 +2321,13 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   it("preserves connection identity and defaults through reconnect; revocation wins over older attempts", async () => {
     const current = await service.select({ ...input, userId: "bob" });
     const reconnect = { ...binding, ownership: "personal" as const, name: current.connection.name, apiKey: "fixture", agentIds: [], allAgents: true, connectionId: current.connection.id };
-    const result = await service.save(companyId, "bob", reconnect, "fixture-reconnected");
+    const notified = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, notified);
+    let result;
+    try {
+      result = await service.save(companyId, "bob", reconnect, "fixture-reconnected");
+      expect(notified).toHaveBeenCalledOnce();
+    } finally { unsubscribe(); }
     expect(result.grantId).toBe(current.grant.id);
     expect(await service.credential(await service.select({ ...input, userId: "bob" }))).toBe("fixture-reconnected");
     const beforeRevocation = new Date(Date.now() - 1000);
@@ -3114,6 +3213,239 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
 
 
 describe("AI connection recovery delivery", () => {
+  async function staleRepairFixture(status: "in_review" | "blocked" = "in_review") {
+    const userId = `stale-repair-${randomUUID()}`;
+    const id = randomUUID();
+    const issueId = randomUUID();
+    const sourceRunId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    const previous = await create(userId, "Previous shared account", "shared");
+    const selected = { ...binding, mode: "shared", ...previous } as const;
+    await db.insert(agents).values({ id, companyId, name: "Stale repair agent", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" }, runtimeConfig: { aiConnection: selected } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Continue after account recovery", status: "in_progress", assigneeAgentId: id, responsibleUserId: userId });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: id, status: "running", responsibleUserId: userId, contextSnapshot: { issueId, aiConnection: selected } });
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, previous.grantId));
+    const card = await connectionIntentService(db).request({ sub: id, company_id: companyId, run_id: sourceRunId, responsible_user_id: userId }, "anthropic", { purpose: "ai" });
+    expect(card.interactionId).toBeTruthy();
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, sourceRunId));
+    await db.update(issues).set({ status }).where(eq(issues.id, issueId));
+    if (status === "blocked") await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: issueId,
+      kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${issueId}`,
+      nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: sourceRunId } });
+    const current = await create(userId, "Current personal account");
+    await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, id));
+    return { userId, id, issueId, sourceRunId, interactionId: card.interactionId!, previous, current };
+  }
+
+  it.each(["in_review", "blocked"] as const)("automatically retires stale AI repair requests after an account change (%s)", async status => {
+    const f = await staleRepairFixture(status);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+    await satisfiedConnectionIntentService(db).sweepPending();
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(card).toMatchObject({ status: "expired", resolvedByUserId: null, resolvedByAgentId: null,
+      result: { outcome: "expired", connectionId: f.current.connectionId } });
+    const wakeup = vi.fn(async (_agentId, opts) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: f.id, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+      return null;
+    });
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(f.interactionId);
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(wakeup).toHaveBeenCalledWith(f.id, expect.objectContaining({ requestedByActorType: "system",
+      contextSnapshot: expect.objectContaining({ forceFreshSession: true, interactionId: f.interactionId }) }));
+    const [continued] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(continued.status).toBe(status === "blocked" ? "in_progress" : "in_review");
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, f.issueId)).toBeNull();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: f.id, status: "running", responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId } });
+    expect(await materializeNativeInteractionResponses({ db, companyId, issueId: f.issueId, runId, agentId: f.id, interactionIds: [f.interactionId] }))
+      .toEqual([expect.objectContaining({ interactionId: f.interactionId, response: expect.objectContaining({ status: "expired" }) })]);
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    await expect(materializeNativeInteractionResponses({ db, companyId, issueId: f.issueId, runId, agentId: f.id, interactionIds: [f.interactionId] }))
+      .rejects.toMatchObject({ code: "native_interaction_unresolved" });
+  });
+
+  it("reconciles a repaired selected account and signals committed account changes", async () => {
+    const f = await staleRepairFixture();
+    await db.update(agents).set({ runtimeConfig: { aiConnection: { ...binding, mode: "shared", ...f.previous } } }).where(eq(agents.id, f.id));
+    await db.update(heartbeatRuns).set({ errorCode: "native_session_interrupted", resultJson: { providerFailure: {
+      schema: "paperclip.provider-failure.v1", provider: "claude", phase: "turn", category: "authentication", message: "Sign-in required", retryability: "requires_action",
+    } } }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    const wake = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, wake);
+    try {
+      await service.save(companyId, f.userId, { provider: "anthropic", method: "api_key", ownership: "shared", name: "Repaired shared account",
+        connectionId: f.previous.connectionId, apiKey: "fixture", agentIds: [], allAgents: true }, "fixture-repaired-key");
+      expect(wake).toHaveBeenCalledTimes(1);
+      await service.setDefault(companyId, f.userId, f.current.grantId);
+      expect(wake).toHaveBeenCalledTimes(2);
+    } finally { unsubscribe(); }
+    await satisfiedConnectionIntentService(db).sweepPending();
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(card).toMatchObject({ status: "expired", resolvedByUserId: null, result: { connectionId: f.previous.connectionId } });
+  });
+
+  it("resumes a second AI repair without treating an older retired card as the recovery owner", async () => {
+    const f = await staleRepairFixture("blocked");
+    const wakeup = vi.fn(async (_agentId, opts) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: f.id, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+      return null;
+    });
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).toHaveBeenCalledOnce();
+
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: secondRunId, companyId, agentId: f.id, status: "running",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId } });
+    const second = await connectionIntentService(db).request({ sub: f.id, company_id: companyId, run_id: secondRunId,
+      responsible_user_id: f.userId }, "anthropic", { purpose: "ai" });
+    expect(second.interactionId).toBeTruthy();
+    expect(second.interactionId).not.toBe(f.interactionId);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } }).where(eq(heartbeatRuns.id, secondRunId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: f.issueId,
+      kind: "configuration_validation", cause: "configuration_incomplete", fingerprint: `ai:${f.issueId}:second`,
+      nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: secondRunId } });
+    await service.save(companyId, f.userId, { provider: "anthropic", method: "api_key", ownership: "personal",
+      name: "Current personal account", connectionId: f.current.connectionId, apiKey: "fixture", allAgents: true, agentIds: [] }, "fixture-repaired-again");
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await delivery.deliver(second.interactionId!);
+    expect(wakeup).toHaveBeenCalledTimes(2);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("in_progress");
+    expect((await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, second.interactionId!)))[0].deliveredAt).not.toBeNull();
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+  });
+
+  it.each(["revoked", "not installed", "other responsible user", "setup request", "live source", "different failure", "inactive member", "other provider", "other company", "disabled"] as const)(
+    "keeps AI repair requests pending when recovery is not established: %s", async scenario => {
+      const f = await staleRepairFixture();
+      if (scenario === "revoked") await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.current.grantId));
+      if (scenario === "not installed") await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.current.connectionId));
+      if (scenario === "other responsible user") await db.update(issues).set({ responsibleUserId: "bob" }).where(eq(issues.id, f.issueId));
+      if (scenario === "setup request") await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Claude", requestingAgentId: f.id, requestingAgentName: "Stale repair agent", phase: "requested", agentSetup: true } }).where(eq(issueThreadInteractions.id, f.interactionId));
+      if (scenario === "live source") await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (scenario === "different failure") await db.update(heartbeatRuns).set({ errorCode: "workspace_unavailable", resultJson: {} }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (scenario === "inactive member") await db.update(companyMemberships).set({ status: "inactive" }).where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.userId)));
+      if (scenario === "other provider") await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "openai", serviceName: "OpenAI", requestingAgentId: f.id, requestingAgentName: "Stale repair agent", phase: "requested" } }).where(eq(issueThreadInteractions.id, f.interactionId));
+      if (scenario === "other company") await db.update(heartbeatRuns).set({ companyId: otherCompanyId }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (scenario === "disabled") await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.current.connectionId));
+      await satisfiedConnectionIntentService(db).sweepPending();
+      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+      expect(card.status).toBe("pending");
+      expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId))).toEqual([]);
+    },
+  );
+
+  it.each(["newer failure", "different blocker", "closed task"] as const)("does not resume an obsolete AI recovery over a %s", async scenario => {
+    const f = await staleRepairFixture("blocked");
+    if (scenario === "newer failure") await db.insert(heartbeatRuns).values({ companyId, agentId: f.id, status: "failed",
+      contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() + 1000) });
+    if (scenario === "different blocker") await db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed" }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    if (scenario === "closed task") await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+    const wakeup = vi.fn();
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.sweepPending();
+    expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task.status).toBe(scenario === "closed task" ? "done" : "blocked");
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("pending");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId))).toEqual([]);
+  });
+
+  it.each(["newer failure", "different blocker"] as const)("settles retired AI delivery when a %s arrives after retirement", async scenario => {
+    const f = await staleRepairFixture("blocked");
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    if (scenario === "newer failure") await db.insert(heartbeatRuns).values({ companyId, agentId: f.id, status: "failed",
+      contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() + 1000) });
+    else await db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed" }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const wakeup = vi.fn();
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.deliver(f.interactionId);
+    expect((await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId)))[0].deliveredAt).not.toBeNull();
+    await delivery.deliver(f.interactionId);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("blocked");
+  });
+
+  it.each(["default", "agent binding", "install", "enable", "audience"] as const)("rechecks stale AI repair after %s transaction settlement", async repair => {
+    const f = await staleRepairFixture();
+    if (repair === "default") await db.delete(aiProviderDefaults).where(eq(aiProviderDefaults.userId, f.userId));
+    if (repair === "agent binding") await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.id));
+    if (repair === "install") await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.current.connectionId));
+    if (repair === "enable") await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.current.connectionId));
+    if (repair === "audience") {
+      await db.update(connectionGrants).set({ kind: "organization", subjectUserId: null }).where(eq(connectionGrants.id, f.current.grantId));
+      await db.update(agents).set({ runtimeConfig: { aiConnection: { ...binding, mode: "shared", ...f.current } } }).where(eq(agents.id, f.id));
+      await db.insert(connectionGrantMembers).values({ companyId, grantId: f.current.grantId, subjectType: "user", subjectId: "bob" });
+    }
+    const wake = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, wake);
+    const mutate = async (tx: Db) => {
+      if (repair === "default") await aiConnectionService(tx).setDefault(companyId, f.userId, f.current.grantId);
+      if (repair === "agent binding") await updateAgentConfigurationInTransaction(tx, f.id, { runtimeConfig: { aiConnection: binding } });
+      if (repair === "install") await toolAccessService(tx).putConnectionInstalls(f.current.connectionId, { installs: [{ targetType: "agent", targetId: f.id }] });
+      if (repair === "enable") await toolAccessService(tx).updateConnection(f.current.connectionId, { enabled: true });
+      if (repair === "audience") await toolAccessService(tx).replaceConnectionGrantMembers(f.current.connectionId, f.current.grantId, [f.userId]);
+    };
+    try {
+      await expect(db.transaction(async tx => {
+        await mutate(tx as unknown as Db);
+        expect(wake).not.toHaveBeenCalled();
+        throw new Error("Rollback repair");
+      })).rejects.toThrow("Rollback repair");
+      expect(wake).toHaveBeenCalledOnce();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("pending");
+      wake.mockClear();
+      await db.transaction(async tx => {
+        await mutate(tx as unknown as Db);
+        expect(wake).not.toHaveBeenCalled();
+      });
+      expect(wake).toHaveBeenCalledOnce();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    } finally { unsubscribe(); }
+  });
+
+  it("ignores a retired AI provider after an explicit provider change but preserves pending requests", async () => {
+    const f = await staleRepairFixture();
+    await satisfiedConnectionIntentService(db).sweepPending();
+    await db.update(agents).set({ adapterType: "gemini_local", runtimeConfig: { aiConnection: { provider: "google", method: "api_key", mode: "responsible_user" } } }).where(eq(agents.id, f.id));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+    const intents = connectionIntentService(db);
+    expect(await intents.aiRequestHasSupersededProvider(companyId, f.id, "antigravity")).toBe(false);
+    await db.update(issueThreadInteractions).set({ status: "pending" }).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+  });
+
+  it.each(["question", "approval"] as const)("keeps a separate %s pending after automatic AI repair", async kind => {
+    const f = await staleRepairFixture();
+    if (kind === "question") await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "pending", addresseeUserId: f.userId, payload: { version: 1, questions: [] } });
+    else {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "tool_action", status: "pending", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval.id });
+    }
+    const wakeup = vi.fn();
+    await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe(kind === "question" ? "interaction" : "approval");
+    expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+  });
+
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
     ["restored", "newer failure", "different blocker", "revoked again", "closed task"].map(scenario => [reason, scenario]),
   ))(
