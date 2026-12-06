@@ -21,9 +21,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  BlockTypeSelect,
   BoldItalicUnderlineToggles,
+  CreateLink,
   ListsToggle,
-  toolbarPlugin,
   CodeMirrorEditor,
   MDXEditor,
   codeBlockPlugin,
@@ -39,6 +40,7 @@ import {
   quotePlugin,
   tablePlugin,
   thematicBreakPlugin,
+  toolbarPlugin,
   defaultSvgIcons,
   type IconKey,
   type RealmPlugin,
@@ -106,7 +108,7 @@ interface MarkdownEditorProps {
   /** When set to `parent`, a wrapper owns drag/drop behavior and visuals. */
   fileDropTarget?: "editor" | "parent";
   bordered?: boolean;
-  formattingToolbar?: boolean;
+  formattingToolbar?: boolean | "document";
   /** List of mentionable entities. Enables @-mention autocomplete. */
   mentions?: MentionOption[];
   /** Capability-aware action commands supplied by the owning composer. */
@@ -1064,12 +1066,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeMirrorPlugin({ codeBlockLanguages: CODE_BLOCK_LANGUAGES }),
       markdownShortcutPlugin(),
     ];
+    const documentToolbar = formattingToolbar === "document";
     if (formattingToolbar) {
       all.push(toolbarPlugin({
-        toolbarContents: () => <>
-          <BoldItalicUnderlineToggles options={["Bold", "Italic"]} />
-          <ListsToggle options={["bullet", "number"]} />
-        </>,
+        ...(documentToolbar ? { toolbarClassName: "static! flex-wrap" } : {}),
+        toolbarContents: () => (
+          <>
+            {documentToolbar && <BlockTypeSelect />}
+            <BoldItalicUnderlineToggles options={["Bold", "Italic"]} />
+            {documentToolbar && <CreateLink />}
+            <ListsToggle options={["bullet", "number"]} />
+          </>
+        ),
       }));
     }
     all.push(imagePlugin({ imageUploadHandler: imageHandler, imagePreviewHandler, disableImageSettingsButton: true }));
