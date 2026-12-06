@@ -7,9 +7,6 @@ import {
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
 
-// The legacy login-prompt markers. The Claude CLI prints these words when it
-// asks the user to log in. The detector matches them against any probe output
-// line, which includes the raw stdout and stderr. This scope is pre-existing.
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
@@ -23,11 +20,11 @@ const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
 const CLAUDE_TRANSIENT_UPSTREAM_RE =
   /(?:rate[-\s]?limit(?:ed)?|rate_limit_error|too\s+many\s+requests|\b429\b|overloaded(?:_error)?|server\s+overloaded|service\s+unavailable|\b503\b|\b529\b|high\s+demand|try\s+again\s+later|temporarily\s+unavailable|throttl(?:ed|ing)|throttlingexception|servicequotaexceededexception|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached)/i;
 const CLAUDE_PROVIDER_QUOTA_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
 const CLAUDE_MODEL_NOT_FOUND_RE =
   /(?:\b404\b[\s\S]{0,120})?(?:model[\s_-]*(?:not[\s_-]*found|does not exist|unknown|invalid)|unknown[\s_-]*model)/i;
 const CLAUDE_EXTRA_USAGE_RESET_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
 
 /**
  * Sum the per-model usage ledger from a Claude CLI result event. The result
@@ -54,79 +51,126 @@ export function claudeModelUsageTotals(modelUsage: unknown): UsageSummary | null
   return { inputTokens, outputTokens, cachedInputTokens };
 }
 
+export function claudeModelReceipts(modelUsage: unknown) {
+  const entries = Object.entries(parseObject(modelUsage));
+  if (!entries.length) return undefined;
+  const receipts = entries.map(([model, raw]) => {
+    const entry = parseObject(raw);
+    const usage = claudeModelUsageTotals({ [model]: entry });
+    const costUsd = entry.costUSD;
+    return usage && typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? { model, usage, costUsd } : null;
+  });
+  return receipts.every((part) => part !== null) ? receipts : undefined;
+}
+
 export function parseClaudeStreamJson(stdout: string) {
+  return createClaudeStreamParser()(stdout);
+}
+
+/** Consume complete JSONL records once, retaining protocol accounting state. */
+export function createClaudeStreamParser() {
   let sessionId: string | null = null;
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
+  let promptBlockedReason: string | null = null;
   const assistantTexts: string[] = [];
+  const messageUsage = new Map<string, UsageSummary>();
+  let anonymousMessage = 0;
+  const observedTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
 
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const event = parseJson(line);
-    if (!event) continue;
+  return (stdout: string) => {
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const event = parseJson(line);
+      if (!event) continue;
 
-    const type = asString(event.type, "");
-    if (type === "system" && asString(event.subtype, "") === "init") {
-      sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
-      model = asString(event.model, model);
-      continue;
-    }
-
-    if (type === "assistant") {
-      sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
-      const message = parseObject(event.message);
-      const content = Array.isArray(message.content) ? message.content : [];
-      for (const entry of content) {
-        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-        const block = entry as Record<string, unknown>;
-        if (asString(block.type, "") === "text") {
-          const text = asString(block.text, "");
-          if (text) assistantTexts.push(text);
-        }
+      const type = asString(event.type, "");
+      if (type === "system" && asString(event.subtype, "") === "init") {
+        sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
+        model = asString(event.model, model);
+        continue;
       }
-      continue;
+
+      if (type === "system" && asString(event.subtype, "") === "informational") {
+        const outcome = parseObject(event.prompt_submit_outcome);
+        if (asString(outcome.kind, "") === "blocked_by_hook") {
+          promptBlockedReason = asString(outcome.reason, "").trim() || "blocked by hook";
+        }
+        continue;
+      }
+
+      if (type === "assistant") {
+        sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
+        const message = parseObject(event.message);
+        const observed = parseObject(message.usage);
+        if (Object.keys(observed).length > 0) {
+          const key = asString(message.id, "") || `anonymous:${anonymousMessage++}`;
+          const previous = messageUsage.get(key);
+          const next = {
+            inputTokens: Math.max(previous?.inputTokens ?? 0, asNumber(observed.input_tokens, 0) + asNumber(observed.cache_creation_input_tokens, 0)),
+            cachedInputTokens: Math.max(previous?.cachedInputTokens ?? 0, asNumber(observed.cache_read_input_tokens, 0)),
+            outputTokens: Math.max(previous?.outputTokens ?? 0, asNumber(observed.output_tokens, 0)),
+          };
+          observedTotals.inputTokens += next.inputTokens - (previous?.inputTokens ?? 0);
+          observedTotals.outputTokens += next.outputTokens - (previous?.outputTokens ?? 0);
+          observedTotals.cachedInputTokens += next.cachedInputTokens - (previous?.cachedInputTokens ?? 0);
+          messageUsage.set(key, next);
+        }
+        const content = Array.isArray(message.content) ? message.content : [];
+        for (const entry of content) {
+          if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+          const block = entry as Record<string, unknown>;
+          if (asString(block.type, "") === "text") {
+            const text = asString(block.text, "");
+            if (text) assistantTexts.push(text);
+          }
+        }
+        continue;
+      }
+
+      if (type === "result") {
+        finalResult = event;
+        sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
+      }
     }
 
-    if (type === "result") {
-      finalResult = event;
-      sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
+    if (!finalResult) {
+      return {
+        sessionId,
+        model,
+        costUsd: null as number | null,
+        usage: messageUsage.size ? { ...observedTotals } : null,
+        usageBasis: "per_run" as const,
+        summary: assistantTexts.join("\n\n").trim(),
+        resultJson: null as Record<string, unknown> | null,
+        promptBlockedReason,
+      };
     }
-  }
 
-  if (!finalResult) {
+    const modelUsageTotals = claudeModelUsageTotals(finalResult.modelUsage);
+    const usageObj = parseObject(finalResult.usage);
+    const usage: UsageSummary = modelUsageTotals ?? {
+      inputTokens: asNumber(usageObj.input_tokens, 0) + asNumber(usageObj.cache_creation_input_tokens, 0),
+      cachedInputTokens: asNumber(usageObj.cache_read_input_tokens, 0),
+      outputTokens: asNumber(usageObj.output_tokens, 0),
+    };
+    const costRaw = finalResult.total_cost_usd;
+    const costUsd = typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null;
+    const summary = asString(finalResult.result, assistantTexts.join("\n\n")).trim();
+
     return {
       sessionId,
       model,
-      costUsd: null as number | null,
-      usage: null as UsageSummary | null,
-      usageBasis: null as "per_run" | null,
-      summary: assistantTexts.join("\n\n").trim(),
-      resultJson: null as Record<string, unknown> | null,
+      costUsd,
+      usage,
+      // modelUsage covers exactly this CLI invocation, so mark it per-run to
+      // keep the server from applying its session-cumulative delta heuristic.
+      usageBasis: "per_run" as const,
+      summary,
+      resultJson: finalResult,
+      promptBlockedReason,
     };
-  }
-
-  const modelUsageTotals = claudeModelUsageTotals(finalResult.modelUsage);
-  const usageObj = parseObject(finalResult.usage);
-  const usage: UsageSummary = modelUsageTotals ?? {
-    inputTokens: asNumber(usageObj.input_tokens, 0),
-    cachedInputTokens: asNumber(usageObj.cache_read_input_tokens, 0),
-    outputTokens: asNumber(usageObj.output_tokens, 0),
-  };
-  const costRaw = finalResult.total_cost_usd;
-  const costUsd = typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null;
-  const summary = asString(finalResult.result, assistantTexts.join("\n\n")).trim();
-
-  return {
-    sessionId,
-    model,
-    costUsd,
-    usage,
-    // modelUsage covers exactly this CLI invocation, so mark it per-run to
-    // keep the server from applying its session-cumulative delta heuristic.
-    usageBasis: "per_run" as const,
-    summary,
-    resultJson: finalResult,
   };
 }
 
@@ -160,50 +204,6 @@ function extractClaudeErrorMessages(parsed: Record<string, unknown>): string[] {
   }
 
   return messages;
-}
-
-/**
- * Reduce a Claude CLI stdout stream to the run's own error surface.
- *
- * `--output-format stream-json` multiplexes three unrelated things onto stdout:
- * the agent's transcript, the CLI's telemetry, and — when the run fails — the
- * error text. Only the last one may decide a failure class, so everything else
- * is dropped here before the login-prompt markers see it. Without this, a
- * transcript line that merely quotes "Unauthorized" (a tool result, a log
- * excerpt, anything the agent read or wrote) flips requiresLogin regardless of
- * what the run actually failed with.
- *
- * Kept are the error-bearing events (`result`, `error`, and anything flagged
- * `is_error`) and every non-JSON line, because a CLI that dies before its
- * first stream event reports that failure as plain text on stdout — which is
- * also where a real login prompt shows up before any JSON starts.
- *
- * Duplicated locally rather than imported: the shared version of this
- * reduction lives in upstream PR #11052 (AUR-1656), not yet merged. Once it
- * lands, this copy should be removed in favor of the shared one — the bodies
- * are intentionally identical.
- */
-function claudeStdoutErrorSurface(stdout: string): string {
-  const surface: string[] = [];
-
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    const event = parseJson(line);
-    if (!event) {
-      surface.push(line);
-      continue;
-    }
-
-    const type = asString(event.type, "");
-    if (type === "result" || type === "error" || asBoolean(event.is_error, false)) {
-      surface.push(asString(event.result, "") || asString(event.error, ""));
-      surface.push(...extractClaudeErrorMessages(event));
-    }
-  }
-
-  return surface.filter(Boolean).join("\n");
 }
 
 export function extractClaudeLoginUrl(text: string): string | null {
@@ -253,36 +253,36 @@ export function detectClaudeLoginRequired(input: {
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
-  const resultText = asString(parsed?.result, "").trim();
-
-  // The legacy login-prompt markers keep their broad scope, but only within
-  // the run's own error surface — never the full stdout transcript. The CLI
-  // prints a real login prompt either as plain text before its first stream
-  // event or inside the terminal result/error event; an assistant or tool
-  // event quoting the same words (a 401 in a curl transcript, "Unauthorized"
-  // in log output) never reaches this scan.
-  const promptLines = [
-    resultText,
-    ...extractClaudeErrorMessages(parsed ?? {}),
-    claudeStdoutErrorSurface(input.stdout),
-    input.stderr,
-  ]
-    .join("\n")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const loginPrompt = promptLines.some((line) => CLAUDE_LOGIN_PROMPT_RE.test(line));
-
-  // The token-failure markers match only against the parsed terminal fields of
-  // a failed run. The raw stdout is untrusted, so a model that prints a token
-  // phrase, or a successful run that repeats one, does not flip the classifier.
-  const tokenFailure =
-    parsed !== null &&
-    claudeResultIndicatesAuthFailure(parsed) &&
-    CLAUDE_AUTH_TOKEN_FAILURE_RE.test(collectClaudeTerminalText(parsed));
+  const terminalFailed = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
+  // A turn-budget stop can carry the model's last answer in result. Keep that
+  // prose out of both auth scans, while retaining explicit provider errors.
+  const terminalText = terminalFailed
+    ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
+    : "";
+  // Plain startup output and failed-run stderr can carry a CLI login prompt.
+  // JSON transcript records and diagnostics after success are not auth evidence.
+  const isPlainLine = (line: string) => {
+    try {
+      JSON.parse(line);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const stdoutLines = parsed === null
+    ? input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line))
+    : [];
+  const stderrLines = parsed === null || terminalFailed
+    ? input.stderr.split(/\r?\n/).filter(isPlainLine)
+    : [];
+  const diagnosticText = [...stdoutLines, ...stderrLines].join("\n");
+  const loginPrompt = CLAUDE_LOGIN_PROMPT_RE.test([terminalText, diagnosticText].join("\n"));
+  const tokenFailure = terminalFailed && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
+  const unauthorizedStatus = parsed !== null &&
+    (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
 
   return {
-    requiresLogin: loginPrompt || tokenFailure,
+    requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus,
     loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
   };
 }
