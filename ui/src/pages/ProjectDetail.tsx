@@ -35,6 +35,7 @@ import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { useDeleteProject } from "./project-detail/useDeleteProject";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -522,31 +523,7 @@ export function ProjectDetail() {
     },
   });
 
-  const deleteProject = useMutation({
-    mutationFn: (deleteFiles: boolean) =>
-      projectsApi.remove(projectLookupRef, {
-        companyId: resolvedCompanyId ?? lookupCompanyId,
-        deleteFiles,
-      }),
-    onSuccess: (deletedProject) => {
-      if (resolvedCompanyId) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(resolvedCompanyId) });
-      }
-      if (deletedProject.fileCleanup === "failed") {
-        pushToast({
-          title: `"${deletedProject.name}" was deleted, but file cleanup failed`,
-          body: "Some Paperclip-managed project files may need to be removed manually.",
-          tone: "warn",
-        });
-      } else {
-        pushToast({ title: `"${deletedProject.name}" has been deleted`, tone: "success" });
-      }
-      navigate("/projects");
-    },
-    onError: (error) => {
-      pushToast({ title: "Failed to delete project", body: error instanceof Error ? error.message : undefined, tone: "error" });
-    },
-  });
+  const deleteProject = useDeleteProject(projectLookupRef, resolvedCompanyId, lookupCompanyId);
 
   const uploadImage = useMutation({
     mutationFn: async (file: File) => {

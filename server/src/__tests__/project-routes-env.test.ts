@@ -74,7 +74,7 @@ function registerModuleMocks() {
     const actual = await importOriginal<typeof import("../services/workspace-source-lock.js")>();
     return {
       ...actual,
-      withIndependentWorkspaceSourceLocks: ((db, input, action) => db.$client
+      withIndependentWorkspaceSourceLocks: ((db, input, action) => Object.hasOwn(db, "$client")
         ? actual.withIndependentWorkspaceSourceLocks(db, input, action)
         : db.transaction(action)) as typeof actual.withIndependentWorkspaceSourceLocks,
     };
