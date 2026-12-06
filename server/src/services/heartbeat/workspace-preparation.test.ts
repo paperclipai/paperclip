@@ -2928,4 +2928,15 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     result.activeEnvironmentLease!.lease.metadata!.remoteCwd = "/rebound";
     expect(result.workspaceRestoreSource!.metadata?.remoteCwd).toBe("/original");
   });
+
+  it("aborts before acquiring an environment when Stop already aborted preparation", async () => {
+    const { input, envOrchestrator } = await fixture();
+    const controller = new AbortController();
+    const stopped = new Error("Cancelled by a board operator");
+    controller.abort(stopped);
+    input.signal = controller.signal;
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    expect(acquire).not.toHaveBeenCalled();
+  });
 });
