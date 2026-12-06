@@ -30,6 +30,34 @@ describe("PF-4 shouldResetTaskSessionForWake", () => {
     ).toBe(false);
   });
 
+  it("resets the session for unscoped approval decision wakes", () => {
+    for (const wakeReason of ["approval_approved", "approval_rejected"] as const) {
+      expect(
+        shouldResetTaskSessionForWake({
+          source: wakeReason === "approval_approved" ? "approval.approved" : "approval.rejected",
+          approvalId: "approval-1",
+          issueId: null,
+          taskId: null,
+          wakeReason,
+        }),
+      ).toBe(true);
+    }
+  });
+
+  it("reuses the task session for issue-scoped approval decision wakes", () => {
+    for (const wakeReason of ["approval_approved", "approval_rejected"] as const) {
+      expect(
+        shouldResetTaskSessionForWake({
+          source: wakeReason === "approval_approved" ? "approval.approved" : "approval.rejected",
+          approvalId: "approval-1",
+          issueId: "issue-1",
+          taskId: "issue-1",
+          wakeReason,
+        }),
+      ).toBe(false);
+    }
+  });
+
   it("keeps assignment, approval, and review-participant recovery as fresh boundaries", () => {
     for (const wakeReason of [
       "issue_assigned",
@@ -115,10 +143,29 @@ describe("PF-4 describeSessionResetReason", () => {
     expect(describeSessionResetReason(undefined)).toBeNull();
   });
 
+  it("describes unscoped approval decision wakes explicitly and returns null when issue-scoped", () => {
+    expect(describeSessionResetReason({ wakeReason: "approval_approved" })).toBe(
+      "wake reason is approval_approved (unscoped approval wake starts fresh)",
+    );
+    expect(describeSessionResetReason({ wakeReason: "approval_rejected" })).toBe(
+      "wake reason is approval_rejected (unscoped approval wake starts fresh)",
+    );
+    expect(
+      describeSessionResetReason({ wakeReason: "approval_approved", issueId: "issue-1" }),
+    ).toBeNull();
+    expect(
+      describeSessionResetReason({ wakeReason: "approval_rejected", issueId: "issue-1" }),
+    ).toBeNull();
+  });
+
   it("agrees with shouldResetTaskSessionForWake on every input — non-null reason iff should reset", () => {
     const cases: Array<Record<string, unknown> | null | undefined> = [
       { wakeReason: "heartbeat_timer" },
       { wakeReason: "heartbeat_timer", issueId: "issue-1" },
+      { wakeReason: "approval_approved" },
+      { wakeReason: "approval_approved", issueId: "issue-1" },
+      { wakeReason: "approval_rejected" },
+      { wakeReason: "approval_rejected", issueId: "issue-1" },
       { wakeReason: "issue_assigned" },
       { wakeReason: "execution_review_requested" },
       { wakeReason: "execution_approval_requested" },

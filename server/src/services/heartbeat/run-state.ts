@@ -839,7 +839,9 @@ export function shouldResetTaskSessionForWake(
     // not accumulate low-value inbox scans. Issue-scoped timer wakes are
     // continuation work, so reuse their task session to avoid paying the full
     // session-start and re-orientation cost on every heartbeat.
-    (wakeReason === "heartbeat_timer" && !deriveTaskKey(contextSnapshot, null))
+    (wakeReason === "heartbeat_timer" && !deriveTaskKey(contextSnapshot, null)) ||
+    ((wakeReason === "approval_approved" || wakeReason === "approval_rejected") &&
+      !deriveTaskKey(contextSnapshot, null))
   ) {
     return true;
   }
@@ -866,6 +868,12 @@ export function describeSessionResetReason(
     !deriveTaskKey(contextSnapshot, null)
   ) {
     return "wake reason is heartbeat_timer (unscoped timer wake starts fresh)";
+  }
+  if (
+    (wakeReason === "approval_approved" || wakeReason === "approval_rejected") &&
+    !deriveTaskKey(contextSnapshot, null)
+  ) {
+    return `wake reason is ${wakeReason} (unscoped approval wake starts fresh)`;
   }
   return null;
 }
