@@ -10,6 +10,7 @@ import {
   finishServiceShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
   POST_DRAIN_SHUTDOWN_BUDGET_MS,
+  SCHEDULER_IDLE_SHUTDOWN_TIMEOUT_MS,
   runBoundedShutdownStep,
 } from "./shutdown.js";
 
@@ -783,6 +784,80 @@ describe("coordinateHeartbeatSchedulerShutdown", () => {
       preparationError,
       waitedForSchedulerIdle: true,
     });
+  });
+
+  it("still captures the hot-restart snapshot when the scheduler never goes idle", async () => {
+    vi.useFakeTimers();
+    try {
+      // A registered worker callback that never settles is what made the old
+      // unbounded wait skip the snapshot outright, and the next server then
+      // reported every live run as lost.
+      const prepareHotRestartShutdown = vi.fn(async () => ({
+        mode: "prepared" as const,
+        skipDrain: false,
+        drainRunIds: ["live-run"],
+      }));
+      const shutdown = coordinateHeartbeatSchedulerShutdown({
+        signal: "SIGTERM",
+        prepareHotRestartShutdown,
+        waitForHeartbeatSchedulerIdle: () => new Promise<void>(() => {}),
+      });
+
+      await vi.advanceTimersByTimeAsync(SCHEDULER_IDLE_SHUTDOWN_TIMEOUT_MS);
+
+      await expect(shutdown).resolves.toEqual({
+        hotRestart: { mode: "prepared", skipDrain: false, drainRunIds: ["live-run"] },
+        preparationError: null,
+        waitedForSchedulerIdle: false,
+      });
+      expect(prepareHotRestartShutdown).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves the whole prepare budget for the snapshot when the scheduler hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      // The quiesce and the snapshot used to draw on one deadline, so a hanging
+      // scheduler could spend all of it and leave the snapshot with none, which
+      // is the same lost-run outcome by another route. The coordinator must
+      // bound its own wait and hand preparation a full budget.
+      const prepareHotRestartShutdown = vi.fn(async () => ({ mode: "prepared" as const, skipDrain: false }));
+      const shutdown = coordinateHeartbeatSchedulerShutdown({
+        signal: "SIGTERM",
+        prepareHotRestartShutdown,
+        waitForHeartbeatSchedulerIdle: () => new Promise<void>(() => {}),
+      });
+
+      // Give up on the scheduler exactly at its own bound, not later.
+      await vi.advanceTimersByTimeAsync(SCHEDULER_IDLE_SHUTDOWN_TIMEOUT_MS);
+      await expect(shutdown).resolves.toMatchObject({ waitedForSchedulerIdle: false });
+      expect(prepareHotRestartShutdown).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves no pending timer when the scheduler is already idle", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const result = await coordinateHeartbeatSchedulerShutdown({
+        signal: "SIGTERM",
+        prepareHotRestartShutdown: vi.fn(async () => ({ mode: "prepared" as const, skipDrain: true })),
+        waitForHeartbeatSchedulerIdle: async () => undefined,
+        log: log as never,
+      });
+
+      expect(result.waitedForSchedulerIdle).toBe(true);
+      // An already-quiesced scheduler must not arm the bound, or a caller that
+      // advances timers to reach snapshot I/O would run ahead of it.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
