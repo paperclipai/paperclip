@@ -6,12 +6,15 @@ it("lists and caches public OpenRouter models in popularity order without sendin
   const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: [
     { id: "z-ai/glm-5", name: "Z.AI GLM" },
     { id: "anthropic/claude-sonnet-4.5", name: "Claude Sonnet" }, { id: 42 },
+    { id: "qwen/qwen4", name: "Qwen4", context_length: 262144, pricing: { prompt: "0.00000006", completion: "0.00000036" } },
   ] }) });
   vi.stubGlobal("fetch", fetch);
   const { listOpenRouterModels } = await import("./openrouter-models.js");
   expect(await listOpenRouterModels()).toEqual([
-    { id: "openrouter/z-ai/glm-5", label: "Z.AI GLM" },
-    { id: "openrouter/anthropic/claude-sonnet-4.5", label: "Claude Sonnet" },
+    { id: "openrouter/z-ai/glm-5", label: "Z.AI GLM", provider: "openrouter" },
+    { id: "openrouter/anthropic/claude-sonnet-4.5", label: "Claude Sonnet", provider: "openrouter" },
+    { id: "openrouter/qwen/qwen4", label: "Qwen4", provider: "openrouter",
+      detail: "$0.06/M in · $0.36/M out · 262k ctx" },
   ]);
   await listOpenRouterModels();
   expect(fetch).toHaveBeenCalledTimes(1);
