@@ -11,7 +11,7 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
       data: { title: "Review the launch", status: "backlog" },
     }));
     await json(await request.put(`/api/issues/${issue.id}/documents/plan`, {
-      data: { title: "Launch plan", body: "# Launch plan\n\nReview the checklist.", format: "markdown" },
+      data: { title: "Launch plan", body: "# Launch plan\n\nReview the checklist.\n\n" + Array.from({ length: 80 }, (_, index) => "## Step " + (index + 1) + "\n\nPlan details.\n\n").join(""), format: "markdown" },
     }));
     await json(await request.put(`/api/issues/${issue.id}/documents/notes`, {
       data: { title: "Launch notes", body: "Record the decisions.", format: "markdown" },
@@ -24,6 +24,11 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
     await expect(pane.getByText("Review the checklist.")).toBeVisible();
     await card.click();
     await expect(pane).toBeFocused();
+    await pane.evaluate((element) => { element.scrollTop = 900; });
+    await expect.poll(() => pane.evaluate((element) => element.scrollTop)).toBe(900);
+    await page.getByRole("tab", { name: "Properties", exact: true }).click();
+    await page.getByRole("tab", { name: "Launch plan", exact: true }).click();
+    await expect.poll(() => pane.evaluate((element) => element.scrollTop)).toBe(900);
     await page.getByRole("tab", { name: "Properties", exact: true }).click();
     await card.click();
     await expect(pane.getByText("Review the checklist.")).toBeVisible();
@@ -94,11 +99,13 @@ for (const mode of ["classic", "streamlined", "mobile"] as const) {
     const settings = "/api/instance/settings/experimental";
     const { enableClassicTaskInterface, enableStreamlinedUi } = await json(await request.get(settings));
     const company = await json(await request.post("/api/companies", { data: { name: `Scroll fixture ${mode}` } }));
+    const preferenceUrl = "/api/companies/" + company.id + "/workspace-preferences/me";
+    const { coordinatorWorkspaceEnabled } = await json(await request.get("/api/workspace-preferences/me"));
     try {
       await json(await request.patch(settings, {
         data: { enableClassicTaskInterface: false, enableStreamlinedUi: mode === "streamlined" },
       }));
-      await json(await request.put(`/api/companies/${company.id}/workspace-preferences/me`, {
+      await json(await request.put(preferenceUrl, {
         data: { coordinatorWorkspaceEnabled: mode === "streamlined" },
       }));
       const issue = await json(await request.post(`/api/companies/${company.id}/issues`, {
@@ -201,6 +208,8 @@ for (const mode of ["classic", "streamlined", "mobile"] as const) {
         console.log("G1_TASK_RETURN", mode, { returnedClosed, before: final, after: await top() });
       }
     } finally {
+      await json(await request.put(preferenceUrl, { data: { coordinatorWorkspaceEnabled } }));
+      expect((await json(await request.get("/api/workspace-preferences/me"))).coordinatorWorkspaceEnabled).toBe(coordinatorWorkspaceEnabled);
       await json(await request.patch(settings, { data: { enableClassicTaskInterface, enableStreamlinedUi } }));
       await request.delete(`/api/companies/${company.id}`);
     }
