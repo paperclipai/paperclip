@@ -204,3 +204,13 @@ it("refuses a plain-http gateway that is not on this host", async () => {
   await expect(listGatewayModels({ baseUrl: "http://gateway.example" })).resolves.toBeNull();
   expect(fetchSpy).not.toHaveBeenCalled();
 });
+
+it("bounds a slow name lookup with the catalog deadline", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  lookupMock.mockImplementationOnce(() => new Promise(() => {}) as never);
+  clearGatewayModelsCache("https://slow.example");
+
+  await expect(listGatewayModels({ baseUrl: "https://slow.example", timeoutMs: 40 })).resolves.toBeNull();
+  expect(fetchSpy).not.toHaveBeenCalled();
+});

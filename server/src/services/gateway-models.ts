@@ -77,11 +77,19 @@ function isPrivateAddress(address: string): boolean {
  * model server is a supported connection; every other destination must be
  * public, and a redirect is never followed.
  */
-async function isAllowedDestination(target: URL): Promise<boolean> {
+async function isAllowedDestination(target: URL, signal: AbortSignal): Promise<boolean> {
   if (isLoopbackHost(target.hostname)) return true;
   if (target.protocol !== "https:") return false;
+  const resolved = lookup(target.hostname, { all: true, verbatim: true });
+  resolved.catch(() => {});
   try {
-    const addresses = await lookup(target.hostname, { all: true, verbatim: true });
+    const addresses = await Promise.race([
+      resolved,
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) reject(new Error("catalog deadline reached"));
+        signal.addEventListener("abort", () => reject(new Error("catalog deadline reached")), { once: true });
+      }),
+    ]);
     return addresses.length > 0 && addresses.every((entry) => !isPrivateAddress(entry.address));
   } catch {
     return false;
@@ -102,6 +110,8 @@ export async function listGatewayModels(input: {
   baseUrl: string;
   auth?: "bearer" | "api_key" | "none";
   apiKey?: string | null;
+  /** Test seam: the whole lookup, including name resolution, shares this deadline. */
+  timeoutMs?: number;
 }): Promise<AdapterModel[] | null> {
   const baseUrl = normalizeBaseUrl(input.baseUrl);
   if (!baseUrl) return null;
@@ -118,11 +128,12 @@ export async function listGatewayModels(input: {
 
   const provider = providerLabel(baseUrl);
   const target = parseTarget(baseUrl);
-  if (!target || !(await isAllowedDestination(target))) return remember(null);
+  const signal = AbortSignal.timeout(input.timeoutMs ?? CATALOG_TIMEOUT_MS);
+  if (!target || !(await isAllowedDestination(target, signal))) return remember(null);
   let body: unknown;
   try {
     const response = await fetch(`${baseUrl}/models`, {
-      signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+      signal,
       headers: authHeaders(auth, apiKey),
       redirect: "error",
     });

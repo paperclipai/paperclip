@@ -3230,10 +3230,18 @@ export function agentRoutes(
       return { id, label: model.label ?? id, provider: routing.kind };
     });
     if (routing.kind === "openrouter") {
-      const catalog = (await listOpenRouterModels(refresh)).map((model) => ({
-        ...model,
-        id: normalizeOpenRouterModelId(harness, model.id),
-      }));
+      let catalog: AdapterModel[];
+      try {
+        catalog = (await listOpenRouterModels(refresh)).map((model) => ({
+          ...model,
+          id: normalizeOpenRouterModelId(harness, model.id),
+        }));
+      } catch (error) {
+        // An outage must not hide the models the connection declares. With none
+        // declared there is nothing honest to answer, so the failure stands.
+        if (declared.length > 0) return declared;
+        throw error;
+      }
       return mergeModelsWithCatalogFacts(declared, catalog);
     }
     if (routing.kind !== "gateway" && routing.kind !== "local") return null;
@@ -3341,14 +3349,12 @@ export function agentRoutes(
       res.json(metadata.models);
       return;
     }
-    if (type === "opencode_local" && provider === "openrouter") {
-      res.json(await listOpenRouterModels(refresh));
-      return;
-    }
     // A binding in the request is the caller's unsaved choice, so it wins over the
     // saved connection: the settings form then lists the models of what it is about
     // to save, not the models it currently has. Without one, the saved connection
-    // answers for the agent.
+    // answers for the agent. This runs before the generic OpenRouter shortcut
+    // because an OpenCode agent on a managed OpenRouter connection sends that
+    // combination too, and its declared models must lead the list.
     const catalogAgentId = asNonEmptyString(req.query.agentId);
     if (catalogAgentId) {
       const routed = await managedConnectionModels(
@@ -3358,6 +3364,10 @@ export function agentRoutes(
         res.json(routed);
         return;
       }
+    }
+    if (type === "opencode_local" && provider === "openrouter") {
+      res.json(await listOpenRouterModels(refresh));
+      return;
     }
     if (type === "paperclip_runner" && provider && !isPaperclipRunnerProvider(provider)) {
       throw unprocessable("Unknown Paperclip Runner provider");
