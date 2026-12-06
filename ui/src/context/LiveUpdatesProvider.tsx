@@ -1311,8 +1311,6 @@ function buildActivityToast(
 
   const commentId = readString(details?.commentId);
   const snippet = markdownToPlainText(readString(details?.bodySnippet) ?? "");
-  // Comments read like messages: the commenter is the heading and the comment
-  // text is the body. Any status change rides along as a short prefix.
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
