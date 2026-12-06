@@ -2534,6 +2534,14 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   opacity: 1;
 }
 
+.paperclip-document-outline-popover {
+  max-width: min(var(--sz-document-outline-viewport-width), var(--radix-popover-content-available-width, 100dvw));
+}
+
+.paperclip-document-outline-sections {
+  max-height: min(var(--sz-document-outline-viewport-height), calc(var(--radix-popover-content-available-height) - var(--spacing) * 8));
+}
+
 /* Rendered markdown code blocks & inline code (prose/MarkdownBody context).
    Theme-aware: the block rides --muted/--foreground/--border so it follows
    light and dark instead of pinning the old Catppuccin #1e1e2e/#cdd6f4 in
@@ -3197,6 +3205,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-16rem: 16rem; /* Extracted from ui/src/components/ActivityFeed.tsx (max-w-[16rem]). */
   --sz-20rem: 20rem; /* AgentSkillReleasePicker.tsx release menu width cap. */
   --sz-18px: 18px; /* Extracted from ui/src/components/ActivityFeed.tsx (p-[18px]). */
+  --sz-document-outline-viewport-width: calc(100dvw - var(--spacing) * 23);
+  --sz-document-outline-viewport-height: 55dvh;
   --sz-44px: 44px; /* Extracted from ui/src/components/AgentConfigForm.tsx (min-h-[44px]). */
   /* The width one source tile has when the connect step's row holds two of
      them. The row collapses to the chosen source once a sign-in starts, and the
