@@ -1,4 +1,5 @@
 import { assertSupportedConnection } from "../connections/setup-policy.js";
+import { markGrantNeedsReauthorization } from "../../connection-grant-reauthorization.js";
 import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
@@ -19,7 +20,7 @@ import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl } from "../../cognee-connection.j
 import { isMemoryConnectorId } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionGrants, toolConnections } from "@paperclipai/db";
+import { toolConnections } from "@paperclipai/db";
 import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getConnectableAppDefinition } from "@paperclipai/shared";
 import { badRequest, HttpError, unprocessable } from "../../../errors.js";
 import { isSlackMcpAccessDisabledResponse } from "../../slack-mcp-error.js";
@@ -134,8 +135,14 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       if (!probe.ok && probe.authFailure === "unauthenticated" && isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)) {
         const grant = await vaultGrantForConnection(connection, actor);
         if (grant) {
-          await db.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: now() })
-            .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, connection.companyId)));
+          await markGrantNeedsReauthorization(db, {
+            companyId: connection.companyId,
+            grantId: grant.id,
+            reason: "google_workspace_probe_unauthenticated",
+            updatedAt: now(),
+            actorType: actor?.actorType,
+            actorId: actor?.actorId ?? undefined,
+          });
         }
       }
     }
@@ -405,15 +412,14 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       ) {
         const grant = await vaultGrantForConnection(connection, actor);
         if (grant) {
-          await db
-            .update(connectionGrants)
-            .set({ status: "needs_reauthorization", updatedAt: now() })
-            .where(
-              and(
-                eq(connectionGrants.id, grant.id),
-                eq(connectionGrants.companyId, connection.companyId),
-              ),
-            );
+          await markGrantNeedsReauthorization(db, {
+            companyId: connection.companyId,
+            grantId: grant.id,
+            reason: "mcp_tools_list_unauthorized",
+            updatedAt: now(),
+            actorType: actor?.actorType,
+            actorId: actor?.actorId ?? undefined,
+          });
         }
       }
     }
