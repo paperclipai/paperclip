@@ -9,7 +9,7 @@ export function GrokBotWorkSummary({ companyId, agentId }: { companyId: string; 
   return <div className="space-y-2 text-sm">
     {state.error && <p role="alert" className="text-destructive">Connection status could not be refreshed. {describeError(state.error).body}</p>}
     <p>{data?.recoveryNeeded ? "Recovery needed" : binding?.assignment?.status === "offered" ? "Awaiting acknowledgement" : binding?.assignment ? "Working in Grok Bot" : routine?.verified ? "No active Paperclip work session" : "Connection setup incomplete"}</p>
-    {data?.currentTask && <Link className="underline" to={`/issues/${data.currentTask.id}`}>{data.currentTask.identifier}: {data.currentTask.title}</Link>}
+    {data?.currentTask && <Link className="underline" to={`/issues/${data.currentTask.identifier ?? data.currentTask.id}`}>{data.currentTask.identifier ?? data.currentTask.id}: {data.currentTask.title}</Link>}
     <p className="text-muted-foreground">Queued tasks: {data?.queuedTaskCount ?? "Checking…"}</p>
     <p className="text-muted-foreground">Last contact: {routine?.lastContactAt ? new Date(routine.lastContactAt).toLocaleString() : "Not observed"}</p>
     <p className="text-xs text-muted-foreground">Shows Paperclip-reported activity. Open the Grok Bot desktop app to inspect the Bot’s complete activity.</p>
