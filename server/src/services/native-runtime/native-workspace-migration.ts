@@ -64,8 +64,11 @@ export async function readNativeWorkspaceMigration(db: Pick<Db, "select">, works
       const session = object(value);
       return [session.sourceRunId, session.agentId, session.issueId, session.sessionId].every(uuid) && absolute(session.logicalCwd);
     })) throw new Error("native_workspace_migration_receipt_invalid");
-  if (path.posix.dirname(migration.remoteCwd as string) === "/") return null;
   return { ...(migration as NativeWorkspaceMigration), operationId: row.operationId };
+}
+
+export function migratedRemoteRoot(migration: Pick<NativeWorkspaceMigration, "remoteCwd"> | null): string | null {
+  return migration && path.posix.dirname(migration.remoteCwd) !== "/" ? migration.remoteCwd : null;
 }
 
 export function nativeWorkspaceMigrationMarker(operationId: string) {
@@ -82,5 +85,8 @@ export async function canRestoreMigratedNativeSession(db: Db, input: {
 }) {
   if (input.logicalCwd === null) return false;
   const migration = await readNativeWorkspaceMigration(db, { companyId: input.companyId, id: input.workspaceId });
-  return migration?.remoteCwd === input.remoteCwd && migratedNativeExecutionCwd(migration, input) === input.logicalCwd;
+  if (!migration || migratedNativeExecutionCwd(migration, input) !== input.logicalCwd) return false;
+  if (migratedRemoteRoot(migration)) return migration.remoteCwd === input.remoteCwd;
+  return migration.remoteCwd === input.remoteCwd
+    || path.posix.dirname(input.remoteCwd) === path.posix.join(migration.remoteCwd, ".paperclip-workspaces");
 }

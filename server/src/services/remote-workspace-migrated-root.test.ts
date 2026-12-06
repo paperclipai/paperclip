@@ -48,6 +48,7 @@ vi.mock("./workspace-recovery-snapshot.js", () => ({
 import {
   canRestoreMigratedNativeSession,
   migratedNativeExecutionCwd,
+  migratedRemoteRoot,
   readNativeWorkspaceMigration,
 } from "./native-runtime/native-workspace-migration.js";
 import { prepareRemoteWorkspace } from "./remote-workspaces.js";
@@ -106,6 +107,7 @@ function createMockDb(state: {
     select: vi.fn(() => makeSelect()),
     update: vi.fn((table: unknown) => makeUpdate()(table)),
     insert: vi.fn(() => ({ values: vi.fn(async () => []) })),
+    execute: vi.fn(async () => [{ id: state.companyId }]),
   };
 
   return {
@@ -253,24 +255,13 @@ describe("native workspace migration top-level root handling", () => {
       db as unknown as Parameters<typeof readNativeWorkspaceMigration>[0],
       f.workspace,
     );
-    expect(receipt).toBeNull();
+    expect(receipt?.operationId).toBe(f.operationId);
+    expect(migratedRemoteRoot(receipt)).toBeNull();
     expect(migratedNativeExecutionCwd(receipt, {
       agentId: f.agentId,
       issueId: f.issueId,
       sessionId: f.sessionId,
-    })).toBeNull();
-    expect(await canRestoreMigratedNativeSession(
-      db as unknown as Parameters<typeof canRestoreMigratedNativeSession>[0],
-      {
-        companyId: f.companyId,
-        workspaceId: f.workspaceId,
-        agentId: f.agentId,
-        issueId: f.issueId,
-        sessionId: f.sessionId,
-        logicalCwd: f.logicalCwd,
-        remoteCwd: "/workspace",
-      },
-    )).toBe(false);
+    })).toBe(f.logicalCwd);
 
     const prepared = await prepareRemoteWorkspace({
       db: db as unknown as Parameters<typeof prepareRemoteWorkspace>[0]["db"],
@@ -283,6 +274,30 @@ describe("native workspace migration top-level root handling", () => {
 
     const expectedRoot = `/workspace/.paperclip-workspaces/${f.workspaceId}-1-${f.leaseId}`;
     expect(prepared.remoteRoot).toBe(expectedRoot);
+    expect(await canRestoreMigratedNativeSession(
+      db as unknown as Parameters<typeof canRestoreMigratedNativeSession>[0],
+      {
+        companyId: f.companyId,
+        workspaceId: f.workspaceId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+        sessionId: f.sessionId,
+        logicalCwd: f.logicalCwd,
+        remoteCwd: prepared.remoteRoot,
+      },
+    )).toBe(true);
+    expect(await canRestoreMigratedNativeSession(
+      db as unknown as Parameters<typeof canRestoreMigratedNativeSession>[0],
+      {
+        companyId: f.companyId,
+        workspaceId: f.workspaceId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+        sessionId: f.sessionId,
+        logicalCwd: f.logicalCwd,
+        remoteCwd: "/foreign",
+      },
+    )).toBe(false);
     expect(mockRestoreRemoteWorkspaceDirectory).toHaveBeenCalledWith(
       expect.objectContaining({
         remoteCwd: expectedRoot,
@@ -290,6 +305,19 @@ describe("native workspace migration top-level root handling", () => {
         allocationFiles: [],
       }),
     );
+
+    const resumed = await prepareRemoteWorkspace({
+      db: db as unknown as Parameters<typeof prepareRemoteWorkspace>[0]["db"],
+      workspace: prepared.workspace as unknown as Parameters<typeof prepareRemoteWorkspace>[0]["workspace"],
+      runId: f.runId,
+      lease: prepared.lease,
+      target: {
+        ...f.target,
+        remoteCwd: prepared.remoteRoot,
+      } as Parameters<typeof prepareRemoteWorkspace>[0]["target"],
+      storage: f.storage,
+    });
+    expect(resumed.remoteRoot).toBe(expectedRoot);
   });
 
   it("keeps reading and restoring directly when the migrated root has a non-root parent", async () => {
