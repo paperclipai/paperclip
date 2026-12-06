@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const COMPOSIO_SIGN_IN_LINK_MISSING = "composio_sign_in_link_missing";
+
 export const composioAppSetupSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("start") }).strict(),
   z.object({ action: z.literal("status") }).strict(),
