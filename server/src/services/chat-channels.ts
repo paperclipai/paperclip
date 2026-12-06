@@ -113,6 +113,7 @@ import { createPhotonEvents } from "./chat-channels/imessage-photon/events.js";
 import { createTelegramPublicationDrafts } from "./chat-channels/telegram/publication-drafts.js";
 import { createSlackFileReceipts } from "./chat-channels/slack/file-receipts.js";
 import { createSlackSessionStatus } from "./chat-channels/slack/session-status.js";
+import { createSlackProgressCleanup } from "./chat-channels/slack/progress-cleanup.js";
 import { createDiscordCommands } from "./chat-channels/discord/commands.js";
 import { createSlackTaskStart } from "./chat-channels/slack/task-start.js";
 import { createGitHubWebhookIngress } from "./chat-channels/github/webhook-ingress.js";
@@ -908,6 +909,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { handleTelegramGenerationStopped, reserveTelegramPublicationDraft } = createTelegramPublicationDrafts(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, runtimeFor, runtime, runtimeContexts, credentialFingerprint, authorizeRetainedChatSourcePublication });
   const { recordSlackFileUploadReceipt, stageSlackFilePublicationSuccess, processPendingSlackFileUploadReceipts, nextSlackReceiptAt } = createSlackFileReceipts(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runtimeFor, isExplicitOperatorPublication, recordExactOutboundPublicationLink });
   const { processPendingSlackSessionSyncs } = createSlackSessionStatus(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runIdFromMilestonePublication, resolveCredentials, fetchImpl, redactError, get slackSessionSyncSelectionBarrier() { return options.slackSessionSyncSelectionBarrier; } });
+  const { processPendingSlackProgressCleanups } = createSlackProgressCleanup(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, runtimeFor, nonDirectDestinationAllowed, authorizeRetainedChatSourcePublication, redactError });
   const { reconcileDiscordCommands, handleDiscordNativeCommand } = createDiscordCommands(db, { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership: (endpointId) => discordGatewayOwnerships.get(endpointId), discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications });
   const { latestSlackDmControlThreadId, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, processSlackTaskStart, processPendingSlackTaskStarts } = createSlackTaskStart(db, { endpointRecord, runtimeGeneration, credentialFingerprint, invalidateRuntime, runtimeFor, processMessage, runtimeContextForRecord, redactError, withCredentialMutationLease, sponsorAllowsGuest, nonDirectDestinationAllowed, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, get slackTaskAdmissionClaimBarrier() { return options.slackTaskAdmissionClaimBarrier; }, maxErrorText: MAX_ERROR_TEXT });
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
@@ -3139,7 +3141,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       processPendingGitHubWebhookIngress(limit),
       processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
       processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
-      processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
+      processPendingSlackSessionStops(limit), processPendingSlackProgressCleanups(limit), slackRegistration.processPendingVerificationMessages(limit),
     ]);
     const reactionRecovery = processPendingReactionDeliveries(
       limit,
@@ -3670,6 +3672,7 @@ return {
     processPendingSlackFileUploadReceipts,
     processPendingSlackSessionStops,
     processPendingSlackSessionSyncs,
+    processPendingSlackProgressCleanups,
     getIssueBinding,
     shutdown: async () => {
       shuttingDown = true;

@@ -1,3 +1,8 @@
+import { guardSlackFixtureNetwork } from "../helpers/slack-cloud/transport.js";
+import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
+import { createChatRuntime } from "../../services/chat-runtime.js";
+import { chatMessageLinks } from "@paperclipai/db";
+import { chatChannelService } from "../../services/chat-channels.js";
 import { registerChatActionWork } from "../../services/chat-action-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -34,6 +39,632 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
   const gh = createGitHubHarness(h);
   const { seedCompany, readChatConversationsByEndpointId, readIssueCommentsByIssueId, readChatDeliveriesByEndpointId, readChatDeliveriesById, readIssuesById, readChatPublicationsByEndpointId, readToolConnectionsById, readIssuesByCompanyId, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, createService, recordSlackUrlVerification, signedSlackWebhookRequest, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredSlackEndpoint, deliverMessage } = h;
   const { recordGitHubWebhookVerification, configuredGitHubEndpoint } = gh;
+
+  describe("generic progress cleanup", () => {
+    type CleanupWireCall = { method: string; params: URLSearchParams };
+    type CleanupScenarioOverrides = {
+      adapterType?: "pi_local" | "claude_local";
+      isTopLevelDm?: boolean;
+      onPostMessage?: () => unknown;
+      onDeleteMessage?: (config: { url: string; baseURL: string; data: string }) => unknown;
+      onReplies?: () => Promise<unknown> | unknown;
+    };
+
+    async function setupCleanupFixture(overrides: CleanupScenarioOverrides = {}) {
+      const adapterType = overrides.adapterType ?? "pi_local";
+      const isTopLevelDm = overrides.isTopLevelDm ?? false;
+      const channelId = isTopLevelDm ? "DCLEANUP" : "CCLEANUP";
+      const rootTs = "1900.100";
+      const targetTs = "1900.200";
+      const network = guardSlackFixtureNetwork();
+      let actualRuntime = createChatRuntime();
+      const fixture = await seedCompany();
+      const configured = await configuredSlackEndpoint(fixture);
+      const { endpoint, callbacks } = configured;
+      const wire: CleanupWireCall[] = [];
+
+      await db
+        .update(agents)
+        .set({ adapterType, adapterConfig: {} })
+        .where(eq(agents.id, fixture.assignedAgentId));
+      await db
+        .update(chatEndpoints)
+        .set({ status: "active" })
+        .where(eq(chatEndpoints.id, endpoint.id));
+
+      const channel = makeThread({
+        channelId,
+        id: `slack:${channelId}:${isTopLevelDm ? "" : rootTs}`,
+        isDM: isTopLevelDm,
+      });
+      await deliverMessage({
+        callbacks,
+        endpointId: endpoint.id,
+        thread: channel.thread,
+        message: makeMessage({ id: rootTs, text: "@maya investigate", mentioned: true }),
+        trigger: "mention",
+      });
+
+      const [conversation] = await configured.service.listConversations(endpoint.id);
+      const contextSnapshot = await chatWakeContext({
+        endpointId: endpoint.id,
+        issueId: conversation.issueId,
+        provider: "slack",
+        providerMessageId: rootTs,
+      });
+      const [run] = await db
+        .insert(heartbeatRuns)
+        .values({
+          companyId: fixture.companyId,
+          agentId: fixture.assignedAgentId,
+          runtimeMode: "legacy",
+          status: "running",
+          contextSnapshot,
+          responsibleUserId: "owner-user",
+        })
+        .returning();
+      await initializeRunIdentity(db, {
+        companyId: fixture.companyId,
+        runId: run.id,
+        issueId: conversation.issueId,
+        responsibleUserId: "owner-user",
+        messageIds: [contextSnapshot.wakeCommentId],
+        cause: "user_message",
+      });
+
+      const [target] = await db
+        .insert(chatPublications)
+        .values({
+          companyId: fixture.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+          issueId: conversation.issueId,
+          state: "published",
+          publishedAt: new Date(),
+          providerMessageId: targetTs,
+          idempotencyKey: `run:${run.id}:working:${endpoint.id}`,
+          payload: { text: "Maya is working…", progressState: "working" },
+        })
+        .returning();
+      await db.insert(chatMessageLinks).values({
+        companyId: fixture.companyId,
+        endpointId: endpoint.id,
+        conversationId: conversation.id,
+        publicationId: target.id,
+        providerMessageId: targetTs,
+        direction: "outbound",
+      });
+
+      // Seed both a useful public note from the same run and a generic
+      // working placeholder from another run; neither may ever be deleted.
+      for (const excludedEntry of [
+        { key: `run:${randomUUID()}:working:${endpoint.id}`, ts: "1900.302" },
+        { key: `run:${run.id}:working:${endpoint.id}:native:public:1`, ts: "1900.301" },
+      ]) {
+        const [excluded] = await db
+          .insert(chatPublications)
+          .values({
+            companyId: fixture.companyId,
+            endpointId: endpoint.id,
+            conversationId: conversation.id,
+            issueId: conversation.issueId,
+            state: "published",
+            publishedAt: new Date(),
+            providerMessageId: excludedEntry.ts,
+            idempotencyKey: excludedEntry.key,
+            payload: { text: "Useful note", progressState: "working" },
+          })
+          .returning();
+        await db.insert(chatMessageLinks).values({
+          companyId: fixture.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+          publicationId: excluded.id,
+          providerMessageId: excludedEntry.ts,
+          direction: "outbound",
+        });
+      }
+
+      await configured.service.shutdown();
+
+      const instrumentRuntime = () => {
+        const replace = actualRuntime.replaceEndpoint.bind(actualRuntime);
+        vi.spyOn(actualRuntime, "replaceEndpoint").mockImplementation(async (input) => {
+          if (input.providerConfig.provider !== "slack") {
+            throw new Error("Unexpected provider");
+          }
+          const runtime = await replace({
+            ...input,
+            logger: "silent",
+            providerConfig: {
+              ...input.providerConfig,
+              credentials: {
+                ...input.providerConfig.credentials,
+                apiUrl: "http://127.0.0.1:1/api/",
+              },
+            },
+          });
+          const client = (
+            runtime.getProviderAdapter() as unknown as {
+              _client: { axios: { defaults: { adapter: unknown } } };
+            }
+          )._client;
+          client.axios.defaults.adapter = async (config: {
+            url: string;
+            baseURL: string;
+            data: string;
+          }) => {
+            const url = new URL(config.url, config.baseURL);
+            expect(url.hostname).toBe("127.0.0.1");
+            const method = url.pathname.split("/").at(-1)!;
+            const params = new URLSearchParams(config.data);
+            wire.push({ method, params });
+
+            if (method === "chat.postMessage") {
+              expect(wire.filter((call) => call.method === "chat.delete")).toHaveLength(0);
+              const data = overrides.onPostMessage
+                ? overrides.onPostMessage()
+                : {
+                    ok: true,
+                    channel: channelId,
+                    ts: "1900.400",
+                    message: { ts: "1900.400", text: "Authored final" },
+                  };
+              return { data, status: 200, statusText: "OK", headers: {}, config, request: { path: url.pathname } };
+            }
+            if (method === "chat.delete") {
+              expect(params.get("channel")).toBe(channelId);
+              expect(params.get("ts")).toBe(targetTs);
+              const [publishedFinal] = await db
+                .select()
+                .from(chatPublications)
+                .where(
+                  and(
+                    eq(chatPublications.endpointId, endpoint.id),
+                    eq(chatPublications.providerMessageId, "1900.400"),
+                  ),
+                );
+              expect(publishedFinal?.state).toBe("published");
+              if (overrides.onDeleteMessage) {
+                const custom = overrides.onDeleteMessage(config);
+                if (custom && typeof custom === "object" && "status" in custom) {
+                  return custom;
+                }
+                return { data: custom, status: 200, statusText: "OK", headers: {}, config, request: { path: url.pathname } };
+              }
+              return {
+                data: { ok: true, channel: channelId, ts: targetTs },
+                status: 200,
+                statusText: "OK",
+                headers: {},
+                config,
+                request: { path: url.pathname },
+              };
+            }
+            if (method === "conversations.replies") {
+              expect(params.get("limit")).toBe("2");
+              expect(params.get("ts")).toBe(targetTs);
+              const data = overrides.onReplies
+                ? await overrides.onReplies()
+                : { ok: true, has_more: false, messages: [{ ts: targetTs }] };
+              return { data, status: 200, statusText: "OK", headers: {}, config, request: { path: url.pathname } };
+            }
+            if (method === "conversations.info") {
+              return {
+                data: { ok: true, channel: { id: channelId, is_im: isTopLevelDm, name: "cleanup" } },
+                status: 200,
+                statusText: "OK",
+                headers: {},
+                config,
+                request: { path: url.pathname },
+              };
+            }
+            if (method === "users.info") {
+              return {
+                data: { ok: true, user: { id: "UBOT", is_bot: true, name: "maya", profile: {} } },
+                status: 200,
+                statusText: "OK",
+                headers: {},
+                config,
+                request: { path: url.pathname },
+              };
+            }
+            if (method === "reactions.add" || method === "reactions.remove") {
+              return { data: { ok: true }, status: 200, statusText: "OK", headers: {}, config, request: { path: url.pathname } };
+            }
+            throw new Error(`Unexpected Slack method ${method}`);
+          };
+          return runtime;
+        });
+      };
+
+      const services: ChatChannelService[] = [];
+      const createInstrumentedService = () => {
+        actualRuntime = createChatRuntime();
+        instrumentRuntime();
+        const instance = chatChannelService(db, {
+          runtime: actualRuntime,
+          fetch: fakeSlackFetch() as typeof globalThis.fetch,
+          heartbeat: { wakeup: h.receiptBackedWakeup(configured.wakeup) },
+          publicBaseUrl: "https://paperclip.example",
+        });
+        h.fixtureServices.add(instance);
+        services.push(instance);
+        return instance;
+      };
+
+      const cleanupActions = () =>
+        db
+          .select()
+          .from(chatActions)
+          .where(
+            and(
+              eq(chatActions.endpointId, endpoint.id),
+              eq(chatActions.kind, "slack_progress_cleanup"),
+            ),
+          );
+
+      const publishFinal = async (service: ChatChannelService) => {
+        const comment = await addSelectedChatFinal({
+          companyId: fixture.companyId,
+          agentId: fixture.assignedAgentId,
+          issueId: conversation.issueId,
+          runId: run.id,
+          body: "Authored final",
+        });
+        await service.processPendingPublications();
+        const [finalPublication] = await readChatPublicationsByCommentId(comment.id);
+        return finalPublication!;
+      };
+
+      const teardown = async () => {
+        for (const instance of services) {
+          await instance.shutdown();
+        }
+        await configured.service.shutdown();
+        network.assertQuiet();
+        network.restore();
+      };
+
+      return {
+        fixture,
+        endpoint,
+        conversation,
+        run,
+        target,
+        channelId,
+        targetTs,
+        wire,
+        createInstrumentedService,
+        cleanupActions,
+        publishFinal,
+        teardown,
+      };
+    }
+
+    it.each([
+      { adapterType: "pi_local" as const, isTopLevelDm: false, alreadyAbsent: false },
+      { adapterType: "claude_local" as const, isTopLevelDm: false, alreadyAbsent: false },
+      { adapterType: "pi_local" as const, isTopLevelDm: true, alreadyAbsent: false },
+      { adapterType: "claude_local" as const, isTopLevelDm: true, alreadyAbsent: false },
+      { adapterType: "pi_local" as const, isTopLevelDm: false, alreadyAbsent: true },
+    ])(
+      "deletes run-owned generic progress after fresh final delivery ($adapterType, dm=$isTopLevelDm, alreadyAbsent=$alreadyAbsent)",
+      async ({ adapterType, isTopLevelDm, alreadyAbsent }) => {
+        const ctx = await setupCleanupFixture({
+          adapterType,
+          isTopLevelDm,
+          onDeleteMessage: alreadyAbsent
+            ? () => ({ ok: false, error: "message_not_found" })
+            : undefined,
+        });
+        try {
+          const initialService = ctx.createInstrumentedService();
+          await initialService.processPendingSlackProgressCleanups();
+          expect(ctx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(0);
+
+          const finalPublication = await ctx.publishFinal(initialService);
+          expect(finalPublication.state).toBe("published");
+
+          const [staged] = await ctx.cleanupActions();
+          expect(staged).toMatchObject({
+            kind: "slack_progress_cleanup",
+            status: "received",
+            deliveryId: null,
+            principalId: null,
+            payload: {
+              finalPublicationId: finalPublication.id,
+              targetPublicationId: ctx.target.id,
+              targetMessageId: ctx.targetTs,
+              runId: ctx.run.id,
+            },
+          });
+          expect(await ctx.cleanupActions()).toHaveLength(1);
+          expect(ctx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(0);
+
+          // Simulate restart between staging and execution to prove durability.
+          await initialService.shutdown();
+          const restartedService = ctx.createInstrumentedService();
+          await restartedService.processPendingSlackProgressCleanups();
+
+          const [settled] = await ctx.cleanupActions();
+          expect(settled).toMatchObject({
+            status: "processed",
+            result: {
+              code: "slack_progress_cleanup",
+              outcome: alreadyAbsent ? "already_absent" : "deleted",
+              attempts: 1,
+            },
+          });
+          expect(ctx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(1);
+          expect(ctx.wire.some((call) => call.method === "chat.update")).toBe(false);
+          expect(await chatHistoryActionBlocks(db, settled!.id)).toBe(false);
+
+          // Re-sweeping after settlement is a no-op.
+          const wireCount = ctx.wire.length;
+          await restartedService.processPendingPublications();
+          await restartedService.processPendingSlackProgressCleanups();
+          expect(ctx.wire).toHaveLength(wireCount);
+        } finally {
+          await ctx.teardown();
+        }
+      },
+    );
+
+    it.each([
+      "reassigned",
+      "known-anchor",
+      "root-reply",
+      "admitted-during-read",
+      "generation-changed",
+      "source-revoked",
+    ] as const)(
+      "retains generic progress when %s invalidates safe deletion",
+      async (scenario) => {
+        const isTopLevelDm = scenario !== "reassigned";
+        let mutateDuringRead: (() => Promise<void>) | undefined;
+        const ctx = await setupCleanupFixture({
+          isTopLevelDm,
+          onReplies: async () => {
+            await mutateDuringRead?.();
+            return {
+              ok: true,
+              has_more: false,
+              messages:
+                scenario === "root-reply"
+                  ? [{ ts: "1900.200" }, { ts: "1900.500" }]
+                  : [{ ts: "1900.200" }],
+            };
+          },
+        });
+        mutateDuringRead = async () => {
+          if (scenario === "admitted-during-read") {
+            await db.insert(chatDeliveries).values({
+              companyId: ctx.fixture.companyId,
+              endpointId: ctx.endpoint.id,
+              providerEventId: randomUUID(),
+              deduplicationKey: randomUUID(),
+              eventKind: "message",
+              state: "received",
+              normalizedEvent: {
+                conversation: {
+                  externalThreadId: `slack:${ctx.channelId}:${ctx.targetTs}`,
+                },
+              },
+            });
+          } else if (scenario === "generation-changed") {
+            await db
+              .update(chatEndpoints)
+              .set({
+                setup: sql`jsonb_set(${chatEndpoints.setup}, '{runtimeGeneration}', to_jsonb(coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::int, 0) + 1))`,
+              })
+              .where(eq(chatEndpoints.id, ctx.endpoint.id));
+          } else if (scenario === "source-revoked") {
+            await db
+              .update(issues)
+              .set({ visibility: "private" })
+              .where(eq(issues.id, ctx.conversation.issueId));
+            await db
+              .update(chatIdentityLinks)
+              .set({ status: "revoked", revokedAt: new Date() })
+              .where(eq(chatIdentityLinks.endpointId, ctx.endpoint.id));
+          }
+        };
+
+        try {
+          const service = ctx.createInstrumentedService();
+          const finalPublication = await ctx.publishFinal(service);
+          expect(finalPublication.state).toBe("published");
+
+          if (scenario === "reassigned") {
+            await db
+              .update(chatMessageLinks)
+              .set({ publicationId: finalPublication.id })
+              .where(eq(chatMessageLinks.publicationId, ctx.target.id));
+          } else if (scenario === "known-anchor") {
+            const [bound] = await db
+              .select()
+              .from(chatConversations)
+              .where(eq(chatConversations.id, ctx.conversation.id));
+            await db.insert(chatConversations).values({
+              ...bound!,
+              id: randomUUID(),
+              externalThreadId: `slack:${ctx.channelId}:${ctx.targetTs}`,
+            });
+          }
+
+          await service.processPendingSlackProgressCleanups();
+
+          const [settled] = await ctx.cleanupActions();
+          expect(settled).toMatchObject({
+            status: "processed",
+            result: {
+              code: "slack_progress_cleanup",
+              outcome: "retained",
+              attempts: 1,
+            },
+          });
+          expect(ctx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(0);
+          expect(await chatHistoryActionBlocks(db, settled!.id)).toBe(false);
+        } finally {
+          await ctx.teardown();
+        }
+      },
+    );
+
+    it.each([
+      "rate-limit",
+      "unknown-delete",
+      "stale",
+      "failed-final",
+      "unknown-final",
+    ] as const)(
+      "handles %s safely without replaying the final answer or looping forever",
+      async (scenario) => {
+        const ctx = await setupCleanupFixture({
+          onPostMessage:
+            scenario === "unknown-final"
+              ? () => {
+                  throw new Error("Ambiguous final transport");
+                }
+              : scenario === "failed-final"
+                ? () => ({ ok: false, error: "invalid_auth" })
+                : undefined,
+          onDeleteMessage:
+            scenario === "unknown-delete"
+              ? () => {
+                  throw new Error("Ambiguous delete transport");
+                }
+              : scenario === "rate-limit"
+                ? (config) => ({
+                    data: { ok: false, error: "ratelimited" },
+                    status: 429,
+                    statusText: "Too Many Requests",
+                    headers: { "retry-after": "1" },
+                    config,
+                    request: { path: "/api/chat.delete" },
+                  })
+                : undefined,
+        });
+
+        try {
+          const service = ctx.createInstrumentedService();
+          const finalPublication = await ctx.publishFinal(service);
+
+          if (scenario === "failed-final" || scenario === "unknown-final") {
+            expect(finalPublication.state).toBe(
+              scenario === "unknown-final" ? "delivery_unknown" : "failed",
+            );
+            expect(await ctx.cleanupActions()).toHaveLength(0);
+            expect(ctx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(0);
+            return;
+          }
+
+          expect(finalPublication.state).toBe("published");
+          const [staged] = await ctx.cleanupActions();
+          if (scenario === "stale") {
+            await db
+              .update(chatActions)
+              .set({
+                status: "processing",
+                result: { attempts: 1 },
+                updatedAt: new Date(0),
+              })
+              .where(eq(chatActions.id, staged!.id));
+          }
+
+          await service.processPendingSlackProgressCleanups();
+
+          if (scenario === "rate-limit") {
+            for (let attempt = 1; attempt < 3; attempt++) {
+              const [retry] = await ctx.cleanupActions();
+              expect(retry).toMatchObject({
+                status: "failed",
+                result: { attempts: attempt, retryable: true },
+              });
+              await db
+                .update(chatActions)
+                .set({
+                  result: { ...retry!.result, retryAt: new Date(0).toISOString() },
+                })
+                .where(eq(chatActions.id, retry!.id));
+              await service.processPendingSlackProgressCleanups();
+            }
+          }
+
+          const [settled] = await ctx.cleanupActions();
+          expect(settled).toMatchObject({
+            status: "processed",
+            result: {
+              code: "slack_progress_cleanup",
+              outcome: scenario === "rate-limit" ? "retained" : "unconfirmed",
+              attempts: scenario === "rate-limit" ? 3 : 1,
+            },
+          });
+          const expectedDeletes =
+            scenario === "rate-limit" ? 3 : scenario === "unknown-delete" ? 1 : 0;
+          expect(ctx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(
+            expectedDeletes,
+          );
+          expect(await chatHistoryActionBlocks(db, settled!.id)).toBe(false);
+        } finally {
+          await ctx.teardown();
+        }
+      },
+    );
+
+    it("isolates staging failures from final delivery and wakes cleanup via registerChatActionWork", async () => {
+      const failureCtx = await setupCleanupFixture();
+      try {
+        const service = failureCtx.createInstrumentedService();
+        await db.execute(
+          sql`CREATE FUNCTION fail_cleanup_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind = 'slack_progress_cleanup' THEN RAISE EXCEPTION 'fixture cleanup staging failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_cleanup_fixture BEFORE INSERT ON chat_actions FOR EACH ROW EXECUTE FUNCTION fail_cleanup_fixture()`,
+        );
+        const finalPublication = await failureCtx.publishFinal(service);
+        expect(finalPublication.state).toBe("published");
+        expect(await failureCtx.cleanupActions()).toHaveLength(0);
+      } finally {
+        await db.execute(
+          sql`DROP TRIGGER IF EXISTS fail_cleanup_fixture ON chat_actions; DROP FUNCTION IF EXISTS fail_cleanup_fixture()`,
+        );
+        await failureCtx.teardown();
+      }
+
+      const wakeCtx = await setupCleanupFixture({ isTopLevelDm: true });
+      const coordinator = createDeliveryWorkCoordinator({
+        owner: db,
+        canRun: () => true,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      try {
+        const service = wakeCtx.createInstrumentedService();
+        await registerChatActionWork(coordinator, service, () => true).ready;
+        const finalPublication = await wakeCtx.publishFinal(service);
+        expect(finalPublication.state).toBe("published");
+
+        await vi.waitFor(
+          async () => {
+            const [settled] = await wakeCtx.cleanupActions();
+            expect(settled).toMatchObject({
+              status: "processed",
+              result: {
+                code: "slack_progress_cleanup",
+                outcome: "deleted",
+                attempts: 1,
+              },
+            });
+          },
+          { timeout: 1_000, interval: 25 },
+        );
+        expect(wakeCtx.wire.filter((call) => call.method === "chat.delete")).toHaveLength(1);
+      } finally {
+        await coordinator.stop();
+        await wakeCtx.teardown();
+      }
+    });
+  });
 
   it("refuses experimental chat endpoints while chat connectors are off, but always allows GitHub review bots", async () => {
     const settings = instanceSettingsService(db);
