@@ -422,7 +422,7 @@ export function Dashboard() {
               appearance={designSandbox ? "card" : "plain"}
               icon={Bot}
               value={data.agents.active + data.agents.running + data.agents.paused + data.agents.error}
-              label="Agents Enabled"
+              label="Total Agents"
               to="/agents"
               description={
                 <span>
@@ -437,7 +437,7 @@ export function Dashboard() {
               icon={CircleDot}
               value={data.tasks.inProgress}
               label="Tasks In Progress"
-              to="/issues"
+              to="/issues?view=all&status=in_progress"
               description={
                 <span>
                   {data.tasks.open} open{", "}
