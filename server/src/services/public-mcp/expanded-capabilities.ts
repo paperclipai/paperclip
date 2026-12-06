@@ -106,8 +106,15 @@ export const expandedMcpCapabilities: Capability[] = [
   },
   {
     name: "paperclip_update_agent", configure: true, destructive: true,
-    description: "Update an existing agent's identity, reporting line, selected skills, model, budget, or binding to an existing AI connection. Requires configuration consent. Does not change credentials, execution commands or permission policies. New settings affect future execution.",
-    schema: z.object({ ...agent, requestId, changes: nonempty(agentChanges) }).strict(), run: async (p, a, api) => ({ agent: agentOutput(await api(p, "PATCH", `/agents/${pathId(a.agentId)}`, a.changes)) }),
+    description: "Update an existing agent's identity, reporting line, selected skills, model, budget, or binding to an existing AI connection. desiredSkills replaces the complete selected skill list. Requires configuration consent. Does not change credentials, execution commands or permission policies. New settings affect future execution.",
+    schema: z.object({ ...agent, requestId, changes: nonempty(agentChanges) }).strict(), run: async (p, a, api) => {
+      const { desiredSkills, ...changes } = object(a.changes);
+      const path = `/agents/${pathId(a.agentId)}`;
+      const updated = agentOutput(Object.keys(changes).length > 0 ? await api(p, "PATCH", path, changes) : await api(p, "GET", `${path}/configuration`));
+      if (desiredSkills === undefined) return { agent: updated };
+      const assigned = object(await api(p, "POST", `${path}/skills/sync`, { mode: "replace", desiredSkills }));
+      return { agent: { ...updated, desiredSkills: assigned.desiredSkills } };
+    },
   },
   {
     name: "paperclip_read_agent_instructions", description: "Read an agent instruction file and its revision/hash. Defaults to AGENTS.md. Use the returned revision/hash when updating.",
