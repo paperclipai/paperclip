@@ -2107,6 +2107,65 @@ export function nativeToolCallLoopWaitResult(input: {
  * closed native envelope, so that exact interaction may park the continuation
  * run without requiring the model to recreate a second request.
  */
+/**
+ * Cards whose tool tells the agent to finish its independent work (such as its
+ * chat reply) before it yields. They park a turn only after the provider stops:
+ * parking on the tool result drops the reply the agent is about to write.
+ */
+export const TURN_END_GOVERNED_WAIT_KINDS = ["connection_intent"] as const;
+
+/**
+ * The newest pending interaction that ends this run's turn as a governed wait.
+ * `midTurn` is the eager check on a provider event; it skips the kinds in
+ * `TURN_END_GOVERNED_WAIT_KINDS`, which the turn-end check still returns.
+ */
+export async function readPendingGovernedWaitInteraction(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  runId: string;
+  agentId: string;
+  continuingInteractionIds: readonly string[];
+  midTurn: boolean;
+}): Promise<{ id: string; title: string | null; summary: string | null } | null> {
+  const rows = await db
+    .select({
+      id: issueThreadInteractions.id,
+      title: issueThreadInteractions.title,
+      summary: issueThreadInteractions.summary,
+    })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.companyId, input.companyId),
+        eq(issueThreadInteractions.issueId, input.issueId),
+        or(
+          eq(issueThreadInteractions.sourceRunId, input.runId),
+          and(
+            eq(issueThreadInteractions.kind, "connection_intent"),
+            eq(issueThreadInteractions.createdByAgentId, input.agentId),
+          ),
+          ...(input.continuingInteractionIds.length > 0
+            ? [inArray(issueThreadInteractions.id, [...input.continuingInteractionIds])]
+            : []),
+        ),
+        eq(issueThreadInteractions.status, "pending"),
+        activeIssueInteractionCondition({ runId: input.runId }),
+        // Live provider questions resume their current turn; only durable
+        // wake-based cards park it. A timeout creates a separate fallback.
+        sql`not (${issueThreadInteractions.kind} = 'ask_user_questions' and ${issueThreadInteractions.continuationPolicy} = 'none' and coalesce(${issueThreadInteractions.idempotencyKey}, '') like 'paperclip-runner-question:%')`,
+        ...(input.midTurn
+          ? [notInArray(issueThreadInteractions.kind, [...TURN_END_GOVERNED_WAIT_KINDS])]
+          : []),
+      ),
+    )
+    .orderBy(
+      desc(issueThreadInteractions.createdAt),
+      desc(issueThreadInteractions.id),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 export function continuingPendingInteractionIds(
   execution: NativeExecutionInput,
 ): string[] {
@@ -11950,7 +12009,7 @@ async function executePaperclipNativeSessionAttempt(
   let agentTurnScope: NativeRunSpanScope | null = null;
   let taskSettleScope: NativeRunSpanScope | null = null;
   const governedWaitObservation = createGovernedWaitEventObservation(
-    resolvePendingGovernedWait,
+    () => resolvePendingGovernedWait({ midTurn: true }),
   );
   const projectSessionGoalEvent = (event: PrpEvent) =>
     applyRunnerGoalPrpEvent(
@@ -12633,56 +12692,15 @@ async function executePaperclipNativeSessionAttempt(
   if ((claimedStartupContext && executionContext !== claimedStartupContext) || (executionContext && !existingWarmSession && !remoteWarmRecovery?.releasedSource)) {
     await finishStartupContextForFallback();
   }
-  async function resolvePendingGovernedWait() {
+  async function resolvePendingGovernedWait(options: { midTurn?: boolean } = {}) {
     const handoff = await nativeCaseHandoffResult(input.db, { ...input.execution.binding,
       completionContract: input.execution.completionContract.contract });
     if (handoff) return handoff;
-    const continuingInteractionIds = continuingPendingInteractionIds(
-      input.execution,
-    );
-    const interaction = await input.db
-      .select({
-        id: issueThreadInteractions.id,
-        title: issueThreadInteractions.title,
-        summary: issueThreadInteractions.summary,
-      })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(
-            issueThreadInteractions.companyId,
-            input.execution.binding.companyId,
-          ),
-          eq(issueThreadInteractions.issueId, input.execution.binding.issueId),
-          or(
-            eq(
-              issueThreadInteractions.sourceRunId,
-              input.execution.binding.runId,
-            ),
-            and(
-              eq(issueThreadInteractions.kind, "connection_intent"),
-              eq(
-                issueThreadInteractions.createdByAgentId,
-                input.execution.binding.agentId,
-              ),
-            ),
-            ...(continuingInteractionIds.length > 0
-              ? [inArray(issueThreadInteractions.id, continuingInteractionIds)]
-              : []),
-          ),
-          eq(issueThreadInteractions.status, "pending"),
-          activeIssueInteractionCondition({ runId: input.execution.binding.runId }),
-          // Live provider questions resume their current turn; only durable
-          // wake-based cards park it. A timeout creates a separate fallback.
-          sql`not (${issueThreadInteractions.kind} = 'ask_user_questions' and ${issueThreadInteractions.continuationPolicy} = 'none' and coalesce(${issueThreadInteractions.idempotencyKey}, '') like 'paperclip-runner-question:%')`,
-        ),
-      )
-      .orderBy(
-        desc(issueThreadInteractions.createdAt),
-        desc(issueThreadInteractions.id),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const interaction = await readPendingGovernedWaitInteraction(input.db, {
+      ...input.execution.binding,
+      continuingInteractionIds: continuingPendingInteractionIds(input.execution),
+      midTurn: options.midTurn === true,
+    });
     if (interaction)
       return nativeGovernedWaitResult({
         interaction,
