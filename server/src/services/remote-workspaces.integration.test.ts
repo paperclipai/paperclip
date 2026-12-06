@@ -1414,7 +1414,7 @@ require('node:module').syncBuiltinESMExports();`);
     }).returning();
     const lowLease = lowLeaseRow as EnvironmentLease;
     const reservedLow = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: lowRun,
-      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, source: { kind: "empty" } });
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
     const remoteLow = await target("reusable-low-space");
     const preparedLow = await prepareRemoteWorkspace({ db, storage, workspace: reservedLow, runId: lowRun, lease: lowLease, target: remoteLow });
     await fs.writeFile(path.join(preparedLow.remoteRoot, "notes.txt"), "low space work\n");

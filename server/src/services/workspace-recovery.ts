@@ -11,7 +11,7 @@ import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js"
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
-import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { isTransientReadOnlyCaptureFailure, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
@@ -381,9 +381,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {
-              const isReadOnlyCaptureTimeout = error instanceof Error
-                && /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=timed_out transport=transport_timeout(?: |$)/.test(error.message);
-              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isReadOnlyCaptureTimeout) throw error;
+              if (workspaceSaveRestCause(error) !== "sandbox_disk_full" && !isTransientReadOnlyCaptureFailure(error)) throw error;
               let reclaimed = false;
               try {
                 const reclaim = await reclaimInactiveNativeProviderCache({ db, companyId: input.companyId,

@@ -82,11 +82,14 @@ const removeIfCanonicalDir = async (target, label, removed, forbiddenRoot) => {
   const removed = [];
 
   // 1. Reclaim well-known package-manager caches under $HOME (strictly outside remoteCwd).
+  //    Allow $HOME to contain remoteCwd (Daytona places workspaces under /home/daytona/...)
+  //    while refusing if $HOME itself is equal to or inside remoteCwd; each candidate is also
+  //    checked against cwdReal in removeIfCanonicalDir.
   const home = await safeRealDir(os.homedir());
   const homeAllowed = Boolean(home) && allowedHomePrefixes.some((prefix) =>
     prefix.endsWith("/") ? home.startsWith(prefix) : home === prefix || home.startsWith(prefix + "/")
   );
-  if (home && homeAllowed && (!cwdReal || !overlaps(home, cwdReal))) {
+  if (home && homeAllowed && (!cwdReal || (home !== cwdReal && !home.startsWith(cwdReal + "/")))) {
     for (const rel of homeCachePaths) {
       const candidate = path.join(home, rel);
       await removeIfCanonicalDir(candidate, "~/" + rel, removed, cwdReal);

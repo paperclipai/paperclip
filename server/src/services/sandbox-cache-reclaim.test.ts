@@ -93,6 +93,31 @@ describe("reclaimManagedSandboxCaches", () => {
     expect(await fs.readFile(path.join(workspace, "npm", "user-file.ts"), "utf8")).toBe("export const keep = true;\n");
   });
 
+  it("reclaims $HOME caches when the workspace is nested inside $HOME (Daytona layout)", async () => {
+    const nestedWorkspace = path.join(homeDir, "paperclip-workspace", ".paperclip-workspaces", "ws-1");
+    await fs.mkdir(nestedWorkspace, { recursive: true });
+    await fs.writeFile(path.join(nestedWorkspace, "work.txt"), "keep workspace\n");
+    await fs.mkdir(path.join(homeDir, ".npm", "_cacache"), { recursive: true });
+    await fs.writeFile(path.join(homeDir, ".npm", "_cacache", "entry"), "cached\n");
+    await fs.mkdir(path.join(homeDir, ".pnpm-store", "v3"), { recursive: true });
+    await fs.writeFile(path.join(homeDir, ".pnpm-store", "v3", "pkg"), "cached\n");
+
+    const baseTarget = sandboxTarget("sandbox");
+    const nestedTarget = { ...baseTarget, remoteCwd: nestedWorkspace } as RemoteWorkspaceTarget;
+    const result = await reclaimManagedSandboxCaches({
+      target: nestedTarget,
+      assertOwned: async () => undefined,
+      homePrefixAllowlist: [homeDir],
+    });
+
+    expect(result.confirmed).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(result.removedPaths.sort()).toEqual(["~/.npm/_cacache", "~/.pnpm-store"]);
+    await expect(fs.access(path.join(homeDir, ".npm", "_cacache"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.access(path.join(homeDir, ".pnpm-store"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(path.join(nestedWorkspace, "work.txt"), "utf8")).toBe("keep workspace\n");
+  });
+
   it("reclaims untracked node_modules and Python venvs while preserving tracked files, .git, and nested repo tracked files", async () => {
     await exec("git", ["-C", workspace, "init", "--initial-branch=main"]);
     await exec("git", ["-C", workspace, "config", "user.email", "test@example.com"]);
