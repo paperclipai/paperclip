@@ -2061,6 +2061,14 @@ function RequestToolActionCard({
     && payload.argumentsSummaryJson.length <= 20_000 && payload.argumentsSummaryJson.trim().length > 0
     && typeof payload.argumentsHash === "string" && payload.argumentsHash.length <= 255
     && payload.argumentsHash.trim().length > 0;
+  const formalApprovalId = typeof payload.approvalId === "string" && payload.approvalId.trim().length > 0
+    ? payload.approvalId : null;
+  const formalApprovalNote = isPending && formalApprovalId ? (
+    <p className="mt-3 text-xs text-muted-foreground">
+      This action also requires a formal board approval before it can run.{" "}
+      <Link to={`/approvals/${formalApprovalId}`} className="underline underline-offset-4 hover:text-foreground">Review the board approval</Link>
+    </p>
+  ) : null;
 
 
   useEffect(() => {
@@ -2101,6 +2109,7 @@ function RequestToolActionCard({
               <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{payload.argumentsSummaryJson}</pre>
               <ToolActionAuditHashCopy hash={payload.argumentsHash} />
             </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
+            {formalApprovalNote}
             {isPending ? (
               <NeedsYouPanelNote>
                 {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it · {payload.expiresAt ? <>Expires {formatShortDate(payload.expiresAt)}</> : null}
@@ -2161,6 +2170,7 @@ function RequestToolActionCard({
           <ToolActionAuditHashCopy hash={payload.argumentsHash} />
         </details>
       ) : <p className="mt-3 text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
+      {formalApprovalNote}
       {isPending ? (
         <DecisionCardFooter leading={footerSlot} className="mt-3">
           <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>

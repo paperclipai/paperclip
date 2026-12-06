@@ -1402,6 +1402,14 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(host.textContent).not.toContain("args hash");
   });
 
+  it.each(["default", "coordinator-decision"] as const)("points a pending tool action at its linked formal board approval (%s)", (presentationVariant) => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    interaction.payload.toolAction!.approvalId = "aaaaaaa1-1111-4111-8111-111111111111";
+    const host = renderCard({ interaction, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn(), presentationVariant });
+    expect(host.querySelector('a[href="/approvals/aaaaaaa1-1111-4111-8111-111111111111"]')).not.toBeNull();
+    expect(host.textContent).toContain("board approval");
+  });
+
   it("keeps reviewed argument values visible across preview paragraphs", () => {
     const interaction = structuredClone(pendingToolActionWriteInteraction);
     interaction.payload.toolAction!.previewMarkdown = "Add a row.\n\n**Title:** Launch checklist";
