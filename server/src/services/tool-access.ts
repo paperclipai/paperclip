@@ -4115,6 +4115,7 @@ export function toolAccessService(
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
+      if (!grantIdentity) await ensureDefaultOrganizationGrant(nextConnection, tx);
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
