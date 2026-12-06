@@ -91,6 +91,7 @@ Core fields:
 - command (string, optional): defaults to "agent"
 - extraArgs (string[], optional): additional CLI args
 - env (object, optional): KEY=VALUE environment variables
+- nativeMcp (boolean, optional): defaults to true. On local runs, exposes the Paperclip MCP servers of the run to Cursor as native MCP tools through the user-level ~/.cursor/mcp.json. Set false to opt out
 
 Operational fields:
 - timeoutSec (number, optional): run timeout in seconds
@@ -102,5 +103,6 @@ Notes:
 - Sessions are resumed with --resume when stored session cwd matches current cwd.
 - Paperclip auto-injects local skills into "~/.cursor/skills" when missing, so Cursor can discover "$paperclip" and related skills on local runs.
 - Paperclip auto-adds --yolo unless one of --trust/--yolo/-f is already present in extraArgs.
+- On local runs Paperclip adds its MCP servers to the user-level ~/.cursor/mcp.json of the Cursor process HOME and removes them when the run ends. The file holds an env placeholder, never a token. Each run gets its token through a PAPERCLIP_MCP_TOKEN_* env var. User entries stay. Entries of other runs stay until the run ends or their lease in ~/.cursor/paperclip-mcp-leases.json expires. Paperclip does not add --approve-mcps or --trust and does not change the workspace .cursor/mcp.json, so project MCP servers keep the Cursor approval gate. Remote runs do not get native MCP; runtime tools stay available through env.
 - Remote sandbox runs prepend "~/.cursor/bin" and "~/.local/bin" to PATH and prefer the installed absolute entrypoint from one of those directories when the default Cursor command is requested, so installer-managed sandbox leases do not need hardcoded command paths.
 `;
