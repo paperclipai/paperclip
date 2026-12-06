@@ -56,8 +56,6 @@ export function createPiJsonlParser() {
     else missingCost = true;
   }
   let currentToolCall: { toolCallId: string; toolName: string; args: unknown } | null = null;
-  // Errors emitted between auto_retry_start and auto_retry_end are per-attempt
-  // failures; a successful retry means they were recovered and must not fail the run.
   let retryErrorCheckpoint: number | null = null;
 
   return (stdout: string) => {
