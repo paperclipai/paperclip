@@ -168,6 +168,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type {
   AdapterEnvironmentCheck,
   AdapterEnvironmentTestResult,
+  AdapterModelDiscoveryContext,
 } from "@paperclipai/adapter-utils";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@paperclipai/shared";
@@ -191,6 +192,7 @@ import {
   refreshAdapterModels,
   requireServerAdapter,
 } from "../adapters/index.js";
+import { createModelDiscoveryFetch } from "../adapters/model-discovery-fetch.js";
 import {
   REDACTED_EVENT_VALUE,
   redactAgentAdapterConfig,
@@ -2154,6 +2156,57 @@ export function agentRoutes(
     return resolved.agent.id;
   }
 
+  const MODEL_DISCOVERY_ENV_KEYS = new Set([
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+  ]);
+
+  async function buildModelDiscoveryContext(
+    req: Request,
+    companyId: string,
+    rawAgentId: string | null | undefined,
+  ): Promise<AdapterModelDiscoveryContext | undefined> {
+    if (!rawAgentId) return undefined;
+    let agent: Awaited<ReturnType<typeof svc.getById>> | null = null;
+    try {
+      agent = await svc.getById(await normalizeAgentReference(req, rawAgentId));
+    } catch {
+      return undefined;
+    }
+    if (!agent || agent.companyId !== companyId) return undefined;
+
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "agent_config:update",
+      resource: { type: "agent", companyId: agent.companyId, agentId: agent.id },
+    });
+    if (!decision.allowed) return undefined;
+
+    const agentEnv = parseObject((agent.adapterConfig as Record<string, unknown> | null)?.env);
+    const discoveryBindings = Object.fromEntries(
+      Object.entries(agentEnv).filter(([key]) => MODEL_DISCOVERY_ENV_KEYS.has(key)),
+    );
+    if (Object.keys(discoveryBindings).length === 0) return undefined;
+
+    try {
+      const { env } = await secretsSvc.resolveEnvBindings(
+        companyId,
+        discoveryBindings,
+        buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
+      );
+      return Object.keys(env).length > 0 ? { env, fetch: createModelDiscoveryFetch() } : undefined;
+    } catch (err) {
+      console.warn("[paperclip] Model discovery env resolution failed", {
+        agentId: agent.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+  }
+
   function parseSourceIssueIds(input: {
     sourceIssueId?: string | null;
     sourceIssueIds?: string[];
@@ -3294,9 +3347,10 @@ export function agentRoutes(
       res.json(requireServerAdapter(modelAdapterType).models ?? []);
       return;
     }
+    const discoveryCtx = await buildModelDiscoveryContext(req, companyId, asNonEmptyString(req.query.agentId));
     const models = refresh
-      ? await refreshAdapterModels(modelAdapterType)
-      : await listAdapterModels(modelAdapterType);
+      ? await refreshAdapterModels(modelAdapterType, discoveryCtx)
+      : await listAdapterModels(modelAdapterType, discoveryCtx);
     // The Legacy default marker is not an explicit native ACP model ID.
     res.json(type === "paperclip_runner" && modelAdapterType === "grok_local"
       ? models.filter(model => model.id !== "grok-build")
