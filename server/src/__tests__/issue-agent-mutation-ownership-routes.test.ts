@@ -3289,6 +3289,43 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    it("rolls back the handoff comment when the stop settlement lookup throws", async () => {
+      mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.getRun.mockImplementation(async (_id: string, opts?: { includeExecutionEvidence?: boolean }) => {
+        if (opts?.includeExecutionEvidence) throw new Error("run lookup failed");
+        return runningRun;
+      });
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rolls back the handoff comment when the issue update is rejected", async () => {
+      mockIssueService.update.mockRejectedValue(new Error("issue update failed"));
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+    });
+
     it("does not roll back a pre-existing handoff comment returned by addComment", async () => {
       mockHeartbeatService.getRun.mockResolvedValue(runningRun);
       mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);

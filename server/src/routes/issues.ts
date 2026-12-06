@@ -16454,22 +16454,27 @@ export function issueRoutes(
             // retry, so it keeps requiring a confirmed stop.
             // Read the server-owned Stop fence through the bounded evidence projection,
             // which is available even where the presentation projection hides resultJson.
-            const current = await heartbeat.getRun(runToStopForReassignment.id, { includeExecutionEvidence: true });
-            const finishedWithoutRetry = Boolean(current) && (
-              ["succeeded", "cancelled", "timed_out", "interrupted"].includes(current!.status) ||
-              (current!.status === "failed" && current!.runtimeMode !== "native"));
-            const stopDurablyRequested = current?.runtimeMode === "native" &&
-              ["running", "queued"].includes(current.status) &&
-              parseObject(current.resultJson).reassignmentStopRequested === true;
-            if (!finishedWithoutRetry && !stopDurablyRequested) {
+            try {
+              const current = await heartbeat.getRun(runToStopForReassignment.id, { includeExecutionEvidence: true });
+              const finishedWithoutRetry = Boolean(current) && (
+                ["succeeded", "cancelled", "timed_out", "interrupted"].includes(current!.status) ||
+                (current!.status === "failed" && current!.runtimeMode !== "native"));
+              const stopDurablyRequested = current?.runtimeMode === "native" &&
+                ["running", "queued"].includes(current.status) &&
+                parseObject(current.resultJson).reassignmentStopRequested === true;
+              if (!finishedWithoutRetry && !stopDurablyRequested) {
+                await discardReassignmentHandoffComment();
+                throw conflict(
+                  "The active agent run could not be stopped before reassignment",
+                  {
+                    code: "runner_goal_reassignment_stop_unconfirmed",
+                    runId: runToStopForReassignment.id,
+                  },
+                );
+              }
+            } catch (error) {
               await discardReassignmentHandoffComment();
-              throw conflict(
-                "The active agent run could not be stopped before reassignment",
-                {
-                  code: "runner_goal_reassignment_stop_unconfirmed",
-                  runId: runToStopForReassignment.id,
-                },
-              );
+              throw error;
             }
           }
           interruptedRunId = runToStopForReassignment.id;
