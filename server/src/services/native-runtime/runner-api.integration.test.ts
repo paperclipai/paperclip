@@ -1041,8 +1041,13 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       operationId: "POST /api/issues/{id}/comments", pathParams: { id: fixture.issueId }, body: { body },
     } });
 
-    const holds = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-    const occupied = Promise.withResolvers<void>();
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { promise, resolve };
+    };
+    const holds = [gate(), gate()];
+    const occupied = gate();
     const putFile = server.storage.putFile.bind(server.storage);
     let saves = 0;
     const storage = vi.spyOn(server.storage, "putFile").mockImplementation(async input => {
@@ -1058,7 +1063,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     } });
     const holders = [read(fixture.authority), read(fixture.authority)];
     const fetchActual = globalThis.fetch;
-    const responded = Promise.withResolvers<void>();
+    const responded = gate();
     let dispatched = 0;
     const network = vi.spyOn(globalThis, "fetch");
     let pending: Promise<unknown> | undefined;
