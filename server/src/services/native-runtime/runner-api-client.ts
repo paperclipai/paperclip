@@ -38,6 +38,8 @@ export interface RunnerApiContext {
 }
 export const RUNNER_API_CALL_HEADER = "X-Paperclip-Runner-Call";
 
+export const readOnlyApiMethod = (method: string) => ["GET", "HEAD", "OPTIONS"].includes(method);
+
 export interface RunnerApiCaptureWait {
   signal: AbortSignal;
   checkAuthority?: () => Promise<void>;
@@ -272,13 +274,14 @@ export function runnerApiPagination(headers: Headers) {
 export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiContext, io: RunnerApiIo) {
   const inlineBytes = RUNNER_API_INLINE_BYTES;
   const { operation, input: validated } = validateRunnerApiCall(input, context);
+  const mutation = !readOnlyApiMethod(operation.method);
   assertRunnerApiDispatchable(operation, validated, input);
   input = validated;
   const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
   const url = runnerApiUrl(operation, input, context, io.apiUrl);
   if (!io.token) throw new Error("Paperclip run authentication is unavailable");
   const headers = new Headers({ Authorization: `Bearer ${io.token}`, "X-Paperclip-Run-Id": context.runId });
-  if (io.callKey && !["GET", "HEAD", "OPTIONS"].includes(operation.method)) headers.set(RUNNER_API_CALL_HEADER, io.callKey);
+  if (io.callKey && mutation) headers.set(RUNNER_API_CALL_HEADER, io.callKey);
   const textOffset = input.responseText?.offsetBytes ?? 0;
   const textLimit = input.responseText?.limitBytes
     ?? (input.responseText ? io.responseTextPageBytes : undefined) ?? RUNNER_API_INLINE_BYTES;
@@ -324,7 +327,6 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   let bytes: Buffer;
   let captured: Awaited<ReturnType<typeof captureRunnerApiResponse>> | undefined;
   let settleCapture: ((completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>) | undefined;
-  const mutation = !["GET", "HEAD", "OPTIONS"].includes(operation.method);
   const controller = new AbortController();
   const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response.ok
     ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);

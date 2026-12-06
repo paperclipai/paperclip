@@ -15,6 +15,7 @@ import { runnerApiCatalog } from "./runner-api-catalog.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES } from "./runner-api-response-limits.js";
+import * as captureLimits from "./runner-api-response-limits.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { finishPendingRunnerApiCaptureDeletes, RUNNER_API_CAPTURE_DELETE_FAILURE_METRIC } from "./runner-api-capture-retention.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
@@ -1063,31 +1064,33 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     } });
     const holders = [read(fixture.authority), read(fixture.authority)];
     const fetchActual = globalThis.fetch;
-    const responded = gate();
+    const waiting = gate();
+    const waitForSlot = captureLimits.waitForRunnerApiResponseSlot;
+    const admission = vi.spyOn(captureLimits, "waitForRunnerApiResponseSlot");
     let dispatched = 0;
     const network = vi.spyOn(globalThis, "fetch");
     let pending: Promise<unknown> | undefined;
     try {
-      await Promise.race([occupied.promise, ...holders]);
+      expect(await Promise.race([occupied.promise, ...holders])).toBeUndefined();
+      admission.mockImplementation((companyId, signal) => {
+        const slot = waitForSlot(companyId, signal);
+        waiting.resolve();
+        return slot;
+      });
       network.mockImplementation(async (url, init) => {
         const response = await fetchActual(url, init);
         if (String(url) === `${fixture.apiUrl}/api/issues/${fixture.issueId}/comments` && init?.method === "GET") {
           dispatched++;
-          responded.resolve();
         }
         return response;
       });
       pending = read(reader);
-      await Promise.race([responded.promise, pending]);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([pending, new Promise<void>(resolve => { timer = setTimeout(resolve, 150); })]);
-      } finally { clearTimeout(timer); }
+      expect(await Promise.race([waiting.promise, pending])).toBeUndefined();
       if (cancelled) {
         await server.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, readRunId));
       }
       holds[0].resolve();
-      const result: any = await pending;
+      const result = await pending as { error?: string; artifact?: { artifactId: string } };
       expect(dispatched).toBe(1);
       if (cancelled) {
         expect(result).toMatchObject({ ok: false, outcome: "read_failed" });
@@ -1096,7 +1099,9 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
         return;
       }
       expect(result, result.error).toMatchObject({ ok: true, status: 200, artifact: { artifactId: expect.any(String) } });
-      const [saved] = await server.db.select().from(assets).where(eq(assets.id, result.artifact.artifactId));
+      const artifactId = result.artifact?.artifactId;
+      if (!artifactId) throw new Error("Recovered read did not return a saved artifact");
+      const [saved] = await server.db.select().from(assets).where(eq(assets.id, artifactId));
       expect(saved.companyId).toBe(fixture.companyId);
       const object = await server.storage.getObject(fixture.companyId, saved.objectKey);
       const chunks: Buffer[] = [];
@@ -1106,6 +1111,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       for (const hold of holds) hold.resolve();
       await Promise.allSettled([...holders, pending]);
       network.mockRestore();
+      admission.mockRestore();
       storage.mockRestore();
     }
   });
