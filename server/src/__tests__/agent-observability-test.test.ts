@@ -84,5 +84,14 @@ it("rejects a response larger than 64 KiB", async () => {
 });
 it("denies private endpoints in public mode without delivering a request", async () => {
   responseMode = "success"; requests.length = 0;
-  expect((await run(1000, false)).status).toBe("failed"); expect(requests).toHaveLength(0);
+  const result = await run(1000, false);
+  expect(result.status).toBe("failed");
+  for (const signal of [result.signals.logs, result.signals.traces]) {
+    expect(signal).toMatchObject({
+      httpStatus: null,
+      errorCode: "private_endpoint_blocked",
+      message: "This server's network policy blocks private or reserved addresses. No test request was sent.",
+    });
+  }
+  expect(requests).toHaveLength(0);
 });
