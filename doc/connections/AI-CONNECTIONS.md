@@ -4,7 +4,8 @@ AI accounts use the existing Apps/Connections substrate. Manage them at
 `/:company/apps`; select their use beside an agent's harness/model settings.
 Onboarding, new-agent setup, account creation/reconnect, and inline task requests
 reuse `AdapterLoginPanel`, its existing login controllers, and `AdapterLoginChrome`.
-For Codex and Claude subscriptions on an agent computer, Connections selects an
+For a subscription on an agent computer (Claude, Codex or Grok, when the
+computer's driver supports that adapter), Connections selects an
 eligible computer in the chosen company and sign-in environment when the user
 starts sign-in. The session keeps that computer until it ends. Connection
 ownership and permissions still come from the account setup.
@@ -56,9 +57,43 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
+
+## Task recovery after account repair
+
+A pending AI connection request is rechecked against the agent's saved account
+selection. Reconnecting an account, changing the personal default, changing the
+agent's account or harness, and changing account eligibility or the human audience
+notify the existing connection continuation worker after the write commits.
+
+The source must be a failed authentication or missing-account run on the same
+task and agent, addressed to the current responsible user. Setup requests keep
+their existing completion path.
+
+For tasks in progress or in review, the worker expires an obsolete request when
+the selected account is healthy and both the responsible user and agent have
+access. This is a system observation, not a human approval. It changes no
+credential, grant, default or agent binding. A resumed run uses a fresh provider
+session and normal task admission. Separate questions and approvals still block
+continuation. Manual blocks, closed tasks, and reassignment remain protected.
+A blocked task resumes only when that same failed run still owns its active AI
+configuration recovery action. Accounts that still need explicit adoption retain
+their setup request.
+If another failure or blocker takes over after retirement, the obsolete delivery
+settles without waking the task.
+Earlier retired cards recheck current account access without needing to own a
+later block. A later repair can therefore resume through its own recovery action.
+After an explicit provider change, an expired request for the old provider does
+not constrain the new selection. Pending requests and access checks for the
+current provider still block continuation when required.
+
+Database fixture coverage is in `ai-connections.test.ts`. It covers
+repair, permission failures, separate review gates, duplicate delivery and
+transaction commit/rollback notifications. It does not establish live provider
+login or deployed recovery.
 
 ## Compatibility and selection
 
@@ -380,6 +415,12 @@ After explicit, validated adoption, the durable delivery reopens only the
 blocked task whose latest failure and active configuration recovery still match
 the card. A newer failure, reassignment, manual hold, or restricted external chat
 does not resume through an old card.
+
+Codex CLI authentication failures are classified from protocol error events and
+process diagnostics. Command output and agent messages may quote application
+errors such as "expired refresh token" during a source review; those quotes do
+not invalidate the selected AI connection. A non-authentication provider failure
+keeps its original message and does not request sign-in again on that basis.
 
 An attributed managed credential is marked as needing reauthorization only if
 its stored generation still matches the failed run. Late failures cannot
@@ -713,7 +754,7 @@ Claude, Codex, and Grok check only their connection-specific login home. The
 health response selects whether a self-hosted user may sign in.
 
 Leaving and returning to a local sign-in screen resumes its active attempt. Navigation
-does not delete its credential home. **Start sign-in again**
+does not delete its credential home. **Restart sign-in**
 explicitly cancels the old attempt; abandoned attempts expire after 30 minutes.
 Completed and expired attempts are cleaned up through the existing lifecycle.
 

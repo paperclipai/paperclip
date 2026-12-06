@@ -26,7 +26,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useQueryView } from "@/components/QueryView";
 import { AlertTriangle, CheckCircle2, Copy, CircleHelp, ExternalLink, Eye, EyeOff, Hammer, Loader2, X } from "lucide-react";
-import { AgentAvatar } from "@/components/AgentAvatar";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { AgentSelect } from "@/components/AgentMultiSelect";
 import { Button } from "@/components/ui/button";
@@ -472,6 +472,19 @@ function ChatSdkEndpointSetup() {
         tone: "error",
       }),
   });
+  const finishSpekoWithoutTest = useMutation({
+    mutationFn: () => chatEndpointsApi.finishSlackSetup(endpoint!.id),
+    onSuccess: (next) => {
+      syncEndpointSnapshot(next);
+      if (next.status === "active") navigate(`/apps/chat/${next.id}/settings`);
+    },
+    onError: (error) =>
+      pushToast({
+        title: "Couldn't finish setup",
+        body: describeError(error).body,
+        tone: "error",
+      }),
+  });
   const testConnection = useMutation({
     mutationFn: () => provider === "slack" ? chatEndpointsApi.finishSlackSetup(endpoint!.id) : chatEndpointsApi.test(endpoint!.id),
     onSuccess: (next) => {
@@ -635,6 +648,7 @@ function ChatSdkEndpointSetup() {
                 setParams(resumed, { replace: true });
               }}
               agentName={selectedAgent?.name ?? endpoint.assignedAgentName}
+              agent={selectedAgent}
               endpoint={endpoint}
               onEndpointSaved={syncEndpointSnapshot}
               credentials={credentials}
@@ -668,7 +682,10 @@ function ChatSdkEndpointSetup() {
             <h1 className="text-xl font-bold">Test your Speko voice connection</h1>
             <p className="text-sm text-muted-foreground">Ask the agent to do some work, add a spoken follow-up, and listen for its result. Accepted work stays in Paperclip when you end the call.</p>
             <NativeVoiceConversation companyId={endpoint.companyId} endpointId={endpoint.id} agentName={selectedAgent?.name ?? endpoint.assignedAgentName} />
-            <SetupWizardFooter onSaveExit={() => navigate("/apps")}><Button disabled={testConnection.isPending} onClick={() => testConnection.mutate()}>Verify test conversation</Button></SetupWizardFooter>
+            <SetupWizardFooter onSaveExit={() => navigate("/apps")}>
+              <Button variant="outline" disabled={testConnection.isPending || finishSpekoWithoutTest.isPending} onClick={() => finishSpekoWithoutTest.mutate()}>{finishSpekoWithoutTest.isPending ? "Finishing…" : "Skip test & finish"}</Button>
+              <Button disabled={testConnection.isPending || finishSpekoWithoutTest.isPending} onClick={() => testConnection.mutate()}>Verify test conversation</Button>
+            </SetupWizardFooter>
           </div>
         )}
         {endpoint && step === tryStep && provider !== "speko" && (!automaticSlack || automaticSlackComplete) && (
@@ -735,6 +752,7 @@ function ProviderConnectStep({
   slackVerificationError,
   onSlackAppCreated,
   agentName,
+  agent,
   endpoint,
   credentials,
   setCredentials,
@@ -755,6 +773,7 @@ function ProviderConnectStep({
   slackVerificationError: boolean;
   onSlackAppCreated: () => void;
   agentName: string;
+  agent?: AvatarAgent | null;
   endpoint: ChatEndpoint;
   credentials: Record<string, string>;
   setCredentials: Dispatch<SetStateAction<Record<string, string>>>;
@@ -1689,6 +1708,7 @@ function ProviderConnectStep({
       </div>
       {automaticSlack && <SlackSetup
         key={endpoint.id}
+        agent={agent}
         autoStart={managedAutoStart}
         reconnect={repairing}
         endpoint={endpoint} stage={slackStage} disabled={!endpoint.setup?.webhookUrl || !endpoint.setup?.slackOAuthCallbackUri?.startsWith("https://") || !slackValidation.success}

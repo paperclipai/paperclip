@@ -51,6 +51,13 @@ Recovery uses the same entry point. The Runner rejects `--source-reconcile`.
 
 ## Recovery contract
 
+OpenCode's cooperative session abort has a five-second HTTP deadline. The
+ordinary API deadline is twenty seconds, which can keep the command loop busy
+beyond the governed wait's accounting drain and the transport's close budget.
+An abort timeout still fails the interruption. It does not establish a provider
+terminal or successful accounting. Definitive `turn.stop`, retained event drain,
+and exact durable suspension proof remain required before a saved wait settles.
+
 Events enter the outbox before delivery. A cumulative ACK may advance only to a
 source sequence the runner has produced; acknowledged prefixes are removed
 atomically from durable state. After disconnect, every remaining event is sent

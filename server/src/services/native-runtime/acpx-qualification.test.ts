@@ -29,7 +29,7 @@ describe("host ACPX qualification admission", () => {
       vi.stubEnv(ANTIGRAVITY_CANDIDATE_ADMISSION_ENV, host);
       vi.stubEnv(ACPX_QUALIFICATION_ENV, host);
       const config = { provider: "acpx", acpxAgent: "antigravity", model: "exact-model" };
-      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(3);
       expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).not.toBe("pending");
       expect(resolvePaperclipRunnerProviderProfile(config, { companyId: "candidate-company" })).toMatchObject(config);
       expect(resolvePaperclipRunnerNativeProviderInput({ companyId: "candidate-company", backend: "acpx_runtime", adapterConfig: config }))

@@ -1,3 +1,5 @@
+import { isTransientUpstreamHttpStatus } from "@paperclipai/shared";
+
 const DEFAULT_OAUTH_FAILURE_MESSAGE = "Authorization did not complete. Try again when you’re ready.";
 
 const OAUTH_PROVIDER_ERROR_COPY = new Map<string, string>([
@@ -20,6 +22,13 @@ const OAUTH_PROVIDER_ERROR_COPY = new Map<string, string>([
   ["login_required", "The provider requires you to sign in first. Try connecting again."],
 ]);
 
+export interface OAuthApiErrorDetails {
+  code: string | null;
+  providerError: string | null;
+  upstreamStatus: number | null;
+  connectionId: string | null;
+}
+
 export function allowlistedOAuthProviderError(value: unknown): string | null {
   if (typeof value !== "string") return null;
   if (value === "access_denied" || OAUTH_PROVIDER_ERROR_COPY.has(value)) return value;
@@ -37,8 +46,42 @@ export function readConnectionIntentOAuthProviderError(data: unknown): string | 
   return allowlistedOAuthProviderError((data as { providerError?: unknown }).providerError);
 }
 
-export function oauthFailureMessage(code: string | null, providerError?: string | null): string {
+export function readOAuthApiErrorDetails(error: unknown): OAuthApiErrorDetails {
+  if (!error || typeof error !== "object") {
+    return { code: null, providerError: null, upstreamStatus: null, connectionId: null };
+  }
+  const body = (error as { body?: unknown }).body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { code: null, providerError: null, upstreamStatus: null, connectionId: null };
+  }
+  const record = body as { code?: unknown; details?: unknown };
+  const details = record.details && typeof record.details === "object" && !Array.isArray(record.details)
+    ? (record.details as { code?: unknown; providerError?: unknown; status?: unknown; connectionId?: unknown })
+    : null;
+  const code = typeof details?.code === "string"
+    ? details.code
+    : typeof record.code === "string"
+      ? record.code
+      : null;
+  const providerError = allowlistedOAuthProviderError(details?.providerError);
+  const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
+    ? details.status
+    : null;
+  const connectionId = typeof details?.connectionId === "string" && details.connectionId.trim()
+    ? details.connectionId.trim()
+    : null;
+  return { code, providerError, upstreamStatus, connectionId };
+}
+
+export function oauthFailureMessage(
+  code: string | null,
+  providerError?: string | null,
+  upstreamStatus?: number | null,
+): string {
   const safeProviderError = allowlistedOAuthProviderError(providerError);
+  if (code === "oauth_dynamic_client_registration_failed" && safeProviderError === "invalid_redirect_uri") {
+    return "The provider rejected Paperclip’s callback URL during automatic sign-in setup. Ask the provider to allowlist Paperclip’s callback URL, or use your own OAuth client ID.";
+  }
   if (safeProviderError && safeProviderError !== "access_denied") {
     const providerCopy = OAUTH_PROVIDER_ERROR_COPY.get(safeProviderError);
     if (providerCopy) return providerCopy;
@@ -51,6 +94,18 @@ export function oauthFailureMessage(code: string | null, providerError?: string 
       return "Sign-in finished in a different Paperclip session. Stay signed in to Paperclip in this browser and try again.";
     case "oauth_redirect_origin_unsupported":
       return "Sign-in returned to a different Paperclip address than the one you started from. Open Paperclip at its usual address and try again.";
+    case "oauth_dynamic_client_registration_failed":
+      if (upstreamStatus === 429) {
+        return "The provider rate-limited automatic sign-in setup. Wait a moment and try again.";
+      }
+      if (isTransientUpstreamHttpStatus(upstreamStatus)) {
+        return "The provider reported a temporary error during automatic sign-in setup. Try again shortly.";
+      }
+      return "The provider refused Paperclip’s automatic sign-in setup. Ask the provider to allowlist Paperclip’s callback URL, or use your own OAuth client ID.";
+    case "oauth_dcr_response_invalid":
+      return "The provider returned an invalid response during automatic sign-in setup. Try again or use your own OAuth client ID.";
+    case "oauth_metadata_failed":
+      return "Paperclip couldn’t read the provider’s sign-in settings. Confirm the server address or try again shortly.";
     case "oauth_token_exchange_failed":
     case "oauth_token_endpoint_rejected":
     case "oauth_access_token_missing":
@@ -65,6 +120,21 @@ export function oauthFailureMessage(code: string | null, providerError?: string 
     default:
       return DEFAULT_OAUTH_FAILURE_MESSAGE;
   }
+}
+
+export function oauthStartFailureMessage(error: unknown, fallback: string): string {
+  const { code, providerError, upstreamStatus } = readOAuthApiErrorDetails(error);
+  if (code === "invalid_grant") {
+    return "Your authorization expired or was revoked. Reconnect to continue.";
+  }
+  if (
+    code === "oauth_dynamic_client_registration_failed"
+    || code === "oauth_dcr_response_invalid"
+    || code === "oauth_metadata_failed"
+  ) {
+    return oauthFailureMessage(code, providerError, upstreamStatus);
+  }
+  return fallback;
 }
 
 export function oauthCallbackErrorMessage(

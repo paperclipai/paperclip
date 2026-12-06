@@ -3,20 +3,40 @@ import { notifyChatConfirmationResolution } from "./chat-confirmation-notificati
 import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interaction-publications.js";
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
-import { and, asc, eq, gt, inArray, isNull, notInArray, or } from "drizzle-orm";
-import { approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { approvals, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, heartbeatRuns, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
+import { isAiAuthenticationRepairable, isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 
-type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId">;
+type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId" | "responsibleUserId">;
 type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
 
+/** The same recovery must own both automatic retirement and reopening a block. */
+export async function currentAiBlockedTaskRecovery(db: Db, task: Pick<Task, "id" | "companyId" | "status">, sourceRunId: string | null | undefined) {
+  if (task.status !== "blocked" || !sourceRunId) return null;
+  const [latest] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, task.companyId),
+    sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${task.id}`,
+  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (latest?.id !== sourceRunId || latest.status !== "failed" || !isAiConnectionConfigurationFailure(latest)) return null;
+  // Restricted chat keeps its original retry authorization and delivery path.
+  const [restrictedChat] = await db.select({ id: chatConversations.id }).from(chatConversations)
+    .innerJoin(chatEndpoints, eq(chatEndpoints.id, chatConversations.endpointId))
+    .where(and(eq(chatConversations.companyId, task.companyId), eq(chatConversations.issueId, task.id),
+      eq(chatEndpoints.externalExecutionPolicy, "restricted"))).limit(1);
+  if (restrictedChat) return null;
+  const recovery = await issueRecoveryActionService(db).getActiveForIssue(task.companyId, task.id);
+  return recovery?.cause === "configuration_incomplete" && recovery.evidence.latestRunId === latest.id ? recovery : null;
+}
+
 /** Verify existing access only. This never installs tools, grants access, or adopts an identity. */
-async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
+async function findAvailableConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
   if (intent.kind !== "connection_intent" || intent.status !== "pending"
     || intent.companyId !== task.companyId || intent.issueId !== task.id
     || task.assigneeUserId) return null;
@@ -65,9 +85,8 @@ async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, p
     });
     return capability.allowed ? connection : null;
   }
-  // Additional permissions, provider authentication and inbox setup still need
-  // their governed completion paths. Aggregator cards also name an upstream app.
-  if (payload.purpose || payload.accessRequest || payload.upstreamService
+  // Setup, access changes and inbox requests still need their governed paths.
+  if ((payload.purpose && payload.purpose !== "ai") || payload.agentSetup || payload.savedSetup || payload.accessRequest || payload.upstreamService
     || payload.requestingAgentId !== task.assigneeAgentId || !intent.addresseeUserId) return null;
   if (intent.addresseeUserId !== "local-board") {
     const [membership] = await db.select().from(companyMemberships).where(and(
@@ -75,6 +94,22 @@ async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, p
       eq(companyMemberships.principalId, intent.addresseeUserId),
     ));
     if (membership?.status !== "active" || !membership.membershipRole || membership.membershipRole === "viewer") return null;
+  }
+  if (payload.purpose === "ai") {
+    if (!intent.sourceRunId || task.responsibleUserId === undefined
+      || (task.responsibleUserId && task.responsibleUserId !== intent.addresseeUserId)) return null;
+    const [source] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, task.companyId),
+      eq(heartbeatRuns.agentId, payload.requestingAgentId),
+    ));
+    // Only an obsolete authentication repair can retire automatically. A live
+    // agent's request for a different account is still a human decision.
+    if (!source || source.status !== "failed" || source.responsibleUserId !== intent.addresseeUserId
+      || (source.nativeIssueId ?? source.contextSnapshot?.issueId ?? source.contextSnapshot?.taskId) !== task.id
+      || !isAiAuthenticationRepairable(source)) return null;
+    return connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
+      agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug,
+      purpose: "ai", sourceRunId: intent.sourceRunId });
   }
   const connection = await connectionIntentService(db).usableConnectionForAgent({ companyId: task.companyId,
     agentId: payload.requestingAgentId, responsibleUserId: intent.addresseeUserId, serviceSlug: payload.serviceSlug });
@@ -89,9 +124,13 @@ async function findAvailableToolConnection(db: Db, task: Task, intent: Intent, p
   return access.allowedCount + access.askFirstCount > 0 ? connection : null;
 }
 
-export async function findSatisfiedToolConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
-  if (!["in_progress", "in_review"].includes(task.status)) return null;
-  return findAvailableToolConnection(db, task, intent, policyRunId);
+export async function findSatisfiedConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
+  const aiRepair = connectionIntentPayloadSchema.safeParse(intent.payload).data?.purpose === "ai";
+  if (!["in_progress", "in_review"].includes(task.status) && !(aiRepair && task.status === "blocked")) return null;
+  // Only the current repair may retire a card or restore a blocked task. Older
+  // retired cards still recheck current access without owning the later block.
+  if (task.status === "blocked" && !await currentAiBlockedTaskRecovery(db, task, intent.sourceRunId)) return null;
+  return findAvailableConnection(db, task, intent, policyRunId);
 }
 
 /** Recheck both live requests and system-retired cards against the next run. */
@@ -106,8 +145,12 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
       && "connectionId" in interaction.result && typeof interaction.result.connectionId === "string";
     if (interaction.status !== "pending" && !retired) continue;
     if (retired && (interaction.payload as { requestingAgentId?: string }).requestingAgentId !== task.assigneeAgentId) continue;
+    const payload = connectionIntentPayloadSchema.safeParse(interaction.payload).data;
+    if (retired && payload?.purpose === "ai" && await connectionIntentService(db).aiRequestHasSupersededProvider(
+      task.companyId, payload.requestingAgentId, payload.serviceSlug,
+    )) continue;
     if (interaction.addresseeUserId !== responsibleUserId) return "interaction";
-    const connection = await findAvailableToolConnection(db, task, { ...interaction, status: "pending" }, policyRunId);
+    const connection = await findAvailableConnection(db, task, { ...interaction, status: "pending" }, policyRunId);
     // Historical system retirements describe a service need, not a permanent
     // binding to an account the user may later replace. Delivery and native
     // response projection still validate their own exact recorded connection.
@@ -154,9 +197,10 @@ export function satisfiedConnectionIntentService(db: Db) {
                 eq(companyMemberships.principalId, intent.addresseeUserId),
               )).for("share");
             }
-            const continues = ["in_progress", "in_review"].includes(task.status);
-            const connection = continues ? await findSatisfiedToolConnection(txDb, task, intent)
-              : ["done", "cancelled"].includes(task.status) ? null : await findAvailableToolConnection(txDb, task, intent);
+            const aiRepair = connectionIntentPayloadSchema.safeParse(intent.payload).data?.purpose === "ai";
+            const continues = ["in_progress", "in_review"].includes(task.status) || (aiRepair && task.status === "blocked");
+            const connection = continues ? await findSatisfiedConnection(txDb, task, intent)
+              : ["done", "cancelled"].includes(task.status) ? null : await findAvailableConnection(txDb, task, intent);
             if (!connection) return false;
             await notifyIssueReviewState(tx, candidate);
             const now = new Date();
@@ -172,8 +216,8 @@ export function satisfiedConnectionIntentService(db: Db) {
             if (interaction) await enqueueTerminalIssueInteractionChatPublications(txDb, interaction);
             await tx.update(issues).set({ updatedAt: now }).where(and(eq(issues.id, task.id), eq(issues.companyId, task.companyId)));
             if (continues) {
-              await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
               await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
+              await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
             }
             await logActivity(txDb, { companyId: task.companyId, actorType: "system", actorId: "connection-reconciliation",
               action: "issue.thread_interaction_resolved", entityType: "issue", entityId: task.id,
