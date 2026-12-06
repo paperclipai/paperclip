@@ -29,8 +29,11 @@ export type SearchCandidateSelection = {
   lastActivityByIssueId: Map<string, SearchCandidateLastActivity>;
 };
 
-const DIRECT_BOUNDARY_PROBE_THRESHOLD = 200;
 const RARE_TOKEN_PROBE_CAP = 500;
+
+function toArray<T>(rows: unknown): T[] {
+  return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
+}
 
 /**
  * For multi-token Tier 3 searches (`n >= 2`), probe each token with a bounded
@@ -123,130 +126,238 @@ async function probeRareTokenCandidateSuperset(
   return [...bestIds];
 }
 
-type ScoredIssueCandidate = {
+type SearchPageRow = {
   id: string;
-  updatedAtUs: bigint;
-  priorityRank: number;
-  score: number;
+  latest_comment_at: Date | string | null;
+  latest_log_at: Date | string | null;
 };
 
-type ResolvedSearchCandidate = ScoredIssueCandidate & {
-  canonicalAtUs: bigint;
-  latestCommentAt: Date | null;
-  latestLogAt: Date | null;
-};
-
-function toArray<T>(rows: unknown): T[] {
-  return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
-}
-
-function toBigInt(value: bigint | number | string): bigint {
-  return typeof value === "bigint" ? value : BigInt(value);
-}
-
-function maxBigInt(a: bigint, b: bigint): bigint {
-  return a >= b ? a : b;
-}
-
-function compareBand(
-  a: ScoredIssueCandidate,
-  b: ScoredIssueCandidate,
-  includePriority: boolean,
-): number {
-  if (a.score !== b.score) return a.score > b.score ? -1 : 1;
-  if (includePriority && a.priorityRank !== b.priorityRank) {
-    return a.priorityRank - b.priorityRank;
-  }
-  return 0;
-}
-
-function compareResolved(
-  a: ResolvedSearchCandidate,
-  b: ResolvedSearchCandidate,
-  includePriority: boolean,
-  ascendingActivity: boolean,
-): number {
-  const band = compareBand(a, b, includePriority);
-  if (band !== 0) return band;
-  const dir = ascendingActivity ? 1 : -1;
-  if (a.canonicalAtUs !== b.canonicalAtUs) {
-    return a.canonicalAtUs > b.canonicalAtUs ? dir : -dir;
-  }
-  if (a.updatedAtUs !== b.updatedAtUs) {
-    return a.updatedAtUs > b.updatedAtUs ? dir : -dir;
-  }
-  return a.id > b.id ? dir : a.id < b.id ? -dir : 0;
-}
-
-async function probeLastActivityForCandidates(
+/**
+ * Reduces a scored candidate CTE to at most `limit` page rows entirely inside
+ * PostgreSQL:
+ * 1. `band_cut` uses `FETCH FIRST (offset + limit) ROWS WITH TIES` over the
+ *    `(score[, priority_rank])` prefix so rows strictly below the cutoff band
+ *    are never probed for canonical activity or transmitted to Node.
+ * 2. When `requireFullWindow` is true (Tier 1 / Tier 2) and fewer than
+ *    `offset + limit` rows matched, activity probing is skipped completely so
+ *    the caller can fall through to the next tier at zero probe cost.
+ * 3. For descending canonical activity, `seed_probed` probes at most
+ *    `offset + limit` rows, derives `t_cutoff` across the boundary tie band,
+ *    and `rest_probed` skips quiet boundary rows via backward index scans with
+ *    `created_at > t_cutoff`.
+ */
+async function executeSearchTierPage(
   db: Db,
-  companyId: string,
-  candidates: ScoredIssueCandidate[],
-  cutoffIso?: string,
-): Promise<ResolvedSearchCandidate[]> {
-  if (candidates.length === 0) return [];
+  params: {
+    companyId: string;
+    leadingWithClause: SQL;
+    scoredBody: SQL;
+    includePriority: boolean;
+    ascendingActivity: boolean;
+    limit: number;
+    offset: number;
+    requireFullWindow: boolean;
+  },
+): Promise<SearchPageRow[]> {
+  const {
+    companyId,
+    leadingWithClause,
+    scoredBody,
+    includePriority,
+    ascendingActivity,
+    limit,
+    offset,
+    requireFullWindow,
+  } = params;
+  const pageWindow = offset + limit;
   const canonicalLogFilter = canonicalIssueActivityLogFilter(companyId);
-  const ids = candidates.map((row) => row.id);
-  const cutoffCommentGuard = cutoffIso
-    ? sql`AND ${issueComments.createdAt} > ${cutoffIso}::timestamptz`
-    : sql``;
-  const cutoffLogGuard = cutoffIso
-    ? sql`AND ${activityLog.createdAt} > ${cutoffIso}::timestamptz`
-    : sql``;
+  const bandOrder = includePriority
+    ? sql`score DESC, priority_rank ASC`
+    : sql`score DESC`;
+  const finalBandOrder = includePriority
+    ? sql`p.score DESC, p.priority_rank ASC`
+    : sql`p.score DESC`;
+  const offsetClause = offset > 0 ? sql`OFFSET ${offset}` : sql``;
 
-  const activityRows = toArray<{
-    id: string;
-    latest_comment_at: Date | string | null;
-    latest_log_at: Date | string | null;
-    activity_at_us: string | bigint | null;
-  }>(
+  if (ascendingActivity) {
+    const fullWindowGuard = requireFullWindow
+      ? sql`WHERE (SELECT count(*)::int FROM band_cut) >= ${pageWindow}`
+      : sql``;
+    return toArray<SearchPageRow>(
+      await db.execute(sql`
+        ${leadingWithClause}
+        scored AS MATERIALIZED (${scoredBody}),
+        band_cut AS MATERIALIZED (
+          SELECT id, updated_at, priority_rank, score
+          FROM scored
+          ORDER BY ${bandOrder}
+          FETCH FIRST ${pageWindow} ROWS WITH TIES
+        )
+        SELECT
+          p.id::text AS id,
+          p.latest_comment_at,
+          p.latest_log_at
+        FROM (
+          SELECT
+            b.id,
+            b.updated_at,
+            b.priority_rank,
+            b.score,
+            lc.latest_comment_at,
+            ll.latest_log_at,
+            GREATEST(
+              b.updated_at,
+              COALESCE(lc.latest_comment_at, to_timestamp(0)),
+              COALESCE(ll.latest_log_at, to_timestamp(0))
+            ) AS canonical_at
+          FROM band_cut b
+          LEFT JOIN LATERAL (
+            SELECT ${issueComments.createdAt} AS latest_comment_at
+            FROM ${issueComments}
+            WHERE ${issueComments.companyId} = ${companyId}
+              AND ${issueComments.issueId} = b.id
+            ORDER BY ${issueComments.createdAt} DESC
+            LIMIT 1
+          ) lc ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT ${activityLog.createdAt} AS latest_log_at
+            FROM ${activityLog}
+            WHERE ${canonicalLogFilter}
+              AND ${activityLog.entityId} = b.id::text
+            ORDER BY ${activityLog.createdAt} DESC
+            LIMIT 1
+          ) ll ON TRUE
+          ${fullWindowGuard}
+        ) p
+        ORDER BY ${finalBandOrder}, p.canonical_at ASC, p.updated_at ASC, p.id ASC
+        LIMIT ${limit}
+        ${offsetClause}
+      `),
+    );
+  }
+
+  const boundaryMatch = includePriority
+    ? sql`score = (SELECT cut_score FROM cutoff_band) AND priority_rank = (SELECT cut_priority FROM cutoff_band)`
+    : sql`score = (SELECT cut_score FROM cutoff_band)`;
+  const seedWindowGuard = requireFullWindow
+    ? sql`(SELECT cut_score FROM cutoff_band) IS NOT NULL AND r.rn <= ${pageWindow}`
+    : sql`r.rn <= ${pageWindow}`;
+
+  return toArray<SearchPageRow>(
     await db.execute(sql`
-      SELECT
-        target.id::text AS id,
-        lc.latest_comment_at,
-        ll.latest_log_at,
-        CASE
-          WHEN lc.latest_comment_at IS NULL AND ll.latest_log_at IS NULL THEN NULL
-          ELSE (EXTRACT(EPOCH FROM GREATEST(
+      ${leadingWithClause}
+      scored AS MATERIALIZED (${scoredBody}),
+      band_cut AS MATERIALIZED (
+        SELECT id, updated_at, priority_rank, score
+        FROM scored
+        ORDER BY ${bandOrder}
+        FETCH FIRST ${pageWindow} ROWS WITH TIES
+      ),
+      ranked_band AS MATERIALIZED (
+        SELECT
+          id,
+          updated_at,
+          priority_rank,
+          score,
+          row_number() OVER (
+            ORDER BY ${bandOrder}, updated_at DESC, id DESC
+          ) AS rn
+        FROM band_cut
+      ),
+      cutoff_band AS MATERIALIZED (
+        SELECT score AS cut_score, priority_rank AS cut_priority
+        FROM ranked_band
+        WHERE rn = ${pageWindow}
+      ),
+      seed_probed AS MATERIALIZED (
+        SELECT
+          r.id,
+          r.updated_at,
+          r.priority_rank,
+          r.score,
+          lc.latest_comment_at,
+          ll.latest_log_at,
+          GREATEST(
+            r.updated_at,
             COALESCE(lc.latest_comment_at, to_timestamp(0)),
             COALESCE(ll.latest_log_at, to_timestamp(0))
-          )) * 1000000)::bigint
-        END AS activity_at_us
-      FROM unnest(${sql.param(ids)}::uuid[]) AS target(id)
-      LEFT JOIN LATERAL (
-        SELECT ${issueComments.createdAt} AS latest_comment_at
-        FROM ${issueComments}
-        WHERE ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.issueId} = target.id
-          ${cutoffCommentGuard}
-        ORDER BY ${issueComments.createdAt} DESC
-        LIMIT 1
-      ) lc ON TRUE
-      LEFT JOIN LATERAL (
-        SELECT ${activityLog.createdAt} AS latest_log_at
-        FROM ${activityLog}
-        WHERE ${canonicalLogFilter}
-          AND ${activityLog.entityId} = target.id::text
-          ${cutoffLogGuard}
-        ORDER BY ${activityLog.createdAt} DESC
-        LIMIT 1
-      ) ll ON TRUE
+          ) AS canonical_at
+        FROM ranked_band r
+        LEFT JOIN LATERAL (
+          SELECT ${issueComments.createdAt} AS latest_comment_at
+          FROM ${issueComments}
+          WHERE ${issueComments.companyId} = ${companyId}
+            AND ${issueComments.issueId} = r.id
+          ORDER BY ${issueComments.createdAt} DESC
+          LIMIT 1
+        ) lc ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT ${activityLog.createdAt} AS latest_log_at
+          FROM ${activityLog}
+          WHERE ${canonicalLogFilter}
+            AND ${activityLog.entityId} = r.id::text
+          ORDER BY ${activityLog.createdAt} DESC
+          LIMIT 1
+        ) ll ON TRUE
+        WHERE ${seedWindowGuard}
+      ),
+      boundary_cutoff AS MATERIALIZED (
+        SELECT MIN(canonical_at) AS t_cutoff
+        FROM seed_probed
+        WHERE ${boundaryMatch}
+      ),
+      rest_probed AS (
+        SELECT
+          r.id,
+          r.updated_at,
+          r.priority_rank,
+          r.score,
+          lc.latest_comment_at,
+          ll.latest_log_at,
+          GREATEST(
+            r.updated_at,
+            COALESCE(lc.latest_comment_at, to_timestamp(0)),
+            COALESCE(ll.latest_log_at, to_timestamp(0))
+          ) AS canonical_at
+        FROM ranked_band r
+        LEFT JOIN LATERAL (
+          SELECT ${issueComments.createdAt} AS latest_comment_at
+          FROM ${issueComments}
+          WHERE ${issueComments.companyId} = ${companyId}
+            AND ${issueComments.issueId} = r.id
+            AND ${issueComments.createdAt} > (SELECT t_cutoff FROM boundary_cutoff)
+          ORDER BY ${issueComments.createdAt} DESC
+          LIMIT 1
+        ) lc ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT ${activityLog.createdAt} AS latest_log_at
+          FROM ${activityLog}
+          WHERE ${canonicalLogFilter}
+            AND ${activityLog.entityId} = r.id::text
+            AND ${activityLog.createdAt} > (SELECT t_cutoff FROM boundary_cutoff)
+          ORDER BY ${activityLog.createdAt} DESC
+          LIMIT 1
+        ) ll ON TRUE
+        WHERE r.rn > ${pageWindow}
+          AND (SELECT t_cutoff FROM boundary_cutoff) IS NOT NULL
+          AND (lc.latest_comment_at IS NOT NULL OR ll.latest_log_at IS NOT NULL)
+      )
+      SELECT
+        p.id::text AS id,
+        p.latest_comment_at,
+        p.latest_log_at
+      FROM (
+        SELECT id, updated_at, priority_rank, score, latest_comment_at, latest_log_at, canonical_at
+        FROM seed_probed
+        UNION ALL
+        SELECT id, updated_at, priority_rank, score, latest_comment_at, latest_log_at, canonical_at
+        FROM rest_probed
+      ) p
+      ORDER BY ${finalBandOrder}, p.canonical_at DESC, p.updated_at DESC, p.id DESC
+      LIMIT ${limit}
+      ${offsetClause}
     `),
   );
-
-  const byId = new Map(activityRows.map((row) => [row.id, row]));
-  return candidates.map((candidate) => {
-    const act = byId.get(candidate.id);
-    const activityAtUs = act?.activity_at_us != null ? toBigInt(act.activity_at_us) : null;
-    const baseCanonicalUs = maxBigInt(candidate.updatedAtUs, 0n);
-    const canonicalAtUs = activityAtUs !== null ? maxBigInt(baseCanonicalUs, activityAtUs) : baseCanonicalUs;
-    return {
-      ...candidate,
-      canonicalAtUs,
-      latestCommentAt: parseSqlTimestamp(act?.latest_comment_at ?? null),
-      latestLogAt: parseSqlTimestamp(act?.latest_log_at ?? null),
-    };
-  });
 }
 
 /**
@@ -266,9 +377,9 @@ async function probeLastActivityForCandidates(
  * rows match directly on `issues` does Tier 3 run the full bitmask-intersected
  * `taskSearchCtes`.
  *
- * After selecting the winning tier, rows below the `(offset + limit)`-th
- * `(score, priority)` band are discarded before computing canonical last
- * activity, and large boundary tie groups use Top-K `t_cutoff` pruning.
+ * All score-band reduction, boundary tie-group `t_cutoff` pruning, and final
+ * pagination execute inside PostgreSQL so each tier transfers at most `limit`
+ * rows to Node.
  */
 export async function selectSearchCandidatePage(
   db: Db,
@@ -298,186 +409,105 @@ export async function selectSearchCandidatePage(
     return { ids: [], lastActivityByIssueId: new Map() };
   }
 
-  const pageWindow = offset + limit;
   const whereClause = and(...baseConditions);
   const identStarts = taskSearchIdentStarts(taskSearch);
   const titleTerms = taskSearchTitleTerms(taskSearch);
   const issueTerms = taskSearchIssueTerms(taskSearch);
-
-  type RawScoredRow = {
-    id: string;
-    updated_at_us: string | bigint;
-    priority_rank: number;
-    score: number;
-  };
-
-  const mapRaw = (rows: RawScoredRow[]): ScoredIssueCandidate[] =>
-    rows.map((row) => ({
-      id: row.id,
-      updatedAtUs: toBigInt(row.updated_at_us),
-      priorityRank: Number(row.priority_rank),
-      score: Number(row.score),
-    }));
+  const includePriority = sortField !== "updated";
+  const ascendingActivity = sortField === "updated" && sortDir === "asc";
 
   // Tier 1: title + identifier only (keeps WHERE strictly on GIN-indexable
   // ILIKE predicates — `identStarts` already covers `identExact`; zero
   // description detoasting, zero issue_comments/documents scans).
-  let candidates = mapRaw(
-    toArray<RawScoredRow>(
-      await db.execute(sql`
+  let pageRows = await executeSearchTierPage(db, {
+    companyId,
+    leadingWithClause: sql`WITH`,
+    scoredBody: sql`
+      SELECT
+        ${issues.id} AS id,
+        ${issues.updatedAt} AS updated_at,
+        (${priorityOrder})::int AS priority_rank,
+        ${taskSearchDirectScoreExpr(taskSearch, "title")} AS score
+      FROM ${issues}
+      WHERE ${whereClause}
+        AND (
+          ${identStarts}
+          OR (${sql.join(titleTerms, sql` AND `)})
+        )
+    `,
+    includePriority,
+    ascendingActivity,
+    limit,
+    offset,
+    requireFullWindow: true,
+  });
+
+  // Tier 2: include description (still zero issue_comments/documents scans).
+  if (pageRows.length < limit) {
+    pageRows = await executeSearchTierPage(db, {
+      companyId,
+      leadingWithClause: sql`WITH`,
+      scoredBody: sql`
         SELECT
-          ${issues.id}::text AS id,
-          (EXTRACT(EPOCH FROM ${issues.updatedAt}) * 1000000)::bigint AS updated_at_us,
+          ${issues.id} AS id,
+          ${issues.updatedAt} AS updated_at,
           (${priorityOrder})::int AS priority_rank,
-          ${taskSearchDirectScoreExpr(taskSearch, "title")} AS score
+          ${taskSearchDirectScoreExpr(taskSearch, "issue")} AS score
         FROM ${issues}
         WHERE ${whereClause}
           AND (
             ${identStarts}
-            OR (${sql.join(titleTerms, sql` AND `)})
+            OR (${sql.join(issueTerms, sql` AND `)})
           )
-      `),
-    ),
-  );
-
-  // Tier 2: include description (still zero issue_comments/documents scans).
-  if (candidates.length < pageWindow) {
-    candidates = mapRaw(
-      toArray<RawScoredRow>(
-        await db.execute(sql`
-          SELECT
-            ${issues.id}::text AS id,
-            (EXTRACT(EPOCH FROM ${issues.updatedAt}) * 1000000)::bigint AS updated_at_us,
-            (${priorityOrder})::int AS priority_rank,
-            ${taskSearchDirectScoreExpr(taskSearch, "issue")} AS score
-          FROM ${issues}
-          WHERE ${whereClause}
-            AND (
-              ${identStarts}
-              OR (${sql.join(issueTerms, sql` AND `)})
-            )
-        `),
-      ),
-    );
+      `,
+      includePriority,
+      ascendingActivity,
+      limit,
+      offset,
+      requireFullWindow: true,
+    });
   }
 
   // Tier 3: full search (comments, documents, and fuzzy fallback).
   // For multi-token queries, first check if any single token is rare (<= 500
   // matches per source) so we avoid scanning tens of thousands of comments for
   // common sibling tokens.
-  if (candidates.length < pageWindow) {
+  if (pageRows.length < limit) {
     const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch);
     const priorityFromMatched = sql`CASE m.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
-    candidates = mapRaw(
-      toArray<RawScoredRow>(
-        await db.execute(sql`
-          ${taskSearchCtes(companyId, taskSearch, true, whereClause, undefined, {
-            includeDisplayStatus: false,
-            scopeFilter: whereClause,
-            literalCandidateIds,
-          })}
-          SELECT
-            m.id::text AS id,
-            (EXTRACT(EPOCH FROM m.updated_at) * 1000000)::bigint AS updated_at_us,
-            (${priorityFromMatched})::int AS priority_rank,
-            ${taskSearchScore(taskSearch)} AS score
-          FROM matched m
-        `),
-      ),
-    );
+    const searchCtes = taskSearchCtes(companyId, taskSearch, true, whereClause, undefined, {
+      includeDisplayStatus: false,
+      scopeFilter: whereClause,
+      literalCandidateIds,
+    });
+    pageRows = await executeSearchTierPage(db, {
+      companyId,
+      leadingWithClause: sql`${searchCtes},`,
+      scoredBody: sql`
+        SELECT
+          m.id AS id,
+          m.updated_at AS updated_at,
+          (${priorityFromMatched})::int AS priority_rank,
+          ${taskSearchScore(taskSearch)} AS score
+        FROM matched m
+      `,
+      includePriority,
+      ascendingActivity,
+      limit,
+      offset,
+      requireFullWindow: false,
+    });
   }
 
-  if (candidates.length === 0) {
-    return { ids: [], lastActivityByIssueId: new Map() };
-  }
-
-  const includePriority = sortField !== "updated";
-  const ascendingActivity = sortField === "updated" && sortDir === "asc";
-
-  candidates.sort((a, b) => compareBand(a, b, includePriority));
-
-  let resolved: ResolvedSearchCandidate[];
-  if (candidates.length <= pageWindow) {
-    resolved = await probeLastActivityForCandidates(db, companyId, candidates);
-  } else {
-    const cutoffCandidate = candidates[pageWindow - 1]!;
-    const strictlyAbove: ScoredIssueCandidate[] = [];
-    const boundaryBand: ScoredIssueCandidate[] = [];
-    for (const row of candidates) {
-      const cmp = compareBand(row, cutoffCandidate, includePriority);
-      if (cmp < 0) strictlyAbove.push(row);
-      else if (cmp === 0) boundaryBand.push(row);
-      else break;
-    }
-
-    if (ascendingActivity || boundaryBand.length <= DIRECT_BOUNDARY_PROBE_THRESHOLD) {
-      resolved = await probeLastActivityForCandidates(
-        db,
-        companyId,
-        [...strictlyAbove, ...boundaryBand],
-      );
-    } else {
-      // Large descending boundary tie group (e.g. hundreds of identical-title
-      // routine executions): apply Top-K `t_cutoff` within the tie group.
-      boundaryBand.sort((a, b) => {
-        if (a.updatedAtUs !== b.updatedAtUs) return a.updatedAtUs > b.updatedAtUs ? -1 : 1;
-        return a.id > b.id ? -1 : a.id < b.id ? 1 : 0;
-      });
-      const remainingNeeded = pageWindow - strictlyAbove.length;
-      const boundarySeed = boundaryBand.slice(0, remainingNeeded);
-      const boundaryRest = boundaryBand.slice(remainingNeeded);
-
-      const probedInitial = await probeLastActivityForCandidates(
-        db,
-        companyId,
-        [...strictlyAbove, ...boundarySeed],
-      );
-      const probedAbove = probedInitial.slice(0, strictlyAbove.length);
-      const probedSeed = probedInitial.slice(strictlyAbove.length);
-
-      let minSeed = probedSeed[0]!;
-      for (let i = 1; i < probedSeed.length; i++) {
-        if (probedSeed[i]!.canonicalAtUs < minSeed.canonicalAtUs) {
-          minSeed = probedSeed[i]!;
-        }
-      }
-      // Compute exact Postgres timestamptz string for `minSeed.canonicalAtUs`
-      // without millisecond truncation when falling back to `updated_at`.
-      const cutoffMicros = minSeed.canonicalAtUs;
-      const wholeSec = cutoffMicros >= 0n
-        ? cutoffMicros / 1_000_000n
-        : (cutoffMicros - 999_999n) / 1_000_000n;
-      const remMicros = Number(cutoffMicros - wholeSec * 1_000_000n);
-      const cutoffDate = new Date(Number(wholeSec) * 1000);
-      const exactCutoffIso = cutoffDate
-        .toISOString()
-        .replace(/\.\d{3}Z$/, `.${String(remMicros).padStart(6, "0")}Z`);
-
-      const probedRest = await probeLastActivityForCandidates(
-        db,
-        companyId,
-        boundaryRest,
-        exactCutoffIso,
-      );
-      resolved = [
-        ...probedAbove,
-        ...probedSeed,
-        ...probedRest.filter((row) => row.latestCommentAt !== null || row.latestLogAt !== null),
-      ];
-    }
-  }
-
-  resolved.sort((a, b) => compareResolved(a, b, includePriority, ascendingActivity));
-  const page = resolved.slice(offset, offset + limit);
   const lastActivityByIssueId = new Map<string, SearchCandidateLastActivity>();
-  for (const row of page) {
+  for (const row of pageRows) {
     lastActivityByIssueId.set(row.id, {
-      latestCommentAt: row.latestCommentAt,
-      latestLogAt: row.latestLogAt,
+      latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
+      latestLogAt: parseSqlTimestamp(row.latest_log_at),
     });
   }
   return {
-    ids: page.map((row) => row.id),
+    ids: pageRows.map((row) => row.id),
     lastActivityByIssueId,
   };
 }

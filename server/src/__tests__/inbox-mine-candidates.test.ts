@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   activityLog, agents, chatConversations, chatEndpoints, companies, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -381,6 +382,37 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(paged.map((row) => row.id), `project offset=${offset} limit=${limit}`).toEqual(expected.map((row) => row.id));
       expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(expected)));
     }
+
+    // Concurrent priority downgrade between buckets must neither duplicate IDs nor shorten the page.
+    let downgraded = false;
+    let bucketExecCalls = 0;
+    const downgradingDb = new Proxy(ctx.db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<typeof target.execute>) => {
+            const res = await target.execute(...args);
+            bucketExecCalls += 1;
+            // After the critical bucket's atomic query finishes, move `critFresh` into `high`.
+            if (!downgraded && bucketExecCalls === 1) {
+              downgraded = true;
+              await target.update(issues).set({ priority: "high" }).where(eq(issues.id, critFresh));
+            }
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const concurrentPage = await selectPriorityCandidatePage(downgradingDb, {
+      companyId,
+      baseConditions: [eq(issues.companyId, companyId), readCondition],
+      limit: 4,
+      offset: 0,
+    });
+    expect(downgraded).toBe(true);
+    expect(concurrentPage).toHaveLength(4);
+    expect(new Set(concurrentPage.map((row) => row.id)).size).toBe(4);
+    expect(concurrentPage.map((row) => row.id)).toContain(critFresh);
   });
 
   it("matches unbounded search results across title, description, comment/document, large tie-group cutoff, fuzzy fallback, and privacy boundaries", async () => {

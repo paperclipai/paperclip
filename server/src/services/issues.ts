@@ -37,9 +37,8 @@ import { readNativeContinuationSource } from "./native-runtime/native-continuati
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
-import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition, selectParticipationCandidates } from "./issue-participation-candidates.js";
-import { selectPriorityCandidatePage, selectUpdatedCandidatePage } from "./issue-updated-candidates.js";
-import { selectSearchCandidatePage } from "./issue-search-candidates.js";
+import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
+import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
   mapWithConcurrency,
@@ -9053,108 +9052,22 @@ export function issueService(db: Db) {
       // Phase 1 of two-phase candidate paths: rank page ids first (with exact
       // canonical last-activity timestamps when computed), so the select-list
       // subqueries below run only for the returned page instead of every row.
-      const useUpdatedCandidates =
-        !participationCandidates &&
-        filters?.sortField === "updated" &&
-        filters?.sortDir !== "asc" &&
-        limit !== undefined &&
-        offset + limit <= 5000 &&
-        !hasSearch &&
-        !filters?.oneChildPerParent &&
-        !filters?.issueIds;
-      const usePriorityCandidates =
-        !participationCandidates &&
-        filters?.sortField === undefined &&
-        limit !== undefined &&
-        offset + limit <= 5000 &&
-        !hasSearch &&
-        !filters?.oneChildPerParent &&
-        !filters?.issueIds;
-      const useSearchCandidates =
-        hasSearch &&
-        limit !== undefined &&
-        offset + limit <= 5000 &&
-        !filters?.oneChildPerParent &&
-        filters?.sortField !== "id" &&
-        filters?.sortField !== "created";
-      const hasNarrowUpdatedFilter = Boolean(
-        filters?.projectId ||
-        filters?.parentId ||
-        filters?.parentIds?.length ||
-        filters?.workspaceId ||
-        filters?.executionWorkspaceId ||
-        filters?.assigneeAgentId ||
-        filters?.assigneeUserId ||
-        filters?.labelId ||
-        filters?.originKind ||
-        filters?.originId ||
-        filters?.channelIds?.length ||
-        filters?.createdFromIssueId ||
-        filters?.descendantOf ||
-        filters?.touchedByUserId ||
-        filters?.unreadForUserId ||
-        filters?.participantAgentId,
-      );
-      let pageIds: string[] | null = null;
-      let precomputedLastActivity: Map<string, { latestCommentAt: Date | null; latestLogAt: Date | null }> | null = null;
-      if (participationCandidates) {
-        const selected = await timePhase("candidates", () => selectParticipationCandidates(db, {
-          companyId,
-          touchedByUserId,
-          inboxArchivedByUserId,
-          baseConditions: conditions,
-          priorityOrder,
-          sortField: filters?.sortField,
-          sortDir: filters?.sortDir,
-          limit,
-          offset,
-        }));
-        pageIds = selected.ids;
-        precomputedLastActivity = selected.lastActivityByIssueId;
-      } else if (useUpdatedCandidates) {
-        const selected = await timePhase("candidates", () => selectUpdatedCandidatePage(db, {
-          companyId,
-          baseConditions: conditions,
-          limit,
-          offset,
-          hasNarrowFilter: hasNarrowUpdatedFilter,
-        }));
-        pageIds = selected.map((row) => row.id);
-        precomputedLastActivity = new Map(
-          selected.map((row) => [
-            row.id,
-            { latestCommentAt: row.latestCommentAt, latestLogAt: row.latestLogAt },
-          ]),
-        );
-      } else if (usePriorityCandidates) {
-        const selected = await timePhase("candidates", () => selectPriorityCandidatePage(db, {
-          companyId,
-          baseConditions: conditions,
-          limit,
-          offset,
-          hasNarrowFilter: hasNarrowUpdatedFilter,
-        }));
-        pageIds = selected.map((row) => row.id);
-        precomputedLastActivity = new Map(
-          selected.map((row) => [
-            row.id,
-            { latestCommentAt: row.latestCommentAt, latestLogAt: row.latestLogAt },
-          ]),
-        );
-      } else if (useSearchCandidates) {
-        const selected = await timePhase("candidates", () => selectSearchCandidatePage(db, {
-          companyId,
-          taskSearch,
-          baseConditions: conditions,
-          priorityOrder,
-          sortField: filters?.sortField === "updated" ? "updated" : undefined,
-          sortDir: filters?.sortDir,
-          limit,
-          offset,
-        }));
-        pageIds = selected.ids;
-        precomputedLastActivity = selected.lastActivityByIssueId;
-      }
+      const candidateSelection = await selectIssueListCandidatePage(db, {
+        companyId,
+        filters,
+        participationCandidates,
+        touchedByUserId,
+        inboxArchivedByUserId,
+        hasSearch,
+        taskSearch,
+        baseConditions: conditions,
+        priorityOrder,
+        limit,
+        offset,
+        measure: (fn) => timePhase("candidates", fn),
+      });
+      const pageIds = candidateSelection?.ids ?? null;
+      const precomputedLastActivity = candidateSelection?.lastActivityByIssueId ?? null;
       if (pageIds?.length === 0) return [];
       const issueSource = (filters?.oneChildPerParent
         ? db.selectDistinctOn([issues.parentId], selectedFields)

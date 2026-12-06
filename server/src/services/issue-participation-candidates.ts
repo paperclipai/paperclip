@@ -373,6 +373,15 @@ export async function selectParticipationCandidates(
           SELECT NULL::timestamptz AS t_cutoff
         )`;
 
+  // When `inboxArchivedByUserId` is active, evaluate archive reactivation in one
+  // of two mutually exclusive stages so no archived row is ever checked twice:
+  // - Early (`remaining_eligible`): when `t_cutoff` is NULL or `archived_at >=
+  //   t_cutoff`, verify reactivation up front so non-reactivated rows are
+  //   dropped before probing comments/logs (`needs_archive_check = false`).
+  // - Deferred (`finalArchiveFilterClause`): when `t_cutoff` is set and
+  //   `archived_at < t_cutoff`, skip reactivation up front (`needs_archive_check
+  //   = true`) so quiet old archives are pruned cheaply by `>= t_cutoff`, and
+  //   only surviving rows pay the reactivation check behind `LIMIT`/`OFFSET`.
   const remainingVisibilityGuard = inboxArchivedByUserId
     ? sql`AND (
         e.archived_at IS NULL
@@ -389,10 +398,12 @@ export async function selectParticipationCandidates(
       )`
     : sql``;
 
+  const remainingNeedsArchiveCheckExpr = inboxArchivedByUserId
+    ? sql`(e.archived_at IS NOT NULL AND (SELECT t_cutoff FROM cutoff) IS NOT NULL AND e.archived_at < (SELECT t_cutoff FROM cutoff))`
+    : sql`false`;
+
   const finalArchiveFilterClause = inboxArchivedByUserId
-    ? sql`WHERE r.archived_at IS NULL
-        OR (SELECT t_cutoff FROM cutoff) IS NULL
-        OR r.archived_at >= (SELECT t_cutoff FROM cutoff)
+    ? sql`WHERE NOT r.needs_archive_check
         OR ${inboxArchiveReactivatedCondition(companyId, inboxArchivedByUserId, {
           issueId: sql`r.id`,
           status: sql`r.status`,
@@ -412,7 +423,8 @@ export async function selectParticipationCandidates(
           e.completed_at,
           e.status,
           e.priority_rank,
-          e.archived_at
+          e.archived_at,
+          ${remainingNeedsArchiveCheckExpr} AS needs_archive_check
         FROM eligible e
         WHERE e.id NOT IN (SELECT s.id FROM seed_top s WHERE s.id IS NOT NULL)
           ${remainingVisibilityGuard}
@@ -449,6 +461,7 @@ export async function selectParticipationCandidates(
           e.status,
           e.priority_rank,
           e.archived_at,
+          e.needs_archive_check,
           lc.latest_comment_at,
           ll.latest_log_at,
           GREATEST(
@@ -490,6 +503,7 @@ export async function selectParticipationCandidates(
           e.status,
           e.priority_rank,
           e.archived_at,
+          e.needs_archive_check,
           bc.latest_comment_at,
           COALESCE(bl.latest_log_at, ll_fallback.latest_log_at) AS latest_log_at,
           GREATEST(
@@ -527,6 +541,7 @@ export async function selectParticipationCandidates(
             s.status,
             s.priority_rank,
             s.archived_at,
+            false AS needs_archive_check,
             s.latest_comment_at,
             s.latest_log_at,
             s.canonical_at
@@ -539,6 +554,7 @@ export async function selectParticipationCandidates(
             rp.status,
             rp.priority_rank,
             rp.archived_at,
+            rp.needs_archive_check,
             rp.latest_comment_at,
             rp.latest_log_at,
             rp.canonical_at

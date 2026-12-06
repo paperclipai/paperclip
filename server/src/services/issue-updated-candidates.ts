@@ -48,10 +48,6 @@ function toArray<T>(rows: unknown): T[] {
   return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
 }
 
-function maxBigInt(a: bigint, b: bigint): bigint {
-  return a >= b ? a : b;
-}
-
 /**
  * Two-phase Top-K cutoff candidate selector for `issueService.list` when
  * ordering descending by canonical last activity (`sortField === "updated"`,
@@ -97,6 +93,7 @@ export async function selectUpdatedCandidatePage(
     : pageWindow;
 
   type SeedRowRaw = {
+    total_cnt?: number;
     id: string;
     updated_at_us: string | bigint;
     canonical_at_us: string | bigint;
@@ -106,35 +103,34 @@ export async function selectUpdatedCandidatePage(
   };
 
   let seedRows: RankedCandidateRow[];
-  let inlineRemainingIds: Array<{ id: string; updatedAtUs: bigint }> | null = null;
 
   if (probeLimit > pageWindow) {
-    // Narrow indexed filter: collect up to NARROW_INLINE_PROBE_LIMIT + 1 matching
-    // ids first, compute exact seed_top for the first `pageWindow`, and if total
-    // matches <= NARROW_INLINE_PROBE_LIMIT keep the remainder for targeted
-    // per-issue cutoff probes instead of a company-wide scan.
-    const rawMatched = toArray<{ id: string; updated_at_us: string | bigint }>(
-      await db.execute(sql`
-        SELECT
-          ${issues.id}::text AS id,
-          (EXTRACT(EPOCH FROM ${issues.updatedAt}) * 1000000)::bigint AS updated_at_us
-        FROM ${issues}
-        WHERE ${whereClause}
-        ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
-        LIMIT ${probeLimit}
-      `),
-    );
-    if (rawMatched.length === 0) return [];
-    const topSlice = rawMatched.slice(0, pageWindow);
-    const topIds = topSlice.map((r) => r.id);
-    const seedRaw = toArray<SeedRowRaw>(
+    // Narrow indexed filter: collect up to NARROW_INLINE_PROBE_LIMIT + 1
+    // matching rows, compute `seed_top`, and (when total matches <=
+    // NARROW_INLINE_PROBE_LIMIT) probe remaining rows with `created_at >
+    // t_cutoff` — all in ONE single PostgreSQL statement/snapshot so
+    // `whereClause` is never dropped and concurrent mutations cannot split
+    // seed vs inline-probe visibility.
+    const narrowRows = toArray<SeedRowRaw>(
       await db.execute(sql`
         WITH
-          seed_raw AS MATERIALIZED (
-            SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
+          narrow_raw AS MATERIALIZED (
+            SELECT
+              ${issues.id} AS id,
+              ${issues.updatedAt} AS updated_at,
+              row_number() OVER (ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC) AS rn
             FROM ${issues}
-            WHERE ${issues.companyId} = ${companyId}
-              AND ${issues.id} = ANY(${sql.param(topIds)}::uuid[])
+            WHERE ${whereClause}
+            ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
+            LIMIT ${probeLimit}
+          ),
+          narrow_stats AS MATERIALIZED (
+            SELECT count(*)::int AS total_cnt FROM narrow_raw
+          ),
+          seed_raw AS MATERIALIZED (
+            SELECT id, updated_at
+            FROM narrow_raw
+            WHERE rn <= ${pageWindow}
           ),
           seed_top AS MATERIALIZED (
             SELECT
@@ -164,18 +160,63 @@ export async function selectUpdatedCandidatePage(
               ORDER BY ${activityLog.createdAt} DESC
               LIMIT 1
             ) ll ON TRUE
+          ),
+          seed_cutoff AS MATERIALIZED (
+            SELECT MIN(canonical_at) AS t_cutoff FROM seed_top
+          ),
+          inline_probed AS (
+            SELECT
+              n.id::text AS id,
+              (EXTRACT(EPOCH FROM n.updated_at) * 1000000)::bigint AS updated_at_us,
+              lc.latest_comment_at,
+              ll.latest_log_at,
+              GREATEST(
+                n.updated_at,
+                COALESCE(lc.latest_comment_at, to_timestamp(0)),
+                COALESCE(ll.latest_log_at, to_timestamp(0))
+              ) AS canonical_at
+            FROM narrow_raw n
+            LEFT JOIN LATERAL (
+              SELECT ${issueComments.createdAt} AS latest_comment_at
+              FROM ${issueComments}
+              WHERE ${issueComments.companyId} = ${companyId}
+                AND ${issueComments.issueId} = n.id
+                AND ${issueComments.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
+              ORDER BY ${issueComments.createdAt} DESC
+              LIMIT 1
+            ) lc ON TRUE
+            LEFT JOIN LATERAL (
+              SELECT ${activityLog.createdAt} AS latest_log_at
+              FROM ${activityLog}
+              WHERE ${canonicalLogFilter}
+                AND ${activityLog.entityId} = n.id::text
+                AND ${activityLog.createdAt} > (SELECT t_cutoff FROM seed_cutoff)
+              ORDER BY ${activityLog.createdAt} DESC
+              LIMIT 1
+            ) ll ON TRUE
+            WHERE n.rn > ${pageWindow}
+              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
+              AND (SELECT t_cutoff FROM seed_cutoff) IS NOT NULL
+              AND (lc.latest_comment_at IS NOT NULL OR ll.latest_log_at IS NOT NULL)
           )
         SELECT
-          id,
-          updated_at_us,
-          (EXTRACT(EPOCH FROM canonical_at) * 1000000)::bigint AS canonical_at_us,
-          canonical_at::text AS canonical_at_iso,
-          latest_comment_at,
-          latest_log_at
-        FROM seed_top
+          (SELECT total_cnt FROM narrow_stats) AS total_cnt,
+          r.id,
+          r.updated_at_us,
+          (EXTRACT(EPOCH FROM r.canonical_at) * 1000000)::bigint AS canonical_at_us,
+          r.canonical_at::text AS canonical_at_iso,
+          r.latest_comment_at,
+          r.latest_log_at
+        FROM (
+          SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM seed_top
+          UNION ALL
+          SELECT id, updated_at_us, canonical_at, latest_comment_at, latest_log_at FROM inline_probed
+        ) r
       `),
     );
-    seedRows = seedRaw.map((row) => ({
+    if (narrowRows.length === 0) return [];
+    const totalCnt = Number(narrowRows[0]!.total_cnt ?? narrowRows.length);
+    seedRows = narrowRows.map((row) => ({
       id: row.id,
       updatedAtUs: toBigInt(row.updated_at_us),
       canonicalAtUs: toBigInt(row.canonical_at_us),
@@ -183,18 +224,12 @@ export async function selectUpdatedCandidatePage(
       latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
       latestLogAt: parseSqlTimestamp(row.latest_log_at),
     }));
-    if (rawMatched.length <= pageWindow) {
+    if (totalCnt <= NARROW_INLINE_PROBE_LIMIT) {
       seedRows.sort(compareDescCandidate);
       return seedRows.slice(offset, offset + limit).map((row) => ({
         id: row.id,
         latestCommentAt: row.latestCommentAt,
         latestLogAt: row.latestLogAt,
-      }));
-    }
-    if (rawMatched.length <= NARROW_INLINE_PROBE_LIMIT) {
-      inlineRemainingIds = rawMatched.slice(pageWindow).map((r) => ({
-        id: r.id,
-        updatedAtUs: toBigInt(r.updated_at_us),
       }));
     }
   } else {
@@ -247,6 +282,7 @@ export async function selectUpdatedCandidatePage(
         FROM seed_top
       `),
     );
+    if (seedRaw.length === 0) return [];
     seedRows = seedRaw.map((row) => ({
       id: row.id,
       updatedAtUs: toBigInt(row.updated_at_us),
@@ -272,75 +308,6 @@ export async function selectUpdatedCandidatePage(
     }
   }
   const tCutoffIso = minSeed.canonicalAtIso;
-
-  // Narrow inline path: probe ONLY the remaining <= 1,500 already-verified rows
-  // with `created_at > t_cutoff` (zero heap fetches for rows quiet since cutoff).
-  if (inlineRemainingIds !== null) {
-    if (inlineRemainingIds.length > 0) {
-      const remIds = inlineRemainingIds.map((r) => r.id);
-      const remUpdatedById = new Map(inlineRemainingIds.map((r) => [r.id, r.updatedAtUs]));
-      const probed = toArray<{
-        id: string;
-        latest_comment_at: Date | string | null;
-        latest_log_at: Date | string | null;
-        activity_at_us: string | bigint;
-        activity_at_iso: string;
-      }>(
-        await db.execute(sql`
-          SELECT
-            target.id::text AS id,
-            lc.latest_comment_at,
-            ll.latest_log_at,
-            (EXTRACT(EPOCH FROM GREATEST(
-              COALESCE(lc.latest_comment_at, to_timestamp(0)),
-              COALESCE(ll.latest_log_at, to_timestamp(0))
-            )) * 1000000)::bigint AS activity_at_us,
-            GREATEST(
-              COALESCE(lc.latest_comment_at, to_timestamp(0)),
-              COALESCE(ll.latest_log_at, to_timestamp(0))
-            )::text AS activity_at_iso
-          FROM unnest(${sql.param(remIds)}::uuid[]) AS target(id)
-          LEFT JOIN LATERAL (
-            SELECT ${issueComments.createdAt} AS latest_comment_at
-            FROM ${issueComments}
-            WHERE ${issueComments.companyId} = ${companyId}
-              AND ${issueComments.issueId} = target.id
-              AND ${issueComments.createdAt} > ${tCutoffIso}::timestamptz
-            ORDER BY ${issueComments.createdAt} DESC
-            LIMIT 1
-          ) lc ON TRUE
-          LEFT JOIN LATERAL (
-            SELECT ${activityLog.createdAt} AS latest_log_at
-            FROM ${activityLog}
-            WHERE ${canonicalLogFilter}
-              AND ${activityLog.entityId} = target.id::text
-              AND ${activityLog.createdAt} > ${tCutoffIso}::timestamptz
-            ORDER BY ${activityLog.createdAt} DESC
-            LIMIT 1
-          ) ll ON TRUE
-          WHERE lc.latest_comment_at IS NOT NULL OR ll.latest_log_at IS NOT NULL
-        `),
-      );
-      for (const row of probed) {
-        const updatedAtUs = remUpdatedById.get(row.id) ?? 0n;
-        const activityAtUs = toBigInt(row.activity_at_us);
-        seedRows.push({
-          id: row.id,
-          updatedAtUs,
-          canonicalAtUs: maxBigInt(updatedAtUs, activityAtUs),
-          canonicalAtIso: row.activity_at_iso,
-          latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
-          latestLogAt: parseSqlTimestamp(row.latest_log_at),
-        });
-      }
-    }
-    seedRows.sort(compareDescCandidate);
-    return seedRows.slice(offset, offset + limit).map((row) => ({
-      id: row.id,
-      latestCommentAt: row.latestCommentAt,
-      latestLogAt: row.latestLogAt,
-    }));
-  }
 
   // Query 2: single round-trip bounded delta scan using the concrete
   // `tCutoffIso::timestamptz` parameter (avoiding the InitPlan 33% selectivity
@@ -461,24 +428,34 @@ export async function selectPriorityCandidatePage(
     baseConditions: SQL[];
     limit: number;
     offset: number;
-    hasNarrowFilter?: boolean;
   },
 ): Promise<IssueUpdatedCandidate[]> {
   const { companyId, baseConditions, limit, offset } = params;
   const pageWindow = offset + limit;
   const collected: IssueUpdatedCandidate[] = [];
+  const seenIds = new Set<string>();
 
   for (const bucketCondition of PRIORITY_BUCKET_CONDITIONS) {
     const remaining = pageWindow - collected.length;
     if (remaining <= 0) break;
+    // Exclude IDs already collected in higher-priority buckets so a concurrent
+    // priority downgrade between bucket queries cannot collect the same issue
+    // twice and shorten the returned page.
+    const excludeCollected = seenIds.size > 0
+      ? [sql`NOT (${issues.id} = ANY(${sql.param([...seenIds])}::uuid[]))`]
+      : [];
     const bucketRows = await selectUpdatedCandidatePage(db, {
       companyId,
-      baseConditions: [...baseConditions, bucketCondition],
+      baseConditions: [...baseConditions, bucketCondition, ...excludeCollected],
       limit: remaining,
       offset: 0,
       hasNarrowFilter: true,
     });
-    collected.push(...bucketRows);
+    for (const row of bucketRows) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      collected.push(row);
+    }
   }
 
   return collected.slice(offset, offset + limit);
