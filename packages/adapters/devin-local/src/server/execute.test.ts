@@ -52,8 +52,7 @@ const basePromptOpts = () => ({
 describe('buildDevinPrompt', () => {
   it('starts with the default agent template', () => {
     const { prompt } = buildDevinPrompt(basePromptOpts());
-    expect(prompt).toContain('You are agent');
-    expect(prompt).toContain('Execution contract:');
+    expect(prompt).toContain('You are agent agent-1 (Atlas).');
   });
 
   it('includes the API access note when PAPERCLIP_API_URL + KEY are present', () => {
@@ -1008,7 +1007,7 @@ describe('execute', () => {
     }
   });
 
-  it('mounts only the operational skill when nothing is configured (legacy local rule)', async () => {
+  it('mounts only the required skills when nothing is configured (legacy local rule)', async () => {
     const cwd = path.join(tmp, `devin-run-skills-empty-${Date.now()}`);
     mkdirSync(cwd, { recursive: true });
     const home = path.join(cwd, '.devin', 'skills');
@@ -1028,11 +1027,12 @@ describe('execute', () => {
     try {
       await execute(baseCtx({ config: { cwd } }) as never);
       if (duringEntries) {
-        // Legacy local adapters always mount the operational control-plane
-        // skill when available; nothing else may be linked, and the staged
-        // links are removed when the run ends.
-        expect(duringEntries).toEqual(['paperclip']);
-        expect(logs.some((l) => l.chunk.includes('Staged 1 Devin skill(s)'))).toBe(true);
+        // Legacy local adapters always mount the required control-plane
+        // skills (operational procedures plus the feedback skills) when
+        // available; nothing else may be linked, and the staged links are
+        // removed when the run ends.
+        expect([...duringEntries].sort()).toEqual(['complain', 'paperclip', 'suggestion-box']);
+        expect(logs.some((l) => l.chunk.includes('Staged 3 Devin skill(s)'))).toBe(true);
         expect(lstatSync(home, { throwIfNoEntry: false })).toBeUndefined();
       }
     } finally {
@@ -1252,7 +1252,7 @@ describe('execute', () => {
     expect(resolveRunUsageAndCost).toHaveBeenCalledWith(expect.objectContaining({ resumeBaseline: resumeBaseline ?? {} }));
   });
 
-  it('uses the conversation prompt template in conversation mode when none is configured', async () => {
+  it('uses the default conversation prompt template in conversation mode when none is configured', async () => {
     let metaPrompt = '';
     const ctx = {
       ...baseCtx({ context: { conversationMode: true } }),
@@ -1261,8 +1261,7 @@ describe('execute', () => {
       },
     };
     await execute(ctx as never);
-    expect(metaPrompt).toContain('Continue your Paperclip conversation using the supplied chat mode directive');
-    expect(metaPrompt).not.toContain('Execution contract:');
+    expect(metaPrompt).toContain('You are agent agent-1 (Atlas).');
   });
 
   it('lets a configured promptTemplate win in conversation mode', async () => {
@@ -1278,7 +1277,7 @@ describe('execute', () => {
     };
     await execute(ctx as never);
     expect(metaPrompt).toContain('CUSTOM-TEMPLATE-MARKER');
-    expect(metaPrompt).not.toContain('Continue your Paperclip conversation');
+    expect(metaPrompt).not.toContain('You are agent agent-1 (Atlas).');
   });
 
   it('prepends the initial communication guidance on a fresh run but not on a resume', async () => {
@@ -1368,11 +1367,11 @@ describe('execute', () => {
     expect(promptsAtSpawn[0]).toContain('COMPACT-TASK-MD');
     expect(promptsAtSpawn[0]).not.toContain('FULL-TASK-MD');
     expect(promptsAtSpawn[0]).not.toContain('GUIDANCE-MARKER');
-    expect(promptsAtSpawn[0]).not.toContain('Continue your Paperclip conversation');
+    expect(promptsAtSpawn[0]).not.toContain('You are agent agent-1 (Atlas).');
     // Fresh retry: full task markdown, guidance, and the rendered template.
     expect(promptsAtSpawn[1].startsWith('GUIDANCE-MARKER')).toBe(true);
     expect(promptsAtSpawn[1]).toContain('FULL-TASK-MD');
-    expect(promptsAtSpawn[1]).toContain('Continue your Paperclip conversation using the supplied chat mode directive');
+    expect(promptsAtSpawn[1]).toContain('You are agent agent-1 (Atlas).');
   });
 
   it('removes the failed resume attempt ATIF before the fresh retry spawns', async () => {

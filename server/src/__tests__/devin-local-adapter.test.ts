@@ -115,7 +115,7 @@ describe('devin_local session codec', () => {
       sessionId: 'sess-1',
       cwd: '/tmp/work',
     });
-    expect(sessionCodec.getDisplayId(serialized)).toBe('sess-1');
+    expect(sessionCodec.getDisplayId?.(serialized)).toBe('sess-1');
   });
 
   it('rejects payloads without a session id', () => {

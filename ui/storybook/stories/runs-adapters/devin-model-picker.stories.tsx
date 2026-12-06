@@ -169,8 +169,21 @@ function Harness({
 }
 
 const meta: Meta<typeof Harness> = {
-  title: "Adapters/Devin Model Picker",
+  title: "Agents and reusable capabilities/Runs, harnesses, and model accounts/Devin model picker",
+  id: "runs-adapters-devin-model-picker",
   component: Harness,
+  parameters: {
+    paperclip: {
+      "capabilities": [
+        "runs-adapters/validation",
+        "agents/hire"
+      ],
+      "status": "current",
+      "implementation": "production",
+      "boundary": "fixtures",
+      "notes": "Production Devin model picker with a fixture catalog: CLI default, single model, and Fusion orchestrator/worker selection."
+    },
+  },
 };
 export default meta;
 type Story = StoryObj<typeof Harness>;

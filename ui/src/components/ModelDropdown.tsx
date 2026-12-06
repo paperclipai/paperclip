@@ -10,31 +10,7 @@ import { Field, help } from "./agent-config-primitives";
 
 export type ModelGroupEntry = { group: string; label: string; note?: string };
 
-export function ModelDropdown({
-  models,
-  value,
-  onChange,
-  open,
-  onOpenChange,
-  allowDefault,
-  required,
-  groupByProvider,
-  preserveOrder,
-  creatable,
-  detectedModel,
-  detectedModelCandidates,
-  onDetectModel,
-  onRefreshModels,
-  refreshingModels,
-  loadingModels,
-  detectModelLabel,
-  emptyDetectHint,
-  defaultLabel,
-  presentation = "searchable",
-  groupModel,
-  label = "Model",
-  hint = help.model,
-}: {
+export interface ModelDropdownProps {
   models: AdapterModel[];
   value: string;
   onChange: (id: string) => void;
@@ -63,7 +39,33 @@ export function ModelDropdown({
   label?: string;
   /** Field hint; defaults to the generic model help text. */
   hint?: string;
-}) {
+}
+
+export function ModelDropdown({
+  models,
+  value,
+  onChange,
+  open,
+  onOpenChange,
+  allowDefault,
+  required,
+  groupByProvider,
+  preserveOrder,
+  creatable,
+  detectedModel,
+  detectedModelCandidates,
+  onDetectModel,
+  onRefreshModels,
+  refreshingModels,
+  loadingModels,
+  detectModelLabel,
+  emptyDetectHint,
+  defaultLabel,
+  presentation = "searchable",
+  groupModel,
+  label = "Model",
+  hint = help.model,
+}: ModelDropdownProps) {
   const [modelSearch, setModelSearch] = useState("");
   const [enteringCustomModel, setEnteringCustomModel] = useState(false);
   const [detectingModel, setDetectingModel] = useState(false);
@@ -206,6 +208,7 @@ export function ModelDropdown({
           <div className="relative mb-1">
             <input
               className="w-full px-2 py-1.5 pr-6 text-xs bg-transparent outline-none border-b border-border placeholder:text-muted-foreground/50"
+              aria-label={`Search ${label.toLowerCase()}s`}
               placeholder={creatable ? "Search models... (type to create)" : "Search models..."}
               value={modelSearch}
               onChange={(e) => setModelSearch(e.target.value)}
@@ -215,6 +218,7 @@ export function ModelDropdown({
               <button
                 type="button"
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                aria-label="Clear search"
                 onClick={() => setModelSearch("")}
               >
                 <svg aria-hidden="true" focusable="false" className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

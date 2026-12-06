@@ -1299,7 +1299,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     const { [modelRefreshScope]: _cleared, ...remaining } = previous;
     return remaining;
   });
-  const models = connectionModels?.models ?? fetchedModels ?? externalModels ?? [];
+  const models: AdapterModel[] = connectionModels?.models ?? fetchedModels ?? externalModels ?? [];
   // `useConnectionModels` owns its own query and exposes only `error`; the
   // adapter-models read is gated on its view below, so a transient refetch
   // failure keeps the cached list without an error line.
@@ -1727,6 +1727,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     const pending = pendingModelRefreshes.current;
     if (!selectedCompanyId || pending.has(modelRefreshScope)) return;
     pending.add(modelRefreshScope);
+    const selectionRevision = modelSelectionRevisionRef.current;
     setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "pending" } }));
     try {
       const refreshed = await agentsApi.adapterModels(selectedCompanyId, modelAdapterType, {
@@ -1743,7 +1744,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       });
     } catch (error) {
       const message = describeError(error).body;
-      setModelRefreshes(previous => ({ ...previous, [modelRefreshScope]: { status: "error", message } }));
+      // A model choice made while the refresh ran supersedes its failure.
+      const superseded = modelSelectionRevisionRef.current !== selectionRevision;
+      setModelRefreshes(previous => {
+        if (!superseded) return { ...previous, [modelRefreshScope]: { status: "error", message } };
+        const { [modelRefreshScope]: _superseded, ...remaining } = previous;
+        return remaining;
+      });
     } finally {
       pending.delete(modelRefreshScope);
     }
