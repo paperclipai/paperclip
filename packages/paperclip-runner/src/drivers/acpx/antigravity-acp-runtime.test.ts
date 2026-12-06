@@ -534,6 +534,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     const { mkdir } = await import("node:fs/promises");
     await mkdir(runtimeDirectory, { recursive: true });
     const baseCommand = openOptions().command;
+    let capturedBridge: { url: string; bearerToken?: string } | null = null;
     const dependencies = {
       verifyInstallation: async () => ({
         commandDigest: QUALIFIED_ACPX_PROFILES.antigravity.commandDigest,
@@ -541,8 +542,11 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         agentRuntimePackageJsonPath: null,
         openCommand: async () => baseCommand,
       }),
-      openRuntime: (opts: AcpxRuntimePortOpenOptions) =>
-        openAntigravityAcpRuntime(opts, { awaitProviderOwnership: async () => undefined }),
+      openRuntime: (opts: AcpxRuntimePortOpenOptions) => {
+        const paperclipServer = opts.mcpServers.find(server => "url" in server && server.name === "paperclip");
+        if (paperclipServer && "url" in paperclipServer) capturedBridge = { url: paperclipServer.url, bearerToken: paperclipServer.bearerToken };
+        return openAntigravityAcpRuntime(opts, { awaitProviderOwnership: async () => undefined });
+      },
       reportRetainedCleanupFailure: () => undefined,
     };
     const hostOptions = {
@@ -553,6 +557,21 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       model: "gemini-4-argon-medium",
       permissionMode: "approve-all" as const,
       environment: { GEMINI_API_KEY: "test-antigravity-key" },
+      semanticTools: {
+        tools: [{
+          name: "sample_tool",
+          description: "Sample tool.",
+          inputSchema: {
+            type: "object",
+            description: "Verbose schema description.",
+            properties: {
+              title: { type: "string", description: "Verbose property description.", minLength: 1 },
+            },
+            additionalProperties: false,
+          },
+        }],
+        handler: async () => ({ ok: true }),
+      },
     };
 
     const first = await AcpxRuntimeHost.open(hostOptions, dependencies);
@@ -562,6 +581,21 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       expect(first.identity().backendSessionId).toBe("sess-ordinary-1");
       expectedIdentity = acpxProviderSessionIdentity(first.identity(), first.binding());
       expect(expectedIdentity.mode).toBeUndefined();
+      expect(capturedBridge).not.toBeNull();
+      const listResponse = await fetch(capturedBridge!.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${capturedBridge!.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const listed = ((await listResponse.json()) as { result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> } }).result.tools;
+      const sample = listed.find(tool => tool.name === "paperclip_sample_tool" || tool.name === "sample_tool");
+      expect(sample?.inputSchema).toEqual({ type: "object", properties: { title: { type: "string" } } });
+      const finish = listed.find(tool => tool.name === "paperclip_finish");
+      expect(finish).toBeDefined();
+      expect(JSON.stringify(finish!.inputSchema).length).toBeLessThan(3_500);
     } finally {
       await first.close({ reason: "first turn done" });
     }

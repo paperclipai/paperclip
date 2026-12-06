@@ -189,6 +189,7 @@ import type { DecisionServiceOptions } from "./services/decisions.js";
 import { userProfileRoutes } from "./routes/user-profiles.js";
 import { sidebarBadgeRoutes } from "./routes/sidebar-badges.js";
 import { sidebarPreferenceRoutes } from "./routes/sidebar-preferences.js";
+import { recentTaskRoutes } from "./routes/recent-tasks.js";
 import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
@@ -682,7 +683,7 @@ export async function createApp(
   void instanceSettingsService(db)
     .getExperimental()
     .catch(() => {});
-  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController));
+  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
   app.use(
     actorMiddleware(db, {
       deploymentMode: opts.deploymentMode,
@@ -928,13 +929,13 @@ export async function createApp(
   api.use(executionWorkspaceRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(emailRoutes(db, emailChannels));
   api.use(goalRoutes(db));
-  api.use(responsibilityRoutes(db));
+  api.use(responsibilityRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilityAreaRoutes(db));
-  api.use(responsibilityBarRoutes(db));
-  api.use(responsibilityDashboardRoutes(db));
+  api.use(responsibilityBarRoutes(db, { heartbeat: connectionIntentHeartbeat }));
+  api.use(responsibilityDashboardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilitySummaryRoutes(db));
-  api.use(responsibilityAutomationRoutes(db, { pluginWorkerManager: workerManager }));
-  api.use(responsibilityStatusReportRoutes(db));
+  api.use(responsibilityAutomationRoutes(db, { heartbeat: connectionIntentHeartbeat, pluginWorkerManager: workerManager }));
+  api.use(responsibilityStatusReportRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilityMetricRoutes(db));
   api.use(responsibilityRunRoutes(db));
   api.use(onboardingSeedRoutes(db));
@@ -970,6 +971,7 @@ export async function createApp(
   api.use(userProfileRoutes(db));
   api.use(sidebarBadgeRoutes(db));
   api.use(sidebarPreferenceRoutes(db));
+  api.use(recentTaskRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db));

@@ -1,13 +1,9 @@
-export function credentialAccessBadges<T extends { id: string }>(
-  agents: readonly T[],
-  selected: ReadonlySet<string>,
-  allAgents: boolean,
-) {
-  const count = allAgents ? agents.length : selected.size;
-  const visible: T[] = [];
+export function partitionCredentialAgents<T extends { id: string }>(agents: readonly T[], selectedIds: ReadonlySet<string>) {
+  const selected: T[] = [];
+  const available: T[] = [];
   for (const agent of agents) {
-    if (visible.length === Math.min(4, count)) break;
-    if (allAgents || selected.has(agent.id)) visible.push(agent);
+    if (selectedIds.has(agent.id)) selected.push(agent);
+    else available.push(agent);
   }
-  return { visible, remaining: count - visible.length };
+  return { selected, available };
 }

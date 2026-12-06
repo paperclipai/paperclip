@@ -13,7 +13,37 @@ type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode">>;
+  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+
+export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
+export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
+
+export function isRunFailureStatus(status: string): status is RunFailureStatus {
+  return status === "failed" || status === "timed_out" || status === "cancelled";
+}
+
+/**
+ * A native run that waits for a same-run retry is stored as `failed` with
+ * `nativePhase: "retryable_failure"`. That is not terminal: the retry or the
+ * workspace copy-back retry can still finish the run as succeeded.
+ */
+export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
+  return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
+}
+
+/**
+ * Whether a status write is a new terminal failure for telemetry and
+ * `reportRunFailure`. A write into a pending native retry (`failed` with
+ * `nativePhase: "retryable_failure"`) is not terminal. A run that leaves a
+ * pending native retry into a terminal failure status counts, even when
+ * `status` stays `failed`, because its earlier write was skipped.
+ */
+export function isNewTerminalRunFailure(before: RunFailureTransitionState, after: RunFailureTransitionState): boolean {
+  if (!isRunFailureStatus(after.status)) return false;
+  if (isPendingNativeRetry(after)) return false;
+  if (after.status !== before.status) return true;
+  return isPendingNativeRetry(before);
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -43,6 +73,8 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
   "workspace_storage_pending",
+  "workspace_storage_incomplete",
+  "workspace_runtime_updating",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
 ]);
@@ -207,6 +239,15 @@ function resolveDurationSeconds(
  * remove the delay.
  */
 export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+  if (
+    isPendingNativeRetry({
+      status: run.status,
+      runtimeMode: run.runtimeMode ?? "legacy",
+      nativePhase: run.nativePhase ?? null,
+    })
+  ) {
+    return;
+  }
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
@@ -317,6 +358,7 @@ export async function emitAgentTaskRunById(
         stderrExcerpt: heartbeatRuns.stderrExcerpt,
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
+        nativePhase: heartbeatRuns.nativePhase,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)

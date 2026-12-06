@@ -85,12 +85,20 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       companyId: string,
       options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
     ) => getCompanyCloudTrialStatus(db, companyId, keyStore, options),
-    migrateTrialAgents: (
+    migrateTrialAgents: async (
       db: Db,
       companyId: string,
       input: MigrateCloudTrialAgentsInput,
       actor: CloudTrialMigrationActor,
-    ) => migrateCloudTrialAgents(db, companyId, input, actor, keyStore),
+    ) => {
+      const result = await migrateCloudTrialAgents(db, companyId, input, actor, keyStore);
+      const migratedAgentIds = result.agents.map((a) => a.agentId);
+      if (migratedAgentIds.length > 0) {
+        proxy.revokeAgentTokens(companyId, migratedAgentIds);
+      }
+      return result;
+    },
+    revokeAgentTokens: proxy.revokeAgentTokens,
     markExhausted: keyStore.markExhausted,
     probeOpenRouterUsage: keyStore.probeOpenRouterUsage,
     _resetForTests: () => {

@@ -12,7 +12,13 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logActivity } from "./activity-log.js";
 import { aiConnectionService } from "./ai-connections.js";
-import { aiConnectionBindingSchema, aiConnectionCatalogSlug, aiConnectionRouterBindingSchema, aiConnectionSourceSlug } from "@paperclipai/shared";
+import {
+  aiConnectionBindingSchema,
+  aiConnectionCatalogSlug,
+  aiConnectionRouterBindingSchema,
+  aiConnectionSourceSlug,
+  isAgentUsingCloudTrialInference,
+} from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
@@ -1524,6 +1530,14 @@ export function connectionIntentService(db: Db) {
     validate: (claims: ConnectionRunClaims) => loadRunContext(claims),
     requestForQueuedAgentSetup,
     usableConnectionForAgent,
+    // Historical AI requests cannot constrain an explicitly selected new provider.
+    // A missing/invalid binding or a router still needs its normal readiness check.
+    async aiRequestHasSupersededProvider(companyId: string, agentId: string, serviceSlug: string) {
+      const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      const saved = aiConnectionBindingSchema.safeParse(agent?.runtimeConfig.aiConnection).data;
+      return !!saved && !aiBindingMatchesService(saved.provider, serviceSlug);
+    },
     search,
     request,
     requestChatHandoff,
@@ -1541,6 +1555,7 @@ export function connectionIntentService(db: Db) {
       if (!agent) return null;
       const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
       const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+      if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
       const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
       const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
       const binding = router ? managed?.binding : saved ?? aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, run);
