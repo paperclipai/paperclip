@@ -531,8 +531,10 @@ preconfigured mode, without reading or staging controller credentials. Remote
 home discovery uses the SSH shell, including on machines without `getent`.
 Native preconfigured homes support Codex and ACPX Claude with `approve-all`.
 Other native providers, and Claude with stricter permissions, retain their
-supported isolated home mode on SSH. Explicitly unsupported preconfigured
-provider configurations outside this SSH compatibility choice still fail.
+supported isolated home mode on SSH. The isolated home cannot read the remote
+user's login, so these runs use the agent's AI account, as new environments do.
+Explicitly unsupported preconfigured provider configurations outside this SSH
+compatibility choice still fail.
 
 Codex CLI host-auth runs also receive the current Paperclip MCP configuration
 and authorized skills. Paperclip merges its managed block into the remote

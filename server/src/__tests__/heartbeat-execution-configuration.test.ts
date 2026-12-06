@@ -52,9 +52,27 @@ describe("SSH authentication before account routing", () => {
   ] as const)("honors environment precedence and forced execution policy: %j", async value => {
     const get = vi.fn(async () => ({ defaultEnvironmentId: "instance", general: { executionMode: value.executionMode } }));
     const getById = vi.fn(async (id: string) => ({ id, driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
-    expect(await resolveSshAuthenticationBeforeRouting({ ...value, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
+    const agent = { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, companyId: "company" };
+    expect(await resolveSshAuthenticationBeforeRouting({ ...value, agent, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
     if (value.expectedId) expect(getById).toHaveBeenCalledExactlyOnceWith(value.expectedId);
     else expect(getById).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", acpxPermissionMode: "approve-reads" }, useHostAuth: undefined, expected: "managed" },
+    { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", acpxPermissionMode: "approve-reads" }, useHostAuth: true, expected: "managed" },
+    { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" }, useHostAuth: undefined, expected: "host" },
+    { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, useHostAuth: undefined, expected: "host" },
+    { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-6" }, useHostAuth: undefined, expected: "host" },
+  ] as const)("uses the agent AI account when the Runner home cannot read the remote login: %j", async value => {
+    const get = vi.fn(async () => ({ defaultEnvironmentId: null, general: { executionMode: "any" as const } }));
+    const getById = vi.fn(async (id: string) => ({ id, driver: "ssh",
+      config: value.useHostAuth === undefined ? {} : { useHostAuth: value.useHostAuth } } as Environment));
+    expect(await resolveSshAuthenticationBeforeRouting({
+      agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null,
+      agent: { adapterType: value.adapterType, adapterConfig: value.adapterConfig, companyId: "company" },
+      instanceSettings: { get }, environmentsSvc: { getById },
+    })).toBe(value.expected);
   });
 });
 
@@ -428,6 +446,27 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const result = await opening.prepare();
     if (!result.prepared) throw new Error("SSH preparation failed");
     expect(result.runtimeConfig.homeMode).toBe("isolated");
+  });
+
+  it.each([undefined, true])("delivers the agent's Claude subscription login to an isolated SSH Runner home (saved=%s)", async useHostAuth => {
+    const f = await seed(true);
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: {
+      ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace",
+    } } as Environment;
+    const binding = aiConnectionBindingSchema.parse((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.runtimeConfig!.aiConnection);
+    const token = `fixture-claude-subscription-${f.companyId}`;
+    const prepare = vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (_db, request) => ({
+      config: { ...request.config, env: { ...(request.config.env as Record<string, unknown> | undefined), CLAUDE_CODE_OAUTH_TOKEN: token } },
+      attribution: { provider: "anthropic", method: "subscription" }, accountName: "Fixture Claude",
+      identity: "fixture-identity", sessionIdentity: "fixture-session", cleanup: async () => {},
+    }) as unknown as Awaited<ReturnType<typeof aiRuntime.prepareManagedAiRuntime>>);
+    const opening = await configuration(f, { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", acpxPermissionMode: "approve-reads" },
+      {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding);
+    const result = await opening.prepare();
+    if (!result.prepared) throw new Error("SSH preparation failed");
+    expect(result.runtimeConfig.homeMode).toBe("isolated");
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(db, expect.objectContaining({ binding }));
+    expect((result.runtimeConfig.env as Record<string, unknown>).CLAUDE_CODE_OAUTH_TOKEN).toBe(token);
   });
 
   it("requires an agent AI account for a new SSH environment when remote authentication is off", async () => {
