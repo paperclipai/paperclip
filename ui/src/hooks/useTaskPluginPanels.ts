@@ -10,6 +10,7 @@ import { QueryNotReadyError } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import { usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
+import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 
 export interface TaskPluginPanel {
   entityId: string;
@@ -28,6 +29,14 @@ export function taskPluginPanelActivationKey(panel: TaskPluginPanel, accountScop
   return JSON.stringify([accountScope, issue.companyId, issue.id, panel.runId, taskPluginPanelId(panel)]);
 }
 
+export function notifyTaskPluginPanelClosed(panel: TaskPluginPanel, issueId: string) {
+  const closePath = panel.slot.taskSidePanel?.closePath;
+  if (!closePath) return;
+  const query = new URLSearchParams({ ...(panel.runId ? { runId: panel.runId } : {}), issueId });
+  void api.post(`/plugins/${encodeURIComponent(panel.slot.pluginId)}/api${closePath.replace(":entityId", encodeURIComponent(panel.entityId))}?${query}`, {})
+    .catch((error: unknown) => console.warn("Plugin panel close notification failed", error));
+}
+
 /** Plugins own their views; activity controls automatic opening. */
 export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = true): { panels: TaskPluginPanel[]; isLoading: boolean } {
   const queryClient = useQueryClient();
@@ -43,7 +52,7 @@ export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = t
   });
   const { data: runs, isError: runsError, isPending: runsPending } = useQuery({
     queryKey: queryKeys.issues.liveRuns(issue?.id ?? "pending"),
-    queryFn: () => heartbeatsApi.liveRunsForIssue(issue!.id),
+    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issue!.id), issue!.id, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issue!.id)),
     enabled: savedTask && declaredPanels.length > 0 && !errorMessage,
     refetchInterval: connected ? false : 3000,
     retry: (failures: number, error: Error) => failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),

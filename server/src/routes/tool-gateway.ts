@@ -15,9 +15,12 @@ import {
 } from "@paperclipai/shared/validators/tool-access";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
+import { isGitHubAccessErrorCode } from "../services/tool-access/github-access-errors.js";
 import { forbidden, HttpError } from "../errors.js";
 import { accessService } from "../services/index.js";
+import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
+import { logger } from "../middleware/logger.js";
 
 const TOOL_ACTIVITY_EVENT_TYPES = [
   "call_completed",
@@ -54,6 +57,16 @@ function callerHeaders(req: { headers: Record<string, string | string[] | undefi
     else if (Array.isArray(value)) headers[name] = value.join(", ");
   }
   return headers;
+}
+
+/**
+ * Error details an HTTP caller may see. `execution` is the call's audit record
+ * (request IDs, timings, the server-side stack of an error); the audit keeps
+ * it, and callers never need it. Agents paste errors into task comments.
+ */
+function callerErrorDetails(details: Record<string, unknown>): Record<string, unknown> {
+  const { execution: _auditOnly, ...rest } = details;
+  return rest;
 }
 
 async function cancellableRequest<T>(req: Request, res: Response, work: (signal: AbortSignal) => Promise<T>) {
@@ -176,7 +189,7 @@ async function handleMcpGatewayProtocol(
       } as const;
       const contextMethod = contextMethods[name as keyof typeof contextMethods];
       if (contextMethod) {
-        const result = await toolGateway.executeContextForNamedGateway({
+        const result = await cancellableRequest(req, res, (signal) => toolGateway.executeContextForNamedGateway({
           ...locator,
           bearerToken: token,
           method: contextMethod,
@@ -184,7 +197,8 @@ async function handleMcpGatewayProtocol(
             ? params.arguments as Record<string, unknown>
             : {},
           callerHeaders: headers,
-        });
+          signal,
+        }));
         res.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, isError: false } });
         return;
       }
@@ -215,13 +229,14 @@ async function handleMcpGatewayProtocol(
       return;
     }
     if (["resources/list", "resources/read", "prompts/list", "prompts/get"].includes(body.method ?? "")) {
-      const result = await toolGateway.executeContextForNamedGateway({
+      const result = await cancellableRequest(req, res, (signal) => toolGateway.executeContextForNamedGateway({
         ...locator,
         bearerToken: token,
         method: body.method as "resources/list" | "resources/read" | "prompts/list" | "prompts/get",
         params: body.params ?? {},
         callerHeaders: headers,
-      });
+        signal,
+      }));
       res.json({ jsonrpc: "2.0", id, result });
       return;
     }
@@ -233,7 +248,7 @@ async function handleMcpGatewayProtocol(
       // Provider tool failures are MCP tool results, not successful calls or
       // protocol errors. The service has already recorded the failed invocation.
       if (req.body?.method === "tools/call" &&
-          (err.reasonCode === "tool_error" || err.reasonCode === "github_access_denied")) {
+          (err.reasonCode === "tool_error" || isGitHubAccessErrorCode(err.reasonCode))) {
         res.json({
           jsonrpc: "2.0",
           id,
@@ -244,7 +259,7 @@ async function handleMcpGatewayProtocol(
       res.status(err.status).json({
         jsonrpc: "2.0",
         id,
-        error: { code: err.status >= 500 ? -32603 : -32000, message: err.message, data: { reasonCode: err.reasonCode, ...err.details } },
+        error: { code: err.status >= 500 ? -32603 : -32000, message: err.message, data: { reasonCode: err.reasonCode, ...callerErrorDetails(err.details) } },
       });
       return;
     }
@@ -340,7 +355,7 @@ function sendGatewayError(res: import("express").Response, err: unknown) {
     res.status(err.status).json({
       error: err.message,
       reasonCode: err.reasonCode,
-      ...err.details,
+      ...callerErrorDetails(err.details),
     });
     return;
   }
@@ -352,8 +367,8 @@ function sendGatewayError(res: import("express").Response, err: unknown) {
     res.status(err.status).json({ error: err.message, ...details });
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  res.status(500).json({ error: message });
+  logger.error({ err }, "Tool gateway request failed");
+  res.status(500).json({ error: "Internal server error" });
 }
 
 export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
@@ -563,6 +578,17 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         return;
       }
       assertCompanyAccess(req, companyId);
+      if (req.actor.type === "board") {
+        const decision = await access.decide({
+          actor: req.actor,
+          action: "agent:wake",
+          resource: { type: "agent", companyId, agentId },
+        });
+        if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      }
+      const createdByUserId = req.actor.type === "board" && req.actor.source !== "local_implicit"
+        ? req.actor.userId ?? null
+        : null;
 
       const session = await toolGateway.createSession({
         companyId,
@@ -573,6 +599,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         ttlMs: body.ttlMs,
         actorType: actor.actorType,
         actorId: actor.actorId,
+        createdByUserId,
       });
 
       res.status(201).json({

@@ -321,6 +321,18 @@ the newest turn is one Paperclip never settled, Codex did create the turn and it
 may have done work. The runner still fails closed and never starts that work
 again by itself; continuing is a person's decision (Retry or a new message).
 
+OpenCode uses the same proof. A `prompt_async` request that times out leaves
+the start ambiguous in the same way. The OpenCode proxy answers
+`thread/turns/list` from the session's stored messages: OpenCode stores the
+user message of a prompt before it runs the prompt, so a session with no stored
+message never received it. The proxy then returns an empty page, and the next
+prompt carries the full task context because it is the session's first. A
+session with a stored message returns that message under its OpenCode id, which
+is never a settled Paperclip turn id, so the start stays ambiguous and the
+runner fails closed. The controller resumes a suspended remote Runner whose
+provider state holds an ambiguous start in place, so that the restored runner
+can make this proof.
+
 A follow-up run that a prior owner's unproven runner state refuses
 (`runner_state_identity_mismatch: prior_owner_*`) fails before it asks for a
 runner, so it never had a process. The server records
@@ -699,6 +711,15 @@ a different result for that call remains a conflict. Codex records harmless
 result replay as `semantic_tool_result_duplicate` in a diagnostic event, with
 no task failure. Conflict errors identify the call, operation, and both result
 digests without including the result bodies.
+
+A recorded result that the bridge rejects for a call it still holds settles
+that call with a non-retryable runner error, recorded as
+`semantic_tool_result_undeliverable`; the provider receives that error
+immediately. `run.attach` settles calls left pending by a closed provider turn
+as `semantic_tool_result_expired`, an error result with an unknown outcome: the
+provider stopped waiting when its turn ended, and the next run's authority
+never delivers the previous run's results. Neither settlement executes the
+operation again.
 
 The controller checkpoints a reusable session only after every admitted tool
 has a matching completed result-delivery command and the provider has drained.

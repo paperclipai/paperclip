@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, type Db, approvals, issueApprovals } from "@paperclipai/db";
+import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, issueWorkProducts, type Db, approvals, issueApprovals } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { readPendingGovernedWaitInteraction } from "./native-session-executor.js";
+import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
+import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../task-admission.js";
@@ -14,8 +17,15 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { issueService } from "../issues.js";
 import * as nativeResponseNotifications from "../native-response-presentation-notifications.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
+import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
 
 const runLogReads = vi.hoisted(() => [] as unknown[]);
+const presentationAuthorization = vi.hoisted(() => ({ override: null as string | null }));
+vi.mock("../chat-run-publications.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../chat-run-publications.js")>();
+  return { ...actual, resolveChatRunPresentationAuthorizationReason: (async (...args: Parameters<typeof actual.resolveChatRunPresentationAuthorizationReason>) =>
+    presentationAuthorization.override ?? actual.resolveChatRunPresentationAuthorizationReason(...args)) as typeof actual.resolveChatRunPresentationAuthorizationReason };
+});
 vi.mock("../run-log-store.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../run-log-store.js")>();
   return { ...actual, getRunLogStore: () => {
@@ -617,6 +627,56 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
     expect(await comments(f.runId)).toHaveLength(1);
   });
+  it.each([false, true])("keeps answered turns settled across later chat status versions (previously reassessed=%s)", async historical => {
+    const f = await fixture();
+    const work = nativeStatusReassessmentWork(db);
+    const scope = { companyId: f.companyId, issueId: f.issueId };
+    const decisions = () => db.select({ reason: statusDecisions.reasonCode }).from(statusDecisions)
+      .where(eq(statusDecisions.runId, f.runId)).orderBy(statusDecisions.decisionVersion);
+    const advance = (status: string, conversationState: "active" | "waiting") => db.update(issues)
+      .set({ status, conversationState, statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId));
+    await advance("in_progress", "active");
+    const [pending] = await work.load(scope);
+    expect(pending?.id).toBe(f.runId); // The accepted response is still missing.
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+    const [reply] = await comments(f.runId);
+    if (historical) {
+      // Reproduce the pre-fix audit history with a temporarily missing reply.
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, reply.id));
+      await work.check(pending);
+      await db.update(issueComments).set({ deletedAt: null }).where(eq(issueComments.id, reply.id));
+    } else {
+      const receipt = (id: string) => db.update(heartbeatRuns).set({
+        resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{presentationDecision,commentId}', to_jsonb(${id}::text))`,
+      }).where(eq(heartbeatRuns.id, f.runId));
+      for (const invalid of ["malformed-id", f.wakeId]) {
+        await receipt(invalid);
+        expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
+      }
+      await receipt(reply.id);
+    }
+    const history = await decisions();
+    expect(history.map(row => row.reason)).toEqual(historical
+      ? ["conversation_turn_finished", "prior_status_terminal_preserved"] : ["conversation_turn_finished"]);
+    for (let i = 0; i < 3; i++) {
+      await advance("in_progress", "active");
+      expect(await work.load(scope)).toEqual([]);
+      await advance("in_review", "waiting");
+      expect(await work.load(f.input)).toEqual([]);
+    }
+    await work.check(pending); // A wake that was already queued rechecks eligibility.
+    await reconcileNativeFinalizations(db, [f.runId]);
+    expect(await decisions()).toEqual(history);
+    expect(await comments(f.runId)).toHaveLength(1);
+
+    await advance("blocked", "waiting");
+    expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
+    await advance("in_progress", "active");
+    await db.insert(issueWorkProducts).values({ ...scope, type: "pull_request", provider: "git",
+      title: "New evidence", status: "open" });
+    expect(await work.load(scope)).toEqual([expect.objectContaining({ id: f.runId })]);
+  });
+
   it("recovers a server-finished yielded conversation from its completed unknown-channel reply", async () => {
     const f = await fixture(true, { disposition: "yielded", channel: "unknown" });
     expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId)))[0])
@@ -648,6 +708,45 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
     expect(await comments(f.runId)).toHaveLength(1);
     expect(await issue(f.issueId)).toMatchObject({ status: "in_progress", conversationState: "active" });
+  });
+  it.each([
+    ["failed at setup", "failed", "yielded"], ["running", "running", "yielded"], ["finished", "succeeded", "yielded"],
+    ["failed at setup", "failed", "done"], ["failed at setup", "failed", "pending approval"],
+  ] as const)(
+    "never posts an earlier turn's reply after a later turn of the conversation started (later turn %s, %s)", async (_, status, turn) => {
+      // The earlier turn ended without a presented reply. A later turn of the
+      // same conversation then started and no longer holds the execution run.
+      const f = turn === "pending approval" ? await heldTurn(turn) : await fixture(true, { disposition: turn });
+      const [earlier] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const laterAt = new Date(earlier.createdAt.getTime() + 60_000);
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status, runtimeMode: "native",
+        nativeIssueId: f.issueId, responsibleUserId: f.userId, createdAt: laterAt,
+        ...(status === "failed" ? { errorCode: "setup_failed", finishedAt: laterAt } : { startedAt: laterAt }),
+        ...(status === "succeeded" ? { finishedAt: laterAt } : {}),
+        contextSnapshot: { issueId: f.issueId, source: "issue.comment", conversationSessionGeneration: 0 } });
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      const work = nativeResponsePresentationWork(db);
+      for (const entry of await work.load(f.input)) await expect(work.check(entry)).resolves.toBeNull();
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+      expect(await comments(f.runId)).toEqual([]);
+    },
+  );
+  it.each([
+    ["a queued wake that has not started", { status: "queued" }, {}],
+    ["a discarded queued message", { status: "cancelled", errorCode: "queued_comment_discarded" }, {}],
+    ["a context compaction run", { status: "succeeded" }, { contextCompactionRequestId: "compaction-request" }],
+  ] as const)("still posts the reply when the only later run is %s", async (_, run, context) => {
+    const f = await fixture();
+    const [earlier] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const laterAt = new Date(earlier.createdAt.getTime() + 60_000);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, ...run, runtimeMode: "native",
+      responsibleUserId: f.userId, createdAt: laterAt,
+      ...(run.status === "cancelled" ? { finishedAt: laterAt } : {}),
+      ...(run.status === "succeeded" ? { startedAt: laterAt, finishedAt: laterAt } : {}),
+      contextSnapshot: { issueId: f.issueId, source: "issue.comment", conversationSessionGeneration: 0, ...context } });
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply })]);
   });
   it("does not duplicate a reply under concurrent recovery", async () => {
     const f = await fixture();
@@ -703,6 +802,78 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply })]);
     expect((await issue(f.issueId)).conversationAgentId).toBeNull();
   });
+  it.each([
+    ["done", { source: "chat:github" }],
+    ["needs_review", { source: "chat:github" }],
+    ["done", { source: "automation", externalChatContinuation: true }],
+  ] as const)("publishes an external-chat task's %s reply when copy-back failure skipped the live path (%j)", async (disposition, context) => {
+    // A run woken by an external chat message reaches its accepted final reply,
+    // then workspace copy-back fails, so the live completion path never posts
+    // it. Presentation recovery must still put that reply on the task.
+    const f = await fixture(false, { disposition });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: f.wakeId, ...context } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const work = nativeResponsePresentationWork(db), entries = await work.load(f.input);
+    expect(entries).toEqual([expect.objectContaining({ id: f.runId })]);
+    await expect(work.check(entries[0])).resolves.toBeNull();
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply, createdByRunId: f.runId })]);
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run.resultJson).toMatchObject({ presentationDecision: { reasonCodes: expect.arrayContaining(["committed_task_response_recovered"]) } });
+    expect((run.resultJson as Record<string, unknown>).responsePublication).not.toMatchObject({ state: "failed" });
+    expect(await work.load(f.input)).toEqual([]);
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toHaveLength(1);
+  });
+  it("posts a non-GitHub external-chat task reply once with the provider presentation authorization", async () => {
+    const f = await fixture(false);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: f.wakeId, source: "chat:slack" } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    presentationAuthorization.override = CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON;
+    try {
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    } finally { presentationAuthorization.override = null; }
+    expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply,
+      metadata: expect.objectContaining({ authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON }) })]);
+  });
+  it.each([false, true])("reuses an external-chat task reply the live path saved without recording it (deleted=%s)", async deleted => {
+    const f = await fixture(false);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: f.wakeId, source: "chat:github" } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const [saved] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
+      createdByRunId: f.runId, body: f.reply, ...(deleted ? { deletedAt: new Date("2020-01-01T00:03:00Z") } : {}) }).returning();
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toEqual([saved]);
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run.resultJson).toMatchObject({ presentationDecision: { commentAction: "reuse", commentId: saved.id } });
+    expect(await nativeResponsePresentationWork(db).load(f.input)).toEqual([]);
+  });
+  it.each([false, true])("posts an external-chat task's final answer after an earlier progress comment (deleted=%s)", async deleted => {
+    const f = await fixture(false);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: f.wakeId, source: "chat:github" } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const [progress] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
+      createdByRunId: f.runId, body: "Looking into the review comment now.",
+      ...(deleted ? { deletedAt: new Date("2020-01-01T00:03:00Z") } : {}) }).returning();
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    const saved = await comments(f.runId);
+    expect(saved).toHaveLength(2);
+    expect(saved).toEqual(expect.arrayContaining([progress, expect.objectContaining({ body: f.reply, deletedAt: null })]));
+  });
+  it("reuses the summary the live path saved when the final message is a structured result", async () => {
+    const summary = "A completed hire, with its final message preserved separately.";
+    const reply = JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary });
+    const f = await fixture(false, { reply });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: f.wakeId, source: "chat:github" } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const [saved] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId,
+      createdByRunId: f.runId, body: summary }).returning();
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toEqual([saved]);
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run.resultJson).toMatchObject({ presentationDecision: { commentAction: "reuse", commentId: saved.id } });
+  });
   it("recovers a deferred review reply once without resolving the review or rerunning work", async () => {
     const f = await fixture(false, { disposition: "needs_review" });
     const before = await issue(f.issueId);
@@ -753,7 +924,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   // must not lose that answer. The run is saved exactly as the previous
   // release's finalizer saves it, with no presentation recorded yet.
   type Hold = "pending approval" | "approval sent back for revision" | "execution stage" | "own question card"
-    | "someone else's confirmation card";
+    | "someone else's confirmation card" | "own connection card";
   async function heldTurn(hold: Hold, disposition: "yielded" | "done" = "yielded") {
     return fixture(true, { disposition, beforeFinalize: async ({ companyId, issueId, runId, agentId }) => {
       if (hold.includes("approval")) {
@@ -767,6 +938,8 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
           sourceRunId: runId, createdByAgentId: agentId, payload: { version: 1, questions: [{ id: "model", prompt: "Which model?",
             selectionMode: "single", required: true, options: [{ id: "flash", label: "Flash" }] }] } });
       }
+      // The turn asked for access with a card and also wrote its reply.
+      if (hold === "own connection card") await insertConnectionCard({ companyId, issueId, runId, agentId });
       // The board addressed this card to another person; the run did not create it.
       if (hold === "someone else's confirmation card") {
         await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", status: "pending",
@@ -779,6 +952,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it.each([
     ["pending approval", "yielded"], ["approval sent back for revision", "yielded"], ["execution stage", "yielded"],
     ["pending approval", "done"], ["someone else's confirmation card", "yielded"],
+    ["own connection card", "yielded"], ["own connection card", "done"],
   ] as const)(
     "recovers a held conversation turn's answer exactly once after a restart: %s (%s)", async (hold, disposition) => {
       const f = await heldTurn(hold, disposition);
@@ -837,5 +1011,32 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await work.load(f.input)).toEqual([]);
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
     expect(await comments(f.runId)).toEqual([]);
+  });
+
+  async function insertConnectionCard(ids: { companyId: string; issueId: string; runId: string; agentId: string }) {
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId: ids.companyId, issueId: ids.issueId, sourceRunId: ids.runId, createdByAgentId: ids.agentId,
+      kind: "connection_intent", status: "pending", effectiveResolverPolicy: "human_only",
+      continuationPolicy: "wake_assignee", title: "Connect AWS",
+      payload: { version: 1, serviceSlug: "aws", serviceName: "AWS", requestingAgentId: ids.agentId,
+        requestingAgentName: "Conversation agent", phase: "requested" },
+    }).returning();
+    return card;
+  }
+  // The turn that sends a connection card keeps running so its reply reaches the
+  // person. Only the end of the turn parks on the card; questions park at once.
+  it("parks a turn on its connection card only when the turn ends", async () => {
+    const f = await fixture();
+    const card = await insertConnectionCard(f);
+    const lookup = { ...f, continuingInteractionIds: [] as string[] };
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toBeNull();
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: false }))
+      .toMatchObject({ id: card.id, title: "Connect AWS" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      sourceRunId: f.runId, createdByAgentId: f.agentId, kind: "ask_user_questions", status: "pending",
+      effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee", title: "Choose a region",
+      payload: { version: 1, questions: [{ id: "region", prompt: "Which region?", selectionMode: "single",
+        required: true, options: [{ id: "us", label: "US" }] }] } }).returning();
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toMatchObject({ id: question.id });
   });
 });

@@ -3,7 +3,9 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
+import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
+import { whenPageSettles } from "@/lib/when-page-settles";
 import {
   hasFreshIssueChatFirstFrame,
   ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
@@ -48,8 +50,12 @@ export const CHAT_BOOTSTRAP_SHARE_DEADLINE_MS = 5_000;
  */
 type Owner = { account: string | null | undefined; revoked: boolean };
 
-/** One task's part of a bootstrap request. It is never used by another account. */
-type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; startedAt: number; settledAt?: number };
+/**
+ * One task's part of a bootstrap request. It is never used by another account.
+ * `batched` marks a part of a request for several tasks: it settles only when
+ * the slowest of them has been read.
+ */
+type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; startedAt: number; settledAt?: number; batched: boolean };
 const entries = new Map<string, Entry>();
 
 function refKey(ref: string) {
@@ -125,10 +131,10 @@ function forget(entry: Entry) {
  * same task twice, even while a request is in flight. Expired entries are
  * dropped, so answers do not stay in memory.
  */
-function track(queryClient: QueryClient, refs: readonly string[], owner: Owner, startedAt: number, promise: Promise<ChatBootstrapItem | undefined>) {
+function track(queryClient: QueryClient, refs: readonly string[], owner: Owner, startedAt: number, promise: Promise<ChatBootstrapItem | undefined>, batched = false) {
   const now = Date.now();
   for (const [key, entry] of entries) if (isExpired(entry, now)) entries.delete(key);
-  const entry: Entry = { startedAt, owner, promise };
+  const entry: Entry = { startedAt, owner, promise, batched };
   for (const ref of refs) entries.set(refKey(ref), entry);
   void promise.then((item) => {
     entry.settledAt = Date.now();
@@ -146,7 +152,12 @@ function track(queryClient: QueryClient, refs: readonly string[], owner: Owner, 
 /** One task to request: the ref sent to the server, plus every ref it is known by. */
 type Wanted = { ref: string; refs: string[] };
 
-function startChunk(queryClient: QueryClient, companyId: string, wanted: readonly Wanted[]) {
+function startChunk(
+  queryClient: QueryClient,
+  companyId: string,
+  wanted: readonly Wanted[],
+  options: { background?: boolean } = {},
+) {
   const refs = wanted.map((target) => target.ref);
   const requestedAt = Date.now();
   const owner = newOwner(queryClient);
@@ -155,14 +166,19 @@ function startChunk(queryClient: QueryClient, companyId: string, wanted: readonl
     const byRef = new Map<string, ChatBootstrapItem>();
     // Never seed or share an answer read with the previous account's cookie.
     if (!ownerMatches(owner, sessionAccount(queryClient))) return byRef;
+    const seededAt = Date.now();
     for (const item of response.items) {
       if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt })) continue;
       byRef.set(refKey(item.ref), item);
+      if (options.background) {
+        const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((ref): ref is string => !!ref);
+        rememberBackgroundPreload(queryClient, aliases, seededAt);
+      }
     }
     return byRef;
   });
   for (const target of wanted) {
-    track(queryClient, target.refs, owner, requestedAt, request.then((byRef) => byRef.get(refKey(target.ref)), () => undefined));
+    track(queryClient, target.refs, owner, requestedAt, request.then((byRef) => byRef.get(refKey(target.ref)), () => undefined), wanted.length > 1);
   }
   return request.then(() => undefined, () => undefined);
 }
@@ -174,22 +190,250 @@ function startChunk(queryClient: QueryClient, companyId: string, wanted: readonl
  * does not need to preload the same task again every 30 seconds.
  */
 export const CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS = 5 * 60_000;
-const backgroundPreloadedAt = new Map<string, number>();
+/**
+ * When each task was last preloaded in the background, per cache and per
+ * account: another account (after a sign-out) starts with an empty cache and
+ * must preload its own tasks.
+ */
+let backgroundPreloadedAt = new WeakMap<QueryClient, Map<string, number>>();
+/** Serializes background bootstrap requests per cache so two warmups never overlap. */
+let backgroundChains = new WeakMap<QueryClient, Promise<void>>();
 
-function preloadedInBackgroundRecently(refs: readonly string[], now: number) {
+export type BackgroundBootstrapPriority = "page" | "sidebar";
+
+type BackgroundWarmupSource = {
+  companyId: string;
+  priority: BackgroundBootstrapPriority;
+  getTargets: () => readonly ChatBootstrapTarget[];
+};
+
+type BackgroundWarmupState = {
+  sources: Set<BackgroundWarmupSource>;
+  cancelSettle: (() => void) | null;
+  controllers: Set<AbortController>;
+};
+
+let backgroundWarmups = new WeakMap<QueryClient, Map<string, BackgroundWarmupState>>();
+const activeBackgroundWarmupStates = new Set<BackgroundWarmupState>();
+
+function backgroundKey(queryClient: QueryClient, ref: string) {
+  return `${sessionAccount(queryClient) ?? ""}:${refKey(ref)}`;
+}
+
+function backgroundPreloads(queryClient: QueryClient) {
+  let preloads = backgroundPreloadedAt.get(queryClient);
+  if (!preloads) backgroundPreloadedAt.set(queryClient, preloads = new Map());
+  return preloads;
+}
+
+function preloadedInBackgroundRecently(queryClient: QueryClient, refs: readonly string[], now: number) {
+  const preloads = backgroundPreloads(queryClient);
   return refs.some((ref) => {
-    const at = backgroundPreloadedAt.get(refKey(ref));
+    const at = preloads.get(backgroundKey(queryClient, ref));
     return at !== undefined && now - at < CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS;
   });
 }
 
-function rememberBackgroundPreload(refs: readonly string[], now: number) {
-  for (const [key, at] of backgroundPreloadedAt) if (now - at >= CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS) backgroundPreloadedAt.delete(key);
-  for (const ref of refs) backgroundPreloadedAt.set(refKey(ref), now);
+function rememberBackgroundPreload(queryClient: QueryClient, refs: readonly string[], now: number) {
+  const preloads = backgroundPreloads(queryClient);
+  for (const [key, at] of preloads) if (now - at >= CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS) preloads.delete(key);
+  for (const ref of refs) preloads.set(backgroundKey(queryClient, ref), now);
+}
+
+function forgetBackgroundPreload(queryClient: QueryClient, refs: readonly string[]) {
+  const preloads = backgroundPreloads(queryClient);
+  for (const ref of refs) preloads.delete(backgroundKey(queryClient, ref));
+}
+
+function runInBackgroundQueue(queryClient: QueryClient, task: () => Promise<void>): Promise<void> {
+  const previous = backgroundChains.get(queryClient);
+  const next = (previous ? previous.then(task, task) : task()).finally(() => {
+    if (backgroundChains.get(queryClient) === next) backgroundChains.delete(queryClient);
+  });
+  backgroundChains.set(queryClient, next);
+  return next;
 }
 
 /** A task to preload: a ref, or its id with the identifier it may also be cached under. */
 export type ChatBootstrapTarget = string | { id: string; identifier: string | null };
+
+function targetRefs(target: ChatBootstrapTarget): string[] {
+  if (typeof target === "string") return target ? [target] : [];
+  const refs: string[] = [];
+  if (target.id) refs.push(target.id);
+  if (target.identifier && refKey(target.identifier) !== refKey(target.id)) refs.push(target.identifier);
+  return refs;
+}
+
+function filterWantedTargets(
+  queryClient: QueryClient,
+  targets: readonly ChatBootstrapTarget[],
+  options: { background?: boolean },
+): Wanted[] {
+  const now = Date.now();
+  const deduped: Wanted[] = [];
+  const seen = new Map<string, Wanted>();
+  for (const target of targets) {
+    const refs = targetRefs(target);
+    if (!refs.length) continue;
+    let existing: Wanted | undefined;
+    for (const ref of refs) {
+      const match = seen.get(refKey(ref));
+      if (match) {
+        existing = match;
+        break;
+      }
+    }
+    if (existing) {
+      for (const ref of refs) {
+        const key = refKey(ref);
+        if (!seen.has(key)) {
+          existing.refs.push(ref);
+          seen.set(key, existing);
+        }
+      }
+      continue;
+    }
+    const entry: Wanted = { ref: refs[0]!, refs: [...refs] };
+    deduped.push(entry);
+    for (const ref of refs) seen.set(refKey(ref), entry);
+  }
+  return deduped.filter(({ refs }) => {
+    if (refs.some((ref) => currentEntry(queryClient, ref, now))) return false;
+    if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) return false;
+    if (options.background && preloadedInBackgroundRecently(queryClient, refs, now)) return false;
+    return true;
+  });
+}
+
+async function executeWantedChunks(
+  queryClient: QueryClient,
+  companyId: string,
+  ordered: readonly Wanted[],
+  options: { signal?: AbortSignal; background?: boolean },
+) {
+  for (let start = 0; start < ordered.length; start += ISSUE_CHAT_BOOTSTRAP_MAX_IDS) {
+    if (options.signal?.aborted) return;
+    const chunk = ordered.slice(start, start + ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
+    if (options.background) rememberBackgroundPreload(queryClient, chunk.flatMap((target) => target.refs), Date.now());
+    await startChunk(queryClient, companyId, chunk, { background: options.background });
+    // A failed or partial answer leaves those tasks cold: the next preload may retry them.
+    if (options.background) {
+      for (const target of chunk) {
+        if (!hasFreshIssueChatFirstFrame(queryClient, target.refs)) forgetBackgroundPreload(queryClient, target.refs);
+      }
+    }
+  }
+}
+
+function collectCoordinatedBackgroundTargets(
+  queryClient: QueryClient,
+  sources: Iterable<BackgroundWarmupSource>,
+): Wanted[] {
+  const pageRaw: ChatBootstrapTarget[] = [];
+  const sidebarRaw: ChatBootstrapTarget[] = [];
+  for (const source of sources) {
+    const targets = source.getTargets();
+    if (source.priority === "page") pageRaw.push(...targets);
+    else sidebarRaw.push(...targets);
+  }
+  const pageWanted = filterWantedTargets(queryClient, pageRaw, { background: true });
+  const sidebarWanted = filterWantedTargets(queryClient, sidebarRaw, { background: true });
+  const combined: Wanted[] = [];
+  const seen = new Map<string, Wanted>();
+  const tryAdd = (candidate: Wanted) => {
+    if (combined.length >= CHAT_BOOTSTRAP_PRELOAD_LIMIT) return;
+    for (const ref of candidate.refs) {
+      const existing = seen.get(refKey(ref));
+      if (existing) {
+        for (const alias of candidate.refs) {
+          const key = refKey(alias);
+          if (!seen.has(key)) {
+            existing.refs.push(alias);
+            seen.set(key, existing);
+          }
+        }
+        return;
+      }
+    }
+    const entry: Wanted = { ref: candidate.ref, refs: [...candidate.refs] };
+    combined.push(entry);
+    for (const ref of entry.refs) seen.set(refKey(ref), entry);
+  };
+  const maxLen = Math.max(pageWanted.length, sidebarWanted.length);
+  for (let index = 0; index < maxLen && combined.length < CHAT_BOOTSTRAP_PRELOAD_LIMIT; index += 1) {
+    if (index < pageWanted.length) tryAdd(pageWanted[index]!);
+    if (index < sidebarWanted.length) tryAdd(sidebarWanted[index]!);
+  }
+  return combined;
+}
+
+function runSerializedBackgroundBootstrap(
+  queryClient: QueryClient,
+  companyId: string,
+  resolveWanted: () => readonly Wanted[],
+  signal?: AbortSignal,
+): Promise<void> {
+  return runInBackgroundQueue(queryClient, async () => {
+    if (signal?.aborted) return;
+    const ordered = resolveWanted();
+    if (ordered.length === 0) return;
+    await executeWantedChunks(queryClient, companyId, ordered, {
+      signal,
+      background: true,
+    });
+  });
+}
+
+/**
+ * Coordinate background chat-bootstrap warmups across mounted sources (such as
+ * a page task list and the sidebar's Recents) for the same company. Sources
+ * mounted during the same settle window coalesce into one `chat-bootstrap`
+ * request capped at `CHAT_BOOTSTRAP_PRELOAD_LIMIT` tasks instead of firing
+ * overlapping requests. Returns an unregister cleanup function.
+ */
+export function scheduleBackgroundIssueChatBootstrap(
+  queryClient: QueryClient,
+  source: BackgroundWarmupSource,
+): () => void {
+  let byCompany = backgroundWarmups.get(queryClient);
+  if (!byCompany) backgroundWarmups.set(queryClient, byCompany = new Map());
+  let state = byCompany.get(source.companyId);
+  if (!state) {
+    state = { sources: new Set(), cancelSettle: null, controllers: new Set() };
+    byCompany.set(source.companyId, state);
+    activeBackgroundWarmupStates.add(state);
+  }
+  state.sources.add(source);
+  if (!state.cancelSettle) {
+    const companyId = source.companyId;
+    const currentState = state;
+    currentState.cancelSettle = whenPageSettles(queryClient, () => {
+      currentState.cancelSettle = null;
+      if (currentState.sources.size === 0) return;
+      const controller = new AbortController();
+      currentState.controllers.add(controller);
+      void runSerializedBackgroundBootstrap(
+        queryClient,
+        companyId,
+        () => (currentState.sources.size === 0 ? [] : collectCoordinatedBackgroundTargets(queryClient, currentState.sources)),
+        controller.signal,
+      ).finally(() => {
+        currentState.controllers.delete(controller);
+      });
+    });
+  }
+  return () => {
+    state!.sources.delete(source);
+    if (state!.sources.size > 0) return;
+    state!.cancelSettle?.();
+    state!.cancelSettle = null;
+    for (const controller of state!.controllers) controller.abort();
+    state!.controllers.clear();
+    activeBackgroundWarmupStates.delete(state!);
+    byCompany?.delete(source.companyId);
+  };
+}
 
 /**
  * Load the bootstrap for these tasks in requests of at most ten, one request
@@ -200,7 +444,8 @@ export type ChatBootstrapTarget = string | { id: string; identifier: string | nu
  * `signal` stops later requests, never one in flight: a click that unmounts
  * the list must still be able to use the answer for the task it opens.
  * `background` (a list's preload) also skips tasks it preloaded within
- * `CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS`.
+ * `CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS` and serializes behind any in-flight
+ * background bootstrap on the same `QueryClient`.
  */
 export async function loadIssueChatBootstraps(
   queryClient: QueryClient,
@@ -208,24 +453,17 @@ export async function loadIssueChatBootstraps(
   targets: readonly ChatBootstrapTarget[],
   options: { signal?: AbortSignal; background?: boolean } = {},
 ) {
-  const now = Date.now();
-  // Keyed by the normalized ref; the request keeps the caller's spelling.
-  const wanted = new Map<string, Wanted>();
-  for (const target of targets) {
-    const refs = typeof target === "string" ? [target] : [target.id, target.identifier].filter((ref): ref is string => !!ref);
-    if (!refs.length || wanted.has(refKey(refs[0]!))) continue;
-    if (refs.some((ref) => currentEntry(queryClient, ref, now))) continue;
-    if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) continue;
-    if (options.background && preloadedInBackgroundRecently(refs, now)) continue;
-    wanted.set(refKey(refs[0]!), { ref: refs[0]!, refs });
+  if (options.background) {
+    return runSerializedBackgroundBootstrap(
+      queryClient,
+      companyId,
+      () => filterWantedTargets(queryClient, targets, { background: true }),
+      options.signal,
+    );
   }
-  const ordered = [...wanted.values()];
-  for (let start = 0; start < ordered.length; start += ISSUE_CHAT_BOOTSTRAP_MAX_IDS) {
-    if (options.signal?.aborted) return;
-    const chunk = ordered.slice(start, start + ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
-    if (options.background) rememberBackgroundPreload(chunk.flatMap((target) => target.refs), Date.now());
-    await startChunk(queryClient, companyId, chunk);
-  }
+  const ordered = filterWantedTargets(queryClient, targets, options);
+  if (ordered.length === 0) return;
+  await executeWantedChunks(queryClient, companyId, ordered, options);
 }
 
 /** Set by the inline script; `startedAt` is the request's `Date.now()`. */
@@ -257,6 +495,25 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
 }
 
 /**
+ * At app start, adopt the bootstrap a hard load of a task URL started, so
+ * every reader of that task's chat shares it, including ones that start before
+ * the task page mounts. A task the saved read cache restored is also known by
+ * its id and identifier. Starts no request of its own.
+ */
+export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
+  if (typeof window === "undefined") return;
+  const early = (window as unknown as Record<string, EarlyChatBootstrap | undefined>)[EARLY_CHAT_BOOTSTRAP_GLOBAL];
+  if (!early?.ref || currentEntry(queryClient, early.ref)) return;
+  const restored = queryClient.getQueryData<{ id?: unknown; identifier?: unknown; companyId?: unknown }>([...queryKeys.issues.detail(early.ref), "core"]);
+  const companyId = typeof restored?.companyId === "string" ? restored.companyId : null;
+  if (!adoptEarlyChatBootstrap(queryClient, companyId, early.ref)) return;
+  const entry = currentEntry(queryClient, early.ref);
+  for (const alias of [restored?.id, restored?.identifier]) {
+    if (entry && typeof alias === "string" && alias && !currentEntry(queryClient, alias)) entries.set(refKey(alias), entry);
+  }
+}
+
+/**
  * The single-task route, for a task whose company the caller does not know
  * (a link's open intent). The task's own company owns the answer.
  */
@@ -273,17 +530,41 @@ function startSingle(queryClient: QueryClient, ref: string) {
 /**
  * Start a single-task bootstrap for a cold open or an open intent, unless one
  * is loading, loaded recently, or the task's first frame is cached and fresh.
- * Without a company it uses the single-task route. Resolves when the task's
+ * A task whose only request is a background preload of several tasks, still
+ * loading, gets its own request. Without a company it uses the single-task route. Resolves when the task's
  * bootstrap (new or already loading) settles; it never rejects.
+ *
+ * `aliases` are other refs the caller already knows the task by (a restored
+ * task's id): reads keyed by them share the request while it is loading.
  */
 export function startIssueChatBootstrap(
   queryClient: QueryClient,
   companyId: string | null | undefined,
   ref: string | null | undefined,
+  aliases: readonly (string | null | undefined)[] = [],
 ): Promise<unknown> {
   if (!ref) return Promise.resolve();
-  const settled = () => currentEntry(queryClient, ref)?.promise ?? Promise.resolve();
-  if (currentEntry(queryClient, ref)) return settled();
+  const settled = () => {
+    const entry = currentEntry(queryClient, ref);
+    if (!entry) return Promise.resolve();
+    for (const alias of aliases) if (alias && !currentEntry(queryClient, alias)) entries.set(refKey(alias), entry);
+    return entry.promise;
+  };
+  const existing = currentEntry(queryClient, ref);
+  // A task being opened must not wait for the rest of a background preload
+  // (Recents or a list reads ten tasks in one request): it is read on its own,
+  // and its reads share that answer instead. The preload's later answer only
+  // fills what is still empty.
+  if (existing?.batched && existing.settledAt === undefined) {
+    if (companyId) void startChunk(queryClient, companyId, [{ ref, refs: [ref] }]);
+    else startSingle(queryClient, ref);
+    const single = currentEntry(queryClient, ref);
+    if (single && single !== existing) {
+      for (const [key, value] of entries) if (value === existing) entries.set(key, single);
+    }
+    return settled();
+  }
+  if (existing) return settled();
   if (adoptEarlyChatBootstrap(queryClient, companyId, ref)) return settled();
   if (companyId) {
     void loadIssueChatBootstraps(queryClient, companyId, [ref]);
@@ -297,8 +578,10 @@ export function startIssueChatBootstrap(
 /**
  * For a task page's first read of `key`: when this account's bootstrap for
  * the task is loading or just arrived, use its part of the answer instead of
- * sending another request. A key that already holds data is being refreshed
- * (after a write, an invalidation or a poll), so it always asks the server.
+ * sending another request. A key that already holds data read in this
+ * document is being refreshed (after a write, an invalidation or a poll), so
+ * it always asks the server. Data restored from the saved read cache has not
+ * been read yet: its first revalidation shares the bootstrap like an empty key.
  * Falls back to the normal read when there is no bootstrap, or it lacks the task.
  */
 export async function readFromIssueChatBootstrap<T>(
@@ -308,7 +591,7 @@ export async function readFromIssueChatBootstrap<T>(
   pick: (item: ChatBootstrapItem) => T | undefined,
   read: () => Promise<T>,
 ): Promise<T> {
-  if (queryClient.getQueryData(key) !== undefined) return read();
+  if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) return read();
   const entry = currentEntry(queryClient, ref);
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
@@ -336,7 +619,17 @@ export function sameIds(a: readonly string[], b: readonly string[]) {
 /** Test seam. */
 export function resetIssueChatBootstrapsForTest() {
   entries.clear();
-  backgroundPreloadedAt.clear();
+  backgroundPreloadedAt = new WeakMap();
+  backgroundChains = new WeakMap();
+  for (const state of activeBackgroundWarmupStates) {
+    state.cancelSettle?.();
+    state.cancelSettle = null;
+    for (const controller of state.controllers) controller.abort();
+    state.controllers.clear();
+    state.sources.clear();
+  }
+  activeBackgroundWarmupStates.clear();
+  backgroundWarmups = new WeakMap();
   pendingOwners.clear();
   stopWatchingSession?.();
   stopWatchingSession = null;
