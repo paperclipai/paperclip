@@ -770,6 +770,43 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     }
   });
 
+  it("runs the host ports on the release transaction, so a one-connection pool still promotes", async () => {
+    const companyId = await seedCompany(), agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, status: "in_progress", assigneeAgentId: agentId });
+    const runId = await seedRun({ companyId, agentId, status: "succeeded", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const wakeId = await seedDeferredWake({ companyId, agentId, issueId, requestedByActorId: "responsible-user" });
+    const readingDeps: WakeQueuePostgresAdapterDeps = {
+      resolveResponsibleUserId: async (input, reader) => (await reader.select({ userId: companies.defaultResponsibleUserId })
+        .from(companies).where(eq(companies.id, input.companyId)))[0]?.userId ?? null,
+      getRoutineEnv: async (input, reader) => {
+        await reader.select({ id: issues.id }).from(issues).where(eq(issues.id, input.issue.id));
+        return { routineId: null, env: null, responsibleUserId: null };
+      },
+      resolveSessionBeforeForWakeup: async (input, reader) => {
+        await reader.select({ id: agents.id }).from(agents).where(eq(agents.id, input.agentId));
+        return null;
+      },
+    };
+    const narrowDb = createDb(external ?? tempDb!.connectionString, { maxConnections: 1 });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(narrowDb, readingDeps),
+        recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+      });
+      const outcome = await Promise.race([
+        release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true }).then(result => result.outcome.kind),
+        new Promise<"deadlocked">(resolve => { timer = setTimeout(() => resolve("deadlocked"), 15_000); }),
+      ]);
+      expect(outcome).toBe("promoted");
+    } finally {
+      clearTimeout(timer);
+      await narrowDb.$client.end({ timeout: 1 });
+    }
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0].status)
+      .not.toBe("deferred_issue_execution");
+  }, 30_000);
+
   it.each([
     ["fresh_isolated_workspace", "promoted", "not_requested"], ["remote_epoch", "promoted", "not_requested"],
     ["writer_ended", "released", "not_requested"],
