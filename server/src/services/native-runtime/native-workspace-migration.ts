@@ -64,6 +64,7 @@ export async function readNativeWorkspaceMigration(db: Pick<Db, "select">, works
       const session = object(value);
       return [session.sourceRunId, session.agentId, session.issueId, session.sessionId].every(uuid) && absolute(session.logicalCwd);
     })) throw new Error("native_workspace_migration_receipt_invalid");
+  if (path.posix.dirname(migration.remoteCwd as string) === "/") return null;
   return { ...(migration as NativeWorkspaceMigration), operationId: row.operationId };
 }
 
