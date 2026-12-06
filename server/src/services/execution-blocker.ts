@@ -3,24 +3,20 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, not, or, sql, type SQL } from "drizzle-orm";
-import { unionAll } from "drizzle-orm/pg-core";
-import { CONVERSATION_ADAPTER_TYPES, CONVERSATION_CONTINUATION_POLICY, conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
+import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
+import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
-import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
-import { heldRetryOffersRetry, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
+import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
-import { readRemoteWorkspaceAuthority, readRunFailureCause, remoteWorkspaceRunReferenceSchema, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
+import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
-import { hasVerifiedWorkspaceRepair, readWorkspaceRecovery, recoveredWorkMessage, savedWorkOffersRetry, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
-import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
-import { readUnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
-import { readProcessStartedAt } from "./hot-restart.js";
+import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -166,14 +162,6 @@ const restoreHoldCausesSql = sql.join(
   sql`, `,
 );
 const legacyWorkspaceRecoverySchemaSql = sql.raw(`'${LEGACY_WORKSPACE_RECOVERY_SCHEMA.replaceAll("'", "''")}'`);
-const localConversationAdaptersSql = sql.join(
-  CONVERSATION_ADAPTER_TYPES
-    .filter((adapterType) => adapterType !== "hermes_gateway")
-    .map((adapterType) => sql.raw(`'${adapterType.replaceAll("'", "''")}'`)),
-  sql`, `,
-);
-const conversationContinuationPolicySql = sql.raw(`'${CONVERSATION_CONTINUATION_POLICY.replaceAll("'", "''")}'`);
-const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
 export function executionBlockerPredicate() {
@@ -303,55 +291,9 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
             and lease.metadata#>>'{remoteExecutionTermination,state}' in ('stopped', 'destroyed'))), false)))`;
 }
 
-function indexedCompletedWorkspaceRecoveryCondition(
-  sourceRunId: SQL,
-  sourceRunUuid: SQL,
-  operationIds: SQL,
-  options?: { copybackOnly?: boolean },
-) {
-  const phasePredicate = options?.copybackOnly
-    ? sql`op.phase = 'workspace_recovery'`
-    : sql`op.phase in ('workspace_recovery', 'workspace_recovery_snapshot')`;
-  return and(
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,policyVersion}' = '1'`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,sourceRunId}' = ${sourceRunId}`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'`,
-    sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,schema}' = 'paperclip.workspace-recovery.v1'`,
-    sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,runId}' = ${sourceRunId}`,
-    sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' = 'recovered'`,
-    sql`jsonb_array_length(${operationIds}) > 0`,
-    sql`not exists (select 1 from jsonb_array_elements_text(${operationIds}) saved(id) where not exists (
-      select 1 from ${workspaceOperations} op where op.company_id = ${issueRecoveryActions.companyId}
-        and op.issue_id = ${issueRecoveryActions.sourceIssueId} and op.heartbeat_run_id = ${sourceRunUuid}
-        and op.id = ${canonicalExecutionUuid(sql`saved.id`)} and op.status = 'succeeded'
-        and op.metadata->>'recoveryActionId' = ${issueRecoveryActions.id}::text
-        and ${phasePredicate}))`,
-    sql`exists (select 1 from ${workspaceOperations} op where op.company_id = ${issueRecoveryActions.companyId}
-      and op.issue_id = ${issueRecoveryActions.sourceIssueId} and op.heartbeat_run_id = ${sourceRunUuid}
-      and op.phase = 'workspace_finalize' and op.status = 'succeeded'
-      and op.metadata->>'owningService' = 'workspace_recovery'
-      and op.metadata->'preservationOperationIds' = ${operationIds})`,
-  );
-}
-
-/**
- * A file-preservation hold binds a newer task owner only until automatic
- * recovery saved the stopped run's files. That owner's turn is a fresh
- * assignment, not a replay: the stopped run's unknown outcomes stay with its
- * own agent, which keeps the hold. A Stop fenced before any provider turn, or a
- * shutdown that interrupted preparation before any provider work, has no
- * unknown outcome, so its hold releases for the same agent too. The proof is
- * the durable completed-recovery receipt bound to this action, so later reuse
- * of the workspace by the current owner (new epoch, writer or snapshot) cannot
- * re-arm the hold. A person who received the task through the stopped run's
- * own recorded hand-off is released the same way.
- */
 export function restoreHoldReleasedForCurrentOwnerPredicate() {
   const sourceRunId = sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`;
   const sourceRunUuid = canonicalExecutionUuid(sourceRunId);
-  const operationIds = sql`case when jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,preservationOperationIds}') = 'array'
-    then ${issueRecoveryActions.evidence}#>'{systemRecovery,preservationOperationIds}' else '[]'::jsonb end`;
   // JSON reads are NULL for other holds. Callers negate this predicate, so it
   // must be strictly true or false: NOT NULL would hide unrelated blockers.
   return sql`coalesce((${and(
@@ -382,7 +324,7 @@ export function restoreHoldReleasedForCurrentOwnerPredicate() {
     // to attach it, so requiring `phase = 'workspace_recovery'` on each unique
     // preservation operation ID proves both completion and copyback-only phase
     // using the `(company_id, heartbeat_run_id, started_at)` index.
-    indexedCompletedWorkspaceRecoveryCondition(sourceRunId, sourceRunUuid, operationIds, { copybackOnly: true }),
+    completedWorkspaceRecoveryCondition(sourceRunId, { copybackOnly: true }),
   )}), false)`;
 }
 
@@ -464,380 +406,21 @@ type BlockerChatBinding = {
   connectionEnabled: boolean | null;
 };
 
-function processMayBeAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
 function isGuid(value: unknown): value is string {
   return z.string().guid().safeParse(value).success;
 }
 
-function compareDescByCreatedAtId(a: { createdAt: Date; id: string }, b: { createdAt: Date; id: string }): number {
-  return b.createdAt.getTime() - a.createdAt.getTime() || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0);
-}
-
-const LOCAL_CONVERSATION_ADAPTER_SET: ReadonlySet<string> = new Set(
-  CONVERSATION_ADAPTER_TYPES.filter((adapterType) => adapterType !== "hermes_gateway"),
-);
-
-/**
- * Batched conversation-ownership check preserving exact `getConversationOwnershipBlocker`
- * semantics across multiple issues using index-backed `UNION ALL` plus targeted indexed
- * `heartbeat_run_events` and `environment_leases` lookups (no Hashed SubPlan Seq Scans).
- */
 async function listExecutionOwnershipBlockers(
   db: Db,
   companyId: string,
   issueIds: readonly string[],
 ): Promise<Map<string, ExecutionBlocker>> {
-  const uniqueIds = [...new Set(issueIds)];
+  const ownership = await listConversationOwnershipBlockers(db, companyId, issueIds);
   const result = new Map<string, ExecutionBlocker>();
-  if (!uniqueIds.length) return result;
-  const uuidIssueIds = uniqueIds.filter((id) => CANONICAL_UUID_RE.test(id));
-  const commonWhere = and(
-    eq(heartbeatRuns.companyId, companyId),
-    sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
-    sql`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')`,
-    or(
-      sql`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType' in (${localConversationAdaptersSql})`,
-      sql`${heartbeatRuns.resultJson}->>'conversationContinuation' = ${conversationContinuationPolicySql}`,
-      sql`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType' is null`,
-    ),
-  );
-  const ownershipResultJson = sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} is null then null else jsonb_build_object(
-    'conversationContinuation', ${heartbeatRuns.resultJson}->'conversationContinuation',
-    'workspaceRestoreFailure', ${heartbeatRuns.resultJson}->'workspaceRestoreFailure',
-    'workspaceRestoreRecovery', ${heartbeatRuns.resultJson}->'workspaceRestoreRecovery') end`;
-  const baseFields = {
-    id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt,
-    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
-    processStartedAt: heartbeatRuns.processStartedAt, resultJson: ownershipResultJson.as("ownership_result_json"),
-    claimedAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`.as("claimed_adapter_type"),
-  };
-  const ctxBranch = db
-    .select({ issueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`.as("ownership_issue_id"), ...baseFields })
-    .from(heartbeatRuns)
-    .where(and(commonWhere, isNull(heartbeatRuns.nativeIssueId), inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, uniqueIds)));
-  const rawCandidates = uuidIssueIds.length
-    ? await unionAll(
-        db.select({ issueId: sql<string>`${heartbeatRuns.nativeIssueId}::text`.as("ownership_issue_id"), ...baseFields })
-          .from(heartbeatRuns).where(and(commonWhere, inArray(heartbeatRuns.nativeIssueId, uuidIssueIds))),
-        ctxBranch,
-      )
-    : await ctxBranch;
-  if (!rawCandidates.length) return result;
-
-  const isDirectConversationRun = (row: (typeof rawCandidates)[number]) =>
-    (row.claimedAdapterType !== null && LOCAL_CONVERSATION_ADAPTER_SET.has(row.claimedAdapterType))
-    || row.resultJson?.conversationContinuation === CONVERSATION_CONTINUATION_POLICY;
-  const ambiguousRunIds = [...new Set(rawCandidates.flatMap((row) => (isDirectConversationRun(row) ? [] : [row.id])))];
-  const invokeRunIds = ambiguousRunIds.length
-    ? new Set((await db.selectDistinct({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
-        eq(heartbeatRunEvents.companyId, companyId),
-        inArray(heartbeatRunEvents.runId, ambiguousRunIds),
-        sql`${heartbeatRunEvents.eventType} = 'adapter.invoke'`,
-        sql`${heartbeatRunEvents.payload}->>'adapterType' in (${localConversationAdaptersSql})`,
-      ))).map((row) => row.runId))
-    : new Set<string>();
-  const candidates = rawCandidates.filter((row) => isDirectConversationRun(row) || invokeRunIds.has(row.id));
-  if (!candidates.length) return result;
-
-  const candidateRunIds = [...new Set(candidates.map((row) => row.id))];
-  const leaseRows = await db.select().from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, companyId), inArray(environmentLeases.heartbeatRunId, candidateRunIds),
-  ));
-  const leasesByRun = new Map<string, typeof leaseRows>();
-  const activeLeaseRunIds = new Set<string>();
-  for (const lease of leaseRows) {
-    if (!lease.heartbeatRunId) continue;
-    const list = leasesByRun.get(lease.heartbeatRunId) ?? [];
-    list.push(lease);
-    leasesByRun.set(lease.heartbeatRunId, list);
-    if (lease.releasedAt === null || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed") {
-      activeLeaseRunIds.add(lease.heartbeatRunId);
-    }
-  }
-
-  const byIssue = new Map<string, typeof candidates>();
-  for (const candidate of candidates) {
-    const list = byIssue.get(candidate.issueId) ?? [];
-    list.push(candidate);
-    byIssue.set(candidate.issueId, list);
-  }
-  for (const [issueId, list] of byIssue) {
-    list.sort(compareDescByCreatedAtId);
-    for (const run of list) {
-      if (hasRequiredWorkspaceRecovery(run.resultJson)) {
-        const leases = leasesByRun.get(run.id) ?? [];
-        const retainedIds = (run.resultJson!.workspaceRestoreRecovery as { leaseIds?: unknown }).leaseIds;
-        const remoteLeases = leases.filter((lease) => lease.provider !== "local");
-        const remoteStopped = Array.isArray(retainedIds) && retainedIds.length > 0
-          && retainedIds.every((id) => typeof id === "string" && remoteLeases.some((lease) => lease.id === id && hasRemoteTerminationReceipt(lease)))
-          && remoteLeases.every(hasRemoteTerminationReceipt);
-        if (!remoteStopped) {
-          result.set(issueId, {
-            recoveryActionId: null, runId: run.id, agentId: run.agentId, cause: "execution_owner_active",
-            nextAction: "The retained workspace environment has not confirmed that it stopped. Wait for cleanup before continuing this task.",
-          });
-          break;
-        }
-        if (leases.every((lease) => lease.provider !== "local")) continue;
-      }
-      let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
-      if (pidAlive && run.processStartedAt) {
-        const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-        if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
-      }
-      const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
-      if (pidAlive || groupAlive || activeLeaseRunIds.has(run.id)) {
-        result.set(issueId, {
-          recoveryActionId: null, runId: run.id, agentId: run.agentId, cause: "execution_owner_active",
-          nextAction: pidAlive || groupAlive
-            ? "The previous provider process is still running. Stop it before continuing this task."
-            : "The previous execution has not released its environment lease. Wait for cleanup before continuing this task.",
-        });
-        break;
-      }
-    }
+  for (const [issueId, blocker] of ownership) {
+    result.set(issueId, { ...blocker, recoveryActionId: null });
   }
   return result;
-}
-
-/**
- * Batched `hasVerifiedWorkspaceRepair` across multiple runs in 1–2 parallel DB waves,
- * preserving exact `verifiedWorkspaceRepairReceipt`, `isAbandonedPreparedRemoteWorkspace`,
- * and `isReleasedUnchangedRemoteWorkspace` semantics.
- */
-async function verifiedWorkspaceRepairRunIds(
-  db: Db,
-  companyId: string,
-  runs: readonly BlockerRun[],
-  knownActionsById: ReadonlyMap<string, BlockerAction>,
-): Promise<Set<string>> {
-  const verified = new Set<string>();
-  if (!runs.length) return verified;
-
-  const parsedRuns = runs.map((run) => {
-    const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId;
-    const reference = readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync);
-    const parsedRemote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
-    const remote = parsedRemote.success && parsedRemote.data.state === "saved" ? parsedRemote.data : null;
-    const invalidOrConflict = (run.runnerProfileJson?.remoteWorkspace != null && !parsedRemote.success) || Boolean(reference && parsedRemote.success);
-    const runMarker = run.runnerProfileJson?.[reference?.state === "finalized" ? "finalizedWorkspaceRecoveryMigration" : "legacyWorkspaceRecoveryMigration"] as { workspaceId?: unknown } | undefined;
-    const needsMigrationCheck = !invalidOrConflict && typeof issueId === "string" && (
-      reference?.state === "prepared"
-      || (reference?.state === "finalized" && run.runnerProfileJson?.finalizedWorkspaceRecoveryMigration != null)
-      || (!reference && !parsedRemote.success && run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null));
-    const migrationWorkspaceId = reference?.workspaceId ?? (typeof runMarker?.workspaceId === "string" ? runMarker.workspaceId : null);
-    const needsNativeCopyback = !invalidOrConflict && typeof issueId === "string" && !remote && reference?.state === "finalized" && Boolean(reference.finalHostSha256);
-    const needsRemoteSaved = !invalidOrConflict && typeof issueId === "string" && remote !== null;
-    const needsAbandonedCheck = run.runnerProfileJson?.nativeWorkspaceSync == null && parsedRemote.success && parsedRemote.data.state === "prepared";
-    const needsReleasedUnchangedCheck = run.runnerProfileJson?.nativeWorkspaceSync == null && parsedRemote.success && parsedRemote.data.state === "saved" && Boolean(parsedRemote.data.snapshotId);
-    return { run, issueId, reference, parsedRemote, remote, runMarker, needsMigrationCheck, migrationWorkspaceId, needsNativeCopyback, needsRemoteSaved, needsAbandonedCheck, needsReleasedUnchangedCheck };
-  });
-
-  const workspaceIds = [...new Set(parsedRuns.flatMap((e) => [
-    ...(e.needsMigrationCheck && isGuid(e.migrationWorkspaceId) ? [e.migrationWorkspaceId] : []),
-    ...((e.needsRemoteSaved || e.needsAbandonedCheck || e.needsReleasedUnchangedCheck) && e.parsedRemote.success && isGuid(e.parsedRemote.data.workspaceId) ? [e.parsedRemote.data.workspaceId] : []),
-  ]))];
-  const recoveryOpRunIds = [...new Set(parsedRuns.flatMap((e) => (e.needsNativeCopyback || e.needsRemoteSaved ? [e.run.id] : [])))];
-  const snapshotIds = [...new Set(parsedRuns.flatMap((e) => (e.needsRemoteSaved && e.remote?.snapshotId && isGuid(e.remote.snapshotId) ? [e.remote.snapshotId] : [])))];
-
-  const [workspaceRows, recoveryOpRows, snapshotRows] = await Promise.all([
-    workspaceIds.length ? db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, companyId), inArray(executionWorkspaces.id, workspaceIds))) : [],
-    recoveryOpRunIds.length ? db.select({ id: workspaceOperations.id, issueId: workspaceOperations.issueId, heartbeatRunId: workspaceOperations.heartbeatRunId, metadata: workspaceOperations.metadata }).from(workspaceOperations).where(and(
-      eq(workspaceOperations.companyId, companyId), inArray(workspaceOperations.heartbeatRunId, recoveryOpRunIds),
-      sql`${workspaceOperations.phase} = 'workspace_recovery'`, sql`${workspaceOperations.status} = 'succeeded'`,
-    )) : [],
-    snapshotIds.length ? db.select().from(executionWorkspaceSnapshots).where(and(
-      eq(executionWorkspaceSnapshots.companyId, companyId), inArray(executionWorkspaceSnapshots.id, snapshotIds),
-      sql`${executionWorkspaceSnapshots.status} = 'committed'`,
-    )) : [],
-  ]);
-
-  const workspacesById = new Map(workspaceRows.map((row) => [row.id, row]));
-  const snapshotsById = new Map(snapshotRows.map((row) => [row.id, row]));
-  const recoveryOpsByRun = new Map<string, typeof recoveryOpRows>();
-  for (const op of recoveryOpRows) {
-    if (!op.heartbeatRunId) continue;
-    const list = recoveryOpsByRun.get(op.heartbeatRunId) ?? [];
-    list.push(op);
-    recoveryOpsByRun.set(op.heartbeatRunId, list);
-  }
-
-  type ReceiptCandidate = {
-    run: BlockerRun; issueId: string; recoveryActionId: string; needsSnapshotProof: boolean;
-    remote?: NonNullable<(typeof parsedRuns)[number]["remote"]>; snapshot?: typeof executionWorkspaceSnapshots.$inferSelect;
-  };
-  const migrationFallbackRuns: BlockerRun[] = [];
-  const receiptCandidates: ReceiptCandidate[] = [];
-
-  for (const e of parsedRuns) {
-    if (e.needsMigrationCheck && e.migrationWorkspaceId) {
-      if (readRemoteWorkspaceAuthority(workspacesById.get(e.migrationWorkspaceId)?.metadata)) {
-        migrationFallbackRuns.push(e.run);
-        continue;
-      }
-      if (e.reference?.state === "finalized" && e.runMarker != null) continue;
-    }
-    if (typeof e.issueId !== "string") continue;
-    if (e.needsNativeCopyback && e.reference) {
-      const ref = e.reference;
-      const op = (recoveryOpsByRun.get(e.run.id) ?? []).find((row) =>
-        row.issueId === e.issueId && row.metadata?.leaseId === ref.leaseId && row.metadata?.providerLeaseId === ref.providerLeaseId
-        && row.metadata?.descriptorSha256 === ref.descriptorSha256 && row.metadata?.finalHostSha256 === ref.finalHostSha256);
-      if (op && typeof op.metadata?.recoveryActionId === "string") {
-        receiptCandidates.push({ run: e.run, issueId: e.issueId, recoveryActionId: op.metadata.recoveryActionId, needsSnapshotProof: false });
-      }
-    } else if (e.needsRemoteSaved && e.remote) {
-      const remote = e.remote;
-      const proof = (recoveryOpsByRun.get(e.run.id) ?? []).find((row) => row.issueId === e.issueId && row.metadata?.snapshotId === remote.snapshotId)?.metadata;
-      if (!proof || typeof proof.recoveryActionId !== "string") continue;
-      const authority = readRemoteWorkspaceAuthority(workspacesById.get(remote.workspaceId)?.metadata);
-      if (!authority || authority.dirty || authority.writerRunId || authority.epoch !== remote.epoch || authority.snapshotId !== remote.snapshotId
-          || proof.storage !== "remote_workspace" || proof.leaseId !== remote.leaseId || proof.providerLeaseId !== remote.providerLeaseId || proof.epoch !== remote.epoch) continue;
-      const snapshot = remote.snapshotId ? snapshotsById.get(remote.snapshotId) : undefined;
-      if (!snapshot || snapshot.executionWorkspaceId !== remote.workspaceId || snapshot.sha256 !== proof.sha256 || snapshot.generation !== proof.generation) continue;
-      receiptCandidates.push({
-        run: e.run, issueId: e.issueId, recoveryActionId: proof.recoveryActionId, remote, snapshot,
-        needsSnapshotProof: snapshot.epoch !== remote.epoch || snapshot.sourceRunId !== e.run.id,
-      });
-    }
-  }
-
-  const snapshotProofCandidates = receiptCandidates.filter((c) => c.needsSnapshotProof);
-  const snapshotProofRunIds = [...new Set(snapshotProofCandidates.map((c) => c.run.id))];
-  const snapshotProofWorkspaceIds = [...new Set(snapshotProofCandidates.flatMap((c) => (c.remote ? [c.remote.workspaceId] : [])))];
-  const missingActionIds = [...new Set(receiptCandidates.flatMap((c) => (!knownActionsById.has(c.recoveryActionId) && isGuid(c.recoveryActionId) ? [c.recoveryActionId] : [])))];
-
-  const [snapshotOps, deletedSnapshots, extraActions, migrationResults] = await Promise.all([
-    snapshotProofRunIds.length ? db.select({
-      id: workspaceOperations.id, heartbeatRunId: workspaceOperations.heartbeatRunId, issueId: workspaceOperations.issueId,
-      executionWorkspaceId: workspaceOperations.executionWorkspaceId, phase: workspaceOperations.phase,
-      status: workspaceOperations.status, metadata: workspaceOperations.metadata,
-    }).from(workspaceOperations).where(and(
-      eq(workspaceOperations.companyId, companyId), inArray(workspaceOperations.heartbeatRunId, snapshotProofRunIds),
-      sql`${workspaceOperations.phase} in ('remote_workspace_restore', 'remote_workspace_snapshot')`,
-    )) : [],
-    snapshotProofRunIds.length && snapshotProofWorkspaceIds.length ? db.select({
-      executionWorkspaceId: executionWorkspaceSnapshots.executionWorkspaceId, sourceOperationId: executionWorkspaceSnapshots.sourceOperationId,
-      sourceRunId: executionWorkspaceSnapshots.sourceRunId, epoch: executionWorkspaceSnapshots.epoch,
-      parentSnapshotId: executionWorkspaceSnapshots.parentSnapshotId, generation: executionWorkspaceSnapshots.generation,
-      objectKey: executionWorkspaceSnapshots.objectKey, sha256: executionWorkspaceSnapshots.sha256, byteSize: executionWorkspaceSnapshots.byteSize,
-      key: executionWorkspaceSnapshots.key, manifestDigest: executionWorkspaceSnapshots.manifestDigest, metadata: executionWorkspaceSnapshots.metadata,
-    }).from(executionWorkspaceSnapshots).where(and(
-      eq(executionWorkspaceSnapshots.companyId, companyId), inArray(executionWorkspaceSnapshots.executionWorkspaceId, snapshotProofWorkspaceIds),
-      inArray(executionWorkspaceSnapshots.sourceRunId, snapshotProofRunIds), sql`${executionWorkspaceSnapshots.status} = 'deleted'`,
-    )) : [],
-    missingActionIds.length ? db.select({ id: issueRecoveryActions.id, sourceIssueId: issueRecoveryActions.sourceIssueId, evidence: issueRecoveryActions.evidence })
-      .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, missingActionIds))) : [],
-    migrationFallbackRuns.length ? Promise.all(migrationFallbackRuns.map(async (run) => [run.id, await hasVerifiedWorkspaceRepair(db, run)] as const)) : [],
-  ]);
-
-  const migrationFallbackSet = new Set(migrationFallbackRuns.map((run) => run.id));
-  for (const [runId, ok] of migrationResults) if (ok) verified.add(runId);
-
-  const snapshotOpsByRun = new Map<string, typeof snapshotOps>();
-  for (const op of snapshotOps) {
-    if (!op.heartbeatRunId) continue;
-    const list = snapshotOpsByRun.get(op.heartbeatRunId) ?? [];
-    list.push(op);
-    snapshotOpsByRun.set(op.heartbeatRunId, list);
-  }
-  const deletedSnapshotsByOp = new Map<string, typeof deletedSnapshots>();
-  for (const snap of deletedSnapshots) {
-    const list = deletedSnapshotsByOp.get(snap.sourceOperationId) ?? [];
-    list.push(snap);
-    deletedSnapshotsByOp.set(snap.sourceOperationId, list);
-  }
-  const extraActionsById = new Map(extraActions.map((action) => [action.id, action]));
-
-  for (const candidate of receiptCandidates) {
-    if (candidate.needsSnapshotProof && candidate.remote && candidate.snapshot) {
-      const { run, issueId, remote, snapshot } = candidate;
-      const runOps = snapshotOpsByRun.get(run.id) ?? [];
-      let reuseOk = false;
-      if (remote.state === "saved" && remote.snapshotId === snapshot.id && snapshot.companyId === companyId
-          && snapshot.executionWorkspaceId === remote.workspaceId && ["committed", "superseded"].includes(snapshot.status)
-          && snapshot.objectKey?.startsWith(`${companyId}/workspace-snapshots/${remote.workspaceId}/${snapshot.id}/`)
-          && snapshot.key && snapshot.sha256 && snapshot.manifestDigest && snapshot.byteSize) {
-        const matches: Array<{ metadata: Record<string, unknown> | null; generation: number }> = [];
-        for (const op of runOps) {
-          const cleanup = op.metadata?.exportCleanup as Record<string, unknown> | undefined;
-          if (op.issueId !== issueId || op.executionWorkspaceId !== remote.workspaceId || op.phase !== "remote_workspace_snapshot"
-              || op.status !== "succeeded" || op.metadata?.boundary !== "final" || op.metadata?.epoch == null
-              || String(op.metadata.epoch) !== String(remote.epoch) || op.metadata?.parentSnapshotId !== snapshot.id
-              || op.metadata?.snapshotId !== snapshot.id || op.metadata?.reusedSnapshotId !== snapshot.id || op.metadata?.sha256 !== snapshot.sha256
-              || cleanup?.leaseId !== remote.leaseId || cleanup?.providerLeaseId !== remote.providerLeaseId || cleanup?.remoteCwd !== remote.remoteCwd) continue;
-          for (const del of deletedSnapshotsByOp.get(op.id) ?? []) {
-            const uploads = del.metadata?.uploads;
-            if (del.executionWorkspaceId === remote.workspaceId && del.sourceRunId === run.id && del.epoch === remote.epoch
-                && del.parentSnapshotId === snapshot.id && del.objectKey === null && del.sha256 === null && del.byteSize === null
-                && del.key === null && del.manifestDigest === null && (uploads == null || (Array.isArray(uploads) && uploads.length === 0))) {
-              matches.push({ metadata: op.metadata, generation: del.generation });
-            }
-          }
-        }
-        const [receipt] = matches.length === 1 ? matches : [];
-        const work = receipt?.metadata?.saveWork as Record<string, unknown> | undefined;
-        reuseOk = Boolean(receipt && receipt.generation > snapshot.generation && receipt.metadata?.generation === receipt.generation
-          && work && typeof work === "object" && !Array.isArray(work)
-          && work.schema === "paperclip.remote-workspace-save-work.v1" && work.unknown === false
-          && Array.isArray(work.activeIds) && work.activeIds.length === 0
-          && typeof work.quiescedAt === "string" && Number.isFinite(Date.parse(work.quiescedAt)));
-      }
-      let unchangedOk = false;
-      if (!reuseOk && remote.state === "saved" && remote.snapshotId === snapshot.id && snapshot.companyId === companyId
-          && snapshot.executionWorkspaceId === remote.workspaceId && ["committed", "superseded"].includes(snapshot.status) && snapshot.sha256) {
-        const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
-        if (run.executionStage === "preparing" && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false
-            && !runOps.some((op) => op.phase === "remote_workspace_snapshot")) {
-          unchangedOk = runOps.filter((op) => {
-            const cleanup = op.metadata?.exportCleanup as Record<string, unknown> | undefined;
-            return op.status === "succeeded" && op.issueId === issueId && op.executionWorkspaceId === remote.workspaceId
-              && op.metadata?.epoch === remote.epoch && op.metadata?.snapshotId === snapshot.id
-              && cleanup?.leaseId === remote.leaseId && cleanup?.providerLeaseId === remote.providerLeaseId && cleanup?.remoteCwd === remote.remoteCwd;
-          }).length === 1;
-        }
-      }
-      if (!reuseOk && !unchangedOk) continue;
-    }
-    const action = knownActionsById.get(candidate.recoveryActionId) ?? extraActionsById.get(candidate.recoveryActionId);
-    if (!action || action.sourceIssueId !== candidate.issueId) continue;
-    const state = readWorkspaceRecovery(action.evidence ?? null);
-    if (state?.runId === candidate.run.id && state.status === "recovered") verified.add(candidate.run.id);
-  }
-
-  for (const e of parsedRuns) {
-    if (verified.has(e.run.id) || migrationFallbackSet.has(e.run.id) || !e.parsedRemote.success) continue;
-    const ref = e.parsedRemote.data;
-    const workspace = workspacesById.get(ref.workspaceId);
-    if (e.needsAbandonedCheck) {
-      const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
-      const receipts = Array.isArray(workspace?.metadata?.remoteWorkspaceAbandonedEpochs)
-        ? workspace!.metadata!.remoteWorkspaceAbandonedEpochs as Array<Record<string, unknown>> : [];
-      if (authority && authority.epoch > ref.epoch && authority.writerRunId !== e.run.id && receipts.some((receipt) => {
-        const loc = receipt?.location as Record<string, unknown> | undefined;
-        return receipt?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && receipt.runId === e.run.id && receipt.epoch === ref.epoch
-          && loc?.leaseId === ref.leaseId && loc?.providerLeaseId === ref.providerLeaseId && loc?.remoteCwd === ref.remoteCwd;
-      })) {
-        verified.add(e.run.id);
-        continue;
-      }
-    }
-    if (e.needsReleasedUnchangedCheck) {
-      const baseline = readUnchangedBaseline(workspace?.metadata);
-      if (baseline?.releasedAt && baseline.runId === e.run.id && baseline.epoch === ref.epoch && baseline.snapshotId === ref.snapshotId) {
-        verified.add(e.run.id);
-      }
-    }
-  }
-  return verified;
 }
 
 async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly BlockerRun[]): Promise<Set<string>> {
@@ -856,48 +439,10 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
     inArray(nativeRunFinalizations.runId, [...new Set(cancelledCandidates.map((run) => run.id))]),
   ));
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
-  await Promise.all(cancelledCandidates.map(async (run) => {
-    if (await isCancelledNativeStartup(db, run, coordinatorByRun.get(run.id))) retryable.add(run.id);
-  }));
-  return retryable;
-}
-
-/**
- * Index-backed batched latest attempt run lookup matching `heldTaskRetryRefusals`
- * without casting `issue_id`/`native_issue_id` or scanning the company run timeline.
- */
-async function loadLatestAttemptRunIdsForIssues(db: Db, companyId: string, issueIds: readonly string[]): Promise<Map<string, string>> {
-  const uniqueIds = [...new Set(issueIds)];
-  const latestByIssue = new Map<string, string>();
-  if (!uniqueIds.length) return latestByIssue;
-  const requested = sql`unnest(${sql.param(uniqueIds)}::text[]) as req_attempt_issues(issue_id)`;
-  const reqIssueId = sql<string>`"req_attempt_issues"."issue_id"`;
-  const reqUuid = canonicalExecutionUuid(reqIssueId);
-  const byIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, reqUuid), taskAttemptCondition()))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_issue");
-  const byNativeIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, reqUuid), taskAttemptCondition()))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_native");
-  const byCtxIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${reqIssueId}`, taskAttemptCondition()))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_ctx");
-  const rows = await db.select({
-    issueId: reqIssueId, issueRunId: byIssueId.id, issueRunCreatedAt: byIssueId.createdAt,
-    nativeRunId: byNativeIssueId.id, nativeRunCreatedAt: byNativeIssueId.createdAt,
-    ctxRunId: byCtxIssueId.id, ctxRunCreatedAt: byCtxIssueId.createdAt,
-  }).from(requested).leftJoinLateral(byIssueId, sql`true`).leftJoinLateral(byNativeIssueId, sql`true`).leftJoinLateral(byCtxIssueId, sql`true`);
-  for (const row of rows) {
-    const candidates = [
-      row.issueRunId && row.issueRunCreatedAt ? { id: row.issueRunId, createdAt: row.issueRunCreatedAt } : null,
-      row.nativeRunId && row.nativeRunCreatedAt ? { id: row.nativeRunId, createdAt: row.nativeRunCreatedAt } : null,
-      row.ctxRunId && row.ctxRunCreatedAt ? { id: row.ctxRunId, createdAt: row.ctxRunCreatedAt } : null,
-    ].filter((c): c is { id: string; createdAt: Date } => c !== null);
-    if (!candidates.length) continue;
-    candidates.sort(compareDescByCreatedAtId);
-    latestByIssue.set(row.issueId, candidates[0]!.id);
+  for (const runId of await cancelledNativeStartupRunIds(db, companyId, cancelledCandidates, coordinatorByRun)) {
+    retryable.add(runId);
   }
-  return latestByIssue;
+  return retryable;
 }
 
 function projectExecutionBlocker(input: {
@@ -1220,7 +765,7 @@ export async function listExecutionBlockersForIssues(
     }
   }
 
-  const [chatBindingRows, latestAttemptRunByIssue] = await Promise.all([
+  const [chatBindingRows, heldRefusalByIssue] = await Promise.all([
     chatBindingIssueIds.length ? db.selectDistinctOn([chatConversations.issueId], {
       issueId: chatConversations.issueId, state: chatConversations.state, endpointStatus: chatEndpoints.status,
       connectionStatus: toolConnections.status, connectionEnabled: toolConnections.enabled,
@@ -1229,7 +774,7 @@ export async function listExecutionBlockersForIssues(
       .leftJoin(toolConnections, and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, chatEndpoints.connectionId)))
       .where(and(eq(chatConversations.companyId, companyId), inArray(chatConversations.issueId, chatBindingIssueIds)))
       .orderBy(chatConversations.issueId) : [],
-    heldRefusalCandidates.size ? loadLatestAttemptRunIdsForIssues(db, companyId, [...heldRefusalCandidates.keys()]) : Promise.resolve(new Map<string, string>()),
+    heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
   ]);
 
   const chatBindingByIssue = new Map<string, BlockerChatBinding>();
@@ -1241,8 +786,7 @@ export async function listExecutionBlockersForIssues(
 
   for (const ctx of evaluated) {
     const canRetry = ctx.canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
-    const refusal = heldRefusalCandidates.get(ctx.issueId);
-    const heldRefusal = refusal && refusal.sourceRunId === latestAttemptRunByIssue.get(ctx.issueId) ? refusal.reason : undefined;
+    const heldRefusal = heldRefusalByIssue.get(ctx.issueId);
     result.set(ctx.issueId, projectExecutionBlocker({
       action: ctx.action, restoreHold: ctx.restoreHold, conversation: ctx.conversation, run: ctx.run, runId: ctx.runId,
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired: ctx.workspaceRepairRequired,

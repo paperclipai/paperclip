@@ -510,6 +510,16 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       });
     }
 
+    // Seed repeated preparation-cancelled legacy turns on blockedHold (no PID/PGID/restore marker/lease)
+    // to prove the ownership query filters them out in SQL with indexed lateral lease probes.
+    await db.$client`
+      insert into heartbeat_runs (company_id, agent_id, issue_id, scope_kind, runtime_mode, status, execution_stage, created_at, finished_at, context_snapshot, runner_profile_json)
+      select ${companyId}, ${agentId}, ${blockedHold!.id}, 'issue', 'legacy', 'cancelled', 'preparing',
+        now() - ((100 + g) * interval '1 minute'), now() - ((100 + g) * interval '1 minute') + interval '2 seconds',
+        jsonb_build_object('issueId', ${blockedHold!.id}::text),
+        jsonb_build_object('adapterDispatch', jsonb_build_object('adapterType', 'claude_local'))
+      from generate_series(1, 50) g
+    `;
     // Seed background noise so generic planner selects B-tree/partial indexes over Seq Scans.
     await db.$client`
       with noise_runs as (
@@ -579,6 +589,7 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       const ownershipQ = restoreHoldQueries.find((q) => q.query.includes("union all"));
       expect(ownershipQ).toBeDefined();
       const ownershipNodes = await explainGenericPlan(planDb, ownershipQ!);
+      expect(ownershipNodes.some((n) => n.index === "environment_leases_heartbeat_run_idx"), `ownershipNodes: ${JSON.stringify(ownershipNodes)}`).toBe(true);
       expect(ownershipNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_run_events")).toBe(false);
       expect(ownershipNodes.some((n) => n.type === "Seq Scan" && n.relation === "environment_leases")).toBe(false);
 

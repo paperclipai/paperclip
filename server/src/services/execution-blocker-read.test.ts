@@ -23,7 +23,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { captureClientQueries } from "../__tests__/helpers/query-plan.js";
 import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, getExecutionBlocker, listExecutionBlockersForIssues } from "./execution-blocker.js";
+import { listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
+import { LEGACY_WORKSPACE_RECOVERY_MIGRATION } from "./legacy-workspace-recovery-migration.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
 
@@ -193,7 +195,7 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     expect(await compare(f)).toMatchObject({ canRetry: true });
   });
 
-  it("matches single-issue getExecutionBlocker across batched restore holds, ownership, boundaries, chat bindings, and refusals in O(1) queries", async () => {
+  it("evaluates batched restore holds, migrated legacy workspaces, ownership signals, boundaries, chat bindings, and refusals with exact expectations and O(1) queries", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const otherAgentId = randomUUID();
@@ -370,7 +372,85 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
       fingerprint: oldLegacyRunId, nextAction: "Old hold.", createdAt: new Date(now - 120_000), evidence: { runId: oldLegacyRunId },
     });
 
-    // 9. Extra 12 export holds to verify O(1) query count scaling
+    // 9. Three migrated legacy workspaces with remoteWorkspace authority markers (2 valid recovered, 1 unrecovered) -> batched O(1)
+    const migratedValidIds: string[] = [];
+    let migratedUnrecoveredId = "";
+    for (let i = 0; i < 3; i++) {
+      const valid = i < 2;
+      const [migIssue] = await db.insert(issues).values({ companyId, title: `Migrated ${i}`, status: "blocked", assigneeAgentId: agentId }).returning();
+      if (valid) migratedValidIds.push(migIssue!.id);
+      else migratedUnrecoveredId = migIssue!.id;
+      const migWsId = randomUUID(), migOpId = randomUUID(), migRunId = randomUUID(), migLeaseId = randomUUID(), migActionId = randomUUID();
+      const migProviderLeaseId = `sbx-mig-${i}`, migCwd = `/home/daytona/mig-${i}`;
+      const migMarker = { schema: LEGACY_WORKSPACE_RECOVERY_MIGRATION, operationId: migOpId, workspaceId: migWsId };
+      const migSyncRef = {
+        schema: "paperclip.native-workspace-sync/v3", workspaceId: migWsId, leaseId: migLeaseId,
+        providerLeaseId: migProviderLeaseId, remoteCwd: migCwd,
+        descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,
+        resourceDisposition: null, state: "prepared",
+      };
+      await db.insert(executionWorkspaces).values({
+        id: migWsId, companyId, sourceIssueId: migIssue!.id, mode: "isolated_workspace", strategyType: "git_worktree", name: `MigWS-${i}`, providerType: "cloud_sandbox",
+        metadata: {
+          remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, dirty: false, source: { kind: "empty" }, location: null, snapshotId: null, writerRunId: null },
+          legacyWorkspaceRecoveryMigration: { schema: LEGACY_WORKSPACE_RECOVERY_MIGRATION, operationId: migOpId },
+        },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: migRunId, companyId, agentId, nativeIssueId: migIssue!.id, issueId: migIssue!.id, scopeKind: "issue",
+        runtimeMode: "native", status: "failed", finishedAt: new Date(now - 100_000),
+        runnerProfileJson: { nativeWorkspaceSync: migSyncRef, legacyWorkspaceRecoveryMigration: migMarker },
+      });
+      await db.insert(environmentLeases).values({
+        id: migLeaseId, companyId, issueId: migIssue!.id, heartbeatRunId: migRunId, executionWorkspaceId: migWsId,
+        provider: "daytona", providerLeaseId: migProviderLeaseId, status: "released", releasedAt: new Date(now - 60_000), cleanupStatus: "success",
+        metadata: { ...terminated(migRunId, migLeaseId, migProviderLeaseId), remoteCwd: migCwd },
+      });
+      await db.insert(workspaceOperations).values({
+        id: migOpId, companyId, executionWorkspaceId: migWsId, phase: "remote_workspace_migration", status: "succeeded",
+        metadata: {
+          legacyRecoverySources: [{
+            runId: migRunId, issueId: migIssue!.id, reference: migSyncRef,
+            recoveryAllocations: [{ leaseId: migLeaseId, providerLeaseId: migProviderLeaseId, remoteCwd: migCwd }],
+          }],
+        },
+      });
+      if (valid) {
+        const archiveSha = "e".repeat(64), manifestSha = "f".repeat(64);
+        const prefix = `${companyId}/workspace-recovery/${migRunId}/${migLeaseId}/`;
+        await db.insert(workspaceOperations).values({
+          companyId, executionWorkspaceId: migWsId, heartbeatRunId: migRunId, issueId: migIssue!.id,
+          phase: "workspace_recovery_snapshot", status: "succeeded",
+          metadata: {
+            schema: "paperclip.workspace-recovery-snapshot.v1", recoveryActionId: migActionId,
+            leaseId: migLeaseId, providerLeaseId: migProviderLeaseId,
+            archive: { objectKey: `${prefix}${archiveSha}.tar`, sha256: archiveSha, byteSize: 256 },
+            manifest: { objectKey: `${prefix}${manifestSha}.jsonl`, sha256: manifestSha, byteSize: 128 },
+          },
+        });
+      }
+      await db.insert(issueRecoveryActions).values({
+        id: migActionId, companyId, sourceIssueId: migIssue!.id, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+        cause: "legacy_execution_requires_reconciliation", fingerprint: `mig-${i}`, nextAction: "Migrated hold.",
+        evidence: {
+          runId: migRunId, automaticRecovery: { replay: "blocked" }, workspaceRestoreFailure: "restore_failed",
+          workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [migLeaseId] },
+          workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: migRunId, stage: "saving_receipts", status: valid ? "recovered" : "blocked", attempt: 1, requestIds: [] },
+        },
+      });
+    }
+
+    // 10. Repeated historical preparation-cancelled conversation turns without PID/PGID/lease/restore marker must not trigger ownership reads
+    const cancelledPrepRunIds = Array.from({ length: 30 }, () => randomUUID());
+    await db.insert(heartbeatRuns).values(cancelledPrepRunIds.map((id, idx) => ({
+      id, companyId, agentId, issueId: exportReconstruct!.id, scopeKind: "issue" as const,
+      runtimeMode: "legacy" as const, status: "cancelled" as const, executionStage: "preparing",
+      finishedAt: new Date(now - (400_000 + idx * 1000)),
+      contextSnapshot: { issueId: exportReconstruct!.id },
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+    })));
+
+    // 11. Extra 12 export holds to verify O(1) query count scaling
     const extraHoldIds: string[] = [];
     for (let i = 0; i < 12; i++) {
       const [extra] = await db.insert(issues).values({ companyId, title: `Extra hold ${i}`, status: "in_progress", assigneeAgentId: agentId }).returning();
@@ -389,28 +469,60 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
 
     const allIssueIds = [
       exportReconstruct!.id, restoredHold!.id, abandonedHold!.id, snapshotOnlyHold!.id,
-      releasedHold!.id, refusalIssue!.id, ownedIssue!.id, boundedIssue!.id, ...extraHoldIds,
+      releasedHold!.id, refusalIssue!.id, ownedIssue!.id, boundedIssue!.id,
+      ...migratedValidIds, migratedUnrecoveredId, ...extraHoldIds,
     ];
 
     const batchedAll = await listExecutionBlockersForIssues(db, companyId, allIssueIds);
+    // Explicit per-scenario golden expectations (independent of getExecutionBlocker delegation)
+    expect(batchedAll.get(exportReconstruct!.id)).toMatchObject({
+      runId: expRunId, agentId, cause: "native_workspace_sync_out_unrecoverable",
+      canReconstructWorkspace: true, workspaceRepairRequired: true, canRecordWorkspaceRepair: false,
+      canRetry: false, canContinue: false, savedMessageCount: 0,
+    });
+    expect(batchedAll.get(restoredHold!.id)).toMatchObject({
+      recoveryActionId: rActionId, runId: rSourceId, agentId, cause: "legacy_execution_requires_reconciliation",
+      workspaceRepairRequired: false, canRecordWorkspaceRepair: false, canRetry: true, canContinue: false,
+      savedMessageCount: 0, workspaceRecovery: { status: "recovered", stage: "saving_receipts" },
+    });
+    expect(batchedAll.get(abandonedHold!.id)).toMatchObject({
+      recoveryActionId: aActionId, runId: aRunId, agentId, cause: "legacy_execution_requires_reconciliation",
+      workspaceRepairRequired: false, canRecordWorkspaceRepair: false, canRetry: true, canContinue: false,
+      savedMessageCount: 1, workspaceRecovery: { status: "blocked", canRetry: true },
+    });
+    expect(batchedAll.get(snapshotOnlyHold!.id)).toMatchObject({
+      recoveryActionId: sActionId, runId: sRunId, agentId, cause: "legacy_execution_requires_reconciliation",
+      workspaceRepairRequired: true, canRecordWorkspaceRepair: false, canRetry: false, canContinue: false,
+    });
+    expect(batchedAll.get(releasedHold!.id)).toBeNull();
+    expect(batchedAll.get(refusalIssue!.id)).toMatchObject({
+      runId: refRunId, agentId, cause: "native_restart_recovery_blocked", canRetry: false, canContinue: false,
+    });
+    expect(batchedAll.get(ownedIssue!.id)).toMatchObject({
+      recoveryActionId: null, runId: ownRunId, agentId, cause: "execution_owner_active",
+      nextAction: "The previous execution has not released its environment lease. Wait for cleanup before continuing this task.",
+    });
+    expect(batchedAll.get(boundedIssue!.id)).toBeNull();
+    for (const migId of migratedValidIds) {
+      expect(batchedAll.get(migId)).toMatchObject({
+        workspaceRepairRequired: false, canRetry: true, workspaceRecovery: { status: "recovered" },
+      });
+    }
+    expect(batchedAll.get(migratedUnrecoveredId)).toMatchObject({
+      workspaceRepairRequired: true, canRecordWorkspaceRepair: true, canRetry: false, workspaceRecovery: { status: "blocked" },
+    });
+    // Batch-vs-single-issue consistency check (guards against cross-issue bucketing/grouping bugs)
     for (const id of allIssueIds) {
       expect(batchedAll.get(id)).toEqual(await getExecutionBlocker(db, companyId, id));
     }
-    expect(batchedAll.get(exportReconstruct!.id)).toMatchObject({ canReconstructWorkspace: true, workspaceRepairRequired: true, canRetry: false });
-    expect(batchedAll.get(restoredHold!.id)).toMatchObject({ workspaceRepairRequired: false, canRetry: true, workspaceRecovery: { status: "recovered" } });
-    expect(batchedAll.get(abandonedHold!.id)).toMatchObject({ workspaceRepairRequired: false, canRetry: true, savedMessageCount: 1 });
-    expect(batchedAll.get(snapshotOnlyHold!.id)).toMatchObject({ recoveryActionId: sActionId, canRetry: false });
-    expect(batchedAll.get(releasedHold!.id)).toBeNull();
-    expect(batchedAll.get(refusalIssue!.id)).toMatchObject({ canRetry: false });
-    expect(batchedAll.get(ownedIssue!.id)).toMatchObject({ cause: "execution_owner_active", recoveryActionId: null });
-    expect(batchedAll.get(boundedIssue!.id)).toBeNull();
 
     // recoveryHoldOnly skips ownership blocker
     const batchedRecoveryOnly = await listExecutionBlockersForIssues(db, companyId, [ownedIssue!.id], { recoveryHoldOnly: true });
-    expect(batchedRecoveryOnly.get(ownedIssue!.id)).toEqual(await getExecutionBlocker(db, companyId, ownedIssue!.id, { recoveryHoldOnly: true }));
-    expect(batchedRecoveryOnly.get(ownedIssue!.id)).toMatchObject({ cause: "legacy_execution_requires_reconciliation", workspaceRepairRequired: true });
+    expect(batchedRecoveryOnly.get(ownedIssue!.id)).toMatchObject({
+      runId: ownRunId, cause: "legacy_execution_requires_reconciliation", workspaceRepairRequired: true, canRetry: false,
+    });
 
-    // restoreHoldsOnly matches single-issue getExecutionBlocker for held issues, skips non-restore-hold actions, and executes O(1) queries
+    // restoreHoldsOnly matches full batch for held issues, skips non-restore-hold actions, and stays O(1) even with migrated workspaces
     const planDb = createDb(database.connectionString, { maxConnections: 1 });
     try {
       const captured = await captureClientQueries(planDb, () =>
@@ -421,10 +533,22 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
       expect(captured.result.get(abandonedHold!.id)).toEqual(batchedAll.get(abandonedHold!.id));
       expect(captured.result.get(snapshotOnlyHold!.id)).toEqual(batchedAll.get(snapshotOnlyHold!.id));
       expect(captured.result.get(ownedIssue!.id)).toEqual(batchedAll.get(ownedIssue!.id));
+      for (const migId of migratedValidIds) expect(captured.result.get(migId)).toEqual(batchedAll.get(migId));
+      expect(captured.result.get(migratedUnrecoveredId)).toEqual(batchedAll.get(migratedUnrecoveredId));
       expect(captured.result.get(releasedHold!.id)).toBeNull();
       expect(captured.result.get(refusalIssue!.id)).toBeNull();
-      // 17 held issues evaluated in O(1) batched queries instead of ~130 serial queries
-      expect(captured.queries.length).toBeLessThanOrEqual(15);
+      // 20 held issues (including 3 migrated legacy workspaces) evaluated in O(1) batched queries instead of ~160+ serial queries
+      expect(captured.queries.length).toBeLessThanOrEqual(17);
+      // Preparation-cancelled turns without PID/PGID/restore/lease signals must be filtered out in SQL before follow-up reads
+      const cancelledPrepSet = new Set<string>(cancelledPrepRunIds);
+      for (const q of captured.queries.filter((entry) => entry.query.includes('from "heartbeat_run_events"'))) {
+        expect(q.params.some((param) => typeof param === "string" && cancelledPrepSet.has(param))).toBe(false);
+      }
+      const prepOnlyOwnership = await captureClientQueries(planDb, () =>
+        listConversationOwnershipBlockers(planDb, companyId, [exportReconstruct!.id]),
+      );
+      expect(prepOnlyOwnership.result.size).toBe(0);
+      expect(prepOnlyOwnership.queries).toHaveLength(1);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
