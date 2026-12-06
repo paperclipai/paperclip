@@ -25,6 +25,8 @@ import {
 import { cn } from "../lib/utils";
 import { brandChipBadge } from "../lib/status-colors";
 import { installPayload, installStateFrom, isAgentInstalled, INSTALLED_HINT } from "../lib/tool-installs";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { dedicatedGitHubIdentityFor } from "@/lib/dedicated-github-identity";
 
 function isGitHubConnection(connection: ToolConnection): boolean {
   return (connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey) === "github";
@@ -34,12 +36,13 @@ function isEligibleGitHubIdentityConnection(connection: ToolConnection, agentId:
   return isGitHubConnection(connection)
     && connection.enabled
     && connection.status === "active"
-    && isAgentInstalled(installStateFrom(connection.installs), agentId);
+    && (connection.credentialPolicy === "per_agent" || isAgentInstalled(installStateFrom(connection.installs), agentId));
 }
 
 function GitHubIdentitySection({
   agentName,
   dedicatedIdentity,
+  sharedIdentity = false,
   personalIdentity,
   loading,
   loadError,
@@ -47,6 +50,7 @@ function GitHubIdentitySection({
 }: {
   agentName: string;
   dedicatedIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
+  sharedIdentity?: boolean;
   personalIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
   loading: boolean;
   loadError: boolean;
@@ -79,7 +83,9 @@ function GitHubIdentitySection({
                   {dedicatedLogin ? `@${dedicatedLogin}` : "Dedicated GitHub account"}
                 </p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Used only by {agentName}. This dedicated connection takes precedence over the responsible person&apos;s GitHub.
+                  {sharedIdentity
+                    ? `Shared by the agents picked for ${dedicatedIdentity.connection.name}.`
+                    : `Used only by ${agentName}.`} This dedicated connection takes precedence over the responsible person&apos;s GitHub.
                 </p>
               </>
             ) : (
@@ -236,7 +242,7 @@ function InstalledAppsSection({
                     />
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-medium text-foreground">{connection.name}</span>
+                        <span className={cn("truncate text-sm font-medium text-foreground", ANALYTICS_MASK_CLASS)}>{connection.name}</span>
                         <InstallBadge installed={checked} installedForAll={installedForAll} permitted={permitted} />
                         {rowPending ? <span className="text-xs text-muted-foreground">Saving...</span> : null}
                       </span>
@@ -371,13 +377,10 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       connection,
       grant,
       currentUserId: githubGrantQueries[index]?.data?.currentUserId,
+      dedicatedAgentIds: githubGrantQueries[index]?.data?.dedicatedAgentIds ?? [],
     })),
   );
-  const dedicatedGitHubIdentity = githubIdentityRows.find(({ grant }) => (
-    grant.kind === "agent"
-    && grant.subjectAgentId === agent.id
-    && grant.status === "active"
-  )) ?? null;
+  const { row: dedicatedGitHubIdentity, shared: sharedGitHubIdentity } = dedicatedGitHubIdentityFor(githubIdentityRows, agent.id);
   const personalGitHubIdentity = githubIdentityRows.find(({ grant, currentUserId }) => (
     grant.kind === "user"
     && grant.subjectUserId === currentUserId
@@ -578,6 +581,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       <GitHubIdentitySection
         agentName={agent.name}
         dedicatedIdentity={dedicatedGitHubIdentity}
+        sharedIdentity={sharedGitHubIdentity}
         personalIdentity={personalGitHubIdentity}
         loading={connectionsQuery.isLoading || githubGrantQueries.some((query) => query.isLoading)}
         loadError={connectionsQuery.isError || githubGrantQueries.some((query) => query.isError)}
@@ -598,16 +602,16 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
         pendingConnectionId={syncInstall.isPending ? syncInstall.variables?.connection.id ?? null : null}
         saving={syncInstall.isPending}
         unsaved={hasInstallUnsavedChanges}
-        error={syncInstall.isError && hasInstallUnsavedChanges}
+        error={syncInstall.isError && hasInstallUnsavedChanges} // query-error-ok: syncInstall is a save mutation result, not a query read
         onChange={(connectionId, installed) => {
           failedInstallDraftRef.current = null;
           setInstallDraft((current) => ({ ...current, [connectionId]: installed }));
         }}
       />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-3">
         {/* Allowed tools table */}
-        <div className="lg:col-span-2">
+        <div className="min-w-0 lg:col-span-2">
           <div className="rounded-lg border border-border">
             <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
               <h3 className="text-sm font-semibold text-foreground">Allowed tools</h3>
@@ -620,7 +624,8 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
                 No tools are allowed for this agent. Bind a tool profile to grant access.
               </p>
             ) : (
-              <table className="w-full text-sm">
+              <div className="max-w-full overflow-x-auto">
+                <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-border text-left text-xs text-muted-foreground">
                     <th className="px-3 py-2 font-medium">Tool</th>
@@ -648,13 +653,14 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
                       <td className="px-3 py-2">
                         <RiskBadge risk={tool.riskLevel} />
                       </td>
-                      <td className="px-3 py-2 text-xs text-muted-foreground">
+                      <td className={cn("px-3 py-2 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
                         {connectionNameById.get(tool.connectionId) ?? "—"}
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         </div>

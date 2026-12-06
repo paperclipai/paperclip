@@ -1,3 +1,7 @@
+import { notifyChatRunMilestones, notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
+import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
+import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import type { ConnectionManagementContext } from "../connection-management.js";
 import { imessageResourceParticipants } from "./imessage-photon/resources.js";
 import { createGitHubResources, reconcileGitHubRepositoryCoordinates } from "./github/resources.js";
 import { baseTeamsConversationId } from "./microsoft-teams/resources.js";
@@ -5,7 +9,10 @@ import { slackResourceLabelIsFallback } from "./slack/resources.js";
 import { telegramResourceLabelIsFallback, prepareTelegramResourceMigration, migrateTelegramResourceConversations } from "./telegram/resources.js";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import { chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, toolConnections, type Db } from "@paperclipai/db";
-import { assertChatExecutionDefaultsAccess } from "../chat-execution-defaults.js";
+import {
+  assertChatExecutionDefaultsAccess,
+  normalizeChatExecutionDefaultsForProvider,
+} from "../chat-execution-defaults.js";
 import type { ChatExecutionDefaults, ChatEndpointSetupState } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../errors.js";
 import { redactSensitiveText } from "../../redaction.js";
@@ -77,6 +84,32 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
     return resource ?? null;
   }
 
+  async function setResourceConversationAvailability(
+    tx: DbTransaction,
+    endpoint: Pick<EndpointRow, "id" | "companyId">,
+    resourceId: string,
+    available: boolean,
+    now: Date,
+  ) {
+    const affected = and(
+      eq(chatConversations.companyId, endpoint.companyId),
+      eq(chatConversations.endpointId, endpoint.id),
+      eq(chatConversations.resourceId, resourceId),
+      available ? eq(chatConversations.state, "unavailable") : inArray(chatConversations.state, ["active", "waiting"]),
+    );
+    if (available) {
+      // Only a reopened binding creates projection work. Repeated inventory
+      // refreshes and completed history must not wake the milestone scanner.
+      const reopened = await tx.select({ issueId: chatConversations.issueId })
+        .from(chatConversations).where(affected).for("update");
+      for (const issueId of new Set(reopened.map(row => row.issueId))) {
+        await notifyChatRunMilestones(tx, { companyId: endpoint.companyId, issueId });
+      }
+    }
+    await tx.update(chatConversations)
+      .set({ state: available ? "active" : "unavailable", updatedAt: now }).where(affected);
+  }
+
   async function reconcileProviderResourceRows(
     endpoint: EndpointRow,
     inventory: ChatProviderInventoryResult,
@@ -96,17 +129,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
         if (resource) {
           // Resource recovery reopens only bindings that Paperclip marked
           // unavailable. Completed historical tasks stay completed.
-          await tx
-            .update(chatConversations)
-            .set({ state: "active", updatedAt: new Date() })
-            .where(
-              and(
-                eq(chatConversations.companyId, endpoint.companyId),
-                eq(chatConversations.endpointId, endpoint.id),
-                eq(chatConversations.resourceId, resource.id),
-                eq(chatConversations.state, "unavailable"),
-              ),
-            );
+          await setResourceConversationAvailability(tx, endpoint, resource.id, true, new Date());
         }
       }
 
@@ -129,35 +152,35 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
           .update(chatEndpointResources)
           .set({ availability: absentAvailability, updatedAt: new Date() })
           .where(eq(chatEndpointResources.id, resource.id));
-        await tx
-          .update(chatConversations)
-          .set({ state: "unavailable", updatedAt: new Date() })
-          .where(
-            and(
-              eq(chatConversations.companyId, endpoint.companyId),
-              eq(chatConversations.endpointId, endpoint.id),
-              eq(chatConversations.resourceId, resource.id),
-              inArray(chatConversations.state, ["active", "waiting"]),
-            ),
-          );
+        await setResourceConversationAvailability(tx, endpoint, resource.id, false, new Date());
       }
       await credentialLease.assertOwned(tx);
     });
   }
 
   async function listResources(endpointId: string) {
-    const resources = await db
-      .select()
-      .from(chatEndpointResources)
-      .where(
-        and(
-          eq(chatEndpointResources.endpointId, endpointId),
-          ne(chatEndpointResources.type, "direct_message"),
-        ),
-      )
-      .orderBy(asc(chatEndpointResources.label));
+    const [endpoint, resources] = await Promise.all([
+      db
+        .select({ provider: chatEndpoints.provider })
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, endpointId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+      db
+        .select()
+        .from(chatEndpointResources)
+        .where(
+          and(
+            eq(chatEndpointResources.endpointId, endpointId),
+            ne(chatEndpointResources.type, "direct_message"),
+          ),
+        )
+        .orderBy(asc(chatEndpointResources.label)),
+    ]);
+    const provider = endpoint?.provider ?? "";
     return resources.map((resource) => ({
       ...resource,
+      executionDefaults: normalizeChatExecutionDefaultsForProvider(provider, resource.executionDefaults),
       participants: imessageResourceParticipants(resource),
     }));
   }
@@ -166,7 +189,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
     endpointId: string,
     updates: Array<{ id: string; enabled?: boolean; executionDefaults?: ChatExecutionDefaults | null }>,
     actorUserId?: string | null,
-    options?: { initialGitHubImport?: boolean },
+    options?: { initialGitHubImport?: boolean; managementContext?: ConnectionManagementContext },
   ) {
     await updateResourceSelection(endpointId, updates, actorUserId, options);
     return listResources(endpointId);
@@ -176,8 +199,9 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
     endpointId: string,
     updates: Array<{ id: string; enabled?: boolean; executionDefaults?: ChatExecutionDefaults | null }>,
     actorUserId?: string | null,
-    options?: { initialGitHubImport?: boolean; allGitHubRepositoriesEnabled?: boolean },
+    options?: { initialGitHubImport?: boolean; allGitHubRepositoriesEnabled?: boolean; managementContext?: ConnectionManagementContext },
   ) {
+    await options?.managementContext?.reauthorize();
     const initial = await endpointRecord(endpointId);
     if (!initial) throw notFound("Chat endpoint not found");
     const bulk = options?.allGitHubRepositoriesEnabled !== undefined;
@@ -209,7 +233,14 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
             )
             .for("no key update");
           if (!endpoint) throw notFound("Chat endpoint not found");
-          if (options?.initialGitHubImport && endpoint.provider === "github" && (endpoint.setup.github?.repositorySelectionSaved || !endpoint.setup.github?.initialRepositoryImportPending)) return;
+          if (
+            options?.initialGitHubImport &&
+            endpoint.provider === "github" &&
+            (endpoint.setup.github?.repositorySelectionSaved ||
+              !endpoint.setup.github?.initialRepositoryImportPending ||
+              (!bulk && ids.length === 0))
+          )
+            return;
           const rows = await tx
             .select({
               id: chatEndpointResources.id,
@@ -260,13 +291,17 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
           const finalDefaults = new Map(rows.map((row) => [row.id, row.executionDefaults]));
           for (const entry of selectedUpdates) {
             if (entry.executionDefaults === undefined) continue;
+            const normalizedDefaults = normalizeChatExecutionDefaultsForProvider(
+              endpoint.provider,
+              entry.executionDefaults,
+            );
             await assertChatExecutionDefaultsAccess(db, {
               companyId: endpoint.companyId,
               assigneeAgentId: endpoint.assignedAgentId,
-              actor: { type: "board", userId: actorUserId, source: actorUserId ? "session" : "local_implicit" },
-              defaults: entry.executionDefaults,
+              actor: options?.managementContext?.actor ?? { type: "board", userId: actorUserId, source: actorUserId ? "session" : "local_implicit" },
+              defaults: normalizedDefaults,
             }, tx);
-            finalDefaults.set(entry.id, entry.executionDefaults);
+            finalDefaults.set(entry.id, normalizedDefaults);
           }
           const changes = rows
             .filter((row) => row.enabled !== finalEnabled.get(row.id) || JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)))
@@ -275,6 +310,9 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
               before: { enabled: row.enabled, ...(JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)) ? { executionDefaults: row.executionDefaults } : {}) },
               after: { enabled: finalEnabled.get(row.id)!, ...(JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)) ? { executionDefaults: finalDefaults.get(row.id) } : {}) },
             }));
+          if (changes.some(change => !change.before.enabled && change.after.enabled)) {
+            await notifyChatCompanyAuthorityChange(tx, { companyId: endpoint.companyId });
+          }
           if (bulk) {
             // One atomic database update, independent of pagination/search and
             // serialized with refresh, reconnect, and individual row changes.
@@ -291,7 +329,13 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
           } else for (const entry of selectedUpdates)
             await tx
               .update(chatEndpointResources)
-              .set({ enabled: entry.enabled, ...(entry.executionDefaults !== undefined ? { executionDefaults: entry.executionDefaults } : {}), updatedAt: new Date() })
+              .set({
+                enabled: entry.enabled,
+                ...(entry.executionDefaults !== undefined
+                  ? { executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, entry.executionDefaults) }
+                  : {}),
+                updatedAt: new Date(),
+              })
               .where(
                 and(
                   eq(chatEndpointResources.companyId, endpoint.companyId),
@@ -306,8 +350,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
               tx as unknown as Db,
               {
                 companyId: endpoint.companyId,
-                actorType: "user",
-                actorId: actorUserId ?? "board",
+                ...(options?.managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
                 action: "chat_endpoint.resources_updated",
                 entityType: "tool_connection",
                 entityId: endpoint.connectionId,
@@ -468,25 +511,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
               await migrateTelegramResourceConversations(tx, currentEndpoint, previousResource, resource, previousProviderResourceId, providerResourceId, migratedLabel, now);
             }
             if (resource) {
-              await tx
-                .update(chatConversations)
-                .set({
-                  state:
-                    effect.availability === "available"
-                      ? "active"
-                      : "unavailable",
-                  updatedAt: now,
-                })
-                .where(
-                  and(
-                    eq(chatConversations.companyId, currentEndpoint.companyId),
-                    eq(chatConversations.endpointId, currentEndpoint.id),
-                    eq(chatConversations.resourceId, resource.id),
-                    effect.availability === "available"
-                      ? eq(chatConversations.state, "unavailable")
-                      : inArray(chatConversations.state, ["active", "waiting"]),
-                  ),
-                );
+              await setResourceConversationAvailability(tx, currentEndpoint, resource.id, effect.availability === "available", now);
             }
             await tx
               .update(chatEndpoints)
@@ -508,7 +533,8 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                     : currentEndpoint.status === "attention"
                       ? "verifying"
                       : currentEndpoint.status;
-                if (status !== currentEndpoint.status) await notifyChatEndpointWork(tx, currentEndpoint.connectionId);
+                await notifyChatEndpointConfiguration(tx, currentEndpoint);
+                if (status !== currentEndpoint.status) await notifyChatEndpointWork(tx, currentEndpoint.connectionId, currentEndpoint.companyId);
                 await tx
                   .update(chatEndpoints)
                   .set({
@@ -522,6 +548,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                     updatedAt: now,
                   })
                   .where(eq(chatEndpoints.id, currentEndpoint.id));
+                await notifyChatConnectionHealth(tx, currentEndpoint);
                 await tx
                   .update(toolConnections)
                   .set({
@@ -536,6 +563,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                   .where(eq(toolConnections.id, currentEndpoint.connectionId));
               }
             } else {
+              await notifyChatEndpointConfiguration(tx, currentEndpoint);
               await tx
                 .update(chatEndpoints)
                 .set({
@@ -551,6 +579,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                   updatedAt: now,
                 })
                 .where(eq(chatEndpoints.id, currentEndpoint.id));
+              await notifyChatConnectionHealth(tx, currentEndpoint);
               await tx
                 .update(toolConnections)
                 .set({
@@ -609,7 +638,10 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
         });
   }
 
-  const { reconcileGitHubWebhookRepository, listGitHubRepositories, toggleAllGitHubRepositories } = createGitHubResources(db, { endpointRecord, upsertProviderResourceRow, updateResourceSelection });
+  const { reconcileGitHubWebhookRepository, listGitHubRepositories, toggleAllGitHubRepositories } = createGitHubResources(db, {
+    endpointRecord, upsertProviderResourceRow, updateResourceSelection,
+    restoreResourceConversations: (tx, endpoint, resourceId) => setResourceConversationAvailability(tx, endpoint, resourceId, true, new Date()),
+  });
 
   return { reconcileGitHubWebhookRepository, reconcileProviderResourceRows, listResources, listGitHubRepositories, replaceResources, toggleAllGitHubRepositories, hasNewerProcessedProviderLifecycleEffect, applyProviderAvailability };
 }
