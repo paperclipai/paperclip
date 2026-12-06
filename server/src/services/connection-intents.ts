@@ -558,13 +558,14 @@ export function connectionIntentService(db: Db) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
       throw notFound("Configured connection was not found");
     }
-    const connection = discovery?.configured?.connection ?? await access.getConnection(id, companyId);
+    const configured = isUuidLike(id) ? discovery?.configured : undefined;
+    const connection = configured?.connection ?? await access.getConnection(id, companyId);
     if (connection.connectionPurpose === "ai" && purpose !== "ai") throw notFound("AI authentication is not a tool connection");
-    const grants = discovery?.configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
+    const grants = configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
     if (connection.status === "archived" || !grants.some(grant => grant.status === "active" && grantMatchesAudience(grant, userId, agentId))) {
       throw notFound("Configured connection was not found");
     }
-    const application = discovery?.configured?.application ?? await access.getApplication(connection.applicationId, companyId);
+    const application = configured?.application ?? await access.getApplication(connection.applicationId, companyId);
     const definition = application.applicationKey != null
       ? getAppDefinitionForApplicationKey(application.applicationKey)
       : typeof connection.config?.sourceTemplateKey === "string"
