@@ -1283,7 +1283,9 @@ export function connectionIntentService(db: Db) {
         selectedConnection.applicationId,
         loaded.issue.companyId,
       );
-      if (sourceSlugForConnection(
+      const legacyAiProviderMatch = payload.purpose === "ai"
+        && text(record(selectedConnection.config?.ai)?.provider) === payload.serviceSlug;
+      if (!legacyAiProviderMatch && sourceSlugForConnection(
         selectedConnection,
         new Map([[selectedApplication.id, selectedApplication]]),
       ) !== intentCatalogSlug(payload)) {
