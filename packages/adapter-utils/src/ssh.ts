@@ -1,3 +1,4 @@
+import { SSH_RUN_SUPERVISOR } from "./ssh-run-stop.js";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -81,11 +82,16 @@ export function createSshCommandManagedRuntimeRunner(input: {
         }
       }
       const commandScript = `exec ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`;
-      const remoteCommand = `cd ${shellQuote(cwd)} && ${commandScript}`;
+      const runId = commandInput.env?.PAPERCLIP_RUN_ID;
+      const supervised = runId && commandInput.env?.PAPERCLIP_COMPANY_ID && commandInput.env?.PAPERCLIP_AGENT_ID;
+      const launchedScript = supervised
+        ? `exec python3 -c ${shellQuote(SSH_RUN_SUPERVISOR)} ${[shellQuote(command), ...args.map((arg) => shellQuote(arg))].join(" ")}`
+        : commandScript;
+      const remoteCommand = `cd ${shellQuote(cwd)} && ${launchedScript}`;
 
       try {
         const result = await runSshCommand(input.spec, remoteCommand, {
-          env: Object.fromEntries(envEntries),
+          env: { ...Object.fromEntries(envEntries), ...(supervised ? { PAPERCLIP_SSH_RUN_SUPERVISOR: runId } : {}) },
           stdin: commandInput.stdin,
           timeoutMs: commandInput.timeoutMs,
           maxBuffer: maxBufferBytes,
@@ -761,6 +767,8 @@ async function streamLocalFileToSsh(input: {
     });
     source.on("error", fail);
     ssh.on("error", fail);
+    // The child error event does not handle errors from its stdin socket.
+    ssh.stdin?.on("error", fail);
     if (input.progress) {
       input.progress.counter.on("error", fail);
       source.pipe(input.progress.counter).pipe(ssh.stdin ?? null);
@@ -1588,6 +1596,8 @@ export async function syncDirectoryToSsh(input: {
       reject(error);
     };
 
+    ssh.stdin?.on("error", fail);
+
     if (progress) {
       progress.counter.on("error", fail);
       tar.stdout?.pipe(progress.counter).pipe(ssh.stdin ?? null);
@@ -1699,6 +1709,8 @@ export async function syncDirectoryFromSsh(input: {
         tar.kill("SIGTERM");
         reject(error);
       };
+
+      tar.stdin?.on("error", fail);
 
       if (progress) {
         progress.counter.on("error", fail);
