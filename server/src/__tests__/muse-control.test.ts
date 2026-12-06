@@ -65,6 +65,35 @@ describe("personal Muse control plane",()=>{
     if(ready)await db.update(bindings).set({status:"ready",receiverContactAt:new Date(),verifiedReplyAt:new Date()}).where(eq(bindings.id,binding.id));
     return {company,agent,operatorId,binding,ticket,identity,credentials,broker,subject:await identity.authenticate(credentials.accessToken)};
   }
+  it.each([120_000, 15.5 * 60 * 60_000])("rejects dispatch after %i ms without receiver contact and permits retry after persisted contact", async ageMs => {
+    const f = await fixture(), now = Date.now();
+    await db.update(bindings).set({ receiverContactAt: new Date(now - ageMs) }).where(eq(bindings.id, f.binding.id));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(f.broker.snapshot(f.company.id, f.agent.id, f.binding.id)).rejects.toMatchObject({
+          status: 409,
+          message: "Muse receiver hasn't checked in recently. Check the paired Muse conversation, then retry after the receiver checks in.",
+        });
+      }
+      expect(await db.select().from(assignments).where(eq(assignments.bindingId, f.binding.id))).toEqual([]);
+      expect(await db.select().from(mailbox).where(eq(mailbox.bindingId, f.binding.id))).toEqual([]);
+      expect((await db.select().from(bindings).where(eq(bindings.id, f.binding.id)))[0].status).toBe("ready");
+      await museReceiver(db).signal(f.binding.id);
+      await museReceiver(db).flush();
+      const running = await active(f);
+      try { expect(running.assignment.status).toBe("offered"); }
+      finally { await running.detach(); }
+    } finally { clock.mockRestore(); }
+  });
+  it("permits dispatch just before receiver contact is two minutes old", async () => {
+    const f = await fixture(), now = Date.now();
+    await db.update(bindings).set({ receiverContactAt: new Date(now - 119_999) }).where(eq(bindings.id, f.binding.id));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await expect(f.broker.snapshot(f.company.id, f.agent.id, f.binding.id)).resolves.toMatchObject({ bindingId: f.binding.id, bindingGeneration: f.binding.generation });
+    } finally { clock.mockRestore(); }
+  });
   function transport(allowLegacyCredentials=false) { const app=express();app.use(museTransportRoutes(db,"https://paperclip.example",{allowLegacyCredentials}));app.use(errorHandler);return app; }
   const oauthOrigin="https://paperclip.example",oauthResource=oauthOrigin+"/api/muse/v1",oauthCallback="https://authd.example/callback";
   async function oauthFixture(ready=false,authorize=true) {
