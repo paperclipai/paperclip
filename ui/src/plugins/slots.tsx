@@ -18,15 +18,14 @@
  * @see PLUGIN_SPEC.md §19 — UI Extension Model
  * @see PLUGIN_SPEC.md §19.0.3 — Bundle Serving
  */
+import { PluginSlotErrorBoundary } from "./PluginSlotErrorBoundary";
 import {
-  Component,
   createElement,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ErrorInfo,
   type ReactNode,
   type ComponentType,
 } from "react";
@@ -730,57 +729,18 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   };
 }
 
-type PluginSlotErrorBoundaryProps = {
-  slot: ResolvedPluginSlot;
-  fallback?: ReactNode;
-  className?: string;
-  children: ReactNode;
-};
-
-type PluginSlotErrorBoundaryState = {
-  hasError: boolean;
-};
-
-class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, PluginSlotErrorBoundaryState> {
-  override state: PluginSlotErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): PluginSlotErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  override componentDidCatch(error: unknown, info: ErrorInfo): void {
-    // Keep plugin failures isolated while preserving actionable diagnostics.
-    console.error("Plugin slot render failed", {
-      pluginKey: this.props.slot.pluginKey,
-      slotId: this.props.slot.id,
-      error,
-      info: info.componentStack,
-    });
-  }
-
-  override render() {
-    if (this.state.hasError) {
-      if (this.props.fallback !== undefined) return this.props.fallback;
-      return (
-        <div className={cn("rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs text-destructive", this.props.className)}>
-          {this.props.slot.pluginDisplayName}: failed to render
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
-
 function PluginWebComponentMount({
   tagName,
   slot,
   context,
   className,
+  viewKey,
 }: {
   tagName: string;
   slot: ResolvedPluginSlot;
   context: PluginSlotContext;
   className?: string;
+  viewKey?: string;
 }) {
   const ref = useRef<HTMLElement | null>(null);
 
@@ -790,10 +750,12 @@ function PluginWebComponentMount({
     const el = ref.current as HTMLElement & {
       pluginSlot?: ResolvedPluginSlot;
       pluginContext?: PluginSlotContext;
+      viewKey?: string;
     };
     el.pluginSlot = slot;
     el.pluginContext = context;
-  }, [context, slot]);
+    if (viewKey !== undefined) el.viewKey = viewKey;
+  }, [context, slot, viewKey]);
 
   return createElement(tagName, { ref, className });
 }
@@ -920,6 +882,7 @@ export function PluginSlotMount({
         slot={slot}
         context={context}
         className={className}
+        viewKey={slot.type === "detailTab" && typeof componentProps?.viewKey === "string" ? componentProps.viewKey : undefined}
       />
     </PluginSlotErrorBoundary>
   );
@@ -932,6 +895,7 @@ type PluginSlotOutletProps = {
   className?: string;
   itemClassName?: string;
   missingBehavior?: "hidden" | "placeholder";
+  componentProps?: Record<string, unknown> | ((slot: ResolvedPluginSlot) => Record<string, unknown>);
 };
 
 /**
@@ -947,6 +911,7 @@ export function PluginSlotOutlet({
   className,
   itemClassName,
   missingBehavior = "hidden",
+  componentProps,
 }: PluginSlotOutletProps) {
   const { slots } = usePluginSlots({
     slotTypes,
@@ -965,6 +930,7 @@ export function PluginSlotOutlet({
           context={context}
           className={itemClassName}
           missingBehavior={missingBehavior}
+          componentProps={typeof componentProps === "function" ? componentProps(slot) : componentProps}
         />
       ))}
     </div>
