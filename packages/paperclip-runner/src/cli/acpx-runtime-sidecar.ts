@@ -1890,7 +1890,10 @@ function writeEvent(
 }
 
 const DELTA_COALESCE_BACKLOG_BYTES = 64 * 1024;
-const DELTA_COALESCE_MAX_UTF8_BYTES = 2_048;
+// The runner redacts each delta, then keeps 4,000 characters of it. Redaction
+// turns at most 2.5n + 1.5 bytes out of n ("jwt=x " becomes "jwt=[REDACTED] "),
+// so a merge of 1,536 bytes stays under 3,842 bytes and is never cut.
+const DELTA_COALESCE_MAX_UTF8_BYTES = 1_536;
 const DELTA_COALESCE_RECHECK_MS = 250;
 const COALESCIBLE_DELTA_KEYS = new Set(["type", "text", "stream", "tag", "messageId"]);
 type HeldDelta = {

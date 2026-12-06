@@ -711,7 +711,7 @@ describe("qualified ACPX runtime sidecar", () => {
       expect(foldDeltas(frames)).toEqual(foldDeltas(produced.map(frame => ({ ...frame, runId: "test-run", turnId: "test-turn" }))));
       const deltaFrames = frames.filter(frame => isPlainDelta(frame.payload));
       expect(deltaFrames.length).toBeLessThan(produced.filter(frame => isPlainDelta(frame.payload)).length / 3);
-      expect(Math.max(...deltaFrames.map(frame => Buffer.byteLength(frame.payload.text)))).toBeLessThanOrEqual(2_048);
+      expect(Math.max(...deltaFrames.map(frame => Buffer.byteLength(frame.payload.text)))).toBeLessThanOrEqual(1_536);
     } finally {
       vi.useRealTimers();
     }
@@ -755,6 +755,25 @@ describe("qualified ACPX runtime sidecar", () => {
     expect(texts.length).toBeLessThan(sent.length);
     expect(texts.join("")).toBe(sent.join(""));
     expect(Math.max(...texts.map(text => Buffer.byteLength(text)))).toBeLessThanOrEqual(4_096);
+  });
+
+  it("keeps a merged delta inside the runner's 4,000-character bound after redaction lengthens it", () => {
+    const wire = loadActualSidecarWriter();
+    const messageId = `pi-message-${"e".repeat(64)}`;
+    const sent: string[] = [];
+    wire.bufferedBytes(64 * 1024);
+    for (let index = 0; index < 300; index++) {
+      sent.push("jwt=x ");
+      wire.emit("runtime.event", { type: "thinking", text: "jwt=x ", stream: "thought", tag: null, messageId });
+    }
+    wire.bufferedBytes(0);
+    wire.emit("runtime.turn_terminal", { status: "completed" });
+    const texts = wire.writes.map(line => JSON.parse(line)).filter(frame => frame.payload.type === "thinking").map(frame => frame.payload.text as string);
+    // The runner masks each one-byte value, so "jwt=x " becomes "jwt=[REDACTED] ".
+    const redacted = texts.map(text => text.replaceAll("jwt=x", "jwt=[REDACTED]"));
+    expect(texts.length).toBeLessThan(sent.length);
+    expect(texts.join("")).toBe(sent.join(""));
+    expect(Math.max(...redacted.map(text => text.length))).toBeLessThanOrEqual(4_000);
   });
 
   it("writes nothing more once releasing a held delta passes the output limit", () => {
