@@ -289,7 +289,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
             eq(companyMemberships.principalId, paperclipUserId),
           ),
         )
-        .for("update")
+        .for("share")
         .then((rows) => rows[0] ?? null);
       if (membership?.status !== "active") {
         throw forbidden(

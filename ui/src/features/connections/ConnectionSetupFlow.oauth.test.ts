@@ -3,13 +3,18 @@
 import { describe, expect, it } from "vitest";
 import type { ToolApplication, ToolConnection } from "@paperclipai/shared";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
 import {
+  dialogOAuthBaselineFor,
+  hasDialogOAuthCompleted,
   isConnectionDefinitionUnavailable,
   isVercelConnectUnavailable,
   isMissingOAuthStateMessage,
+  oauthCallbackErrorMessage,
   oauthFailureMessage,
   readConnectionIntentGitHubRecovery,
   readConnectionIntentOAuthFailureCode,
+  readConnectionIntentOAuthProviderError,
   readConnectionIntentOAuthOutcome,
   retainedResumeMatches,
   retainedReconnectMatches,
@@ -350,9 +355,60 @@ describe("connection intent OAuth failure reasons", () => {
   it("ignores malformed codes and never shows a raw code", () => {
     expect(readConnectionIntentOAuthFailureCode({ code: "<script>" })).toBeNull();
     expect(readConnectionIntentOAuthFailureCode(null)).toBeNull();
+    expect(readConnectionIntentOAuthProviderError({ providerError: "<script>" })).toBeNull();
+    expect(readConnectionIntentOAuthProviderError({ providerError: "invalid_scope" })).toBe("invalid_scope");
     const fallback = oauthFailureMessage("oauth_callback_http_500");
     expect(fallback).toBe("Authorization did not complete. Try again when you’re ready.");
     expect(fallback).not.toContain("oauth_");
+  });
+
+  it("maps allowlisted callback providerError and Slack MCP error codes to actionable Paperclip copy", () => {
+    expect(oauthCallbackErrorMessage("denied", "oauth_authorization_denied", "invalid_scope"))
+      .toMatch(/rejected the requested permissions/i);
+    expect(oauthCallbackErrorMessage("denied", "oauth_authorization_denied", "invalid_redirect_uri"))
+      .toMatch(/rejected Paperclip’s callback URL/i);
+    expect(oauthCallbackErrorMessage("failed", "slack_mcp_access_disabled"))
+      .toMatch(/Slack MCP access is disabled/i);
+    expect(oauthCallbackErrorMessage("failed", "oauth_token_exchange_failed"))
+      .toMatch(/didn’t give Paperclip access/i);
+    expect(oauthCallbackErrorMessage("denied", "oauth_authorization_denied", "access_denied"))
+      .toBe("Authorization was cancelled or declined. Your saved connection was not changed.");
+    expect(oauthCallbackErrorMessage("failed", "unknown_raw_code", "attacker_raw_text"))
+      .toBe("Authorization did not complete. Your saved connection is still here, so you can try again.");
+    for (const inheritedKey of ["__proto__", "constructor", "toString", "valueOf"]) {
+      expect(readConnectionIntentOAuthProviderError({ providerError: inheritedKey })).toBeNull();
+      expect(oauthFailureMessage(null, inheritedKey)).toBe("Authorization did not complete. Try again when you’re ready.");
+      expect(oauthCallbackErrorMessage("denied", "oauth_authorization_denied", inheritedKey))
+        .toBe("Authorization was cancelled or declined. Your saved connection was not changed.");
+    }
+  });
+
+  it("reads same-origin OAuth window failure details only for the matching connection", () => {
+    const sameOriginPopup = (href: string, closed = false) =>
+      ({ closed, location: { href } }) as unknown as Window;
+
+    const failedPopup = sameOriginPopup(
+      `${window.location.origin}/ACM/apps/connect?source=slack&resume=conn-1&oauth=denied&code=oauth_authorization_denied&provider_error=invalid_scope`,
+    );
+    expect(readOAuthWindowOutcome(failedPopup, "conn-1")).toBe("denied");
+    expect(readOAuthWindowFailureDetails(failedPopup, "conn-1")).toEqual({
+      code: "oauth_authorization_denied",
+      providerError: "invalid_scope",
+    });
+
+    expect(readOAuthWindowFailureDetails(failedPopup, "conn-other")).toBeNull();
+    expect(
+      readOAuthWindowFailureDetails(
+        sameOriginPopup("https://evil.example/ACM/apps/connect?resume=conn-1&oauth=failed&code=oauth_state_expired"),
+        "conn-1",
+      ),
+    ).toBeNull();
+    expect(
+      readOAuthWindowFailureDetails(
+        sameOriginPopup(`${window.location.origin}/ACM/apps/conn-1/permissions?success=1`),
+        "conn-1",
+      ),
+    ).toBeNull();
   });
 });
 
@@ -403,5 +459,57 @@ describe("GitHub installation recovery from the sign-in window", () => {
       code: "oauth_state_expired",
       recovery: { installationUrl: "https://github.com/apps/paperclip-for-github/installations/new" },
     })).toBeNull();
+  });
+});
+
+describe("detached dialog OAuth completion proof", () => {
+  it("accepts a draft connection once it transitions to active", () => {
+    const baseline = dialogOAuthBaselineFor({
+      id: "conn-1",
+      status: "draft",
+      firstSignInPending: true,
+      config: {},
+    });
+    expect(
+      hasDialogOAuthCompleted(
+        { id: "conn-1", status: "draft", firstSignInPending: true, config: {} },
+        baseline,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      hasDialogOAuthCompleted(
+        {
+          id: "conn-1",
+          status: "active",
+          firstSignInPending: false,
+          config: { oauth: { connectedAt: "2026-01-02T00:00:00.000Z" } },
+        },
+        baseline,
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not finish an already-active reconnect before a fresh connectedAt is persisted", () => {
+    const existing = {
+      id: "conn-2",
+      status: "active" as const,
+      firstSignInPending: false,
+      config: { oauth: { connectedAt: "2026-01-01T00:00:00.000Z" } },
+    };
+    const baseline = dialogOAuthBaselineFor(existing);
+    expect(hasDialogOAuthCompleted(existing, baseline, false)).toBe(false);
+    expect(
+      hasDialogOAuthCompleted(
+        {
+          ...existing,
+          config: { oauth: { connectedAt: "2026-01-02T00:00:00.000Z" } },
+        },
+        baseline,
+        false,
+      ),
+    ).toBe(true);
+    expect(hasDialogOAuthCompleted(existing, baseline, true)).toBe(true);
   });
 });

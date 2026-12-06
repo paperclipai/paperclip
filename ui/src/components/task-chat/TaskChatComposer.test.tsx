@@ -10,16 +10,17 @@ import {
   instanceExperimentalSettingsSchema,
 } from "@paperclipai/shared";
 import { parsePlanCommand, parseRunnerGoalCommand, TaskChatComposer } from "./TaskChatComposer";
-import { planSubmission } from "./composer-commands";
+import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, HeartbeatRun, IssueWorkMode } from "@paperclipai/shared";
+import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
   loadDraftSubmission,
@@ -31,6 +32,8 @@ import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
+import { getLastComposerEffort } from "../../lib/recent-composer-effort";
+import type { ComposerRunSettings } from "./composer-run-settings";
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -149,7 +152,7 @@ vi.mock("@mdxeditor/editor", async () => {
     listsPlugin: () => ({}),
     markdownShortcutPlugin: () => ({}),
     quotePlugin: () => ({}),
-    realmPlugin: (plugin: unknown) => plugin,
+    realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
   };
@@ -1432,6 +1435,45 @@ describe("TaskChatComposer", () => {
       .toBe("ask");
   });
 
+  it("does not hijack Shift+Tab for work mode cycling when the caret is inside a list item", () => {
+    const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+    renderComposer({
+      onAdd: vi.fn(),
+      workMode: "standard",
+      onWorkModeChange,
+    });
+
+    const editEl = editable();
+    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    item.textContent = "nested bullet";
+    list.appendChild(item);
+    editEl.appendChild(list);
+
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(item.firstChild!, 4);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    const shiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => {
+      item.dispatchEvent(shiftTab);
+    });
+
+    // Wrapper must let Shift+Tab pass through to the editor's list dedent handler
+    // instead of toggling Plan mode.
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-mode"]')).toBeNull();
+    selection.removeAllRanges();
+  });
+
   it("cycles Auto, Plan, and Ask modes with Cmd+Period while focused", () => {
     const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
     renderComposer({
@@ -2003,6 +2045,112 @@ describe("TaskChatComposer", () => {
     expect(editable().textContent).toBe(`[/deploy](${SLASH_HREF}) `);
   });
 
+  describe("/swarm command", () => {
+    it("matches only the user's leading /swarm token, through the shared rule", () => {
+      expect(parseSwarmCommand(" /swarm two helpers write a.txt and b.txt ")).toEqual({ request: "two helpers write a.txt and b.txt" });
+      expect(parseSwarmCommand("[/sw](</swarm write a.txt>)")).toEqual({ request: "write a.txt" });
+      expect(parseSwarmCommand("/swarm")).toEqual({ request: "" });
+      expect(parseSwarmCommand("Please /swarm this")).toBeNull();
+      expect(parseSwarmCommand("> /swarm from a pasted email")).toBeNull();
+      expect(parseSwarmCommand("```\n/swarm\n```")).toBeNull();
+      expect(parseSwarmCommand("/swarms")).toBeNull();
+      expect(parseSwarmCommand("/Swarm do it")).toBeNull();
+    });
+
+    it("sends the request as a structured swarm request, without the command text", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("/swarm two helpers write a.txt and b.txt");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("two helpers write a.txt and b.txt", undefined, undefined, undefined, expect.any(String), undefined, "swarm");
+    });
+
+    it.each([
+      ["an Antigravity assignee with swarm on", "antigravity", true, true, "standard", "/swarm write a.txt"],
+      ["swarm turned off", "antigravity", false, false, "standard", "/swarm write a.txt"],
+      ["another kind of agent", "claude", true, false, "standard", "/swarm write a.txt"],
+      ["a bare /swarm with no request", "antigravity", true, false, "standard", "/swarm"],
+      ["a task in Plan mode", "antigravity", true, false, "planning", "/swarm write a.txt"],
+      ["a task in Ask mode", "antigravity", true, false, "ask", "/swarm write a.txt"],
+    ] as const)("hints that /swarm starts a swarm only for %s", (_case, acpxAgent, enabled, hinted, workMode, text) => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+      client.setQueryData(queryKeys.instance.experimentalSettings, { enableAntigravitySwarm: enabled });
+      const agent = { id: "agent-1", name: "Gemma", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent } } as unknown as Agent;
+      render(<QueryClientProvider client={client}>
+        <TaskChatComposer onAdd={vi.fn()} workMode={workMode} currentAssigneeValue="agent:agent-1" modelAgents={new Map([["agent-1", agent]])} />
+      </QueryClientProvider>);
+      const hint = () => container.querySelector('[data-testid="task-chat-swarm-hint"]');
+      typeText("write a.txt");
+      expect(hint()).toBeNull();
+      typeText(text);
+      expect(Boolean(hint())).toBe(hinted);
+    });
+
+    it("asks for a request instead of sending a bare /swarm", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("/swarm");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Write what the swarm should do after /swarm.");
+    });
+
+    it("refuses a /swarm request longer than a swarm accepts before sending it", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText(`/swarm ${"x".repeat(16_001)}`);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("This swarm request is too long. Keep what follows /swarm under 16,000 characters.");
+    });
+
+    it("resends a /swarm request with the same request id after a lost receipt and a reload", async () => {
+      let rejectSend!: (error: Error) => void;
+      const onAdd = vi.fn().mockReturnValueOnce(new Promise<void>((_, reject) => { rejectSend = reject; })).mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn(), draftKey: "swarm-retry" });
+      typeText("/swarm write a.txt");
+      await act(async () => sendButton().click());
+      const attemptId = onAdd.mock.calls[0][4];
+      await act(async () => rejectSend(new CommentSubmissionUnknownError()));
+      expect(loadDraftSubmission("swarm-retry")?.request).toMatchObject({ body: "write a.txt", nativeCommand: "swarm" });
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn(), draftKey: "swarm-retry" });
+      await flushAsync();
+      const resend = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Resend now")!;
+      await act(async () => resend.click());
+      expect(onAdd).toHaveBeenNthCalledWith(2, "write a.txt", undefined, undefined, undefined, attemptId, undefined, "swarm");
+    });
+
+    it("refuses /swarm in the new-task composer instead of creating an ordinary task", async () => {
+      const creation = { value: "/swarm write a.txt", onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined), submitLabel: "Create",
+        onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn() };
+      render(<TaskChatComposer creation={creation} workMode="standard" onWorkModeChange={vi.fn()} />);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(creation.onSubmit).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Create the task first, then send /swarm in a comment on it.");
+    });
+
+    it("refuses /swarm with a different model or effort chosen for the message", async () => {
+      const creation = { value: "", onChange: vi.fn(), onSubmit: vi.fn(), submitLabel: "Create", onSelectFiles: vi.fn(),
+        runSettings: { model: "gemini-4-argon-medium", effort: null, fast: false }, onRunSettingsChange: vi.fn() };
+      expect(swarmRunSettingsRefusal(creation.runSettings)).toBe("Swarm uses the agent's configured model. Clear the model and effort choices for this message, then send /swarm.");
+      expect(swarmRunSettingsRefusal(null)).toBeNull();
+      expect(swarmRunSettingsRefusal({ model: null, effort: null, fast: false })).toBeNull();
+    });
+
+    it("leaves a /swarm inside the message as ordinary text", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("Please /swarm this");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("Please /swarm this", undefined, undefined, undefined, expect.any(String));
+    });
+  });
+
   describe("/plan command", () => {
     it("matches only the user's leading /plan token", () => {
       expect(parsePlanCommand(" /plan Add a greeting file ")).toEqual({ matched: true, request: "Add a greeting file" });
@@ -2400,6 +2548,97 @@ describe("TaskChatComposer", () => {
     expect(trigger().textContent).toContain("Me");
   });
 
+  it.each(["reply", "creation"])("keeps recent assignees first on a large roster in %s mode", async (mode) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const companyId = "company-1";
+    trackRecentAssigneeUser("older", companyId);
+    trackRecentAssignee("alpha", companyId);
+    trackRecentAssigneeUser("sam", companyId);
+    trackRecentAssignee("beta", companyId);
+    trackRecentAssignee("gamma", companyId);
+    trackRecentAssigneeUser("me", companyId);
+    trackRecentAssignee("removed", companyId);
+    trackRecentAssigneeUser("lee", "company-2");
+
+    const otherAgents = Array.from({ length: 200 }, (_, index) => ({ id: `agent:team-${index}`, label: `Team agent ${index}` }));
+    const otherPeople = Array.from({ length: 60 }, (_, index) => ({ id: `user:team-${index}`, label: `Team member ${index}` }));
+    const roster = [
+      { id: "user:me", label: "Me" },
+      { id: "user:lee", label: "Lee" },
+      { id: "user:older", label: "Pat" },
+      { id: "user:sam", label: "Sam" },
+      { id: "agent:alpha", label: "Alpha" },
+      { id: "agent:beta", label: "Beta" },
+      { id: "agent:delta", label: "Delta" },
+      { id: "agent:gamma", label: "Gamma" },
+      ...otherPeople,
+      ...otherAgents,
+    ];
+    const readBudget = 20 * roster.length;
+    let idReads = 0;
+    const options = roster.map(({ id, label }) => ({
+      label,
+      get id() {
+        if (++idReads > readBudget) throw new Error("Assignee picker exceeded its linear roster read budget");
+        return id;
+      },
+    }));
+    const creation = mode === "creation" ? {
+      value: "", onChange: vi.fn(), onSubmit: vi.fn(), submitLabel: "Create task",
+      onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
+    } : undefined;
+    const modelAgents = new Map<string, Agent>();
+    function Composer() {
+      const [assignee, setAssignee] = useState("agent:delta");
+      return <TaskChatComposer onAdd={vi.fn()} workMode="standard" enableReassign companyId={companyId}
+        creation={creation} currentAssigneeValue={assignee} reassignOptions={options} modelAgents={modelAgents}
+        onPendingAssigneeChange={creation ? (value) => setAssignee(value ?? "") : undefined} />;
+    }
+    try {
+      render(<QueryClientProvider client={client}><Composer /></QueryClientProvider>);
+      const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Select assignee"]')!;
+      const rows = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="Assignees"] [role="option"]'));
+      const order = () => rows().map((row) => row.querySelector<HTMLElement>("[data-assignee-identity]")?.dataset.assigneeIdentity ?? row.textContent);
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()).toEqual([
+        "user:me", "agent:gamma", "agent:beta", "user:sam", "agent:alpha", "agent:delta",
+        ...otherAgents.map(({ id }) => id), "user:lee", "user:older", ...otherPeople.map(({ id }) => id), "No assignee",
+      ]);
+
+      idReads = 0;
+      const current = rows().find((row) => row.getAttribute("aria-selected") === "true")!;
+      await act(async () => current.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("agent:delta");
+      if (creation) expect(creation.onRunSettingsChange).not.toHaveBeenCalled();
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()[0]).toBe("agent:delta");
+
+      idReads = 0;
+      const search = document.querySelector<HTMLInputElement>('[aria-label="Search assignees"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Lee");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(order()).toEqual(["user:lee"]);
+
+      idReads = 0;
+      await act(async () => rows()[0]!.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("user:lee");
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order().slice(0, 6)).toEqual(["user:lee", "agent:delta", "user:me", "agent:gamma", "agent:beta", "agent:alpha"]);
+    } finally {
+      render(<></>);
+      client.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows human avatars in assignee options and after selection", async () => {
     renderComposer({
       onAdd: vi.fn(),
@@ -2676,6 +2915,159 @@ describe("TaskChatComposer", () => {
       expect(onAdd).toHaveBeenCalledWith("Please outline the launch.", undefined, undefined, undefined, expect.any(String), { model: "gpt-6-astra", effort: "high", fast: false });
     } finally {
       render(<></>); client.clear(); catalog.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores the last model and effort in a fresh task composer for the same agent", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const availableModels = [
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+    ];
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue(availableModels);
+    let client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "task-agent", name: "Mira", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" } } as unknown as Agent;
+    const otherAgent = { ...agent, id: "other-agent", name: "Tess" };
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    function Draft({ assignee = agent, initialSettings = null, overrides }: {
+      assignee?: Agent;
+      initialSettings?: ComposerRunSettings | null;
+      overrides?: IssueAssigneeAdapterOverrides;
+    }) {
+      const [settings, setSettings] = useState(initialSettings);
+      const value = `agent:${assignee.id}`;
+      return <TaskChatComposer companyId="task-company" workMode="standard" enableReassign
+        currentAssigneeValue={value} modelAgents={new Map([[assignee.id, assignee]])}
+        assigneeAdapterOverrides={overrides}
+        reassignOptions={[{ id: value, label: assignee.name }]}
+        creation={{
+          value: "Start a task", onChange: vi.fn(), onSubmit, submitLabel: "Create task",
+          onSelectFiles: vi.fn(), runSettings: settings, onRunSettingsChange: setSettings,
+        }} />;
+    }
+    const paint = (key: string, props?: ComponentProps<typeof Draft>) =>
+      render(<QueryClientProvider client={client}><Draft key={key} {...props} /></QueryClientProvider>);
+    const paintConversation = () =>
+      render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+        <TaskChatComposer onAdd={onAdd} conversationMode companyId="task-company" workMode="standard"
+          currentAssigneeValue={`agent:${agent.id}`} modelAgents={new Map([[agent.id, agent]])}
+          reassignOptions={[{ id: `agent:${agent.id}`, label: agent.name }]} />
+      </CoordinatorPresentation.Provider></QueryClientProvider>);
+    const click = async (selector: string) =>
+      act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+    const chooseModel = async (label: string) => {
+      await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Choose exact model"]');
+      const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+        .find((item) => item.textContent?.startsWith(label))!;
+      await act(async () => option.click());
+    };
+    const resetCatalog = () => {
+      render(<></>);
+      client.clear();
+      client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    };
+    const waitForEffort = () => vi.waitFor(async () => {
+      await flushAsync();
+      expect(container.querySelector('[aria-label="Select model and effort"]')?.textContent).toContain("High");
+    });
+    try {
+      paint("first");
+      await flushAsync();
+      await chooseModel("Claude Sonnet 4.6");
+      const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(range, "3");
+        range.dispatchEvent(new Event("change", { bubbles: true }));
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      expect(getLastComposerEffort("task-company")).toBe("high");
+      resetCatalog();
+      paintConversation();
+      await waitForEffort();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("Claude Sonnet 4.5");
+      typeText("Continue the conversation");
+      await act(async () => sendButton().click());
+      expect(onAdd).toHaveBeenLastCalledWith("Continue the conversation", undefined, undefined, undefined,
+        expect.any(String), { model: null, effort: "high", fast: false });
+
+      paint("other", { assignee: otherAgent });
+      await waitForEffort();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("Claude Sonnet 4.5");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      resetCatalog();
+      let finishDiscovery!: (models: typeof availableModels) => void;
+      catalog.mockImplementation(() => new Promise((resolve) => { finishDiscovery = resolve; }));
+      paint("second");
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
+      paint("inherited", { overrides: { adapterConfig: { model: "claude-sonnet-4-5" } } });
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-5");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
+      const explicit = { model: "claude-sonnet-4-5", effort: "low", fast: false };
+      paint("recovered", { initialSettings: explicit });
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", explicit);
+
+      paint("pending-model-choice");
+      await chooseModel("Use agent default");
+      expect(document.querySelector('[data-testid="selected-effort"]')).toBeNull();
+      await act(async () => finishDiscovery(availableModels));
+      await vi.waitFor(async () => {
+        await flushAsync();
+        expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High");
+      });
+
+      resetCatalog();
+      catalog.mockImplementation(() => new Promise(() => {}));
+      paint("reload-before-discovery");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      resetCatalog();
+      catalog.mockResolvedValue(availableModels);
+      paint("after-pending-model-choice");
+      await waitForEffort();
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: null, effort: "high", fast: false });
+
+      await chooseModel("Claude Sonnet 4.6");
+
+      resetCatalog();
+      catalog.mockResolvedValue(availableModels.slice(1));
+      paint("limited-catalog");
+      await flushAsync();
+      expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent).toBe("claude-sonnet-4-6");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", { model: "claude-sonnet-4-6", effort: "high", fast: false });
+
+      paint("reset");
+      await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Reset to agent default"]');
+      expect(getLastComposerEffort("task-company")).toBeNull();
+      paint("after-reset");
+      await act(async () => sendButton().click());
+      expect(onSubmit).toHaveBeenLastCalledWith("Start a task", "standard", null);
+
+      catalog.mockResolvedValue(availableModels);
+      paintConversation();
+      await flushAsync();
+      typeText("Continue with defaults");
+      await act(async () => sendButton().click());
+      expect(onAdd.mock.calls.at(-1)?.slice(5)).toEqual([]);
+    } finally {
+      render(<></>);
+      client.clear();
+      catalog.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 
@@ -2979,6 +3371,71 @@ describe("TaskChatComposer", () => {
 
       expect(editable().textContent).toBe("Preserved draft with **markdown**");
       expect(container.textContent).not.toContain("Write instead");
+    });
+
+    it("collapses the takeover to its header and expands it again without losing the draft answer", async () => {
+      const onSubmit = vi.fn();
+      renderComposer({
+        onAdd: vi.fn(),
+        workMode: "standard",
+        takeover: {
+            id: "collapsible-question",
+            label: "Questions",
+            pendingCount: 1,
+            inlineSkip: true,
+            content: (
+              <QuestionForm
+                id="collapsible-question"
+                questionSet={{
+                  schema: "paperclip.question_set.v1",
+                  questions: [
+                    {
+                      id: "approach",
+                      prompt: "Which approach?",
+                      required: true,
+                      answerMode: "single_select",
+                      options: [
+                        { id: "a", label: "Option one" },
+                        { id: "b", label: "Option two" },
+                      ],
+                    },
+                  ],
+                }}
+                onSubmit={onSubmit}
+              />
+            ),
+            onDismiss: vi.fn(),
+            onSkip: vi.fn(),
+          },
+      });
+
+      const body = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]');
+      const header = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]');
+      const optionTwo = () =>
+        Array.from(container.querySelectorAll<HTMLElement>('[role="radio"]')).find((el) =>
+          el.textContent?.includes("Option two"),
+        );
+      expect(body()?.classList.contains("hidden")).toBe(false);
+      flushSync(() => optionTwo()?.click());
+      await flushAsync();
+      expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
+
+      const collapse = header()?.querySelector<HTMLButtonElement>('button[aria-label="Collapse Questions"]');
+      expect(collapse?.getAttribute("aria-expanded")).toBe("true");
+      flushSync(() => collapse?.click());
+
+      expect(body()?.classList.contains("hidden")).toBe(true);
+      expect(body()?.textContent).toContain("Which approach?");
+      expect(header()?.textContent).toContain("Questions");
+      const expand = header()?.querySelector<HTMLButtonElement>('button[aria-label="Expand Questions"]');
+      expect(expand?.getAttribute("aria-expanded")).toBe("false");
+      expect(header()?.querySelector('button[aria-label="Dismiss Questions"]')).not.toBeNull();
+
+      flushSync(() => expand?.click());
+      await flushAsync();
+      expect(body()?.classList.contains("hidden")).toBe(false);
+      expect(optionTwo()?.getAttribute("aria-checked")).toBe("true");
+      expect(onSubmit).not.toHaveBeenCalled();
     });
 
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {

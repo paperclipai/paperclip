@@ -13,13 +13,14 @@ const sourceRoot = path.resolve(here, "..");
 const TERMINAL_STATE_READ = /runTerminalState|turnTerminalState|prp(Run|Turn)TerminalState|\{terminal,|->'terminal'/;
 
 const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: string]> = [
-  ["services/task-interruption-presentation.ts", "and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'", "runner session checkpoint, not a stored result"],
+  ["services/task-interruption-loaders.ts", "and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'", "runner session checkpoint, not a stored result"],
   ["services/chat-channels/failed-run-retry.ts", "terminal.turnTerminalState !== \"completed\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/chat-channels/failed-run-retry.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/chat-channels/failed-run-retry.ts", "nativeEffectiveTerminal(accepted?.resultJson, { ...(accepted?.resultJson.terminal as Record<string, unknown> | undefined) }).runTerminalState === \"failed\";", "reads the effective outcome (accepted outcome applied)"],
   ["services/recovery/service.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/recovery/service.ts", "terminal.turnTerminalState !== \"completed\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/native-runtime/native-task-session-publication.ts", "return snapshot.goal == null && snapshot.semanticResult != null && snapshot.terminal?.runTerminalState === \"succeeded\"", "runner session snapshot; a turn that failed is not published for resume, so the next turn starts from saved context"],
+  ["services/native-runtime/native-stopped-session-publication.ts", "|| record(snapshot.terminal).runTerminalState !== \"cancelled\" || snapshot.activeTurnId !== null", "runner session checkpoint, not a stored result; a stopped run has none"],
   ["services/native-runtime/status-decision-committer.ts", "terminal.schema !== \"paperclip.prp.terminal.v1\" || terminal.runTerminalState !== \"succeeded\" || terminal.turnTerminalState !== \"completed\" || terminal.reportedWorkDisposition !== \"yielded\") throw new NativeStatusRaceError();", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/native-runtime/status-decision-committer.ts", "terminal.runTerminalState !== \"succeeded\" || terminal.turnTerminalState !== \"completed\" ||", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-board-response-wait.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
