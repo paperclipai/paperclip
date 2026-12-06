@@ -26,6 +26,8 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
+import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -62,6 +64,19 @@ export type RetainedSourceFallbackResult = { kind: "continued" | "settled" } | {
 export function isUnverifiableSourceFailure(failure: SystemRecoveryState["failure"] | null | undefined) {
   return Boolean(failure && (UNVERIFIABLE_SOURCE_CODES as readonly string[]).includes(failure.code)
     && (PERMANENT_SOURCE_RETRY_CLASSES as readonly string[]).includes(failure.retryClass));
+}
+
+// A source run that failed this way fails again on the same setup. The retry
+// scheduler already refuses to repeat these failures, so recovery must not
+// restart the task either; the hold waits for an operator fix and Retry.
+const TERMINAL_SOURCE_RUN_FAILURE_CODES = [
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+  NATIVE_SANDBOX_DISK_FULL,
+  "provider_tool_definition_invalid",
+] as const;
+
+export function isTerminalSourceRunFailure(errorCode: string | null | undefined) {
+  return Boolean(errorCode && (TERMINAL_SOURCE_RUN_FAILURE_CODES as readonly string[]).includes(errorCode));
 }
 
 /** Text the agent receives with its continuation. It names no person who must act. */
@@ -118,6 +133,7 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
     || !retainedHoldFallbackEligible(action.evidence, system)) return refuse("not_unverifiable_source_hold");
   if (run.runtimeMode !== "native" || !terminal.includes(run.status) || !run.finishedAt
     || (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issue.id) return refuse("source_run_not_terminal");
+  if (isTerminalSourceRunFailure(run.errorCode)) return refuse("source_run_terminal_failure");
   // No second executor: the source run, its controller and its finalizer have stopped.
   if (adapterExecutionControls.has(run.id) || (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())
     || coordinator?.leaseOwner || coordinator?.failureDetail?.successorRunId) return refuse("execution_not_stopped");
