@@ -4426,9 +4426,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const breadcrumbStatusKey = breadcrumbStatus
     ? `${breadcrumbStatus}|${issue?.displayStatus ?? issueHeaderSeed?.displayStatus ?? ""}|${issue?.externalConversationState ?? ""}|${JSON.stringify(breadcrumbBlockerAttention ?? null)}`
     : "loading-task-status";
-  // The breadcrumb glyph doubles as a status picker (like the task header)
-  // once the full issue has loaded. A ref keeps the change handler stable so
-  // the memoized glyph does not re-render on every mutation-state change.
   const breadcrumbStatusEditable = Boolean(issue?.id);
   const breadcrumbStatusChangeRef = useRef<(status: string) => void>(() => {});
   const handleBreadcrumbStatusChange = useCallback(
