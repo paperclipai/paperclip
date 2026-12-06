@@ -167,6 +167,7 @@ import {
   feedbackService,
   applyManagedEnvironments,
   createManagedEnvironmentRecovery,
+  backfillLegacySkillVersions,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
   bootstrapExecutionPolicyFromEnv,
@@ -1219,6 +1220,27 @@ async function startServerWithDatabaseTeardown(
     })
     .catch((err) => {
       logger.error({ err }, "startup reconciliation of codex_local managed homes failed");
+    }));
+
+  const legacySkillBackfillAbort = new AbortController();
+  server.once("close", () => legacySkillBackfillAbort.abort());
+  void trackIdleWork(backfillLegacySkillVersions(db as any, { signal: legacySkillBackfillAbort.signal })
+    .then((legacySkillBackfill) => {
+      if (legacySkillBackfill.converted > 0) {
+        logger.info(
+          { converted: legacySkillBackfill.converted, scanned: legacySkillBackfill.scanned },
+          "Committed initial versions for legacy unversioned skills",
+        );
+      }
+      if (legacySkillBackfill.failed.length > 0) {
+        logger.warn(
+          { failedCount: legacySkillBackfill.failed.length, failedSkills: legacySkillBackfill.failed },
+          "Some legacy skills could not be converted automatically and still need repair",
+        );
+      }
+    })
+    .catch((err) => {
+      logger.error({ err }, "Startup legacy skill backfill failed");
     }));
 
   void trackIdleWork(reconcileBuiltInAgentsOnStartup(db as any)
