@@ -44,6 +44,19 @@ describe("healthFailureHttpStatus", () => {
     }
   });
 
+  it("answers a missing or refused OAuth client setup with 422, so it is not reported as a server crash", () => {
+    for (const code of [
+      "oauth_client_not_configured",
+      "oauth_client_registration_unavailable",
+      "oauth_manual_client_required",
+      "oauth_instance_client_endpoint_mismatch",
+    ]) {
+      const failure = sanitizeHttpFailure(new HttpError(422, "OAuth client message", { code }));
+      expect(failure).toEqual({ status: "error", message: "OAuth client message", code });
+      expect(healthFailureHttpStatus(failure)).toBe(422);
+    }
+  });
+
   it("preserves upstream MCP and OAuth failure codes with 502 status", () => {
     for (const code of [
       "mcp_remote_http_error",

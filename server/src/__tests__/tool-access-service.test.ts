@@ -12210,6 +12210,73 @@ describeEmbeddedPostgres("tool access service", () => {
     ).toHaveLength(2);
   });
 
+  it("answers a health check with 422 when the OAuth client a grant needs to refresh is no longer configured", async () => {
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "slack-client-id");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "slack-client-secret");
+    const company = await createCompany(db);
+    const userId = `oauth-client-missing-${randomUUID()}`;
+    await grantBoardUser(db, company.id, userId, [], "owner");
+    const service = createTestToolAccessService(db);
+    const actor = { actorType: "user" as const, actorId: userId };
+    const connected = await service.connectGalleryApp(
+      company.id,
+      { galleryKey: "slack", name: "OAuth client removed", grantKind: "user" },
+      actor,
+    );
+    const started = await service.startOAuth(company.id, connected.connectionId, {
+      redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+      actor,
+      subjectUserId: userId,
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const href = String(url);
+      if (href === "https://slack.com/api/oauth.v2.user.access") {
+        return mcpHttpResponse(oauthToken("personal-access-token", "personal-refresh-token"));
+      }
+      if (href === "https://mcp.slack.com/mcp") {
+        return mcpHttpResponse(catalogResponse([{ name: "search_messages", annotations: { readOnlyHint: true } }]));
+      }
+      throw new Error(`unexpected fetch ${href}`);
+    });
+    await service.completeOAuthCallback({
+      state: new URL(started.authorizationUrl).searchParams.get("state")!,
+      code: "personal-code",
+      redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+      actor,
+    });
+    const [grant] = await db
+      .select()
+      .from(connectionGrants)
+      .where(and(eq(connectionGrants.connectionId, connected.connectionId), eq(connectionGrants.subjectUserId, userId)));
+    await db
+      .update(connectionGrants)
+      .set({
+        providerTenant: {
+          ...(grant.providerTenant ?? {}),
+          oauth: { ...(grant.providerTenant?.oauth ?? {}), accessTokenExpiresAt: "2000-01-01T00:00:00.000Z" },
+        },
+      })
+      .where(eq(connectionGrants.id, grant.id));
+    // The server no longer has the sign-in app the grant was issued with.
+    vi.unstubAllEnvs();
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", undefined);
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_CLIENT_ID", undefined);
+    fetchMock.mockClear();
+
+    await expect(service.checkHealth(connected.connectionId, { actorType: "system", actorId: "health-check" }))
+      .rejects.toMatchObject({
+        status: 422,
+        message: "OAuth client id is not configured for slack",
+        details: { code: "oauth_client_not_configured" },
+      });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+    expect(connection).toMatchObject({
+      healthStatus: "error",
+      healthMessage: "OAuth client id is not configured for slack",
+    });
+  });
+
   // A refresh has no fresh authorization request, so the standing grant is the baseline the
   // provider's response is judged against. A provider that widens at refresh must not be able
   // to do it quietly.
