@@ -590,6 +590,59 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("bounds database reads for a deep native search page", async () => {
+    const ids = Array.from({ length: 2048 }, (_, index) =>
+      `10000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`);
+    const deniedChannelId = randomUUID();
+    await db.insert(channels).values({ id: deniedChannelId, companyId, path: "search-restricted", visibility: "private" });
+    const firstReadable = ids[2035]!;
+    const lastReadable = ids[2047]!;
+    for (let start = 0; start < ids.length; start += 512) {
+      await db.insert(issues).values(ids.slice(start, start + 512).map(id => {
+        const restricted = id > ids[2000]! && id < firstReadable;
+        return {
+          id, companyId, title: "Older inventory task",
+          identifier: id === lastReadable ? "RNT-2048" : null,
+          description: id === lastReadable ? `Key %_ ${"a".repeat(1200)} past-preview` : "native-search-probe ".repeat(60),
+          status: "done", createdAt: new Date("2024-01-01T00:00:00Z"),
+          channelId: restricted ? deniedChannelId : null,
+          hiddenAt: id > firstReadable && id < lastReadable ? new Date("2025-01-01T00:00:00Z") : null,
+        };
+      }));
+    }
+    const observed = createDb(temporary!.connectionString);
+    const now = Date.now(), events: Array<Record<string, unknown>> = [];
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(observed, { issues }, capture);
+    try {
+      const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId });
+      const search = (arguments_: Record<string, unknown>) =>
+        authority.execute({ tool: "search_tasks", callId: randomUUID(), arguments: arguments_ });
+      expect(await search({ query: "OLDER INVENTORY", statuses: ["done"], cursor: ids[2000], limit: 1 })).toMatchObject({
+        tasks: [{ id: firstReadable }], returnedCount: 1, hasMore: true, nextCursor: firstReadable,
+      });
+      capture.flush();
+      const reads = events.filter(event => event.table === "issues" && event.operation === "select");
+      expect(reads.length).toBeGreaterThan(0);
+      expect(reads.reduce((rows, event) => rows + Number(event.rows), 0)).toBeLessThan(100);
+      expect(await search({ query: "OLDER INVENTORY", statuses: ["done"], cursor: firstReadable, limit: 1 })).toMatchObject({
+        tasks: [{ id: lastReadable }], returnedCount: 1, hasMore: false, nextCursor: null,
+      });
+      for (const query of ["rnt-2048", "inventory task key %_", "Key", "%_"]) {
+        expect(await search({ query, limit: 1 })).toMatchObject({
+          tasks: [{ id: lastReadable }], returnedCount: 1, hasMore: false,
+        });
+      }
+      expect(await search({ query: "past-preview" })).toMatchObject({ tasks: [], hasMore: false });
+      expect(await search({ query: "rnt-2048", statuses: [" done ", "done,blocked"] })).toMatchObject({ tasks: [] });
+    } finally {
+      capture.flush();
+      await observed.$client.end();
+      await db.delete(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids)));
+      await db.delete(channels).where(eq(channels.id, deniedChannelId));
+    }
+  });
+
   it("returns public task URLs from the current claimed origin in context and search results", async () => {
     const origin = vi.spyOn(cloudIdentity, "runtimeCanonicalOrigin").mockReturnValue("https://board.example");
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });

@@ -4985,6 +4985,36 @@ function withActiveRuns(
   }));
 }
 
+const nativeSearchTaskSelect = {
+  id: issues.id,
+  companyId: issues.companyId,
+  identifier: issues.identifier,
+  title: issues.title,
+  titleNeedsGeneration: issues.titleNeedsGeneration,
+  description: issueListSelect.description,
+  status: issues.status,
+  statusVersion: issues.statusVersion,
+  priority: issues.priority,
+  workMode: issues.workMode,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  executionRunId: issues.executionRunId,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
+  monitorLastTriggeredAt: issues.monitorLastTriggeredAt,
+  monitorAttemptCount: issues.monitorAttemptCount,
+  monitorNotes: issues.monitorNotes,
+  monitorScheduledBy: issues.monitorScheduledBy,
+  executionPolicy: issueListSelect.executionPolicy,
+  executionState: issueListSelect.executionState,
+  parentId: issues.parentId,
+  projectId: issues.projectId,
+  goalId: issues.goalId,
+  channelId: issues.channelId,
+  kvLabels: issues.kvLabels,
+  resultSchemaRef: issues.resultSchemaRef,
+  schemaBlocks: issues.schemaBlocks,
+};
+
 async function userCommentStatsForIssues(
   dbOrTx: any,
   companyId: string,
@@ -8181,6 +8211,39 @@ export function issueService(db: Db) {
     clearExecutionRunIfTerminal,
     clearCheckoutRunIfTerminal,
     addStopRelayCommentIfNeeded,
+
+    listNativeSearchBatch: async (companyId: string, filters: {
+      readCondition: SQL<boolean>;
+      includeChannelScope: boolean;
+      statuses: string[];
+      afterId: string | null;
+      query: string;
+      limit: number;
+    }) => {
+      const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
+      const { condition: scopeCondition } = surfaceScopeCondition({ companyId, scope });
+      // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
+      // candidates so the caller can apply the existing JavaScript case fold.
+      const asciiQuery = /^[\x01-\x7f]+$/.test(filters.query);
+      const text = sql`(coalesce(${issues.identifier}, 'null') || ' ' || ${issues.title} || ' ' ||
+        coalesce(left(${issues.description}, ${ISSUE_LIST_DESCRIPTION_MAX_CHARS}), ''))`;
+      const rows = await db.select(nativeSearchTaskSelect).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        visibleIssueCondition(),
+        scopeCondition,
+        filters.includeChannelScope ? undefined : nonIdleSlackIssueCondition(),
+        nonPluginOperationIssueCondition(),
+        filters.readCondition,
+        filters.statuses.length ? inArray(issues.status, filters.statuses) : undefined,
+        filters.afterId ? gt(issues.id, filters.afterId) : undefined,
+        asciiQuery ? sql`(octet_length(convert_to(${text}, 'UTF8')) <> char_length(${text})
+          OR strpos(lower(${text} COLLATE "C"), ${filters.query}) > 0)` : undefined,
+      )).orderBy(asc(issues.id)).limit(filters.limit);
+      return rows.map(row => ({
+        ...row,
+        description: decodeDatabaseTextPreview(row.description, ISSUE_LIST_DESCRIPTION_MAX_CHARS),
+      }));
+    },
 
     unreadInboxIssueIds: async (companyId: string, userId: string, readCondition: SQL<boolean>) => {
       // Rank the visible Mine set before counting unread, just like the inbox.
