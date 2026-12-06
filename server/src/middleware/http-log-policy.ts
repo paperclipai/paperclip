@@ -57,9 +57,14 @@ export type SecretSensitiveRouteFamily =
   | "mcp_oauth"
   | "api_mcp"
   | "chat_endpoint_setup"
-  | "local_ai_login_code";
+  | "local_ai_login_code"
+  | "app_credentials"
+  | "mcp_import";
 
 const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteFamily, RegExp]> = [
+  ["app_credentials", /^\/api\/companies\/[^/]+\/tools\/apps\/connect\/?$/i],
+  ["app_credentials", /^\/api\/tool-connections\/[^/]+\/reconnect\/?$/i],
+  ["mcp_import", /^\/api\/companies\/[^/]+\/tools\/mcp\/import-json\/?$/i],
   ["voice_sessions", /^\/api\/companies\/[^/]+\/voice-sessions(?:\/|$)/],
   ["mcp_oauth", /^\/mcp\/(?:oauth|paperclip)(?:\/|$)/],
   ["api_mcp", /^\/api\/mcp(?:\/|$)/],
@@ -188,7 +193,7 @@ export function secretSensitiveRouteFamily(
   if (/^\/api\/chat-endpoints\/[^/]+\/slack(?:\/|$)/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "chat_endpoint_slack";
   if (/^\/api\/companies\/[^/]+\/ai-connections\/local\/attempts\/[^/]+\/code(?:\/|$)/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "local_ai_login_code";
   if (!SECRET_SENSITIVE_HTTP_METHODS.has(method.toUpperCase())) return null;
-  const pathname = normalizePath(url);
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
   return SECRET_SENSITIVE_HTTP_PATHS.find(([, pattern]) => pattern.test(pathname))?.[0] ?? null;
 }
 
