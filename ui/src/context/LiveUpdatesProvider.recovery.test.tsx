@@ -685,7 +685,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(construct).toHaveBeenCalledTimes(attemptsAtUnmount);
   });
 
-  it("skips the 1s duplicate refetch wave on fresh initial socket open while still reconciling per-entity queries and genuine reconnects", async () => {
+  it("skips the 1s duplicate refetch wave (including bootstrap queries) on fresh initial socket open, calms background attention/inbox noise, and still reconciles direct actions and genuine reconnects", async () => {
     vi.stubGlobal("WebSocket", Socket);
     routeSelection.pathname = "/DEMO/issues";
     routeSelection.search = "?view=mine";
@@ -700,6 +700,10 @@ describe("LiveUpdatesProvider connection recovery", () => {
     const agentsRead = vi.fn(async () => [{ id: "agent-1", name: "Agent 1", status: "running" }]);
     const liveRunsRead = vi.fn(async () => [{ id: "run-1", status: "running", agentId: "agent-1", issueId: "task-1" }]);
     const attentionSummaryRead = vi.fn(async () => ({ deskBadgeCount: 0 }));
+    const boardAccessRead = vi.fn(async () => ({ userId: "viewer", isInstanceAdmin: false, companyIds: ["company-1"] }));
+    const companiesRead = vi.fn(async () => ({ companies: [{ id: "company-1" }], unauthorized: false }));
+    const primaryAgentRead = vi.fn(async () => ({ primaryAgentId: "agent-1", initialized: true }));
+    const cloudInferenceRead = vi.fn(async () => ({ status: "active" }));
     const detailRead = vi.fn(async () => ({ id: "task-1", title: "Task 1" }));
 
     function WarmReloadPage() {
@@ -708,6 +712,10 @@ describe("LiveUpdatesProvider connection recovery", () => {
       useQuery({ queryKey: queryKeys.agents.list("company-1"), queryFn: agentsRead });
       useQuery({ queryKey: queryKeys.liveRuns("company-1"), queryFn: liveRunsRead });
       useQuery({ queryKey: [...queryKeys.attention("company-1"), "viewer", "summary"], queryFn: attentionSummaryRead });
+      useQuery({ queryKey: [...queryKeys.access.currentBoardAccess, "viewer"], queryFn: boardAccessRead });
+      useQuery({ queryKey: queryKeys.companies.list("viewer"), queryFn: companiesRead });
+      useQuery({ queryKey: queryKeys.primaryAgent.mine("company-1", "viewer"), queryFn: primaryAgentRead });
+      useQuery({ queryKey: queryKeys.cloudInference.status("company-1"), queryFn: cloudInferenceRead });
       useQuery({ queryKey: queryKeys.issues.detail("task-1"), queryFn: detailRead });
       return <span>mounted</span>;
     }
@@ -721,53 +729,115 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(agentsRead).toHaveBeenCalledTimes(1);
     expect(liveRunsRead).toHaveBeenCalledTimes(1);
     expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+    expect(boardAccessRead).toHaveBeenCalledTimes(1);
+    expect(companiesRead).toHaveBeenCalledTimes(1);
+    expect(primaryAgentRead).toHaveBeenCalledTimes(1);
+    expect(cloudInferenceRead).toHaveBeenCalledTimes(1);
     expect(detailRead).toHaveBeenCalledTimes(1);
 
-    // 500ms later, initial healthy socket opens and receives a generic event right away.
+    // 500ms later, initial healthy socket opens and receives background company events right away.
     await act(async () => vi.advanceTimersByTimeAsync(500));
     await act(async () => Socket.instances[0].onopen?.());
-    await act(async () => Socket.instances[0].onmessage?.({
-      data: JSON.stringify({
-        id: 1,
-        companyId: "company-1",
-        type: "activity.logged",
-        createdAt: new Date().toISOString(),
-        payload: { entityType: "issue", entityId: "other-1", action: "issue.updated", actorType: "agent", actorId: "agent-1" },
-      }),
-    }));
+    const sendWs = async (event: Record<string, unknown>) => {
+      await act(async () => Socket.instances[0].onmessage?.({ data: JSON.stringify(event) }));
+    };
+    await sendWs({
+      id: 1,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: false,
+      payload: { entityType: "issue", entityId: "other-1", action: "issue.updated", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+    });
+    await sendWs({
+      id: 2,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: false,
+      payload: { entityType: "issue", entityId: "other-2", action: "issue.status_decision_recorded", actorType: "system", actorId: "native-status-committer", recentSubtaskParentIds: [] },
+    });
+    await sendWs({
+      id: 3,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: false,
+      payload: { entityType: "issue", entityId: "other-3", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+    });
+    await sendWs({
+      id: 4,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      payload: { entityType: "approval", entityId: "app-1", action: "approval.created", actorType: "agent", actorId: "agent-1" },
+    });
     await act(async () => vi.advanceTimersByTimeAsync(1_000));
 
-    // Zero duplicate wave on freshly booted company lists & off-surface attention summary.
+    // Zero duplicate wave on freshly booted company lists, bootstrap metadata, and off-surface attention summary.
     expect(inboxMineRead).toHaveBeenCalledTimes(1);
     expect(summariesRead).toHaveBeenCalledTimes(1);
     expect(agentsRead).toHaveBeenCalledTimes(1);
     expect(liveRunsRead).toHaveBeenCalledTimes(1);
     expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+    expect(boardAccessRead).toHaveBeenCalledTimes(1);
+    expect(companiesRead).toHaveBeenCalledTimes(1);
+    expect(primaryAgentRead).toHaveBeenCalledTimes(1);
+    expect(cloudInferenceRead).toHaveBeenCalledTimes(1);
     // Per-entity detail query still reconciles on initial healthy open.
     expect(detailRead).toHaveBeenCalledTimes(2);
 
-    // Direct attention event refreshes attention/summary immediately (300ms fast lane).
-    await act(async () => Socket.instances[0].onmessage?.({
-      data: JSON.stringify({
-        id: 2,
+    // 30s of unrelated comment/update chatter does not fire 10s inbox/mine refetches or burst attention/summary.
+    for (let i = 0; i < 6; i += 1) {
+      await sendWs({
+        id: 10 + i,
         companyId: "company-1",
         type: "activity.logged",
         createdAt: new Date().toISOString(),
-        payload: { entityType: "approval", entityId: "app-1", action: "approval.created", actorType: "agent", actorId: "agent-1" },
-      }),
-    }));
+        toastEligible: false,
+        payload: { entityType: "issue", entityId: `unrelated-${i}`, action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    }
+    expect(inboxMineRead).toHaveBeenCalledTimes(1);
+    expect(attentionSummaryRead).toHaveBeenCalledTimes(1);
+
+    // Direct user attention mutation refreshes attention/summary immediately (300ms fast lane).
+    await sendWs({
+      id: 20,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      payload: { entityType: "company", action: "inbox.dismissed" },
+    });
     await act(async () => vi.advanceTimersByTimeAsync(350));
     expect(attentionSummaryRead).toHaveBeenCalledTimes(2);
 
-    // Genuine disconnect + reconnect still reconciles every active query.
+    // Viewer-relevant task mention refreshes inbox/mine promptly (300ms leading edge once quiet >=10s).
+    await sendWs({
+      id: 21,
+      companyId: "company-1",
+      type: "activity.logged",
+      createdAt: new Date().toISOString(),
+      toastEligible: true,
+      payload: { entityType: "issue", entityId: "mentioned-1", action: "issue.comment_added", actorType: "agent", actorId: "agent-1", recentSubtaskParentIds: [] },
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(350));
+    expect(inboxMineRead).toHaveBeenCalledTimes(2);
+
+    // Genuine disconnect + reconnect still reconciles every active query (including bootstrap reads).
     await act(async () => Socket.instances[0].onclose?.());
     await act(async () => vi.advanceTimersByTimeAsync(1_001));
     await act(async () => Socket.instances.at(-1)?.onopen?.());
     await act(async () => vi.advanceTimersByTimeAsync(10));
-    expect(inboxMineRead).toHaveBeenCalledTimes(2);
+    expect(inboxMineRead).toHaveBeenCalledTimes(3);
     expect(summariesRead).toHaveBeenCalledTimes(2);
     expect(agentsRead).toHaveBeenCalledTimes(2);
     expect(liveRunsRead).toHaveBeenCalledTimes(2);
     expect(attentionSummaryRead).toHaveBeenCalledTimes(3);
+    expect(boardAccessRead).toHaveBeenCalledTimes(2);
+    expect(companiesRead).toHaveBeenCalledTimes(2);
+    expect(primaryAgentRead).toHaveBeenCalledTimes(2);
+    expect(cloudInferenceRead).toHaveBeenCalledTimes(2);
   });
 });

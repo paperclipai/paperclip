@@ -275,13 +275,23 @@ export function projectRoutes(db: Db) {
   }
 
   async function filterProjectsForActor<T extends { id: string; companyId: string }>(req: Request, rows: T[]) {
-    const decisions = await Promise.all(rows.map((project) =>
-      access.decide({
-        actor: req.actor,
-        action: "project:read",
-        resource: { type: "project", companyId: project.companyId, projectId: project.id },
-      })
-    ));
+    if (rows.length === 0) return [];
+    const resources = rows.map((project) => ({
+      type: "project" as const,
+      companyId: project.companyId,
+      projectId: project.id,
+    }));
+    const decisions = typeof access.decideReads === "function"
+      ? await access.decideReads(req.actor, resources)
+      : await Promise.all(
+          resources.map((resource) =>
+            access.decide({
+              actor: req.actor,
+              action: "project:read",
+              resource,
+            }),
+          ),
+        );
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
