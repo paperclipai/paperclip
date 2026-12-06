@@ -1860,6 +1860,19 @@ function emit(
   payload: Record<string, unknown>,
   eventTurnId: string | null = turnId,
 ): boolean {
+  if (!outputFailed && isCoalescibleDelta(eventType, payload) && stdoutBackedUp()) {
+    return holdDelta(eventTurnId, payload);
+  }
+  releaseHeldDelta();
+  return writeEvent(runId, eventTurnId, eventType, payload);
+}
+
+function writeEvent(
+  eventRunId: string | null,
+  eventTurnId: string | null,
+  eventType: AcpxSidecarEvent["eventType"],
+  payload: Record<string, unknown>,
+): boolean {
   if (sequence >= Number.MAX_SAFE_INTEGER) {
     throw new Error("ACPX sidecar event sequence exhausted");
   }
@@ -1867,13 +1880,102 @@ function emit(
     protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION,
     sequence: sequence + 1,
     eventType,
-    runId,
+    runId: eventRunId,
     turnId: eventTurnId,
     payload,
   });
   // A dropped frame never entered the stream and must not consume an identity.
   if (accepted) sequence++;
   return accepted;
+}
+
+const DELTA_COALESCE_BACKLOG_BYTES = 64 * 1024;
+const DELTA_COALESCE_MAX_CODE_POINTS = 2_000;
+const DELTA_COALESCE_RECHECK_MS = 250;
+const COALESCIBLE_DELTA_KEYS = new Set(["type", "text", "stream", "tag", "messageId"]);
+type HeldDelta = {
+  runId: string | null;
+  turnId: string | null;
+  payload: Record<string, unknown> & { text: string };
+  codePoints: number;
+};
+let heldDelta: HeldDelta | null = null;
+let heldDeltaTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isCoalescibleDelta(
+  eventType: AcpxSidecarEvent["eventType"],
+  payload: Record<string, unknown>,
+): payload is Record<string, unknown> & { text: string } {
+  return eventType === "runtime.event"
+    && (payload.type === "thinking" || payload.type === "text_delta")
+    && typeof payload.text === "string"
+    && Object.keys(payload).every((key) => COALESCIBLE_DELTA_KEYS.has(key));
+}
+
+function stdoutBackedUp(): boolean {
+  return process.stdout.writableLength >= DELTA_COALESCE_BACKLOG_BYTES;
+}
+
+function codePointCount(value: string): number {
+  let count = 0;
+  for (const _codePoint of value) count++;
+  return count;
+}
+
+function joinsSurrogatePair(left: string, right: string): boolean {
+  const last = left.charCodeAt(left.length - 1);
+  const first = right.charCodeAt(0);
+  return (last >= 0xd800 && last <= 0xdbff) || (first >= 0xdc00 && first <= 0xdfff);
+}
+
+function extendsHeldDelta(
+  eventTurnId: string | null,
+  payload: Record<string, unknown> & { text: string },
+  codePoints: number,
+): boolean {
+  const held = heldDelta;
+  return held !== null
+    && held.runId === runId
+    && held.turnId === eventTurnId
+    && held.payload.type === payload.type
+    && held.payload.stream === payload.stream
+    && held.payload.tag === payload.tag
+    && held.payload.messageId === payload.messageId
+    && held.codePoints + codePoints <= DELTA_COALESCE_MAX_CODE_POINTS
+    && !joinsSurrogatePair(held.payload.text, payload.text);
+}
+
+function holdDelta(
+  eventTurnId: string | null,
+  payload: Record<string, unknown> & { text: string },
+): boolean {
+  const codePoints = codePointCount(payload.text);
+  if (heldDelta !== null && extendsHeldDelta(eventTurnId, payload, codePoints)) {
+    heldDelta.payload.text += payload.text;
+    heldDelta.codePoints += codePoints;
+    return true;
+  }
+  releaseHeldDelta();
+  heldDelta = { runId, turnId: eventTurnId, payload: { ...payload }, codePoints };
+  scheduleHeldDeltaRelease();
+  return true;
+}
+
+function releaseHeldDelta(): boolean {
+  const held = heldDelta;
+  if (held === null) return true;
+  heldDelta = null;
+  return writeEvent(held.runId, held.turnId, "runtime.event", held.payload);
+}
+
+function scheduleHeldDeltaRelease(): void {
+  if (heldDeltaTimer !== null) return;
+  heldDeltaTimer = setTimeout(() => {
+    heldDeltaTimer = null;
+    if (heldDelta === null) return;
+    if (stdoutBackedUp() && !outputFailed) scheduleHeldDeltaRelease();
+    else releaseHeldDelta();
+  }, DELTA_COALESCE_RECHECK_MS);
 }
 
 function diagnostic(code: string, message: string): void {
@@ -1899,6 +2001,7 @@ function response(
 
 function writeFrame(value: AcpxSidecarEvent | AcpxSidecarResponse): boolean {
   if (outputFailed) return false;
+  if (heldDelta !== null) releaseHeldDelta();
   const line = stringifyAcpxSidecarFrame(value);
   const bytes = Buffer.byteLength(line);
   if (bytes > ACPX_SIDECAR_MAX_FRAME_BYTES) {
