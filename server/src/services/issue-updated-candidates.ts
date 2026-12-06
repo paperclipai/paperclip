@@ -105,24 +105,29 @@ export async function selectUpdatedCandidatePage(
   let seedRows: RankedCandidateRow[];
 
   if (probeLimit > pageWindow) {
-    // Narrow indexed filter: collect up to NARROW_INLINE_PROBE_LIMIT + 1
-    // matching rows, compute `seed_top`, and (when total matches <=
-    // NARROW_INLINE_PROBE_LIMIT) probe remaining rows with `created_at >
-    // t_cutoff` — all in ONE single PostgreSQL statement/snapshot so
-    // `whereClause` is never dropped and concurrent mutations cannot split
-    // seed vs inline-probe visibility.
+    // Narrow indexed filter: first apply `ORDER BY ... LIMIT probeLimit` in
+    // `narrow_limited` (preserving PostgreSQL's bounded Top-N heap sort when
+    // the filter uses a bitmap scan) before assigning `row_number()` in
+    // `narrow_raw`. `seed_top` and `inline_probed` then run inside the same
+    // statement/snapshot so `whereClause` is never dropped.
     const narrowRows = toArray<SeedRowRaw>(
       await db.execute(sql`
         WITH
-          narrow_raw AS MATERIALIZED (
+          narrow_limited AS MATERIALIZED (
             SELECT
               ${issues.id} AS id,
-              ${issues.updatedAt} AS updated_at,
-              row_number() OVER (ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC) AS rn
+              ${issues.updatedAt} AS updated_at
             FROM ${issues}
             WHERE ${whereClause}
             ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
             LIMIT ${probeLimit}
+          ),
+          narrow_raw AS MATERIALIZED (
+            SELECT
+              id,
+              updated_at,
+              row_number() OVER (ORDER BY updated_at DESC, id DESC) AS rn
+            FROM narrow_limited
           ),
           narrow_stats AS MATERIALIZED (
             SELECT count(*)::int AS total_cnt FROM narrow_raw
@@ -315,6 +320,12 @@ export async function selectUpdatedCandidatePage(
   // is materialized BEFORE the canonical UUID regex runs on the small distinct
   // `entity_id` set so PostgreSQL keeps accurate selectivity and uses
   // Bitmap Heap Scan + HashAggregate on `activity_log`.
+  //
+  // Consistency note: Query 1 (`seed_top`), Query 2 (delta scan), and Phase 2
+  // (`inArray(issues.id, pageIds)` hydration in `issueService.list`) execute
+  // under PostgreSQL's standard read-committed visibility without wrapping the
+  // read path in an extra `REPEATABLE READ` transaction round-trip. Concurrent
+  // deletes or visibility flips between phases are filtered safely by Phase 2.
   const seedIds = seedRows.map((row) => row.id);
   const extraMatched = toArray<{
     id: string;
