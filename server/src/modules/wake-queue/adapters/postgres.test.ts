@@ -1889,12 +1889,14 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       } finally { unsubscribe(); }
     });
 
-    it("keeps the run's stored redaction history when a coalesced wake replaces its context", async () => {
+    it("keeps the run's stored redaction history and AI connection when a coalesced wake replaces its context", async () => {
       const companyId = await seedCompany();
       const agentId = await seedAgent({ companyId });
       const history = {
         paperclipSecretRedactions: [{ fingerprintSha256: "a".repeat(64), material: { scheme: "synthetic" } }],
         paperclipOutputSecretRedactions: [{ fingerprintSha256: "b".repeat(64), material: { scheme: "synthetic" } }],
+        aiConnection: { connectionId: "connection-1", grantId: "grant-1", identity: "identity-1" },
+        aiCredentialHolder: "grant-1",
       };
       const runId = await seedRun({ companyId, agentId, status: "running", contextSnapshot: { taskKey: "issue-1", ...history } });
       await db.transaction(async (tx) => createWakeAdmissionWriter(tx, companyId).coalesceIntoActiveExecutionRun({
