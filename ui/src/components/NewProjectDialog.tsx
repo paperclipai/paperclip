@@ -4,7 +4,7 @@ import { PROJECT_COLORS, type Project, type ProjectRepository } from "@paperclip
 import { X } from "lucide-react";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
-import { projectsApi } from "../api/projects";
+import { projectsApi, type GitLabRepository } from "../api/projects";
 import { describeError } from "../api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { trackRecentProject } from "../lib/recent-projects";
@@ -14,6 +14,7 @@ import { QueryErrorState, useQueryView } from "./QueryView";
 import { NativeSelect } from "./ui/select";
 import { Button } from "./ui/button";
 import { ProjectRepositoryInput, repositoryOptionsKey } from "./ProjectRepositoryInput";
+import { GitLabProjectPicker } from "./GitLabProjectPicker";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 
 export function NewProjectDialog() {
@@ -30,6 +31,8 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const [color] = useState(() => PROJECT_COLORS[Math.floor(Math.random() * PROJECT_COLORS.length)]!);
   const [repos, setRepos] = useState<ProjectRepository[]>([]);
   const [connecting, setConnecting] = useState(false);
+  const [gitlab, setGitlab] = useState<GitLabRepository[]>([]);
+  const [creationKey] = useState(() => crypto.randomUUID());
   const input = useRef<HTMLInputElement>(null);
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null);
   const environments = useQuery({ queryKey: queryKeys.projects.environments(companyId), queryFn: () => projectsApi.environmentOptions(companyId), gcTime: 0 });
@@ -39,10 +42,11 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
   const onlyGroupRemains = options?.groups.length === 1 && Boolean(selectedEnvironmentId) && !groupOf(selectedEnvironmentId);
   const environmentId = onlyGroupRemains ? options?.defaultEnvironmentId : selectedEnvironmentId ?? options?.defaultEnvironmentId;
   const selectedGroup = groupOf(environmentId);
-  const environmentReady = Boolean(environmentView.kind !== "error" && options && (!options.error || selectedGroup) && (!options.groups.length || selectedGroup));
+  const gitlabStorageMismatch = gitlab.length > 0 && Boolean(selectedGroup?.storageProviderPluginId);
+  const environmentReady = !gitlabStorageMismatch && Boolean(environmentView.kind !== "error" && options && (!options.error || selectedGroup) && (!options.groups.length || selectedGroup));
 
   const create = useMutation({
-    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", repositoryIds: repos.map((repo) => repo.id), ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
+    mutationFn: () => projectsApi.create(companyId, { name: name.trim(), color, status: "planned", repositoryIds: repos.map(repo => repo.id), ...(gitlab.length ? { gitlabRepositoryIds: gitlab.map(repo => repo.id), idempotencyKey: creationKey, visibility: "private" } : {}), ...(selectedGroup ? { environmentId, expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId } : {}) }),
     onSuccess: async (project) => {
       trackRecentProject(project.id, companyId);
       void client.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
@@ -88,7 +92,12 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
           {environmentView.kind === "error" && <QueryErrorState error={environmentView.error} size="inline" action="load project environments"
             className="mb-3" onRetry={environmentView.retry} retrying={environmentView.isFetching} />}
           {options?.error && !selectedGroup && <p role="alert" className="mb-3 text-sm text-destructive">{options.error}</p>}
-          <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={setRepos} onConnect={() => setConnecting(true)} disabled={create.isPending} />
+          <div className="grid gap-2">
+            <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={setRepos} onConnect={() => setConnecting(true)} disabled={create.isPending} compactSourceButton={!selectedGroup?.storageProviderPluginId} />
+            {(!selectedGroup?.storageProviderPluginId || gitlab.length > 0) &&
+              <GitLabProjectPicker companyId={companyId} selected={gitlab} onChange={setGitlab} disabled={create.isPending} />}
+            {gitlabStorageMismatch && <p role="alert" className="text-sm text-destructive">Choose local workspace storage to include GitLab repositories.</p>}
+          </div>
         </div>
         {create.status === "error" && <p role="alert" className="px-5 pt-3 text-sm text-destructive">{describeError(create.error).body}</p>}
         <div className="flex shrink-0 justify-between gap-2 px-5 py-5">

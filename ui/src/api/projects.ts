@@ -21,12 +21,23 @@ function projectPath(id: string, companyId?: string, suffix = "") {
   return withCompanyScope(`/projects/${encodeURIComponent(id)}${suffix}`, companyId);
 }
 
+export type GitLabRepository = { id: string; fullName: string; defaultBranch: string; private: boolean };
+
 export const projectsApi = {
   environmentOptions: (companyId: string) => api.get<ProjectEnvironmentOptions>(`/companies/${companyId}/project-environments`),
   gitAuthorization: (id: string) => api.get<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization")),
   setGitAuthorization: (id: string, grantId: string | null) => api.put<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization"), { grantId }),
+  startGitLabOAuth: (companyId: string) =>
+    api.post<{ url: string }>(`/companies/${companyId}/gitlab-oauth/start`, {}),
+  gitlabRepositoryOptions: (companyId: string, search = "", page = 1) =>
+    api.get<{ enabled: boolean; connectRequired?: boolean; oauthEnabled?: boolean; repositories: GitLabRepository[]; hasNextPage: boolean }>(
+      `/companies/${companyId}/gitlab-project-repositories?${new URLSearchParams({ search, page: String(page) })}`,
+    ),
   repositoryOptions: (companyId: string) => api.get<ProjectRepositoryOptions>(`/companies/${companyId}/project-repositories`),
-  setRepositories: (id: string, repositoryIds: string[]) => api.put<Project>(projectPath(id, undefined, "/repositories"), { repositoryIds }),
+  setRepositories: (id: string, repositoryIds: string[], addGitlabRepositoryIds: string[] = []) =>
+    api.put<Project>(projectPath(id, undefined, "/repositories"), {
+      repositoryIds, ...(addGitlabRepositoryIds.length ? { addGitlabRepositoryIds } : {}),
+    }),
   list: (companyId: string, opts: { includeArchived?: boolean } = {}) => {
     const params = new URLSearchParams();
     if (opts.includeArchived) params.set("includeArchived", "true");
