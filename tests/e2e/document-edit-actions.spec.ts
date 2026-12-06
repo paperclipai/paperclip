@@ -53,6 +53,9 @@ for (const mode of ["classic", "desktop", "mobile"] as const) {
       const editable = frame.locator('[contenteditable="true"]').first();
       await expect(editable).toBeVisible();
       await expect(bar).toBeVisible();
+      await expect(frame.getByRole("radio", { name: "Bold", exact: true })).toBeVisible();
+      await expect(bar.getByRole("button", { name: "Download document", exact: true })).toBeVisible();
+      await expect(bar.getByRole("button", { name: "Return to preview", exact: true })).toBeVisible();
       const scroll = await editable.evaluate(el => {
         let viewport = el.parentElement;
         while (viewport && (!["auto", "scroll"].includes(getComputedStyle(viewport).overflowY)
@@ -90,38 +93,50 @@ for (const mode of ["classic", "desktop", "mobile"] as const) {
         else if (mode === "desktop") await page.keyboard.press("Meta+s");
         else await bar.getByRole("button", { name: "Save", exact: true }).click();
         await expect(bar.getByRole("status")).toHaveText("Saving…");
-        await expect(bar.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+        await expect(bar.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+        await expect(bar.getByRole("button", { name: "Return to preview", exact: true })).toBeEnabled();
       } finally {
         release();
       }
       await expect.poll(async () => (await json(await request.get(url))).body).toContain("Saved edit");
       await expect(bar.getByRole("status")).toHaveText("Saved");
+      await bar.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(editable).toBeVisible();
       expect(writes).toBe(1);
       await page.unroute(routeUrl => routeUrl.pathname === url);
 
       if (mobile) {
-        await editable.focus();
+        const downloading = page.waitForEvent("download", { timeout: 10000 });
+        await bar.getByRole("button", { name: "Download document", exact: true }).click();
+        const download = await downloading;
+        expect(download.suggestedFilename()).toBe("notes.md");
+        await editable.getByText("Paragraph 1.", { exact: true }).click();
         await page.keyboard.insertText("Discard this edit ");
-        const declined = page.waitForEvent("dialog");
+        await expect(editable).toContainText("Discard this edit");
+        const declined = page.waitForEvent("dialog", { timeout: 10000 });
         page.once("dialog", dialog => dialog.dismiss());
         await page.keyboard.press("Escape");
         expect((await declined).message()).toBe("Discard unsaved changes?");
         await expect(editable).toContainText("Discard this edit");
-        const accepted = page.waitForEvent("dialog");
+        const accepted = page.waitForEvent("dialog", { timeout: 10000 });
         page.once("dialog", dialog => dialog.accept());
         await page.keyboard.press("Escape");
         expect((await accepted).message()).toBe("Discard unsaved changes?");
         await expect(bar).toHaveCount(0);
         await expect(host!).toBeVisible();
         expect((await json(await request.get(url))).body).not.toContain("Discard this edit");
+        await frame.getByRole("button", { name: "Document actions", exact: true }).click();
+        await expect(page.getByRole("menuitem", { name: "Copy document", exact: true })).toBeVisible();
+        await page.keyboard.press("Escape");
       } else if (mode === "desktop") {
         const current = await json(await request.get(url));
         await json(await request.put(url, {
           data: { format: "markdown", body: current.body + "\n\nRemote edit", baseRevisionId: current.latestRevisionId },
         }));
-        const conflict = page.waitForResponse(response => new URL(response.url()).pathname === url && response.status() === 409);
-        await editable.focus();
+        const conflict = page.waitForResponse(response => new URL(response.url()).pathname === url && response.status() === 409, { timeout: 15000 });
+        await editable.getByText("Paragraph 1.", { exact: true }).click();
         await page.keyboard.insertText("Keep my local edit ");
+        await expect(editable).toContainText("Keep my local edit");
         await page.keyboard.press("Control+s");
         await conflict;
         await expect(bar.getByRole("status")).toHaveText("Out of date");

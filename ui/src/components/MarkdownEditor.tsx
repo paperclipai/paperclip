@@ -21,6 +21,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  BlockTypeSelect,
+  BoldItalicUnderlineToggles,
+  CreateLink,
+  ListsToggle,
   CodeMirrorEditor,
   MDXEditor,
   codeBlockPlugin,
@@ -36,6 +40,7 @@ import {
   quotePlugin,
   tablePlugin,
   thematicBreakPlugin,
+  toolbarPlugin,
   defaultSvgIcons,
   type IconKey,
   type RealmPlugin,
@@ -112,6 +117,7 @@ interface MarkdownEditorProps {
   submitKey?: "enter" | "mod-enter";
   /** Render the rich editor without allowing edits. */
   readOnly?: boolean;
+  showFormattingToolbar?: boolean;
 }
 
 export interface MarkdownEditorRef {
@@ -780,6 +786,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   onSubmit,
   submitKey = "mod-enter",
   readOnly = false,
+  showFormattingToolbar = false,
 }: MarkdownEditorProps, forwardedRef) {
   const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
   const submitKeyRef = useRef(submitKey);
@@ -1057,9 +1064,22 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeMirrorPlugin({ codeBlockLanguages: CODE_BLOCK_LANGUAGES }),
       markdownShortcutPlugin(),
     ];
+    if (showFormattingToolbar) {
+      all.push(toolbarPlugin({
+        toolbarClassName: "static! flex-wrap",
+        toolbarContents: () => (
+          <>
+            <BlockTypeSelect />
+            <BoldItalicUnderlineToggles options={["Bold", "Italic"]} />
+            <CreateLink />
+            <ListsToggle options={["bullet", "number"]} />
+          </>
+        ),
+      }));
+    }
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload]);
+  }, [hasImageUpload, showFormattingToolbar]);
 
   useEffect(() => {
     if (editorValue !== latestValueRef.current) {
