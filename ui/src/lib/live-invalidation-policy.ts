@@ -2,7 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot } from "@paperclipai/shared";
 import { toCompanyRelativePath } from "./company-routes";
 import { isLiveReconciledQuery, startsWithQueryKey } from "./live-reconcile";
-import { queryKeys } from "./queryKeys";
+import { parseMineOlderPageKey, queryKeys } from "./queryKeys";
 
 /**
  * Company-scoped query families whose data is a company-wide list or
@@ -393,12 +393,6 @@ const NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS = new Set([
   "issue.thread_interaction_updated",
   "issue.thread_interaction_resolved",
   "issue.thread_interaction_expired",
-  "issue.thread_interaction_cancelled",
-  "issue.thread_interaction_withdrawn",
-  "issue.thread_interaction_answered",
-  "issue.thread_interaction_accepted",
-  "issue.thread_interaction_rejected",
-  "issue.thread_interaction_item_verdicts_submitted",
   "board.comment.posted",
 ]);
 
@@ -456,15 +450,13 @@ function readCachedInboxMineState(
   for (const [queryKey, data] of queryClient.getQueriesData<CachedInboxMineIssue[]>({
     queryKey: queryKeys.issues.listMineByMe(companyId),
   })) {
-    if (!Array.isArray(data) || queryKey.length < 5) continue;
-    const olderMarker = queryKey[queryKey.length - 2];
-    const offset = queryKey[queryKey.length - 1];
-    if (olderMarker !== "older" || typeof offset !== "number") continue;
+    if (!Array.isArray(data)) continue;
+    const parsedOlderPage = parseMineOlderPageKey(companyId, queryKey);
+    if (!parsedOlderPage) continue;
     olderPageIssues.push(...data);
-    const maybeUserId = queryKey[queryKey.length - 3];
-    const userBucket = typeof maybeUserId === "string" ? maybeUserId : "";
+    const userBucket = parsedOlderPage.userId ?? "";
     const pages = olderPagesByUser.get(userBucket) ?? [];
-    pages.push({ offset, issues: data });
+    pages.push({ offset: parsedOlderPage.offset, issues: data });
     olderPagesByUser.set(userBucket, pages);
   }
 

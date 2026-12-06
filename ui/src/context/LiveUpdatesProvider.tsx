@@ -53,7 +53,6 @@ import {
 } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
-  createCoalescingQueryClient,
   excludingQueryKeys,
 } from "../lib/query-invalidation-batcher";
 import {
@@ -2690,10 +2689,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     () => createLiveInvalidationBatcher(queryClient, liveCompanyId, AMBIENT_INVALIDATION_SPACING_MS),
     [queryClient, liveCompanyId],
   );
-  const coalescingClient = useMemo(
-    () => createCoalescingQueryClient(queryClient, invalidationBatcher),
-    [queryClient, invalidationBatcher],
-  );
   useEffect(() => () => invalidationBatcher.dispose(), [invalidationBatcher]);
 
   useEffect(() => {
@@ -2859,20 +2854,19 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             parsed,
             currentActor,
           );
-          invalidationBatcher.withEventMode(
-            { useCalmAttention, useCalmInboxMine: inboxMineUrgency === "calm" },
-            () => {
-              handleLiveEvent(
-                coalescingClient,
-                liveCompanyId,
-                pathnameRef.current,
-                parsed,
-                pushToast,
-                gateRef.current,
-                currentActor,
-                { calmAttention: useCalmAttention, inboxMineUrgency },
-              );
-            },
+          const eventClient = invalidationBatcher.clientForEvent({
+            useCalmAttention,
+            useCalmInboxMine: inboxMineUrgency === "calm",
+          });
+          handleLiveEvent(
+            eventClient,
+            liveCompanyId,
+            pathnameRef.current,
+            parsed,
+            pushToast,
+            gateRef.current,
+            currentActor,
+            { calmAttention: useCalmAttention, inboxMineUrgency },
           );
           // Fan the raw event out to component subscribers after cache
           // handling so any reader sees fresh query data.
@@ -2929,7 +2923,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     visible,
     invalidationBatcher,
     queryClient,
-    coalescingClient,
     liveCompanyId,
     pushToast,
     canConnectSocket,

@@ -13,6 +13,7 @@ import {
   AMBIENT_INVALIDATION_SPACING_MS,
   CALM_INBOX_MINE_SPACING_MS,
   OFF_SURFACE_ATTENTION_SPACING_MS,
+  createCoalescingQueryClient,
   createInvalidationBatcher,
   createMultiLaneBatcher,
   type InvalidationBatcher,
@@ -38,14 +39,13 @@ const DEFAULT_EVENT_MODE: LiveInvalidationEventMode = {
 
 export interface LiveInvalidationBatcher extends MultiLaneInvalidationBatcher<LiveInvalidationLane> {
   /**
-   * Run a synchronous live-event handler under the given lane-routing mode so
-   * a single coalescing QueryClient routes `attention` and `inbox/mine`
-   * invalidations to their calm or prompt lanes without per-combination proxies.
+   * Return an immutable coalescing QueryClient bound to the given event mode.
+   * Each mode captures its lane-routing policy lexically with no ambient mutable
+   * state, so invalidations stay correctly routed even across async boundaries.
    */
-  withEventMode: <T>(mode: LiveInvalidationEventMode, run: () => T) => T;
+  clientForEvent: (mode: boolean | Partial<LiveInvalidationEventMode>) => QueryClient;
   /**
-   * Return a view bound to one event mode (convenience for callers/tests that
-   * wire a dedicated coalescing client per mode).
+   * Return an immutable batcher view bound to one event mode.
    */
   forEvent: (mode: boolean | Partial<LiveInvalidationEventMode>) => InvalidationBatcher;
 }
@@ -116,8 +116,6 @@ export function createLiveInvalidationBatcher(
     (filters) => (filters.queryKey && isAmbientCompanyQueryKey(companyId, filters.queryKey) ? "ambient" : "fast"),
   );
 
-  let activeMode: LiveInvalidationEventMode = DEFAULT_EVENT_MODE;
-
   const scheduleWithMode = (
     mode: LiveInvalidationEventMode,
     filters: InvalidateQueryFilters,
@@ -148,26 +146,32 @@ export function createLiveInvalidationBatcher(
     return baseBatcher.schedule(filters, invalidateOptions);
   };
 
+  const forEvent = (mode: boolean | Partial<LiveInvalidationEventMode>): InvalidationBatcher => {
+    const fixedMode = normalizeEventMode(mode);
+    return {
+      schedule: (filters, invalidateOptions) => scheduleWithMode(fixedMode, filters, invalidateOptions),
+      flush: baseBatcher.flush,
+      markBaseline: baseBatcher.markBaseline,
+      dispose: baseBatcher.dispose,
+    };
+  };
+
+  const eventClients: Array<QueryClient | undefined> = [undefined, undefined, undefined, undefined];
+  const clientForEvent = (mode: boolean | Partial<LiveInvalidationEventMode>): QueryClient => {
+    const fixedMode = normalizeEventMode(mode);
+    const slot = (fixedMode.useCalmAttention ? 1 : 0) | (fixedMode.useCalmInboxMine ? 2 : 0);
+    let client = eventClients[slot];
+    if (!client) {
+      client = createCoalescingQueryClient(queryClient, forEvent(fixedMode));
+      eventClients[slot] = client;
+    }
+    return client;
+  };
+
   return {
     ...baseBatcher,
-    schedule: (filters, invalidateOptions) => scheduleWithMode(activeMode, filters, invalidateOptions),
-    withEventMode: (mode, run) => {
-      const previous = activeMode;
-      activeMode = mode;
-      try {
-        return run();
-      } finally {
-        activeMode = previous;
-      }
-    },
-    forEvent: (mode) => {
-      const fixedMode = normalizeEventMode(mode);
-      return {
-        schedule: (filters, invalidateOptions) => scheduleWithMode(fixedMode, filters, invalidateOptions),
-        flush: baseBatcher.flush,
-        markBaseline: baseBatcher.markBaseline,
-        dispose: baseBatcher.dispose,
-      };
-    },
+    schedule: (filters, invalidateOptions) => scheduleWithMode(DEFAULT_EVENT_MODE, filters, invalidateOptions),
+    clientForEvent,
+    forEvent,
   };
 }

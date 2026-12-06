@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
-import { queryKeys } from "../lib/queryKeys";
+import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
 import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
@@ -2897,9 +2897,13 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     }
 
     // Untracked events that could still add a pending interaction/assignment when details are stripped
-    // (or unlisted/unknown actions) fail safe to the 60s calm lane.
+    // (or server participation / unlisted / unknown actions) fail safe to the 60s calm lane.
     for (const action of [
       "issue.thread_interaction_created",
+      "issue.thread_interaction_answered",
+      "issue.thread_interaction_accepted",
+      "issue.thread_interaction_rejected",
+      "issue.thread_interaction_item_verdicts_submitted",
       "issue.status_decision_recorded",
       "board.task.assigned",
       "board.task.completed",
@@ -2966,7 +2970,7 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     const client = new QueryClient();
     const { classifyInboxMineActivityRefresh, classifyInboxMineHeartbeatRefresh } = __liveUpdatesTestUtils;
     const contextKey = [...queryKeys.issues.list(companyId), "mine-context", "viewer"] as const;
-    const baseMineKey = [...queryKeys.issues.listMineByMe(companyId), "index", "with-routine-executions", "live-descendant-summary", 100, "viewer"] as const;
+    const baseMineKey = queryKeys.issues.listMineByMeIndex(companyId, "viewer", 100);
 
     const fullPageOne = Array.from({ length: 100 }, (_, i) => ({
       id: `mine-p1-${i}`,
@@ -3005,7 +3009,7 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     }, "heartbeat.run.status", { toastEligible: false })).toBe("none");
 
     // Once page 2 is loaded (partial final page of 12 rows -> entire Mine set is cached):
-    client.setQueryData([...baseMineKey, "older", 100], [
+    client.setQueryData(issueListOlderPageKey(baseMineKey, 100), [
       { id: "mine-p2-0", identifier: "DEMO-101", interruption: null },
       { id: "mine-p2-interrupted", identifier: "DEMO-102", interruption: { state: "stopped" } },
     ]);
@@ -3199,5 +3203,63 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(check(client, companyId, { agentId: "agent-1" }, "/DEMO/agents")).toBe(true);
     expect(check(client, companyId, { agentId: "agent-unknown" }, "/DEMO/issues?view=mine")).toBe(true);
     client.clear();
+  });
+
+  it("shares a single typed older-page query-key contract between producer and parser", () => {
+    const indexKey = queryKeys.issues.listMineByMeIndex(companyId, "viewer", 100);
+    expect(parseMineOlderPageKey(companyId, issueListOlderPageKey(indexKey, 200))).toEqual({
+      userId: "viewer",
+      offset: 200,
+    });
+    // Legacy compact Mine key without trailing userId still parses with userId: null.
+    const legacyKey = [...queryKeys.issues.listMineByMe(companyId), "compact", "with-routine-executions", "live-descendant-summary", 100] as const;
+    expect(parseMineOlderPageKey(companyId, issueListOlderPageKey(legacyKey, 100))).toEqual({
+      userId: null,
+      offset: 100,
+    });
+    // Non-older keys, base keys, and other companies return null.
+    expect(parseMineOlderPageKey(companyId, indexKey)).toBeNull();
+    expect(parseMineOlderPageKey("other-company", issueListOlderPageKey(indexKey, 100))).toBeNull();
+    expect(parseMineOlderPageKey(companyId, issueListOlderPageKey(queryKeys.issues.list(companyId), 100))).toBeNull();
+  });
+
+  it("binds clientForEvent lane modes immutably with no ambient state leakage across interleaved calls", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const invalidateSpy = vi.spyOn(client, "invalidateQueries").mockResolvedValue(undefined);
+      const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, companyId);
+      const calmClient = batcher.clientForEvent({ useCalmAttention: true, useCalmInboxMine: true });
+      const promptClient = batcher.clientForEvent({ useCalmAttention: false, useCalmInboxMine: false });
+      expect(batcher.clientForEvent({ useCalmAttention: true, useCalmInboxMine: true })).toBe(calmClient);
+      expect(batcher.clientForEvent({ useCalmAttention: false, useCalmInboxMine: false })).toBe(promptClient);
+
+      batcher.markBaseline(Date.now());
+      // Obtain promptClient AFTER calmClient, then invalidate via calmClient (simulating an async/deferred call):
+      // calmClient must STILL route to the 45s/60s calm lanes instead of leaking promptClient's mode.
+      void calmClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
+      void calmClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(invalidateSpy).toHaveBeenCalledTimes(1);
+      expect(invalidateSpy).toHaveBeenCalledWith(
+        { queryKey: queryKeys.attention(companyId) },
+        { cancelRefetch: false },
+      );
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(invalidateSpy).toHaveBeenCalledTimes(2);
+      expect(invalidateSpy).toHaveBeenLastCalledWith(
+        { queryKey: queryKeys.issues.listMineByMe(companyId) },
+        { cancelRefetch: false },
+      );
+      batcher.dispose();
+      client.clear();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
