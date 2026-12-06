@@ -1,7 +1,7 @@
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { agents, executionWorkspaces, heartbeatRuns, issues, projects, projectWorkspaces, type Db } from "@paperclipai/db";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { forbidden } from "../errors.js";
+import { and, eq, exists, inArray, or, sql, type SQLWrapper } from "drizzle-orm";
+import { conflict, forbidden } from "../errors.js";
 import { accessService } from "./access.js";
 import { executionWorkspaceReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -11,8 +11,17 @@ import { isDeepStrictEqual } from "node:util";
 import { ProjectAccessDeniedError } from "./project-access-denial.js";
 import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection } from "@paperclipai/shared";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
+import { heartbeatRunIsControllerOnly } from "./heartbeat/external-provider.js";
+import type { executionWorkspaceService } from "./execution-workspaces.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+type TaskWorkspaceBindingRow = {
+  projectId: string | null; executionWorkspaceId: string | null; projectWorkspaceId: string | null;
+  workspaceSelection: typeof issues.$inferSelect["workspaceSelection"];
+  workspacePendingSelection: typeof issues.$inferSelect["workspacePendingSelection"];
+  workspaceBindingRevision: number;
+};
 
 /** Read the project requirements of the next selected workspace, without
  * admitting execution or moving files. Batch only the tasks needing a denial
@@ -25,6 +34,15 @@ export async function taskWorkspaceProjectRequirements(db: Db, companyId: string
     workspaceSelection: issues.workspaceSelection, workspacePendingSelection: issues.workspacePendingSelection,
     workspaceBindingRevision: issues.workspaceBindingRevision,
   }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+  const requirements = await resolveTaskWorkspaceProjects(db, companyId, tasks);
+  tasks.forEach((task, index) => {
+    const { projectIds, available } = requirements[index]!;
+    result.set(task.id, { projectIds, available });
+  });
+  return result;
+}
+
+async function resolveTaskWorkspaceProjects(db: Db | DbTransaction, companyId: string, tasks: TaskWorkspaceBindingRow[]) {
   const selections = tasks.map(task => {
     const pending = task.workspacePendingSelection;
     const intent = pending?.intent ?? (!task.executionWorkspaceId ? task.workspaceSelection : null);
@@ -52,15 +70,30 @@ export async function taskWorkspaceProjectRequirements(db: Db, companyId: string
   const sourceRows = sourceIds.length ? await db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
     .from(projectWorkspaces).where(and(eq(projectWorkspaces.companyId, companyId), inArray(projectWorkspaces.id, sourceIds))) : [];
   const sourceMap = new Map(sourceRows.map(source => [source.id, source]));
-  for (const row of sources) {
+  return sources.map(row => {
     const source = row.sourceId ? sourceMap.get(row.sourceId) : undefined;
-    result.set(row.task.id, {
-      projectIds: [...new Set([row.task.projectId, row.workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))],
+    const boundProjectIds = [...new Set([row.workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))];
+    return {
+      bound: Boolean(row.workspace || source),
+      boundProjectIds,
+      projectIds: [...new Set([row.task.projectId, ...boundProjectIds].filter((id): id is string => Boolean(id)))],
       available: row.available && (!row.workspaceId || Boolean(row.workspace)) && (!row.sourceId || Boolean(source))
         && (row.selection?.kind !== "existing" || row.workspace?.selectable === true),
-    });
-  }
-  return result;
+    };
+  });
+}
+
+export async function taskWorkspaceProjectAccessDenial(
+  db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, projectId: string,
+  options: { taskContainerOnly?: boolean } = {},
+) {
+  const decision = await measureRunPhase("workspace.access.authorization", () => accessService(db as Db).decide({
+    actor, action: "project:read", resource: { type: "project", companyId, projectId },
+  }));
+  if (decision.allowed) return null;
+  if (options.taskContainerOnly && decision.reason === "deny_project_private"
+    && await personalProjectHasNoWorkspaceFiles(db, companyId, projectId)) return null;
+  return decision;
 }
 
 export async function assertTaskWorkspaceSourceProjectAccess(
@@ -68,19 +101,132 @@ export async function assertTaskWorkspaceSourceProjectAccess(
   options: { taskContainerOnly?: boolean } = {},
 ) {
   if (!projectId) return;
-  const decision = await measureRunPhase("workspace.access.authorization", () => accessService(db as Db).decide({
-    actor, action: "project:read", resource: { type: "project", companyId, projectId },
-  }));
-  if (!decision.allowed) {
-    // A person's "My private tasks" project only parks their private tasks. An
-    // issue-level grant exposes the task without its project, so when that
-    // project supplies no workspace files, task access is enough to run it.
-    if (options.taskContainerOnly && decision.reason === "deny_project_private"
-      && await personalProjectHasNoWorkspaceFiles(db, companyId, projectId)) return;
-    if (actor.type === "agent" && decision.reason === "deny_low_trust_boundary") {
-      throw new ProjectAccessDeniedError(projectId);
+  const decision = await taskWorkspaceProjectAccessDenial(db, actor, companyId, projectId, options);
+  if (!decision) return;
+  if (actor.type === "agent" && decision.reason === "deny_low_trust_boundary") {
+    throw new ProjectAccessDeniedError(projectId);
+  }
+  throw forbidden(decision.explanation);
+}
+
+export function projectSuppliesWorkspaceFiles(db: Db | DbTransaction, companyId: string, projectId: SQLWrapper) {
+  return exists(db.select({ id: projectWorkspaces.id }).from(projectWorkspaces).where(and(
+    eq(projectWorkspaces.projectId, projectId), eq(projectWorkspaces.companyId, companyId),
+    sql`(nullif(btrim(${projectWorkspaces.cwd}), '') is not null
+      or nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null)`,
+  )));
+}
+
+export async function assertAssigneeCanAccessTaskProject(
+  db: Db | DbTransaction,
+  task: { companyId: string; assigneeAgentId: string | null | undefined; projectId?: string | null;
+    executionWorkspaceId?: string | null; projectWorkspaceId?: string | null;
+    workspaceSelection?: TaskWorkspaceBindingRow["workspaceSelection"];
+    workspacePendingSelection?: TaskWorkspaceBindingRow["workspacePendingSelection"];
+    workspaceBindingRevision?: number | null },
+  caller?: AuthorizationActor,
+) {
+  const { companyId, assigneeAgentId } = task;
+  if (!assigneeAgentId) return;
+  const projectId = task.projectId ?? null;
+  if (await assigneeRunsAreControllerOnly(db, companyId, assigneeAgentId)) return;
+  const [requirement] = await resolveTaskWorkspaceProjects(db, companyId, [{
+    projectId, executionWorkspaceId: task.executionWorkspaceId ?? null, projectWorkspaceId: task.projectWorkspaceId ?? null,
+    workspaceSelection: task.workspaceSelection ?? null, workspacePendingSelection: task.workspacePendingSelection ?? null,
+    workspaceBindingRevision: task.workspaceBindingRevision ?? 0,
+  }]);
+  const checks = requirement!.boundProjectIds.map(id => ({ projectId: id, taskContainerOnly: false }));
+  if (projectId && !requirement!.boundProjectIds.includes(projectId)) {
+    const checkContainer = requirement!.bound || (task.workspaceSelection?.selection?.kind !== "task_directory"
+      && (await db.select({ id: projects.id }).from(projects).where(and(
+        eq(projects.id, projectId), eq(projects.companyId, companyId),
+        projectSuppliesWorkspaceFiles(db, companyId, projects.id),
+      ))).length > 0);
+    if (checkContainer) checks.push({ projectId, taskContainerOnly: true });
+  }
+  const actor = { type: "agent" as const, agentId: assigneeAgentId, companyId };
+  for (const check of checks) {
+    const denial = await taskWorkspaceProjectAccessDenial(db, actor, companyId, check.projectId,
+      { taskContainerOnly: check.taskContainerOnly });
+    if (denial?.reason !== "deny_project_private") continue;
+    const callerCanReadProject = caller ? (await accessService(db as Db).decide({
+      actor: caller, action: "project:read", resource: { type: "project", companyId, projectId: check.projectId },
+    })).allowed : false;
+    throw conflict(
+      callerCanReadProject
+        ? "Cannot assign this task to that agent: the agent is not a project access member of the task's private project, "
+          + "so its runs cannot open the project's workspace. Ask someone who manages the project's access to add the agent "
+          + "as a project access member, or choose another assignee or project."
+        : "The selected assignee cannot be given this task. Choose another assignee or project.",
+      { code: "agent_not_assignable", reason: "assignee_lacks_project_access", companyId, assigneeAgentId },
+    );
+  }
+}
+
+type TaskUpdateWorkspaces = Pick<ReturnType<typeof executionWorkspaceService>,
+  "prepareTaskWorkspaceUpdate" | "reconcileProjectWorkspaceForProjectMove">;
+
+export async function assertAssigneeCanAccessTaskUpdate(
+  db: Db,
+  input: {
+    companyId: string; issueId: string; assigneeAgentId: string; caller?: AuthorizationActor;
+    update: Partial<Pick<typeof issues.$inferInsert, "projectId" | "executionWorkspaceId" | "projectWorkspaceId"
+      | "executionWorkspacePreference" | "executionWorkspaceSettings" | "assigneeAdapterOverrides" | "executionPolicy">>;
+  },
+  deps: {
+    workspaces: TaskUpdateWorkspaces;
+    isolatedWorkspacesEnabled: () => Promise<boolean>;
+    resolveStoppingRun: () => Promise<{ id: string; runtimeMode?: string | null } | null>;
+  },
+) {
+  const { projectId, assigneeAdapterOverrides, executionPolicy, ...workspaceUpdate } = input.update;
+  const changesBinding = projectId !== undefined || Object.values(workspaceUpdate).some(value => value !== undefined);
+  const isolatedWorkspacesEnabled = changesBinding && await deps.isolatedWorkspacesEnabled();
+  const stoppingRun = changesBinding ? await deps.resolveStoppingRun() : null;
+  const workspaceFields = Object.fromEntries(Object.entries(isolatedWorkspacesEnabled
+    ? workspaceUpdate : { projectWorkspaceId: workspaceUpdate.projectWorkspaceId })
+    .filter(([, value]) => value !== undefined)) as typeof workspaceUpdate;
+  const explicitWorkspaceFieldsChanged = Object.keys(workspaceFields).length > 0;
+  const excludeRunIds = stoppingRun?.runtimeMode === "native" ? [stoppingRun.id, null] : [stoppingRun?.id ?? null];
+  await db.transaction(async tx => {
+    const [task] = await tx.select().from(issues)
+      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
+    if (!task) return;
+    const nextProjectId = projectId === undefined ? task.projectId : projectId;
+    for (const [index, excludeRunId] of excludeRunIds.entries()) {
+      let binding: Partial<typeof issues.$inferInsert>;
+      try {
+        binding = explicitWorkspaceFieldsChanged
+          ? await deps.workspaces.prepareTaskWorkspaceUpdate({
+            companyId: task.companyId, issueId: task.id, patch: workspaceFields, excludeRunId,
+          }, tx)
+          : nextProjectId !== task.projectId
+            ? await deps.workspaces.reconcileProjectWorkspaceForProjectMove({
+              companyId: task.companyId, task, nextProjectId, assigneeAgentId: input.assigneeAgentId,
+              assigneeAdapterOverrides: assigneeAdapterOverrides !== undefined ? assigneeAdapterOverrides : task.assigneeAdapterOverrides,
+              executionPolicy: executionPolicy !== undefined ? executionPolicy : task.executionPolicy,
+              isolatedWorkspacesEnabled, excludeRunId,
+            }, tx)
+            : {};
+      } catch (error) {
+        if (index > 0) continue;
+        throw error;
+      }
+      await assertAssigneeCanAccessTaskProject(tx, {
+        ...task, ...workspaceFields, ...binding, projectId: nextProjectId, assigneeAgentId: input.assigneeAgentId,
+      } as typeof issues.$inferSelect, input.caller);
     }
-    throw forbidden(decision.explanation);
+  });
+}
+
+async function assigneeRunsAreControllerOnly(db: Db | DbTransaction, companyId: string, agentId: string) {
+  const [agent] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
+  if (!agent) return false;
+  try {
+    return heartbeatRunIsControllerOnly({ run: { runtimeMode: null, runnerProfileJson: null }, agent });
+  } catch {
+    return false;
   }
 }
 
