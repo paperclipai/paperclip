@@ -146,8 +146,6 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/companies\/[^/]+\/agents$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/issues$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/projects$/ },
-  // Project tooling (e.g. list_project_repositories) resolves repo bindings here;
-  // company access and grant checks stay enforced by the controller.
   { method: "GET", path: /^\/api\/companies\/[^/]+\/project-repositories$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/goals$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/org$/ },
@@ -156,6 +154,9 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills\/[^/]+$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills\/[^/]+\/files$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+$/ },
+  { method: "GET", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+\/revisions$/ },
+  { method: "PUT", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+$/ },
   // Supporting files of approved skills from connected apps (MCP Skills). The
   // controller checks the run, the app grant and the approved file manifest.
   { method: "GET", path: /^\/api\/agents\/me\/mcp-skills\/[^/]+\/files$/ },
