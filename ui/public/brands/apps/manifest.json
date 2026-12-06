@@ -290,6 +290,12 @@
       ]
     },
     {
+      "slug": "greentick",
+      "provider": "GreenTick",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/greentick.svg"
+    },
+    {
       "slug": "hugging-face",
       "provider": "Hugging Face",
       "catalogVisible": true,
