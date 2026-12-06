@@ -2276,4 +2276,46 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         .where(eq(heartbeatRuns.retryOfRunId, fCreateErr.run.id))).toEqual([]);
     }
   });
+
+  describe("stranded agent status repair", () => {
+    const PAST_RECONCILIATION_GRACE_MS = 6 * 60_000;
+    const modelListingProcessId = () => `pi-models-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+    async function strandedAgent() {
+      const settledAt = new Date(Date.now() - PAST_RECONCILIATION_GRACE_MS);
+      const f = await fixture({ status: "succeeded", startedAt: settledAt, finishedAt: settledAt });
+      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: settledAt }).where(eq(agentWakeupRequests.id, f.wake.id));
+      await db.update(agents).set({ status: "running", updatedAt: settledAt }).where(eq(agents.id, f.agent.id));
+      return { companyId: f.run.companyId, agentId: f.agent.id, runId: f.run.id };
+    }
+
+    const statusOf = async (agentId: string) =>
+      (await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId)))[0]?.status;
+
+    it("repairs a stranded agent when nothing is live in this process", async () => {
+      const { companyId, agentId } = await strandedAgent();
+
+      await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => new Set(), { companyId, agentId });
+
+      expect(await statusOf(agentId)).toBe("idle");
+    });
+
+    it("repairs a stranded agent while a helper process with a non-uuid id is live", async () => {
+      const { companyId, agentId } = await strandedAgent();
+      const liveIds = new Set([modelListingProcessId()]);
+
+      await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => liveIds, { companyId, agentId });
+
+      expect(await statusOf(agentId)).toBe("idle");
+    });
+
+    it("keeps an agent whose run is live in this process next to a non-uuid helper id", async () => {
+      const { companyId, agentId, runId } = await strandedAgent();
+      const liveIds = new Set([modelListingProcessId(), runId]);
+
+      await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => liveIds, { companyId, agentId });
+
+      expect(await statusOf(agentId)).toBe("running");
+    });
+  });
 });
