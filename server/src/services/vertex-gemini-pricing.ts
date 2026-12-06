@@ -4,8 +4,6 @@ import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 type RateTuple = readonly [input: string, cachedInput: string, cacheWrite: string | null, output: string];
 
 type RateCard = {
-  /** First UTC day (inclusive) on which these rates apply; null for the
-   * first card, which covers every day before the next card. */
   effectiveFrom: string | null;
   rates: RateTuple;
   version: string;
@@ -13,12 +11,6 @@ type RateCard = {
 
 const SOURCE = "https://cloud.google.com/vertex-ai/generative-ai/pricing";
 
-// Vertex AI standard (online) list prices in USD per 1M tokens: input, cache
-// read, cache write, and output (Vertex bills response and reasoning tokens at
-// the output rate). These are the non-global endpoint rates, which are 10%
-// above the global endpoint. A receipt does not record the endpoint, so the
-// higher rate keeps budgets conservative. Batch, Flex and Priority are not
-// priced here. A null cache-write rate means the price list has none.
 export const VERTEX_GEMINI_RATE_CARDS: Readonly<Record<string, readonly RateCard[]>> = Object.freeze({
   "gemini-4-neon": [{ effectiveFrom: null, rates: ["3.3", "0.165", "4.125", "16.5"], version: "vertex-standard-2026-12-06" }],
   "gemini-4-hydrogen": [{ effectiveFrom: null, rates: ["1.65", "0.0825", "2.0625", "8.25"], version: "vertex-standard-2026-12-06" }],
@@ -36,7 +28,6 @@ export const VERTEX_GEMINI_RATE_CARDS: Readonly<Record<string, readonly RateCard
   ],
 });
 
-/** OpenCode names Vertex models `google-vertex/<model>`; receipts keep that ID. */
 function normalizeVertexGeminiModelId(model: string): string {
   return model.trim().toLowerCase().replace(/^google-vertex\//, "");
 }
@@ -50,9 +41,6 @@ function resolveVertexGeminiRateCard(model: string | null | undefined, at: Date)
   return [...cards].reverse().find(card => card.effectiveFrom === null || card.effectiveFrom <= day) ?? cards[0];
 }
 
-/** A complete Vertex AI Gemini token receipt gets an explicit rate-card
- * estimate, never an invoice claim. Unknown models stay unpriced: Gemini
- * prices differ too much between models for a family fallback. */
 export function priceVertexGeminiReceipt(receipt: AdapterUsageCheckpoint, at: Date = new Date()): AdapterUsageCheckpoint {
   const card = resolveVertexGeminiRateCard(receipt.model, at);
   if (!receipt.complete || !receipt.usage || receipt.usageBasis !== "per_run"

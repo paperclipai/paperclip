@@ -3,8 +3,6 @@ import { usdToUnits } from "@paperclipai/shared";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { VERTEX_GEMINI_RATE_CARDS, priceVertexGeminiReceipt } from "./vertex-gemini-pricing.js";
 
-// Token counts from one OpenCode 1.18.34 turn on google-vertex/gemini-4-hydrogen:
-// 11664 input, 5 output and 218 reasoning tokens (the runner folds reasoning into output).
 const receipt: AdapterUsageCheckpoint = { complete: true, usageBasis: "per_run", provider: "google-vertex", biller: "google-vertex",
   billingType: "metered_api", model: "google-vertex/gemini-4-hydrogen", costUsd: null, costStatus: "unpriced",
   usage: { inputTokens: 11664, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 223 } };
@@ -25,7 +23,6 @@ describe("Vertex AI Gemini receipt pricing", () => {
   it("prices cache reads and writes, and accepts an unprefixed model ID", () => {
     const priced = priceVertexGeminiReceipt({ ...receipt, model: "gemini-4-neon",
       usage: { inputTokens: 1_000_000, cachedInputTokens: 1_000_000, cacheWriteTokens: 1_000_000, outputTokens: 1_000_000 } }, december);
-    // No uncached input; one million each of cache read (0.165), cache write (4.125) and output (16.5).
     expect(priced.costUsdExact).toBe("20.790000000");
   });
   it("uses the rates in force on the given day", () => {
@@ -56,7 +53,6 @@ describe("Vertex AI Gemini receipt pricing", () => {
     { pricingContext: { serviceTier: "priority" } }, { usageByModel: [{ model: "other", usage: { inputTokens: 1, outputTokens: 1 }, costUsd: 1 }] },
     { usage: undefined }, { usage: { inputTokens: 1, outputTokens: 1 } },
     { usage: { inputTokens: 1, outputTokens: 1, cacheWriteTokens: 2, cachedInputTokens: 0 } },
-    // Flash has no cache-write rate, so a receipt that reports cache writes stays unpriced.
     { model: "google-vertex/gemini-3.8-flash", usage: { inputTokens: 10, outputTokens: 1, cacheWriteTokens: 2, cachedInputTokens: 0 } },
   ] as Partial<AdapterUsageCheckpoint>[])("preserves incomplete, incompatible or already priced receipts: %j", override => {
     const original = { ...receipt, ...override };
