@@ -109,6 +109,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useCopyAction } from "@/lib/use-copy-action";
 import { resolveAuthorizationTarget } from "@/lib/authorizationUrl";
+import { focusPopupWindow, navigatePopupWindow } from "@/lib/popup-navigation";
 import { prepareOAuthNavigation, savePendingCloudHandoff } from "@/lib/oauthHandoff";
 import { askFirstCatalogEntryIdsFor } from "./connection-defaults";
 import { AppLogo } from "@/pages/apps/AppLogo";
@@ -990,16 +991,16 @@ function StandardConnectionSetupFlow({
 
   const openAuthorization = useCallback((url: string) => {
     setAuthorizationFallbackUrl(url);
-    const popup = oauthPopupRef.current;
-    if (!popup || popup.closed) {
+    const navigatedPopup = navigatePopupWindow(oauthPopupRef.current, url, { preserveOpener: Boolean(connectionIntentId) });
+    if (!navigatedPopup) {
       setOAuthPhase("error");
       setOAuthError("Paperclip couldn’t open the sign-in window. Open sign-in in a new tab to continue.");
       onPhaseChange?.("needs_retry");
       return;
     }
-    popup.location.assign(url);
-    popup.focus();
-  }, [host, onPhaseChange]);
+    oauthPopupRef.current = navigatedPopup;
+    focusPopupWindow(navigatedPopup);
+  }, [host, connectionIntentId, onPhaseChange]);
 
   const openAuthorizationTab = useCallback(() => {
     // Let a real link own navigation. Some embedded browsers return a window
@@ -1374,14 +1375,16 @@ function StandardConnectionSetupFlow({
       return;
     }
     setEnrollmentAuthorizationUrl(target.url);
-    const popup = oauthPopupRef.current;
-    if (popup && !popup.closed) {
-      popup.location.assign(target.url);
-      popup.focus();
+    const navigatedPopup = navigatePopupWindow(oauthPopupRef.current, target.url, { preserveOpener: Boolean(connectionIntentId) });
+    if (navigatedPopup) {
+      oauthPopupRef.current = navigatedPopup;
+      focusPopupWindow(navigatedPopup);
     } else {
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
       setConnectorEnrollmentError("Open authorization in a new tab to continue.");
     }
-  }, [host, closeEnrollmentPopup]);
+  }, [host, connectionIntentId, closeEnrollmentPopup]);
   useEffect(() => {
     if (!enrollmentAuthorizationUrl || connectorEnrollmentQuery.data?.status !== "active") return;
     // Enrollment is only a prerequisite. Re-read the server catalog and keep

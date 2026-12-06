@@ -43,15 +43,18 @@ export function rewriteUrlPort(rawUrl: string | undefined, port: number): string
 export function rewriteLoopbackUrlPort(
   rawUrl: string | undefined,
   port: number,
+  expectedPort?: number,
 ): string | undefined {
   if (!rawUrl) return undefined;
   try {
     const parsed = new URL(rawUrl);
     if (!parsed.port) return rawUrl;
     if (!isLoopbackHost(parsed.hostname)) return rawUrl;
+    if (expectedPort !== undefined && Number(parsed.port) !== expectedPort) return rawUrl;
     parsed.port = String(port);
     return parsed.toString();
   } catch {
     return rawUrl;
   }
 }
+
