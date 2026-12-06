@@ -10,6 +10,7 @@ import * as controllerRecovery from "./native-controller-recovery.js";
 import * as nativeSshCommandRunner from "./native-ssh-command-runner.js";
 import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
+import { priceAnthropicReceipt } from "../anthropic-pricing.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
@@ -2858,6 +2859,15 @@ describe("native provider usage normalization", () => {
       cacheWriteTokens: 0, providerCostUsd: 0.336842 } }, provider)).toBe(0.336842);
   });
 
+  it("prices OpenCode usage billed to a direct Anthropic API key", () => {
+    const provider = { kind: "opencode", model: "anthropic/claude-haiku-5-5", permissionMode: "allow" } as NativeExecutionInput["provider"];
+    const billing = resolveNativeBilling(provider, { ANTHROPIC_API_KEY: "fixture" });
+    expect(billing).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "metered_api" });
+    const priced = priceAnthropicReceipt({ ...billing, complete: true, usageBasis: "per_run", model: provider.model!, costUsd: null,
+      costStatus: "unpriced", usage: { inputTokens: 125140, cachedInputTokens: 737221, cacheWriteTokens: 125120, outputTokens: 11293 } });
+    expect(priced).toMatchObject({ costStatus: "estimated", costUsdExact: "0.190223550",
+      pricingProvenance: { version: "anthropic-standard-2026-12-03", inputCentsPerMillion: "50", outputCentsPerMillion: "250" } });
+  });
   it("reports the actual runtime billing identity", () => {
     expect(resolveNativeBilling({ kind: "opencode", model: "openrouter/deepseek/test", permissionMode: "allow" }))
       .toEqual({ provider: "deepseek", biller: "openrouter", billingType: "unknown" });
