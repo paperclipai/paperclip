@@ -29,7 +29,7 @@ import {
   SELF_SERVE_MCP_RESEARCH,
 } from "./self-serve-mcp-research.js";
 import { aiConnectionRouterAppDefinition } from "./ai-connection-router.js";
-import { aiConnectionCatalogSlug } from "./ai-provider-routing.js";
+import { aiConnectionCatalogSlug, aiProviderSetupPreset } from "./ai-provider-routing.js";
 import { appDefinitionSchema, appDefinitionsSchema } from "./validators/app-definition.js";
 
 const googleScope = (scope: string) =>
@@ -258,7 +258,7 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "xai", "google", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
@@ -348,6 +348,30 @@ describe("AppDefinition catalog", () => {
     expect(github.categories).not.toContain("ai");
     expect(github.description).not.toContain("Copilot");
     expect(aiConnectionCatalogSlug("github")).toBe("github-copilot");
+  });
+  it("keys the Antigravity model-provider connector under antigravity with its own logo while preserving google provider storage", () => {
+    const antigravity = getAppStoreDefinition("antigravity")!;
+    expect(antigravity).toBeTruthy();
+    expect(getAppStoreDefinition("google")).toBeNull();
+    expect(antigravity.name).toBe("Antigravity");
+    expect(antigravity.categories).toEqual(["ai"]);
+    expect(antigravity.branding.logoUrl).toBe("/brands/apps/antigravity.svg");
+    expect(antigravity.methods.map((method) => method.key)).toEqual(["ai-subscription", "ai-api_key"]);
+    expect(antigravity.methods[0]).toMatchObject({
+      purpose: "ai",
+      transport: "runtime_auth",
+      ai: { provider: "google", method: "subscription" },
+    });
+    expect(antigravity.methods[1]).toMatchObject({
+      purpose: "ai",
+      transport: "runtime_auth",
+      ai: { provider: "google", method: "api_key" },
+      keyPlacement: { location: "env", name: "GEMINI_API_KEY" },
+    });
+    expect(aiConnectionCatalogSlug("google")).toBe("antigravity");
+    for (const source of ["antigravity", "google", "google-ai"]) {
+      expect(aiProviderSetupPreset(source)).toEqual({ provider: "google", label: "Antigravity" });
+    }
   });
   it("registers the five native chat providers with only required setup credentials", () => {
     const expected = {
@@ -815,7 +839,12 @@ describe("AppDefinition catalog", () => {
   it("limits Ask-first defaults to reviewed high-risk connection methods", () => {
     for (const app of APP_DEFINITIONS)
       for (const method of app.methods) {
-        if (app.slug === "enterpret" || (app.slug === "gmail" && method.capabilityProfile?.key === "archive")) {
+        if (
+          app.slug === "enterpret" ||
+          app.slug === "spreadjam" ||
+          app.slug === "okara" ||
+          (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
+        ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
             access: "all_agents",
             askFirstRiskLevels: ["write", "destructive"],
@@ -924,7 +953,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(91);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1492,7 +1521,7 @@ describe("AppDefinition catalog", () => {
   });
   it("mints AWS credentials instead of placing stored keys in headers", () => {
     const aws = APP_DEFINITIONS.find((app) => app.slug === "aws")!;
-    expect(aws.experimentalFeatureKey).toBe("enableAwsConnector");
+    expect(aws.experimentalFeatureKey).toBeUndefined();
     for (const method of aws.methods) {
       expect(method).toMatchObject({ transport: "mcp_remote", auth: "api_key", credentialMinter: "aws_mcp" });
       expect(method.keyPlacement).toBeUndefined();
@@ -1672,4 +1701,111 @@ it("limits explicit DCR registration preference to remote MCP OAuth methods with
   const nonMcp = structuredClone(entry);
   nonMcp.methods[0]!.transport = "rest_api";
   expect(appDefinitionSchema.safeParse(nonMcp).success).toBe(false);
+});
+
+it("uses Slack MCP user OAuth endpoints and includes user-scope and MCP prerequisites", () => {
+  const slack = getConnectableAppDefinition("slack")!;
+  const mcpOAuth = slack.methods.find((method) => method.key === "mcp-oauth")!;
+  expect(mcpOAuth.defaults?.authorizationEndpoint).toBe("https://slack.com/oauth/v2_user/authorize");
+  expect(mcpOAuth.defaults?.tokenEndpoint).toBe("https://slack.com/api/oauth.v2.user.access");
+  expect(mcpOAuth.defaults?.scopesHint).toContain("search:read.public");
+  expect(mcpOAuth.guidanceMd).toContain("User Token Scopes");
+  expect(mcpOAuth.guidanceMd).toContain("Model Context Protocol");
+});
+
+describe("SpreadJam and Okara first-class remote MCP connectors", () => {
+  it("registers SpreadJam with OAuth + API key methods, reviewed tools, X-Jam-Project pinning, and URL matching", () => {
+    const spreadjam = getConnectableAppDefinition("spreadjam");
+    expect(spreadjam).toBeDefined();
+    expect(spreadjam!.name).toBe("SpreadJam");
+    expect(spreadjam!.branding).toEqual({ logoUrl: "/brands/apps/spreadjam.svg" });
+    expect(spreadjam!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(spreadjam!.agentInstructions?.id).toBe("spreadjam-default-v1");
+    expect(spreadjam!.reviewedTools).toMatchObject({
+      sourceUrl: "https://api.spreadjam.com/openapi.json",
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    expect(spreadjam!.reviewedTools?.read).toContain("get_me");
+    expect(spreadjam!.reviewedTools?.read).toContain("get_analytics_overview");
+    expect(spreadjam!.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining([
+        "publish_content",
+        "create_research_request",
+        "create_site_change_pull_request",
+        "set_billing_allocations",
+        "remove_prompt",
+        "revoke_api_key",
+      ]),
+    );
+    expect(getAppDefinitionForUrl("https://api.spreadjam.com/mcp")?.slug).toBe("spreadjam");
+
+    const oauth = spreadjam!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: { serverUrl: "https://api.spreadjam.com/mcp" },
+      riskTier: "S4",
+    });
+    expect(oauth!.defaults?.scopesHint).toBeUndefined();
+    expect(oauth!.tenantFields).toEqual([
+      expect.objectContaining({
+        key: "projectId",
+        advanced: true,
+        transport: { location: "header", name: "X-Jam-Project" },
+      }),
+    ]);
+    expect(recommendedDefaultsForApp(spreadjam!, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+
+    const apiKey = spreadjam!.methods.find((method) => method.key === "mcp-api-key");
+    expect(apiKey).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      ownershipModes: ["customer"],
+      defaults: { serverUrl: "https://api.spreadjam.com/mcp" },
+      keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+      riskTier: "S4",
+    });
+    expect(apiKey!.credentialFields).toEqual([
+      expect.objectContaining({ key: "authorization", placeholder: "sk_...", secret: true }),
+    ]);
+    expect(recommendedDefaultsForApp(spreadjam!, "mcp-api-key")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
+
+  it("registers Okara with light/dark branding, URL matching, Ask-first write defaults, and least-privilege read/write OAuth scopes", () => {
+    const okara = getConnectableAppDefinition("okara");
+    expect(okara).toBeDefined();
+    expect(okara!.name).toBe("Okara");
+    expect(okara!.branding).toEqual({
+      logoUrl: "/brands/apps/okara.svg",
+      darkLogoUrl: "/brands/apps/okara-dark.svg",
+    });
+    expect(okara!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(getAppDefinitionForUrl("https://okara.ai/api/mcp")?.slug).toBe("okara");
+
+    const oauth = okara!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: {
+        serverUrl: "https://okara.ai/api/mcp",
+        scopesHint: ["mcp:read", "mcp:write"],
+      },
+      riskTier: "S3",
+    });
+    expect(oauth!.defaults?.scopesHint).not.toContain("mcp:publish");
+    expect(oauth!.defaults?.scopesHint).not.toContain("mcp:spend");
+    expect(recommendedDefaultsForApp(okara!, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
 });

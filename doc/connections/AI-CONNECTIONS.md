@@ -4,7 +4,8 @@ AI accounts use the existing Apps/Connections substrate. Manage them at
 `/:company/apps`; select their use beside an agent's harness/model settings.
 Onboarding, new-agent setup, account creation/reconnect, and inline task requests
 reuse `AdapterLoginPanel`, its existing login controllers, and `AdapterLoginChrome`.
-For Codex and Claude subscriptions on an agent computer, Connections selects an
+For a subscription on an agent computer (Claude, Codex or Grok, when the
+computer's driver supports that adapter), Connections selects an
 eligible computer in the chosen company and sign-in environment when the user
 starts sign-in. The session keeps that computer until it ends. Connection
 ownership and permissions still come from the account setup.
@@ -21,6 +22,11 @@ the current login session and do not open another provider window.
 Failed or expired sign-ins show a short message and a Retry sign-in footer
 button. Retry releases the old session before starting a fresh sign-in. It keeps
 the onboarding setup and clears the old code.
+
+When the selected environment does not support browser sign-in and no saved
+subscription is available, onboarding disables Connect and keyboard submission.
+It explains the limitation and directs the user back to use an API key or choose
+another model. Saved subscriptions and API-key connections remain available.
 
 Returning from Review to Connect can change the existing agent's connection.
 Connect verifies and saves the current selection before returning to Review;
@@ -51,9 +57,43 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
+
+## Task recovery after account repair
+
+A pending AI connection request is rechecked against the agent's saved account
+selection. Reconnecting an account, changing the personal default, changing the
+agent's account or harness, and changing account eligibility or the human audience
+notify the existing connection continuation worker after the write commits.
+
+The source must be a failed authentication or missing-account run on the same
+task and agent, addressed to the current responsible user. Setup requests keep
+their existing completion path.
+
+For tasks in progress or in review, the worker expires an obsolete request when
+the selected account is healthy and both the responsible user and agent have
+access. This is a system observation, not a human approval. It changes no
+credential, grant, default or agent binding. A resumed run uses a fresh provider
+session and normal task admission. Separate questions and approvals still block
+continuation. Manual blocks, closed tasks, and reassignment remain protected.
+A blocked task resumes only when that same failed run still owns its active AI
+configuration recovery action. Accounts that still need explicit adoption retain
+their setup request.
+If another failure or blocker takes over after retirement, the obsolete delivery
+settles without waking the task.
+Earlier retired cards recheck current account access without needing to own a
+later block. A later repair can therefore resume through its own recovery action.
+After an explicit provider change, an expired request for the old provider does
+not constrain the new selection. Pending requests and access checks for the
+current provider still block continuation when required.
+
+Database fixture coverage is in `ai-connections.test.ts`. It covers
+repair, permission failures, separate review gates, duplicate delivery and
+transaction commit/rollback notifications. It does not establish live provider
+login or deployed recovery.
 
 ## Compatibility and selection
 
@@ -114,8 +154,17 @@ authorization, and old delegation records do not override the human audience.
 
 A connection choice never changes the harness or model. For a routed connection,
 the selected connection owns its provider routing.
-Changing those separately may make a binding incompatible; saving then requires
-a compatible choice. Agent configuration cannot grant access to another account.
+Changing the harness removes an incompatible binding from the unsaved form.
+Compatible API accounts stay available for multi-provider harnesses before a model
+is chosen. Once a model is selected, account choices use that model and the saved
+connection's routing and sign-in method. An incompatible saved choice is disabled
+with a reason. Changing only the model may require a compatible account choice.
+Agent configuration cannot grant access to another account.
+
+New OpenCode and Pi agents use harness sign-in by default. Managed connections
+are optional; **Use harness sign-in** clears the selection during setup. OpenCode
+model discovery and manual model entry support providers outside OpenRouter.
+The missing-default message includes **Connect an account** beside the error.
 
 Agent account choices and legacy-adoption confirmations show the sign-in method,
 personal or company-shared scope, and available account or owner identity beside
@@ -342,8 +391,19 @@ same inline connection/reconnect controls as missing-account setup. Pending
 cards are deduplicated. Creating a repair card persists a blocked run classification
 that suppresses immediate and periodic generic retries until the responsible user
 repairs the connection. Unsupported providers and failures that could not create
-a card retain their existing recovery path. Tool permission errors and provider quota failures do not
+a card retain their existing recovery path. Typed provider authentication failures
+and the runtime's `provider_invalid_credentials` code enter this same repair path.
+Managed repair follows the run's recorded account attribution, including proxy
+accounts whose driver reports an upstream provider. Unmanaged adoption requires
+a compatible provider. Tool permission errors and provider quota failures do not
 request model authentication.
+
+An exhausted provider allowance with typed `quota_exhausted` evidence and no
+reported reset asks the user to review billing and usage, then retry. It does
+not create an estimated cooldown or an automatic provider retry. The task links
+to Apps to review the connected AI account. Rate limits without a reset retain
+their default cooldown; allowance limits with a reported reset retain their
+scheduled retry. Older untyped quota failures retain their existing recovery.
 
 Pre-dispatch `configuration_incomplete` failures also show this card when every
 missing binding is a personal `user_secret_ref` for the same compatible AI
@@ -355,6 +415,12 @@ After explicit, validated adoption, the durable delivery reopens only the
 blocked task whose latest failure and active configuration recovery still match
 the card. A newer failure, reassignment, manual hold, or restricted external chat
 does not resume through an old card.
+
+Codex CLI authentication failures are classified from protocol error events and
+process diagnostics. Command output and agent messages may quote application
+errors such as "expired refresh token" during a source review; those quotes do
+not invalidate the selected AI connection. A non-authentication provider failure
+keeps its original message and does not request sign-in again on that basis.
 
 An attributed managed credential is marked as needing reauthorization only if
 its stored generation still matches the failed run. Late failures cannot
@@ -615,6 +681,19 @@ for native onboarding and physical login-process retirement. Cancellation and
 expiry await retirement before removing the private home. After a server restart,
 start a new Google sign-in attempt.
 
+Disconnecting a Google Antigravity account, or removing its connection, deletes
+the sign-in that Paperclip saved for it. Paperclip does not revoke the sign-in at
+Google. The sign-in uses the OAuth client of Google's own Antigravity runtime, not
+a Paperclip client, and Google revocation removes the grant for the whole client.
+A revoke would also sign the person out of their own Antigravity app or CLI and
+out of every other Paperclip connection for that Google account. The disconnect
+says that the sign-in stays valid at Google until the person removes it in their
+Google account. Paperclip keeps a saved sign-in that another connection or target
+still uses. If the delete fails, the grant keeps its reference, and disconnecting
+again retries the delete. A reconnect that saves a new version first is never
+deleted. The disconnect also releases work held by that account's usage limits in
+the same transaction as the grant revocation.
+
 Antigravity task execution remains pending acceptance. Its managed subscription
 path is local and turn-by-turn: native execution retires before refreshed tokens
 are verified and saved with generation checks. Remote and warm OAuth execution
@@ -675,7 +754,7 @@ Claude, Codex, and Grok check only their connection-specific login home. The
 health response selects whether a self-hosted user may sign in.
 
 Leaving and returning to a local sign-in screen resumes its active attempt. Navigation
-does not delete its credential home. **Start sign-in again**
+does not delete its credential home. **Restart sign-in**
 explicitly cancels the old attempt; abandoned attempts expire after 30 minutes.
 Completed and expired attempts are cleaned up through the existing lifecycle.
 

@@ -4,16 +4,18 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { heartbeatRunWatchdogDecisions, heartbeatRuns, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunWatchdogDecisions, heartbeatRuns, issues, nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { hasPendingRunCleanup, pendingRunCleanupRunIds } from "../services/execution-blocker.js";
 import {
   canActorReadHeartbeatRun, getHeartbeatRunReadDecisions, redactHeartbeatRunListRow,
 } from "../services/heartbeat-run-privacy.js";
 import {
   ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS, ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS, recoveryService,
 } from "../services/recovery/service.js";
+import { createSystemRecovery, failSystemRecovery, SystemRecoveryFailure } from "../services/system-recovery-state.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 import {
   ISSUE_READ_VISIBILITY_ACTORS, seedIssueReadVisibilityFixture, type IssueReadVisibilityActorName,
@@ -237,9 +239,160 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     const largeRes = await liveRuns(actorFor(large), large.companyId, second.db);
     expect(smallRes.status).toBe(200);
     expect(largeRes.status).toBe(200);
+    expect(smallRes.headers["server-timing"]).toMatch(/paperclip_live_runs;dur=\d+\.\d+/);
+    expect(largeRes.headers["server-timing"]).toMatch(/paperclip_live_runs;dur=\d+\.\d+/);
     expect(smallRes.body).toHaveLength(smallRuns.length + 1);
     expect(largeRes.body).toHaveLength(largeRuns.length + 1);
     expect(second.statements.length).toBe(first.statements.length);
-    expect(second.statements.length).toBeLessThanOrEqual(24);
+    expect(second.statements.length).toBeLessThanOrEqual(20);
+  });
+
+  it("batches predecessor cleanup checks identically to single-run checks and emits Server-Timing on issue live runs", async () => {
+    const taskId = f.publicIds[0]!;
+    const predActiveLeaseId = randomUUID();
+    const predFinalizationOwnerId = randomUUID();
+    const predOpenCoordinatorId = randomUUID();
+    const predManualHoldId = randomUUID();
+    const predCleanId = randomUUID();
+    const queuedWithPendingPredId = randomUUID();
+    const tBase = NOW.getTime() - 10 * 60 * 1000;
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: predActiveLeaseId,
+        companyId: f.companyId,
+        agentId: f.readerAgentId,
+        scopeKind: "issue",
+        issueId: taskId,
+        nativeIssueId: taskId,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: taskId },
+      },
+      {
+        id: predFinalizationOwnerId,
+        companyId: f.companyId,
+        agentId: f.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: f.publicIds[2]!,
+        nativeIssueId: f.publicIds[2]!,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: f.publicIds[2]! },
+        runnerProfileJson: { nativeWorkspaceFinalizationOwner: "owner-1" },
+      },
+      {
+        id: predOpenCoordinatorId,
+        companyId: f.companyId,
+        agentId: f.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: f.publicIds[3]!,
+        nativeIssueId: f.publicIds[3]!,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: f.publicIds[3]! },
+      },
+      {
+        id: predManualHoldId,
+        companyId: f.companyId,
+        agentId: f.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: f.publicIds[4]!,
+        nativeIssueId: f.publicIds[4]!,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: f.publicIds[4]! },
+      },
+      {
+        id: predCleanId,
+        companyId: f.companyId,
+        agentId: f.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: f.publicIds[1]!,
+        nativeIssueId: f.publicIds[1]!,
+        status: "succeeded",
+        runtimeMode: "native",
+        createdAt: new Date(tBase),
+        startedAt: new Date(tBase + 1000),
+        finishedAt: new Date(tBase + 5000),
+        contextSnapshot: { issueId: f.publicIds[1]! },
+      },
+      {
+        id: queuedWithPendingPredId,
+        companyId: f.companyId,
+        agentId: f.readerAgentId,
+        scopeKind: "issue",
+        issueId: taskId,
+        nativeIssueId: taskId,
+        status: "queued",
+        runtimeMode: "native",
+        createdAt: new Date(tBase + 10_000),
+        contextSnapshot: { issueId: taskId },
+      },
+    ]);
+    await ctx.db.insert(environmentLeases).values({
+      companyId: f.companyId,
+      issueId: taskId,
+      heartbeatRunId: predActiveLeaseId,
+      provider: "local",
+      status: "active",
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+    await ctx.db.insert(nativeRunFinalizations).values([
+      {
+        companyId: f.companyId,
+        runId: predOpenCoordinatorId,
+        issueId: f.publicIds[3]!,
+        phase: "observed",
+        leaseExpiresAt: new Date(Date.now() + 120_000),
+      },
+      {
+        companyId: f.companyId,
+        runId: predManualHoldId,
+        issueId: f.publicIds[4]!,
+        phase: "terminal_failure",
+        failureCode: "native_restart_recovery_blocked",
+        failureDetail: {
+          systemRecovery: failSystemRecovery(
+            createSystemRecovery(predManualHoldId),
+            new SystemRecoveryFailure("source_unavailable", "user_action_required"),
+            { now: NOW.getTime() },
+          ),
+        },
+      },
+    ]);
+
+    const mixedIds = [
+      predActiveLeaseId,
+      predFinalizationOwnerId,
+      predOpenCoordinatorId,
+      predManualHoldId,
+      predCleanId,
+    ];
+    const [singleResults, batchedPending] = await Promise.all([
+      Promise.all(mixedIds.map((id) => hasPendingRunCleanup(ctx.db, f.companyId, id))),
+      pendingRunCleanupRunIds(ctx.db, f.companyId, mixedIds),
+    ]);
+    expect(singleResults).toEqual([true, true, true, true, false]);
+    expect(mixedIds.map((id) => batchedPending.has(id))).toEqual(singleResults);
+
+    const issueRes = await request(app(f.actors["board owner"])).get(`/api/issues/${taskId}/live-runs`);
+    expect(issueRes.status).toBe(200);
+    expect(issueRes.headers["server-timing"]).toMatch(/paperclip_issue_live_runs;dur=\d+\.\d+/);
+    const queuedRow = (issueRes.body as Array<{ id: string; execution?: { cause?: string; phase?: string } }>)
+      .find((row) => row.id === queuedWithPendingPredId);
+    expect(queuedRow?.execution?.phase).toBe("queued");
+    expect(queuedRow?.execution?.cause).toBe("previous_run_settling");
   });
 });

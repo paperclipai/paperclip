@@ -1,6 +1,6 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { Loader2, Plus, X } from "lucide-react";
-import type { AppDefinition, ConnectToolAppResult } from "@paperclipai/shared";
+import { Check, Copy, Loader2, Plus, X } from "lucide-react";
+import type { AppDefinition, ConnectToolAppResult, GenericMcpProbeResult } from "@paperclipai/shared";
 import { InlineBanner } from "@/components/InlineBanner";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { RadioCard } from "@/components/ui/radio-card";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
+import { useCopyAction } from "@/lib/use-copy-action";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { MachineSignInSetup } from "./MachineSignInSetup";
@@ -58,6 +59,7 @@ export function genericMcpAuthSummary(input: {
   authMode: GenericMcpAuthMode;
   headers: CustomHeaderRow[];
   oauthClientId: string;
+  probeResult?: GenericMcpProbeResult | null;
 }): string {
   switch (input.authMode) {
     case "none":
@@ -74,8 +76,30 @@ export function genericMcpAuthSummary(input: {
       return input.oauthClientId.trim()
         ? "You’ll sign in at the provider, using your own client ID."
         : "You’ll sign in at the provider.";
-    default:
+    default: {
+      const probe = input.probeResult;
+      if (probe) {
+        if (probe.detectedAuth === "oauth_auto") {
+          return probe.authorizationHost
+            ? `Browser sign-in detected at ${probe.authorizationHost}.`
+            : "Browser sign-in detected.";
+        }
+        if (probe.detectedAuth === "oauth_manual") {
+          return probe.authorizationHost
+            ? `Browser sign-in at ${probe.authorizationHost} needs a client ID.`
+            : "Browser sign-in needs a client ID.";
+        }
+        if (probe.detectedAuth === "bearer") {
+          return "Detected key or token authentication.";
+        }
+        if (probe.detectedAuth === "none") {
+          return probe.toolCount != null
+            ? `No sign-in needed · ${probe.toolCount} ${probe.toolCount === 1 ? "tool" : "tools"} found.`
+            : "No sign-in needed. Ready to connect.";
+        }
+      }
       return "Paperclip asks the server how to sign in.";
+    }
   }
 }
 
@@ -95,6 +119,7 @@ export function genericMcpAuthSummary(input: {
 export function GenericMcpConnectStep({
   link,
   name,
+  onNameChange,
   needsKey,
   keyValue,
   onKeyChange,
@@ -106,9 +131,12 @@ export function GenericMcpConnectStep({
   onOAuthClientIdChange,
   oauthClientSecret,
   onOAuthClientSecretChange,
+  callbackUrl,
   advancedOpen,
   onAdvancedOpenChange,
   guidance,
+  probing = false,
+  probeResult = null,
   matchedEntry,
   onUseMatchedEntry,
   submitting,
@@ -119,6 +147,7 @@ export function GenericMcpConnectStep({
 }: {
   link: string;
   name: string;
+  onNameChange?: (next: string) => void;
   /** Set by the server's probe after a credential challenge, never guessed. */
   needsKey: boolean;
   keyValue: string;
@@ -131,9 +160,12 @@ export function GenericMcpConnectStep({
   onOAuthClientIdChange: (next: string) => void;
   oauthClientSecret: string;
   onOAuthClientSecretChange: (next: string) => void;
+  callbackUrl?: string | null;
   advancedOpen: boolean;
   onAdvancedOpenChange: (next: boolean) => void;
   guidance: GenericConnectGuidance | null;
+  probing?: boolean;
+  probeResult?: GenericMcpProbeResult | null;
   /** A curated app whose endpoint matches, offered as a convenience only. */
   matchedEntry?: AppDefinition | null;
   onUseMatchedEntry?: () => void;
@@ -148,6 +180,7 @@ export function GenericMcpConnectStep({
   const [clientFieldsOpen, setClientFieldsOpen] = useState(false);
   // Machine sign-in runs its own setup and test, so it is a choice beside the modes, not one of them.
   const [machineSelected, setMachineSelected] = useState(false);
+  const { copied: callbackCopied, failed: callbackCopyFailed, copy: copyCallbackUrl } = useCopyAction();
   const machine = Boolean(machineSelected && machineSignIn);
   const headerError = authMode === "custom_headers" ? customHeaderError(headers) : null;
   const canSubmit = canSubmitGenericConnect({
@@ -169,6 +202,7 @@ export function GenericMcpConnectStep({
   const showClientFields = clientFieldsOpen
     || oauthClientId.trim().length > 0
     || oauthClientSecret.trim().length > 0
+    || guidance?.focus === "oauth_client"
     || guidance?.focus === "credentials";
 
   const updateHeader = (id: string, patch: Partial<CustomHeaderRow>) => {
@@ -293,6 +327,32 @@ export function GenericMcpConnectStep({
             Paperclip sets sign-in up on its own whenever the server allows it. Fill these in only when the
             server’s docs tell you to register Paperclip yourself first.
           </p>
+          {callbackUrl ? (
+            <div>
+              <label className="text-sm font-medium text-foreground">Paperclip callback URL</label>
+              <div className="mt-2 flex min-w-0 flex-col gap-2 sm:flex-row">
+                <div
+                  title={callbackUrl}
+                  className="min-h-10 min-w-0 flex-1 rounded-md border border-input bg-muted/40 px-3 py-2 font-mono text-xs leading-tight text-foreground break-all"
+                >
+                  {callbackUrl}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  aria-label="Copy callback URL"
+                  onClick={() => void copyCallbackUrl(callbackUrl)}
+                >
+                  {callbackCopied ? <Check className="mr-2 h-4 w-4" aria-hidden="true" /> : <Copy className="mr-2 h-4 w-4" aria-hidden="true" />}
+                  {callbackCopied ? "Copied" : callbackCopyFailed ? "Copy failed" : "Copy"}
+                </Button>
+              </div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                Share this exact URL with the provider if it allowlists clients, or add it when registering your own app.
+              </p>
+            </div>
+          ) : null}
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="text-sm font-medium text-foreground" htmlFor="generic-mcp-client-id">
@@ -334,6 +394,23 @@ export function GenericMcpConnectStep({
       <div className="flex flex-col gap-6">
         <p className={cn("min-w-0 truncate font-mono text-sm text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)} title={displayedLink}>{displayedLink}</p>
 
+        {onNameChange ? (
+          <div>
+            <label className="text-sm font-medium text-foreground" htmlFor="generic-mcp-name">
+              Display name
+            </label>
+            <Input
+              id="generic-mcp-name"
+              value={name}
+              onChange={(event) => onNameChange(event.target.value)}
+              placeholder="Name for this connection"
+              autoComplete="off"
+              className="mt-2 h-10"
+              disabled={submitting}
+            />
+          </div>
+        ) : null}
+
         {matchedEntry && onUseMatchedEntry ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2">
             <div className="flex min-w-0 items-center gap-2 text-sm">
@@ -361,8 +438,17 @@ export function GenericMcpConnectStep({
         className="mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3"
       >
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-          <p className="text-sm text-muted-foreground">
-            {expanded ? "How does this server sign in?" : genericMcpAuthSummary({ authMode, headers, oauthClientId })}
+          <p className="flex items-center gap-2 text-sm text-muted-foreground">
+            {!expanded && probing && authMode === "auto" && !probeResult ? (
+              <>
+                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                <span>Checking how this server signs in…</span>
+              </>
+            ) : expanded ? (
+              "How does this server sign in?"
+            ) : (
+              genericMcpAuthSummary({ authMode, headers, oauthClientId, probeResult })
+            )}
           </p>
           <CollapsibleTrigger asChild>
             <Button

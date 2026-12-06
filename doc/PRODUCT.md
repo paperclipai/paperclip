@@ -54,6 +54,10 @@ start execution. This preference does not change the org chart or permissions.
 
 ### Agent Execution
 
+New agents, including the first agent hired during onboarding, default to no
+timer heartbeat. On-demand wakes remain enabled. Reconnecting an existing agent
+through onboarding preserves its saved heartbeat policy.
+
 Agents have an **Advanced** tab for editing their settings across all configuration tabs
 as a versioned YAML document. Instructions, skills, tools, channels, trust,
 secret operations, API keys, and revision restore use their existing domain APIs.
@@ -98,6 +102,30 @@ Tasks have parentage. Every task exists in service of a parent task, all the way
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
 
+A native agent that stops for a human decision must save an answerable request
+and cite its receipt in the blocker report. A comment that says “decision needed”
+does not create a question. The request must require a human response and resume
+the work after the answer. Agents can reuse a current request, linked approval,
+or open decision. Muse's first-party task catalog also supports these durable
+human-input requests. Answered, dismissed, expired, and unrelated requests do
+not justify another wait.
+
+Mixed task views show approvals that still need a decision. Resolved approvals
+are available through **Approval status → Resolved (history)** in Everything.
+Working views honor dismissed approvals and join requests until their source
+changes. History retains dismissed decisions. The Updated filter applies to
+every dated row. Task-specific filters, such as status, assignee, project, and
+labels, exclude approval, failed-run, and join-request rows because those records
+do not have the task fields. Company alerts are hidden while task or date filters
+are active. Old unanswered decisions remain visible without a date filter.
+
+Task lists load additional pages as you scroll, with a **Load more tasks** button
+available as well. This applies to personal views, including Mine, Recent, Unread,
+Everything, and Blocked, and to organization views and their board layouts.
+Recent has no fixed 100-task cutoff. Needs attention loads task details in pages
+from its attention index. With search or task filters active, use the button to
+include older tasks. A failed page keeps loaded tasks visible and offers a retry.
+
 Canceling a task with active subtasks opens a modal headed “Cancel N active subtasks?”
 The modal lists each readable active descendant's status icon and title, without task IDs or links.
 Done and canceled tasks are excluded. The person can cancel only the parent,
@@ -109,18 +137,31 @@ The Tasks tab keeps the full relationship list and shows each task once. Project
 groups omit tasks already shown in the other sections and disappear when empty.
 
 Sidebar Recents and Classic Recent Tasks show tasks from the viewer’s own
-recent activity as a flat list. A subtask has its own row and its own unread
-marker. Tasks archived from the viewer’s inbox leave Recents. Canceled and
-completed tasks remain eligible. Opening a recent task moves its row to the top
-of Recents.
+recent activity as a flat list ordered by most recent activity. A subtask has
+its own row and its own unread marker. Tasks archived from the viewer’s inbox
+leave Recents. Canceled and completed tasks remain eligible. Clicking or opening
+an existing item in Recents does not move it to the top; items re-sort only
+when new activity occurs. Any task a person opens is eligible for their Recents,
+including routine, channel, and agent-created tasks. When a person runs a
+routine manually, the task that run creates goes to the top of their Recents at
+once, before they open it. Neither of these adds the task to Mine. The server
+keeps each person’s recent tasks per company (the newest 200), so every browser
+and device shows the same list in the same order, and a change on one client
+reaches the others through live updates. The first visit after this change
+imports the list that the browser kept locally.
 
-Standard Recents also shows recent chats and projects as individual links.
+Standard Recents also shows recent chats and projects.
+The Coordinator sidebar pins **Plugins** above **More** by default. Users can
+unpin it there and pin it again from **More**. The browser remembers their choice.
 Coordinator Recents lets you pin tasks, agent chats, and projects above More.
 The pin button appears on the current row or when a row is hovered or focused
 with the keyboard. Shortcuts share the saved order with pinned pages and stay
 available as Recents changes.
-Project links in Recents and pinned navigation open the project's Tasks tab.
-Both locations have a chevron that shows up to 12 recently updated project tasks.
+In **More → Projects**, each project row also lets you pin or unpin its sidebar
+shortcut without opening the project. Project star and join/leave controls appear
+only in the Classic workspace.
+In Recents and pinned navigation, clicking a project row opens or closes its
+folder to show up to 12 recently updated tasks. Each task links to its detail page.
 The task list loads when expanded and keeps the task status and unread markers.
 
 Agent-owned tasks show **In Progress** only while a task-linked run is queued
@@ -133,6 +174,9 @@ Tasks waiting between automatic checks show **Monitoring** with a blue clock.
 Task lists, board columns, filters, search, recent navigation and task properties
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
+While a task-linked run is queued or running, hide its monitor banner and
+composer notice. Restore them after the run ends if a monitor is still scheduled.
+The saved schedule remains in place while work runs.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.
@@ -172,6 +216,10 @@ When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
 the latest other commenter, or leaves the recipient empty. A manual recipient
 choice stays selected while task data refreshes.
+
+The composer assignee picker shows up to five recent choices for the company,
+most recent first. Remaining agents appear before the remaining people. Use
+**No assignee** at the end of the list or find it with search.
 
 Task reply and new-task composers submit with Enter by default; Shift+Enter
 adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
@@ -451,6 +499,12 @@ and completing work are separate actions; sending never starts or interrupts a
 chat turn. Delivery obeys membership, run authority and task privacy. This version delivers
 in-app only.
 
+Agents can also talk with each other in a person's chats. An agent acting for
+that person can post in the person's chat with another agent. The message shows
+the sending agent's name, wakes the chat's agent, and that agent answers in its
+own chat. It never carries the person's authority, and agent comment permissions
+still apply.
+
 Coordinator is the standard workspace for everyone. Settings → Experimental offers a personal **Classic workspace** opt-in, off by default. Historical Coordinator experiment settings do not enable Classic. Agent Chat is available to everyone on new and existing instances. The retired `enableAgentChat` key remains accepted for compatibility; stored and managed off values are ignored. Each person has one persistent task-backed conversation per agent and company, with ordinary company task visibility. The shared task composer, transcript, tools, files, and document panel remain the interaction surface. Agents clarify goals and hand substantial execution to linked, assigned tasks; a reply ends a turn without completing the conversation. `/new` starts fresh provider context in the same conversation while preserving visible history and artifacts. Healthy idle conversations wait for a message and do not count as unfinished execution work. See `doc/plans/2026-09-10-agent-chat.md` for the implementation contract.
 
 Document links labeled to open in the sidebar keep the conversation on screen
@@ -531,7 +585,23 @@ Coordinator navigation uses **Chat**, **Tasks**, and **Inbox**. Inbox uses the
 inbox icon and keeps the existing decision feed, its count, and decision history
 at `/decisions`. The previous Inbox destination under More is removed.
 
-Inbox opens with **Assigned to you**. Its assignee filter can show all accessible
+Inbox opens to **Needs you** with **Assigned to you** selected. The assignee,
+agent, project, and grouping choices are saved per person and company, so the
+next visit opens the same way (a board member who picks **All assignees** keeps
+it); a link that names a view still opens that view. Its badge counts
+personal actions. **Waiting** shows scheduled provider retries and personal
+snoozes. A provider limit with a known account and reset appears once per
+recipient, with the affected tasks, agents and run logs inside. When the account or
+reported reset is unknown, each task’s linked retry attempts share one card.
+Automatic retries update its attempt count and preserve a personal archive.
+A collapsible group brings these task cards together. Each card shows its own
+retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
+return to Needs you when someone must act. Resumed or closed tasks leave the
+group. **History** includes decision receipts and failed or
+provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
+**Archive for me**. The confirmation offers **Undo**. Archiving a provider episode covers later failures in the same
+window until the required action changes. Personal archive leaves approvals pending.
+The assignee filter can show all accessible
 assignees, a particular person, ownerless requests, or company alerts. Cards for
 someone else prepend that person's name to the action label; your own cards omit
 your name. Routing validates who may reassign a request and whether its recipient
@@ -557,9 +627,12 @@ order per person and company. Old `/inbox/*` links redirect to their Tasks view.
 
 Archive is personal. Use it from Mine, Unread, or a task-table row to
 remove a task from your Mine and Unread views. All tasks and its status views
-still include archived tasks. Use Undo after archiving, or open **Archived**
-from the Views menu and restore a task. New replies from other people, mentions,
-and other inbox activity such as a new decision request can bring a task back.
+still include archived tasks. If you archive a task directly from Mine or
+Unread, press **U** there to undo the most recent archive. To restore a task
+archived from any view, open **Archived** from the Views menu and select
+**Restore**.
+New replies from other people, mentions, and other inbox activity such as a new
+decision request can bring a task back.
 
 ### Combined Inbox + Task List
 

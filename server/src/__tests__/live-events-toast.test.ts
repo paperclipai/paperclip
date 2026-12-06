@@ -218,6 +218,64 @@ describe("authenticated activity notifications", () => {
     }
   });
 
+  it("delivers an agent setup progress update to the page with only the checklist id", async () => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: "viewer", companyIds: ["company"] }) });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`);
+    try {
+      await once(socket, "open");
+      const message = once(socket, "message");
+      publishLiveEvent({ companyId: "company", type: "agent_setup_progress.updated", payload: { progressId: "progress-1", token: "never-sent" } });
+      const [data] = await message;
+      const event = JSON.parse(data.toString());
+      expect(event).toMatchObject({ type: "agent_setup_progress.updated", payload: { progressId: "progress-1" } });
+      expect(event.payload).toEqual({ progressId: "progress-1" });
+    } finally {
+      socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("delivers personal Recents receipts only to the owner's connections, without details", async () => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => ({ userId: String(req.headers["x-test-viewer"]), companyIds: ["company"] }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`;
+    const alice = new WebSocket(url, { headers: { "x-test-viewer": "alice" } });
+    const bob = new WebSocket(url, { headers: { "x-test-viewer": "bob" } });
+    try {
+      await Promise.all([once(alice, "open"), once(bob, "open")]);
+      const bobMessages: unknown[] = [];
+      bob.on("message", (data) => bobMessages.push(JSON.parse(data.toString())));
+      const aliceMessage = once(alice, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "recent_tasks.recorded", entityType: "company", entityId: "company",
+        actorType: "user", actorId: "alice", details: { userId: "alice" },
+      } });
+      const [data] = await aliceMessage;
+      expect(JSON.parse(data.toString()).payload).toEqual({ action: "recent_tasks.recorded", entityType: "company", entityId: "company" });
+      // A later event for Bob proves the earlier one was withheld, not just slow.
+      const bobMessage = once(bob, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "recent_tasks.removed", entityType: "company", entityId: "company",
+        actorType: "user", actorId: "bob", details: { userId: "bob" },
+      } });
+      await bobMessage;
+      expect(bobMessages).toHaveLength(1);
+      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed" } });
+    } finally {
+      alice.terminate(); bob.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("uses the persisted local-board user identity for local task eligibility", async () => {
     vi.mocked(taskToastEligible).mockImplementation(async (_db, _event, userId) => userId === "local-board");
     const server = createServer();
@@ -316,7 +374,7 @@ describe("authenticated activity notifications", () => {
       } });
       await third;
       expect(messages[2].payload.taskIdentityChanged).toBe(true);
-      expect(messages[2].payload.notificationDetails).toEqual({ titleChanged: true });
+      expect(messages[2].payload.notificationDetails).toEqual({});
       if (deploymentMode === "authenticated") expect(JSON.stringify(messages[2].payload)).not.toContain("Secret new title");
     } finally {
       socket.terminate();

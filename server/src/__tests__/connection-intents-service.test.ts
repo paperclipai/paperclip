@@ -232,25 +232,21 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     }
   });
 
-  it("discovers GitHub review bots independently from chat connectors", async () => {
+  it("always discovers GitHub review bots while keeping experimental chat connectors gated", async () => {
     const settings = instanceSettingsService(db);
     const previous = await settings.getExperimental();
     const service = connectionIntentService(db);
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: true });
+      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
       expect((await service.search(claims, "github")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
-      await settings.updateExperimental({ enableChatConnectors: true, enableGitHubReviewBots: false });
-      expect((await service.search(claims, "github")).results.some(item =>
-        item.service === "github-code-review-bot")).toBe(false);
     } finally {
       await settings.updateExperimental({
         enableChatConnectors: previous.enableChatConnectors,
-        enableGitHubReviewBots: previous.enableGitHubReviewBots,
       });
     }
   });
@@ -458,6 +454,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       .rejects.toThrow("was not found");
     expect((await service.search(claims, "github")).results).toEqual([
       expect.objectContaining({ service: "github", state: "available" }),
+      expect.objectContaining({ service: "github-code-review-bot", state: "available" }),
       expect.objectContaining({ service: "github-copilot", state: "available" }),
     ]);
     await expect(service.request(claims, "github")).resolves.toMatchObject({
@@ -1120,6 +1117,70 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0]!.runtimeConfig.aiConnection).toMatchObject({ provider: "github", mode: "responsible_user" });
   });
 
+  it("does not create a Connect OpenRouter card on auth failures for Cloud starter-trial agents", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const userId = `trial-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Starter Trial Auth Repair Co",
+      issuePrefix: `ST${randomUUID().slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      membershipRole: "owner",
+      status: "active",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Starter Chief of Staff",
+      role: "ceo",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna" },
+      runtimeConfig: { cloudTrialInference: true },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Chat with Starter Chief of Staff",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "failed",
+      responsibleUserId: userId,
+      errorCode: "provider_auth_failed",
+      contextSnapshot: { issueId },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openrouter",
+          phase: "turn",
+          category: "authentication",
+          retryability: "non_retryable",
+          httpStatus: 401,
+          message: "No cookie auth credentials found",
+        },
+      },
+    });
+    const intents = connectionIntentService(db);
+    await expect(intents.requestForRunAuthFailure(runId)).resolves.toBeNull();
+    expect(
+      await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.issueId, issueId)),
+    ).toHaveLength(0);
+  });
+
   async function accessFixture(source = "composio") {
     const [company] = await db.insert(companies).values({ name: "Grant fixture", issuePrefix: `G${randomUUID().slice(0, 7)}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Default agent", role: "general", adapterType: "process" }).returning();
@@ -1364,6 +1425,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const profile = effective.profiles.find(profile => profile.profileKey.startsWith("connection-intent:"))!;
     await access.deleteProfile(profile.id, { force: false });
     expect((await access.getEffectiveProfilesForAgent(f.company.id, f.agent.id)).allowedTools).toEqual([]);
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, f.company.id))).toEqual([]);
     for (const tool of f.catalog.slice(0, 2)) {
       const decision = await toolAccessPolicyService(db).decide({
         companyId: f.company.id, actor: { actorType: "agent", actorId: f.agent.id, agentId: f.agent.id },
@@ -1371,6 +1433,88 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       });
       expect(decision.decision).toBe("deny");
     }
+  });
+
+  it("removes connection_intent approval policies on profile or entry deletion and ignores orphaned ones at runtime", async () => {
+    const f = await accessFixture();
+    const writeTool = f.catalog[1]!;
+    const request = await f.service.request(f.claims, "composio", { connectionId: f.connection.id });
+    await f.service.complete(request.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true });
+
+    const access = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map(entry => entry.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+
+    const decideWrite = () => policySvc.decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: f.agent.id, agentId: f.agent.id },
+      request: { connectionId: f.connection.id, catalogEntryId: writeTool.id, toolName: writeTool.toolName, arguments: {} },
+    });
+
+    // While the connection-intent profile is active, its Ask-first policy still applies.
+    expect(await decideWrite()).toMatchObject({ decision: "require_approval", reasonCode: "requires_approval_policy" });
+
+    // Deleting the connection-intent profile removes its connection_intent policies and restores app:<connectionId> Allowed access.
+    const effective = await access.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
+    const intentProfile = effective.profiles.find(profile => profile.profileKey.startsWith("connection-intent:"))!;
+    await access.deleteProfile(intentProfile.id, { force: false });
+
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, f.company.id))).toEqual([]);
+    expect(await decideWrite()).toMatchObject({ decision: "allow", allowed: true, reasonCode: "allow_profile" });
+
+    // An already-orphaned connection_intent policy (with no active connection-intent profile) must not override Allowed at runtime.
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: `connection-intent:${f.agent.id}:${writeTool.id}`,
+      policyType: "require_approval",
+      priority: 0,
+      enabled: true,
+      selectors: { connectionId: f.connection.id, catalogEntryId: writeTool.id },
+      conditions: { actor: { agentId: f.agent.id } },
+      config: { source: "connection_intent", connectionId: f.connection.id, agentId: f.agent.id },
+    });
+    expect(await decideWrite()).toMatchObject({ decision: "allow", allowed: true, reasonCode: "allow_profile" });
+
+    // A separate operator-authored require_approval policy still applies.
+    const [operatorPolicy] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Operator approval rule",
+      policyType: "require_approval",
+      priority: 10,
+      enabled: true,
+      selectors: { connectionId: f.connection.id, catalogEntryId: writeTool.id },
+    }).returning();
+    expect(await decideWrite()).toMatchObject({ decision: "require_approval", matchedPolicyIds: [operatorPolicy!.id] });
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, operatorPolicy!.id));
+
+    // Removing the write entry from an active connection-intent profile also cleans up its Ask-first policy.
+    await db.delete(toolPolicies).where(eq(toolPolicies.companyId, f.company.id));
+    const fresh = await accessFixture();
+    const freshWrite = fresh.catalog[1]!;
+    const freshReq = await fresh.service.request(fresh.claims, "composio", { connectionId: fresh.connection.id });
+    await fresh.service.complete(freshReq.interactionId!, fresh.connection.id, "grant-user", { canManageOrganizationGrant: true });
+    await access.finishGalleryAppConnection(fresh.company.id, fresh.connection.id, {
+      enabledCatalogEntryIds: fresh.catalog.map(entry => entry.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    const freshEffective = await access.getEffectiveProfilesForAgent(fresh.company.id, fresh.agent.id);
+    const freshIntentProfile = freshEffective.profiles.find(profile => profile.profileKey.startsWith("connection-intent:"))!;
+    const [writeEntry] = await db.select().from(toolProfileEntries).where(and(
+      eq(toolProfileEntries.profileId, freshIntentProfile.id),
+      eq(toolProfileEntries.catalogEntryId, freshWrite.id),
+    ));
+    await access.deleteProfileEntry(writeEntry!.id);
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, fresh.company.id))).toEqual([]);
+    expect(await policySvc.decide({
+      companyId: fresh.company.id,
+      actor: { actorType: "agent", actorId: fresh.agent.id, agentId: fresh.agent.id },
+      request: { connectionId: fresh.connection.id, catalogEntryId: freshWrite.id, toolName: freshWrite.toolName, arguments: {} },
+    })).toMatchObject({ decision: "allow", allowed: true, reasonCode: "allow_profile" });
   });
 
   it("preserves explicit blocks and rejects unrelated or invented requested tools", async () => {

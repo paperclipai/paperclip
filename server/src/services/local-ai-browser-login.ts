@@ -6,6 +6,7 @@ import { runSetupTokenLogin } from "@paperclipai/adapter-claude-local/server";
 import { runDeviceLogin } from "@paperclipai/adapter-codex-local/server";
 import { ensureCommandResolvable, resolveCommandForLogs } from "@paperclipai/adapter-utils/server-utils";
 import { resolveCodexCommand, startAntigravityBrowserLogin } from "../vendor/paperclip-runner/index.js";
+import { logger } from "../middleware/logger.js";
 
 export type LocalBrowserLoginState = {
   authorizationUrl?: string;
@@ -13,7 +14,8 @@ export type LocalBrowserLoginState = {
   outcome?: "success" | "failure";
   error?: string;
   submitCode?: (code: string) => void;
-  abort: () => void;
+  submitRedirect?: (rawRedirectUrl: string) => Promise<void>;
+  abort: () => void | Promise<void>;
 };
 
 // Node has no built-in PTY API. Python's standard-library pty module supplies
@@ -21,14 +23,20 @@ export type LocalBrowserLoginState = {
 // python3. This bridge forwards only bytes; provider output is never logged.
 const PYTHON_PTY_BRIDGE = String.raw`
 import errno, os, pty, select, signal, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 pid, master = pty.fork()
 if pid == 0:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
 def stop(_signal, _frame):
-    try: os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError: pass
+    for kill in (os.killpg, os.kill):
+        try: kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    try: os.waitpid(pid, 0)
+    except ChildProcessError: pass
     sys.exit(1)
 signal.signal(signal.SIGTERM, stop)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 while True:
     readable, _, _ = select.select([master, 0], [], [])
     if 0 in readable:
@@ -48,9 +56,28 @@ sys.exit(os.waitstatus_to_exitcode(status))
 
 /** Run the same browser-code login used by sandbox connections on the local host. */
 export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "google", home: string): LocalBrowserLoginState {
-  if (provider === "google") return startAntigravityBrowserLogin(home);
+  if (provider === "google") {
+    return startAntigravityBrowserLogin(home, {
+      onFailure: (reason) => {
+        if (reason !== "aborted") logger.warn({ code: `ANTIGRAVITY_SIGN_IN_${reason.toUpperCase()}` }, "Google Antigravity sign-in failed");
+      },
+    });
+  }
+  if (process.platform === "win32") {
+    return {
+      outcome: "failure",
+      error: "Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.",
+      abort: () => {},
+    };
+  }
   const controller = new AbortController();
-  const state: LocalBrowserLoginState = { abort: () => controller.abort() };
+  let exited: Promise<void> | undefined;
+  const state: LocalBrowserLoginState = { abort: () => {
+    controller.abort();
+    const refused = new Promise<never>((_resolve, reject) => { child?.once("error", (error) => { if (child?.pid) reject(error); }); });
+    child?.kill("SIGTERM");
+    return exited && Promise.race([exited, refused]);
+  } };
   const args = provider === "anthropic" ? ["setup-token"] : ["login", "--device-auth"];
   let child: ChildProcessWithoutNullStreams | null = null;
   const driver = {
@@ -83,6 +110,8 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       };
       return new Promise((resolve, reject) => {
         child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+        const running = child;
+        exited = new Promise<void>((settled) => { running.once("close", () => settled()); });
         child.stdout.on("data", (bytes: Buffer) => onData(bytes.toString("utf8")));
         // Provider output may contain secrets. Never log or retain stderr.
         child.stderr.resume();
@@ -103,7 +132,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
     const codeReady = new Promise<string>((resolve) => { deliverCode = resolve; });
     state.submitCode = (code) => { deliverCode?.(code); deliverCode = undefined; };
     void runSetupTokenLogin(driver, {
-      timeoutMs: 300_000, signal: controller.signal,
+      timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; },
       provideCode: (signal) => new Promise<string>((resolve, reject) => {
         const abort = () => reject(new Error("Local sign-in cancelled"));
@@ -122,12 +151,18 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       },
     }).then((result) => {
       state.outcome = result.outcome === "success" ? "success" : "failure";
-      if (result.failureReason === "oauth_error") state.error = "Claude rejected the authorization code. Start sign-in again and use the code from the new sign-in tab.";
+      if (result.failureReason === "code_state_mismatch") {
+        state.error = "That code belongs to a different sign-in. Start sign-in again and paste the code from the new tab.";
+      } else if (result.failureReason === "oauth_error") {
+        state.error = "Claude could not finish sign-in. Start sign-in again and use the code from the new sign-in tab.";
+      } else if (result.outcome === "timeout" && result.codeSubmitted) {
+        state.error = "Claude did not confirm the code in time. Start sign-in again to get a new code.";
+      }
     })
       .catch(() => { state.outcome = "failure"; });
   } else {
     void runDeviceLogin(driver, {
-      timeoutMs: 300_000, signal: controller.signal,
+      timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; state.code = prompt.code; },
     }).then((result) => { state.outcome = result.outcome === "success" ? "success" : "failure"; })
       .catch(() => { state.outcome = "failure"; });
