@@ -1793,8 +1793,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && reusableSandboxResumeFailure.providerOutage;
     // Retryable pre-dispatch workspace storage failures are reported only when no bounded retry owns them.
     const workspaceStorageRetry = WORKSPACE_STORAGE_RETRY_CODES.has(setupFailureErrorCode);
-    // A rate-limited or unavailable GitHub repository catalog is retried before
-    // dispatch, so it is reported only after that retry decision.
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;

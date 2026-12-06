@@ -231,8 +231,6 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     expect(JSON.stringify(mockCaptureRunFailure.mock.calls[0]![0])).not.toContain("private provider text");
   });
 
-  // GitHub answered the repository catalog read with a rate limit or a 5xx
-  // before provider dispatch. Setup schedules the bounded bootstrap retry.
   function catalogUnavailableRun(
     overrides: Partial<typeof heartbeatRuns.$inferSelect> = {},
   ): typeof heartbeatRuns.$inferSelect {
@@ -257,7 +255,6 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     const error = new RepositoryCatalogUnavailableError(Date.parse("2026-12-05T23:11:19Z"));
     await reportRunFailure(db, run, { phase: "setup", error, repositoryCatalogRetry: "pending" });
     await reportRunFailure(db, run, { phase: "setup", error, repositoryCatalogRetry: "scheduled" });
-    // The setup path reports once more with its decision, so a pending write stays local in every mode.
     vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
     await reportRunFailure(db, run, { phase: "setup", error, repositoryCatalogRetry: "pending" });
     expect(mockCaptureRunFailure).not.toHaveBeenCalled();

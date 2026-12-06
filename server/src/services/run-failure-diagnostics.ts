@@ -57,10 +57,6 @@ export interface RunFailureReportOptions {
    * `workspace_runtime_updating`), with the same `pending` handshake.
    */
   workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
-  /**
-   * The bounded retry decision for a temporarily unavailable GitHub repository
-   * catalog (`repository_catalog_unavailable`), with the same `pending` handshake.
-   */
   repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 

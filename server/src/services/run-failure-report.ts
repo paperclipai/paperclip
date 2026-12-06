@@ -389,11 +389,6 @@ function isScheduledWorkspaceStorageRetry(run: HeartbeatRun, options: RunFailure
     && options.workspaceStorageRetry === "scheduled";
 }
 
-/**
- * GitHub answered the repository catalog read with a rate limit or a transient
- * status before provider dispatch, and setup scheduled the bounded retry. The
- * retry owns recovery; an exhausted or unscheduled retry stays reportable.
- */
 function isScheduledRepositoryCatalogRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   return run.status === "failed" && run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE &&
     options.repositoryCatalogRetry === "scheduled";

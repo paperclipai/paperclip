@@ -59,7 +59,6 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
-// The Sentry report is an outbound boundary. Keep the real reporter; tests observe the options passed to it.
 vi.mock("../run-failure-report.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../run-failure-report.js")>();
   return { ...actual, reportRunFailure: vi.fn(actual.reportRunFailure) };
@@ -1910,9 +1909,6 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
   });
 
-  // Staging incident shape: GitHub rate-limited the repository catalog read
-  // before dispatch. The bounded retry ran and succeeded, but the failed-status
-  // write had already reported the first attempt to Sentry.
   it.each(["scheduled", "not_scheduled", "scheduler_failed", "interaction_scheduled"] as const)(
     "reports an unavailable repository catalog only after its retry decision: %s", async scenario => {
       const f = await fixture(scenario === "interaction_scheduled" ? { contextSnapshot: { interactionId: "interaction-1",
