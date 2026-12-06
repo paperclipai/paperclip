@@ -6868,11 +6868,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           documentId: document.id,
           isPending,
           dismiss,
-          claim: () => {
+          claim: (open) => {
             const valid = isPending() && account.isCurrentAccount() && window.location.hash === hash &&
               window.location.pathname === currentUrl.pathname && window.location.search === currentUrl.search;
+            if (!valid || !open()) return false;
             dismiss();
-            return valid;
+            return true;
           },
         };
         pendingDocumentEdit.current = { click, hash, intent: editIntent };

@@ -45,7 +45,7 @@ export function TaskDocumentSourceLink({ taskRef }: { taskRef: string }) {
 export interface TaskDocumentEditIntent {
   documentId: string;
   isPending: () => boolean;
-  claim: () => boolean;
+  claim: (open: () => boolean) => boolean;
   dismiss: () => void;
 }
 
@@ -64,11 +64,14 @@ export function TaskDocumentEditorEntry({ intent, companyId, issueId, documentKe
     const request = new AbortController();
     const options = { fresh: true, cache: "no-store" as const, signal: request.signal };
     void Promise.all([accessApi.getCurrentBoardAccess(options), issuesApi.getDocument(issueId, documentKey, options)]).then(([access, candidate]) => {
-      if (request.signal.aborted || !intent.claim() || candidate.id !== intent.documentId) return;
+      if (request.signal.aborted) return;
       const membership = access.memberships?.find((entry) => entry.companyId === companyId);
-      const allowed = access.source === "local_implicit" || (access.companyIds.includes(companyId) &&
-        (access.isInstanceAdmin || (membership?.status === "active" && membership.membershipRole !== "viewer")));
-      if (allowed) editor.current.beginPanelEdit(candidate);
+      const allowed = access.source === "local_implicit" || access.isInstanceAdmin ||
+        (membership?.status === "active" && membership.membershipRole !== "viewer");
+      if (!allowed || candidate.id !== intent.documentId || candidate.key !== documentKey ||
+          !intent.claim(() => editor.current.beginPanelEdit(candidate))) {
+        intent.dismiss();
+      }
     }, () => { if (!request.signal.aborted) intent.dismiss(); });
     return () => request.abort();
   }, [intent, companyId, issueId, documentKey, surfaces.loaded]);

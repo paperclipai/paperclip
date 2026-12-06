@@ -598,8 +598,8 @@ function AccountIssueDocumentsSection({
     setError(null);
   };
 
-  const beginEdit = (key: string) => {
-    const doc = sortedDocuments.find((entry) => entry.key === key);
+  const beginEdit = (key: string, freshDocument?: IssueDocument) => {
+    const doc = freshDocument ?? sortedDocuments.find((entry) => entry.key === key);
     if (!doc) return;
     const storedDraft = loadStoredDocumentDraft(draftScope, key);
     const conflictedDraft = documentConflict?.key === key
@@ -1676,13 +1676,13 @@ function AccountIssueDocumentsSection({
     beginPanelEdit: (candidate) => {
       if (!issue || !draftOwner || draftOwner === "signed-out" || draftOwner === "detached") return false;
       const current = sortedDocuments.find((doc) => doc.key === candidate.key);
-      if (!current || current.id !== candidate.id || current.issueId !== issue.id || current.companyId !== issue.companyId ||
-          candidate.issueId !== issue.id || candidate.companyId !== issue.companyId || !candidate.latestRevisionId ||
-          current.latestRevisionId !== candidate.latestRevisionId || current.lockedAt || candidate.lockedAt ||
-          current.format !== "markdown" || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(current.key)) return false;
+      if (candidate.issueId !== issue.id || candidate.companyId !== issue.companyId || !candidate.latestRevisionId ||
+          candidate.lockedAt || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(candidate.key)) return false;
+      if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber)) return false;
       const occupied = draftRef.current;
-      if (occupied) return !occupied.isNew && occupied.key === current.key;
-      beginEdit(current.key);
+      if (occupied) return !occupied.isNew && occupied.key === candidate.key;
+      syncDocumentCaches(candidate);
+      beginEdit(candidate.key, candidate);
       return true;
     },
   });
