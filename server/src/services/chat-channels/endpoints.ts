@@ -1,7 +1,11 @@
+import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import { slackSetupState } from "./slack/setup.js";
-import { assertChatExecutionDefaultsAccess } from "../chat-execution-defaults.js";
+import {
+  assertChatExecutionDefaultsAccess,
+  normalizeChatExecutionDefaultsForProvider,
+} from "../chat-execution-defaults.js";
 
 import type { EndpointRow } from "./runtime-types.js";
 
@@ -160,7 +164,7 @@ function providerSetupState(
       botLabel: endpoint.botDisplayName ?? row.assignedAgentName,
       botAvatarUrl: endpoint.botAvatarUrl,
       communicationInstructions: endpoint.communicationInstructions,
-      executionDefaults: endpoint.executionDefaults,
+      executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, endpoint.executionDefaults),
       ...(endpoint.provider === "imessage-photon" && endpoint.botExternalId ? { photonAllocation: endpoint.botExternalId.startsWith("photon-project:") ? "shared" as const : "dedicated" as const } : {}),
       allowDirectMessages: endpoint.allowDirectMessages,
       requireAtMention: endpoint.requireAtMention,
@@ -454,14 +458,23 @@ function providerSetupState(
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          if ((input.allowDirectMessages === true && !existing.endpoint.allowDirectMessages)
+            || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
+            || (input.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)) {
+            await notifyChatCompanyAuthorityChange(tx, { companyId: existing.endpoint.companyId });
+          }
           if (input.executionDefaults !== undefined) {
+            const normalizedExecutionDefaults = normalizeChatExecutionDefaultsForProvider(
+              existing.endpoint.provider,
+              input.executionDefaults,
+            );
             await assertChatExecutionDefaultsAccess(db, {
               companyId: existing.endpoint.companyId,
               assigneeAgentId: values.assignedAgentId ?? existing.endpoint.assignedAgentId,
               actor: managementContext?.actor ?? { type: "board", userId: actorUserId, source: actorUserId ? "session" : "local_implicit" },
-              defaults: input.executionDefaults,
+              defaults: normalizedExecutionDefaults,
             }, tx);
-            values.executionDefaults = input.executionDefaults;
+            values.executionDefaults = normalizedExecutionDefaults;
           }
           await tx
             .update(chatEndpoints)

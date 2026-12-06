@@ -1,3 +1,6 @@
+import { chatHistoryActionBlocks } from "./helpers/chat-history-proof.js";
+import { voiceCallReports } from "../services/voice/voice-call-reports.js";
+import { subscribeDatabaseWork } from "@paperclipai/db";
 import * as voiceReplyNotifications from "../services/voice/voice-reply-notifications.js";
 import { voiceReplySchedule } from "../services/voice/voice-reply-schedule.js";
 import { registerVoiceReplyWork } from "../services/voice/voice-reply-work.js";
@@ -19,12 +22,13 @@ import { documentService } from "../services/documents.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../services/connector-runtime.js";
 import { VOICE_RESULT_NOTIFICATION } from "@paperclipai/shared";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, chatActions, instanceUserRoles, principalPermissionGrants, environments, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, heartbeatRuns, toolProfileBindings, chatVoiceCallbacks, agentWakeupRequests, issueThreadInteractions, issueQuestionResponseDeliveries, issueComments, agents, chatConversations, chatDeliveries, chatEndpoints, chatPublications, chatVoiceReplies, chatVoiceSessions, chatVoiceToolCalls, companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, issues, toolApplications, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
+import { applyPendingMigrations, chatActions, instanceUserRoles, principalPermissionGrants, environments, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, heartbeatRuns, toolCatalogEntries, toolProfileBindings, chatVoiceCallbacks, agentWakeupRequests, issueThreadInteractions, issueQuestionResponseDeliveries, issueComments, agents, chatConversations, chatDeliveries, chatEndpoints, chatPublications, chatVoiceReplies, chatVoiceSessions, chatVoiceToolCalls, companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, issues, toolApplications, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
 import { configureSpekoSessionTools } from "../services/voice/speko-tool-setup.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { chatChannelService } from "../services/chat-channels.js";
+import { voiceInboundService } from "../services/voice/voice-inbound-service.js";
 import { voiceSessionService } from "../services/voice/voice-session-service.js";
 import { captureVoiceDeliveryDiagnostics } from "../services/voice/voice-delivery-diagnostics.js";
 import { parseSpekoDeliveryDiagnostics } from "../services/voice/speko-delivery-diagnostics.js";
@@ -38,27 +42,34 @@ import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { syncSpekoVoiceTools, spekoToolsForSession, executeSpekoVoiceTool } from "../services/voice/speko-agent-tools.js";
-const external = resolveExternalTestDatabaseUrl("PAPERCLIP_VOICE_TEST_DATABASE_URL");
+import type { InternalSetupState } from "../services/chat-channels/runtime-types.js";
+const historyExternal = resolveExternalTestDatabaseUrl("PAPERCLIP_HISTORY_TEST_DATABASE_URL");
+const external = historyExternal ?? resolveExternalTestDatabaseUrl("PAPERCLIP_VOICE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("durable Speko voice sessions", () => {
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   beforeAll(async () => {
     if (!external) database = await startEmbeddedPostgresTestDatabase("paperclip-speko-store-");
-    if (external) await applyPendingMigrations(external);
-    db = createDb(external ?? database!.connectionString, { idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    if (external && !historyExternal) await applyPendingMigrations(external);
+    db = createDb(external ?? database!.connectionString, { idleTimeoutSeconds: 0, maxLifetimeSeconds: 0, ...(historyExternal ? { maxConnections: 4 } : {}) });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
 
+  // Issue prefixes are unique across companies. About a hundred fixtures share
+  // this database, so seven random hex digits alone could collide; the
+  // sequence keeps each prefix in this run distinct within the ten characters
+  // an issue mention allows.
+  let companySequence = 0;
   async function fixture() {
     const companyId = randomUUID(), endpointId = randomUUID(), agentId = randomUUID(), applicationId = randomUUID(), connectionId = randomUUID(), issueId = randomUUID(), conversationId = randomUUID(), callerId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Voice test", issuePrefix: `V${companyId.slice(0, 7).toUpperCase()}` });
+    await db.insert(companies).values({ id: companyId, name: "Voice test", issuePrefix: `V${(++companySequence).toString(36).padStart(3, "0")}${companyId.slice(0, 6)}`.toUpperCase() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: callerId, status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Existing agent", role: "operator", status: "idle", adapterType: "paperclip_runner" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Existing task", assigneeAgentId: agentId, status: "in_progress" });
     await db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: `chat:speko:${endpointId}`, name: "Speko", type: "chat", status: "active" });
     await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Speko", uid: endpointId, connectionPurpose: "channel", transport: "voice", config: { provider: "speko" }, status: "active", enabled: true });
-    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "speko", publicId: randomUUID(), assignedAgentId: agentId, status: "active", setup: { step: "complete", runtimeGeneration: 1 } });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "speko", publicId: randomUUID(), assignedAgentId: agentId, status: "active", setup: { step: "complete", runtimeGeneration: 1 } as InternalSetupState });
     await db.insert(chatConversations).values({ id: conversationId, companyId, endpointId, issueId, externalConversationId: `speko:${conversationId}`, externalThreadId: `speko:${conversationId}`, externalLabel: "Voice", isDirectMessage: true });
     const store = voiceSessionStore(db, { allowLocalBoard: false });
     const prepareBinding = vi.fn(async () => ({ issueId, conversationId }));
@@ -73,11 +84,369 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       return { companyId, endpointId, sessionId, token: reserved.token, envelope, webhookId: `msg_${toolId}`, fingerprint: createHash("sha256").update(JSON.stringify(envelope)).digest("hex"), accept };
     };
     async function publication(state: "streaming" | "published" = "published") {
-      const [row] = await db.insert(chatPublications).values({ companyId, endpointId, conversationId, issueId, idempotencyKey: randomUUID(), state, payload: { text: "Approved result" } }).returning();
+      const [row] = await db.insert(chatPublications).values({ companyId, endpointId, conversationId, issueId, idempotencyKey: randomUUID(), state, publishedAt: state === "published" ? new Date() : null, payload: { text: "Approved result" } }).returning();
       return row;
     }
     return { companyId, endpointId, agentId, connectionId, issueId, conversationId, callerId, sessionId, store, request, reserved, accept, toolInput, publication };
   }
+
+  it("keeps saved report deadlines quiet across repeated voice connection saves", async () => {
+    const f = await nativeServiceFixture();
+    const [seed] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, f.sessionId));
+    const endedAt = new Date(), deadline = Date.now() + 600_000;
+    await db.update(chatVoiceSessions).set({ state: "ended", endedAt }).where(eq(chatVoiceSessions.id, seed.id));
+    const ids = [seed.id, ...Array.from({ length: 204 }, () => randomUUID())];
+    await db.insert(chatVoiceSessions).values(ids.slice(1).map(id => ({
+      ...seed, id, callerId: randomUUID(), idempotencyKey: id, providerSessionId: randomUUID(),
+      state: "ended" as const, endedAt,
+    })));
+    await db.insert(chatVoiceReports).values(ids.map(sessionId => ({ companyId: f.companyId, sessionId, nextCheckAt: new Date(deadline) })));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    const settle = () => vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(idleWorkSnapshot().active).toBe(0);
+      expect(coordinator.nextWakeAt()).toBe(deadline);
+    }, { timeout: 5000 });
+    let selected = 0; const select = db.select.bind(db);
+    try {
+      await f.service.registerReportWork(coordinator, () => true).ready; await settle();
+      const reads = vi.spyOn(db, "select").mockImplementation((...args) => {
+        const selection = select(...args), from = selection.from.bind(selection);
+        vi.spyOn(selection, "from").mockImplementation(table => {
+          const query = from(table);
+          if (table === chatVoiceSessions) {
+            const execute = query.execute.bind(query);
+            vi.spyOn(query, "execute").mockImplementation(async () => {
+              const rows = await execute(); selected += rows.length; return rows;
+            });
+          }
+          return query;
+        });
+        return selection;
+      });
+      try {
+        for (let index = 0; index < 5; index++) {
+          await toolAccessService(db).updateConnection(f.connectionId, { name: `Saved report ${index}` });
+          await settle();
+        }
+        expect(selected).toBe(0); expect(f.transport.callReport).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally { reads.mockRestore(); }
+    } finally {
+      await coordinator.stop(); vi.useRealTimers(); vi.restoreAllMocks();
+      await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+    }
+  });
+
+  it.each(["hangup", "signed callback", "reply ended"])("wakes report refresh from real %s and advances it on a later callback", async trigger => {
+    const f = await inboundFixture();
+    await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.id, f.sessionId));
+    await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller,
+      { approve: true, approvalCode: f.call.approvalCode, issueId: f.issueId });
+    const [bound] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    const settle = () => vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout: 5000 });
+    const quiet = async () => {
+      const reads = vi.spyOn(db, "select"), transactions = vi.spyOn(db, "transaction");
+      try { await vi.advanceTimersByTimeAsync(10_000); expect(reads).not.toHaveBeenCalled(); expect(transactions).not.toHaveBeenCalled(); }
+      finally { reads.mockRestore(); transactions.mockRestore(); }
+    };
+    try {
+      await f.service.registerReportWork(coordinator, () => true).ready;
+      await settle(); expect(coordinator.nextWakeAt()).toBeNull(); await quiet();
+      if (trigger === "hangup") await f.service.end(f.companyId, bound.sessionId!, f.input.caller);
+      else if (trigger === "signed callback") {
+        const ended = f.sign({ type: "call.status", call_id: f.call.providerSessionId, status: "ended" });
+        await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+      } else {
+        const publication = await f.publication(); await f.store.enqueuePublication(f.companyId, publication.id);
+        f.transport.sendCallMessage.mockRejectedValueOnce(new SpekoProviderError("provider_unavailable", false, 409));
+        await f.service.pushReplies(25, f.companyId, f.endpointId);
+        expect(f.transport.sendCallMessage).toHaveBeenCalledOnce();
+      }
+      await settle(); expect(f.transport.callReport).toHaveBeenCalledOnce();
+      const [saved] = await db.select().from(chatVoiceReports).where(eq(chatVoiceReports.sessionId, bound.sessionId!));
+      expect(saved.status).toBe("available"); expect(coordinator.nextWakeAt()).toBe(saved.nextCheckAt.getTime());
+      await quiet(); expect(f.transport.callReport).toHaveBeenCalledOnce();
+      const report = f.sign({ type: "call.report", session_id: f.call.providerSessionId, organization_id: f.event.organization_id });
+      await f.service.inbound.lifecycle(f.endpoint.publicId, report.body, report.headers);
+      await settle(); expect(f.transport.callReport).toHaveBeenCalledTimes(2); expect(onError).not.toHaveBeenCalled();
+      const receipts = (await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpointId)))
+        .filter(row => row.kind === "speko_lifecycle_receipt");
+      expect(receipts.length).toBeGreaterThan(0);
+      for (const receipt of receipts) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(true);
+      await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+      expect(await voiceCallReports(db, f.transport.callReport).load({ kind: "company", id: f.companyId })).toEqual([]);
+      for (const receipt of receipts) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(false);
+    } finally {
+      await coordinator.stop(); vi.useRealTimers();
+      const ended = f.sign({ type: "call.status", call_id: f.call.providerSessionId, status: "ended" });
+      await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+      await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+    }
+  });
+
+  it("retains a saved report and retries guest transcript projection after a document lock", async () => {
+    const f = await inboundFixture(true);
+    await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.id, f.sessionId));
+    await f.tool("submit_request", { text: "Draft a public inquiry" });
+    const docs = documentService(db), key = `voice-transcript-${f.call.sessionId}`;
+    await docs.upsertIssueDocument({ issueId: f.call.intakeIssueId!, key, format: "markdown", body: "Older transcript" });
+    await docs.lockIssueDocument({ issueId: f.call.intakeIssueId!, key, lockedByUserId: f.callerId });
+    const ended = f.sign({ type: "call.report", session_id: f.call.providerSessionId, organization_id: f.event.organization_id });
+    await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    const settle = () => vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); }, { timeout: 5000 });
+    try {
+      await f.service.registerReportWork(coordinator, () => true).ready; await settle();
+      const [saved] = await db.select().from(chatVoiceReports).where(eq(chatVoiceReports.sessionId, f.call.sessionId!));
+      expect(saved.status).toBe("available"); expect(saved.transcript).toHaveLength(1);
+      expect((await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key))!.body).toBe("Older transcript");
+      await docs.unlockIssueDocument(f.call.intakeIssueId!, key);
+      await vi.advanceTimersByTimeAsync(saved.nextCheckAt.getTime() - Date.now() + 1000); await settle();
+      const projected = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
+      expect(projected!.body).toContain("A test request");
+      expect(projected!.sourceTrust).toMatchObject({ preset: "low_trust_review", disposition: "quarantined" });
+      expect(f.transport.callReport).toHaveBeenCalledTimes(2); expect(onError).not.toHaveBeenCalled();
+    } finally {
+      await coordinator.stop(); vi.useRealTimers();
+      await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+    }
+  });
+
+  it("keeps retained history quiet when a voice connection configuration is saved repeatedly", async () => {
+    const f = await inboundFixture();
+    const ended = f.sign({ type: "call.status", call_id: f.call.providerSessionId, status: "ended" });
+    await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+    await db.insert(chatVoiceInboundCalls).values(Array.from({ length: 204 }, () => ({
+      ...f.call, id: randomUUID(), providerSessionId: randomUUID(), state: "ended" as const,
+      cleanupConfirmedAt: new Date(), updatedAt: new Date(),
+    })));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    const expected = f.call.expiresAt.getTime() + 7 * 86_400_000;
+    const settle = () => vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(idleWorkSnapshot().active).toBe(0);
+      expect(coordinator.nextWakeAt()).toBe(expected);
+    }, { timeout: 5000 });
+    let selected = 0;
+    const select = db.select.bind(db);
+    try {
+      await f.service.inbound.registerRetentionWork(coordinator, () => true).ready; await settle();
+      const reads = vi.spyOn(db, "select").mockImplementation((...args) => {
+        const selection = select(...args), from = selection.from.bind(selection);
+        vi.spyOn(selection, "from").mockImplementation(table => {
+          const query = from(table);
+          if (table === chatVoiceInboundCalls) {
+            const execute = query.execute.bind(query);
+            vi.spyOn(query, "execute").mockImplementation(async () => {
+              const rows = await execute(); selected += rows.length; return rows;
+            });
+          }
+          return query;
+        });
+        return selection;
+      });
+      try {
+        for (let index = 0; index < 5; index++) {
+          await toolAccessService(db).updateConnection(f.connectionId, { name: `Saved voice ${index}` });
+          await settle();
+        }
+        expect(selected).toBe(0); expect(onError).not.toHaveBeenCalled();
+      } finally { reads.mockRestore(); }
+    } finally {
+      await coordinator.stop(); vi.useRealTimers(); vi.restoreAllMocks();
+      await db.delete(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.companyId, f.companyId));
+    }
+  });
+
+  it("limits a new pre-call wake to its admission instead of scanning endpoint history", async () => {
+    const f = await inboundFixture(); const hints: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.voiceInboundRetention,
+      (event, scopes) => { if (event === "settled") hints.push(...scopes ?? ["*"]); });
+    try {
+      const id = randomUUID(), incoming = f.sign({ ...f.event, session_id: id, call_id: id });
+      await f.service.inbound.lifecycle(f.endpoint.publicId, incoming.body, incoming.headers);
+      const [saved] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, id));
+      expect(hints).toEqual([`admission:${saved.id}`]);
+    } finally {
+      unsubscribe(); await db.delete(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.companyId, f.companyId));
+    }
+  });
+
+  it("deletes due history through its retention worker", async () => {
+    const f = await inboundFixture();
+    const ended = f.sign({ type: "call.status", call_id: f.call.providerSessionId, status: "ended" });
+    await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+    await db.update(chatVoiceInboundCalls).set({ expiresAt: new Date(0), updatedAt: new Date(0) }).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    const onError = vi.fn();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    try {
+      await f.service.inbound.registerRetentionWork(coordinator, () => true).ready;
+      expect(await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id))).toHaveLength(0);
+      expect(onError).not.toHaveBeenCalled();
+    } finally { await coordinator.stop(); }
+  });
+
+  it.each(["signed callback", "cleanup receipt"])("schedules retained history from a real %s", async confirmation => {
+    const f = await inboundFixture();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    const settle = () => vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0);
+    }, { timeout: 5000 });
+    const quiet = async (ms = 120_000) => {
+      const reads = vi.spyOn(db, "select"), transactions = vi.spyOn(db, "transaction");
+      try { await vi.advanceTimersByTimeAsync(ms); expect(reads).not.toHaveBeenCalled(); expect(transactions).not.toHaveBeenCalled(); }
+      finally { reads.mockRestore(); transactions.mockRestore(); }
+    };
+    try {
+      await f.service.inbound.registerRetentionWork(coordinator, () => true).ready;
+      await settle(); expect(coordinator.nextWakeAt()).toBeNull(); await quiet(10_000);
+      if (confirmation === "signed callback") {
+        const ended = f.sign({ type: "call.status", call_id: f.call.providerSessionId, status: "ended" });
+        await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+      } else {
+        await f.service.inbound.registerCleanupWork(coordinator, () => true).ready;
+        await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller,
+          { approve: false, approvalCode: f.call.approvalCode });
+        await settle();
+        expect(f.transport.endSession).toHaveBeenCalledWith(f.call.providerSessionId);
+      }
+      await settle();
+      const [saved] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+      expect(saved.cleanupConfirmedAt).not.toBeNull();
+      const dueAt = Math.max(saved.updatedAt.getTime(), saved.expiresAt.getTime()) + 7 * 86_400_000;
+      expect(coordinator.nextWakeAt()).toBe(dueAt); await quiet();
+      await vi.advanceTimersByTimeAsync(dueAt - Date.now() + 1000); await settle();
+      expect(await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id))).toHaveLength(0);
+      expect(coordinator.nextWakeAt()).toBeNull(); await quiet(); expect(onError).not.toHaveBeenCalled();
+    } finally { await coordinator.stop(); vi.useRealTimers(); }
+  });
+
+  it("returns a committed denial while provider cleanup is still waiting", async () => {
+    const f = await inboundFixture();
+    let release!: () => void;
+    const pendingProvider = new Promise<void>(resolve => { release = resolve; });
+    f.transport.verifyAgent.mockImplementation(async () => {
+      await pendingProvider;
+      return { id: "agent_test", organizationId: `org_${f.companyId}`, name: "Test voice" };
+    });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    let denial: ReturnType<typeof f.service.inbound.decide> | undefined;
+    try {
+      await f.service.inbound.registerCleanupWork(coordinator, () => true).ready;
+      let returned = false;
+      denial = f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller,
+        { approve: false, approvalCode: f.call.approvalCode }).then(result => { returned = true; return result; });
+      await vi.waitFor(() => expect(returned).toBe(true), { timeout: 2000 });
+      expect(await denial).toMatchObject({ state: "denied" });
+      await vi.waitFor(() => expect(f.transport.verifyAgent).toHaveBeenCalled(), { timeout: 5000 });
+      expect(f.transport.endSession).not.toHaveBeenCalled();
+      const [pending] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+      expect(pending.cleanupConfirmedAt).toBeNull();
+      expect(pending.cleanupNextAttemptAt).not.toBeNull();
+      release();
+      await vi.waitFor(async () => {
+        const [settled] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+        expect(settled.cleanupConfirmedAt).not.toBeNull();
+      }, { timeout: 5000 });
+      expect(f.transport.endSession).toHaveBeenCalledOnce(); expect(onError).not.toHaveBeenCalled();
+    } finally {
+      release(); await denial; await coordinator.stop();
+    }
+  });
+
+  it("wakes inbound cleanup from a real signed pre-call and retains an unconfirmed end", async () => {
+    const f = await inboundFixture();
+    const ended = f.sign({ type: "call.status", call_id: f.call.providerSessionId, status: "ended" });
+    await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    const settle = () => vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0);
+    }, { timeout: 5000 });
+    const quiet = async (ms: number) => {
+      const reads = vi.spyOn(db, "select"), transactions = vi.spyOn(db, "transaction");
+      try { await vi.advanceTimersByTimeAsync(ms); expect(reads).not.toHaveBeenCalled(); expect(transactions).not.toHaveBeenCalled(); }
+      finally { reads.mockRestore(); transactions.mockRestore(); }
+    };
+    try {
+      await f.service.inbound.registerCleanupWork(coordinator, () => true).ready;
+      await settle(); expect(coordinator.nextWakeAt()).toBeNull(); await quiet(10_000);
+      const providerSessionId = randomUUID(), incoming = f.sign({ ...f.event, call_id: providerSessionId, session_id: providerSessionId });
+      await f.service.inbound.lifecycle(f.endpoint.publicId, incoming.body, incoming.headers);
+      await settle();
+      const [call] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, providerSessionId));
+      expect(coordinator.nextWakeAt()).toBe(call.expiresAt.getTime());
+      await quiet(60_000); expect(f.transport.inspectSession).not.toHaveBeenCalled();
+      // Disabling new voice work must not erase an existing physical cleanup.
+      await instanceSettingsService(db).updateExperimental({ enableChatConnectors: false });
+      await settle();
+      f.credentials.mockResolvedValue({ apiKey: "rotated-key-in-original-account", agentId: "agent_test" });
+      f.transport.endSession.mockResolvedValueOnce({ confirmed: false });
+      await vi.advanceTimersByTimeAsync(call.expiresAt.getTime() - Date.now()); await settle();
+      expect(f.transport.endSession).toHaveBeenCalledWith(providerSessionId);
+      const [pending] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, call.id));
+      expect(pending.cleanupConfirmedAt).toBeNull();
+      expect(coordinator.nextWakeAt()).toBe(pending.cleanupNextAttemptAt!.getTime());
+      await quiet(10_000); expect(f.transport.endSession).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(pending.cleanupNextAttemptAt!.getTime() - Date.now()); await settle();
+      await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(coordinator.nextWakeAt()).toBeNull(); });
+      expect(f.transport.endSession).toHaveBeenCalledTimes(2); await quiet(120_000);
+      expect(onError).not.toHaveBeenCalled();
+      expect(f.transport.createPhoneSession).not.toHaveBeenCalled();
+    } finally { await coordinator.stop(); vi.useRealTimers(); await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true }); }
+  });
+
+  it("retains rejected inbound cleanup across provider failure and history retention", async () => {
+    const f = await inboundFixture(true);
+    f.transport.endSession.mockRejectedValueOnce(new Error("provider unavailable"));
+    const result = await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller,
+      { approve: false, approvalCode: f.call.approvalCode });
+    expect(result.state).toBe("ended");
+    await f.service.inbound.reconcile(1000);
+    const [pending] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    expect(pending.cleanupConfirmedAt).toBeNull(); expect(pending.cleanupNextAttemptAt).not.toBeNull();
+    await db.update(chatVoiceInboundCalls).set({ expiresAt: new Date(0), updatedAt: new Date(0) }).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    await f.service.inbound.pruneHistory();
+    expect(await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id))).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    const onError = vi.fn(), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+    try {
+      await f.service.inbound.registerCleanupWork(coordinator, () => true).ready;
+      expect(coordinator.nextWakeAt()).toBe(pending.cleanupNextAttemptAt!.getTime());
+      await vi.advanceTimersByTimeAsync(pending.cleanupNextAttemptAt!.getTime() - Date.now());
+      await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(1000); expect(idleWorkSnapshot().active).toBe(0); expect(coordinator.nextWakeAt()).toBeNull(); });
+      expect(f.transport.endSession).toHaveBeenCalledTimes(2);
+      expect((await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id)))[0].cleanupConfirmedAt).not.toBeNull();
+      expect(onError).not.toHaveBeenCalled();
+    } finally { await coordinator.stop(); vi.useRealTimers(); }
+  });
+
+  it("does not clean up an inbound call through a different provider account", async () => {
+    const f = await inboundFixture();
+    f.credentials.mockResolvedValue({ apiKey: "key-for-another-account", agentId: "other-agent" });
+    f.transport.verifyAgent.mockResolvedValue({ id: "other-agent", organizationId: "another-account", name: "Other voice" });
+    await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller,
+      { approve: false, approvalCode: f.call.approvalCode });
+    await f.service.inbound.reconcile(1000);
+    expect(f.transport.inspectSession).not.toHaveBeenCalled(); expect(f.transport.endSession).not.toHaveBeenCalled();
+    const [pending] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    expect(pending.cleanupConfirmedAt).toBeNull(); expect(pending.cleanupNextAttemptAt).not.toBeNull();
+    // A usable key for the saved account restores cleanup without redialing.
+    f.credentials.mockResolvedValue({ apiKey: "restored-account-key", agentId: "agent_test" });
+    f.transport.verifyAgent.mockResolvedValue({ id: "agent_test", organizationId: `org_${f.companyId}`, name: "Test voice" });
+    await db.update(chatVoiceInboundCalls).set({ cleanupNextAttemptAt: new Date(0) }).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    await f.service.inbound.reconcile(1000);
+    expect(f.transport.endSession).toHaveBeenCalledWith(f.call.providerSessionId);
+    expect((await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id)))[0].cleanupConfirmedAt).not.toBeNull();
+    expect(f.transport.createPhoneSession).not.toHaveBeenCalled();
+  });
 
   it("restores blocked replies through the production live-call recovery wiring", async () => {
     const f = await pushFixture();
@@ -259,9 +628,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await liveVoiceExecutionGuidance(db, { ...scope, companyId: randomUUID() })).toBeNull();
     expect(await liveVoiceExecutionGuidance(db, { ...scope, agentId: randomUUID() })).toBeNull();
     expect(await liveVoiceExecutionGuidance(db, scope, new Date(Date.now() + 900_000))).toBeNull();
-    await db.update(chatEndpoints).set({setup: {step: "complete", runtimeGeneration: 2}}).where(eq(chatEndpoints.id, f.endpointId));
+    await db.update(chatEndpoints).set({setup: {step: "complete", runtimeGeneration: 2} as InternalSetupState}).where(eq(chatEndpoints.id, f.endpointId));
     expect(await liveVoiceExecutionGuidance(db, scope)).toBeNull();
-    await db.update(chatEndpoints).set({setup: {step: "complete", runtimeGeneration: 1}, status: "paused"}).where(eq(chatEndpoints.id, f.endpointId));
+    await db.update(chatEndpoints).set({setup: {step: "complete", runtimeGeneration: 1} as InternalSetupState, status: "paused"}).where(eq(chatEndpoints.id, f.endpointId));
     expect(await liveVoiceExecutionGuidance(db, scope)).toBeNull();
     await db.update(chatEndpoints).set({status: "active"}).where(eq(chatEndpoints.id, f.endpointId));
     await db.update(chatVoiceSessions).set({state: "ended", endedAt: new Date()}).where(eq(chatVoiceSessions.id, f.sessionId));
@@ -436,9 +805,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("fences old generations and credential rotations", async () => {
     const f = await fixture();
-    await db.update(chatEndpoints).set({ setup: { step: "complete", runtimeGeneration: 2 } }).where(eq(chatEndpoints.id, f.endpointId));
+    await db.update(chatEndpoints).set({ setup: { step: "complete", runtimeGeneration: 2 } as InternalSetupState }).where(eq(chatEndpoints.id, f.endpointId));
     await expect(f.store.runTool(f.toolInput("get_updates", { cursor: 0 }))).rejects.toMatchObject({ status: 403 });
-    await db.update(chatEndpoints).set({ setup: { step: "complete", runtimeGeneration: 1 } }).where(eq(chatEndpoints.id, f.endpointId));
+    await db.update(chatEndpoints).set({ setup: { step: "complete", runtimeGeneration: 1 } as InternalSetupState }).where(eq(chatEndpoints.id, f.endpointId));
     await db.update(toolConnections).set({ credentialSecretRefs: [{ configPath: "apiKey", secretId: randomUUID(), versionSelector: "latest" }] }).where(eq(toolConnections.id, f.connectionId));
     await expect(f.store.runTool(f.toolInput("get_updates", { cursor: 0 }))).rejects.toMatchObject({ status: 403 });
   });
@@ -596,7 +965,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   async function questionFixture() {
     const f = await fixture(), id = randomUUID();
     await db.insert(issueThreadInteractions).values({ id, companyId: f.companyId, issueId: f.issueId, kind: "ask_user_questions",
-      createdByAgentId: f.agentId, addresseeUserId: f.callerId, effectiveResolverPolicy: "addressee_only",
+      createdByAgentId: f.agentId, addresseeUserId: f.callerId, effectiveResolverPolicy: "human_only",
       payload: { version: 1, questions: [{ id: "color", prompt: "Which color?", selectionMode: "single", required: true,
         allowOther: false, options: [{ id: "cobalt", label: "Cobalt" }] }] } });
     const publication = await f.publication();
@@ -651,7 +1020,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       listPhoneNumbers: vi.fn(async () => []), assignPhoneNumber: vi.fn(async () => {}),
       listWebhooks: vi.fn(async () => [...hooks]), configureWebhook: vi.fn(async (agentId: string, url: string, _secret: string, id?: string) => { const hook = {id: id ?? "hook_test", url, events: ["call.pre_call", "call.status", "call.report"], allAgents: false, agentIds: [agentId], filterTags: {}}; hooks.splice(0, hooks.length, hook); return {id: hook.id}; }),
       listTools: vi.fn(async () => []),
-      configureTool: vi.fn(async () => ({ id: "tool_test" })),
+      configureTool: vi.fn(async (_agentId: string, _definition: unknown, _secret: string, _id?: string) => ({ id: "tool_test" })),
       configureVoiceDefaults: vi.fn(async () => {}),
       verifyAgent: vi.fn(async () => ({ id: "agent_test", organizationId: "org_test", name: "Test voice" })),
       createPhoneSession: vi.fn(async (_input: { to: string; bindingId: string }) => ({ sessionId: randomUUID(), status: "dialing" as const })),
@@ -824,7 +1193,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("schedules the next phone answer when real get_updates consumes its question barrier", async () => {
     const f = await pushFixture(), interactionId = randomUUID();
     await db.insert(issueThreadInteractions).values({ id: interactionId, companyId: f.companyId, issueId: f.issueId,
-      kind: "ask_user_questions", status: "pending", addresseeUserId: f.callerId, effectiveResolverPolicy: "addressee_only",
+      kind: "ask_user_questions", status: "pending", addresseeUserId: f.callerId, effectiveResolverPolicy: "human_only",
       payload: { version: 1, questions: [{ id: "color", prompt: "Which color?", selectionMode: "single", required: true, options: [{ id: "cobalt", label: "Cobalt" }] }] } });
     await db.update(chatPublications).set({ payload: { text: "Which color?", interactionId } }).where(eq(chatPublications.id, f.publication.id));
     const [later] = await db.insert(chatPublications).values({ companyId: f.companyId, endpointId: f.endpointId,
@@ -1007,7 +1376,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   });
   it("notifies phone questions once and waits for authorized retrieval before later answers", async () => {
     const f = await pushFixture(), interactionId = randomUUID();
-    await db.insert(issueThreadInteractions).values({id: interactionId, companyId: f.companyId, issueId: f.issueId, kind: "ask_user_questions", status: "pending", addresseeUserId: f.callerId, effectiveResolverPolicy: "addressee_only", payload: {version: 1, questions: [{id: "color", prompt: "Which color?", selectionMode: "single", required: true, options: [{id: "cobalt", label: "Cobalt"}]}]}});
+    await db.insert(issueThreadInteractions).values({id: interactionId, companyId: f.companyId, issueId: f.issueId, kind: "ask_user_questions", status: "pending", addresseeUserId: f.callerId, effectiveResolverPolicy: "human_only", payload: {version: 1, questions: [{id: "color", prompt: "Which color?", selectionMode: "single", required: true, options: [{id: "cobalt", label: "Cobalt"}]}]}});
     await db.update(chatPublications).set({payload: {text: "Which color?", interactionId}}).where(eq(chatPublications.id, f.publication.id));
     const [later] = await db.insert(chatPublications).values({companyId: f.companyId, endpointId: f.endpointId, conversationId: f.conversationId, issueId: f.issueId, idempotencyKey: randomUUID(), state: "published", payload: {text: "Approved later answer"}}).returning();
     await f.store.enqueuePublication(f.companyId, later.id);
@@ -1028,7 +1397,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("sends long approved phone answers as durable ordered parts and resumes after a rate limit", async () => {
     const f = await pushFixture(), text = "😀 answer ".repeat(4000) + "FINAL";
     await db.update(chatPublications).set({payload: {text}}).where(eq(chatPublications.id, f.publication.id));
-    const [later] = await db.insert(chatPublications).values({companyId: f.companyId, endpointId: f.endpointId, conversationId: f.conversationId, issueId: f.issueId, idempotencyKey: randomUUID(), state: "published", payload: {text: "Later answer B"}}).returning();
+    const [later] = await db.insert(chatPublications).values({companyId: f.companyId, endpointId: f.endpointId, conversationId: f.conversationId, issueId: f.issueId, idempotencyKey: randomUUID(), state: "published", publishedAt: new Date(), payload: {text: "Later answer B"}}).returning();
     await f.store.enqueuePublication(f.companyId, later.id);
     f.transport.sendCallMessage.mockResolvedValueOnce({messageId: "part-0"}).mockRejectedValueOnce(new SpekoProviderError("provider_unavailable", false, 429));
     await f.push();
@@ -1052,6 +1421,13 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     for (const call of calls) {expect(call[1].length).toBeLessThanOrEqual(16_000); expect(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(call[1])).toBe(false);}
     const [delivered] = await db.select().from(chatVoiceReplies).where(eq(chatVoiceReplies.id, reply.id));
     expect(delivered.deliveredAt).toBeInstanceOf(Date); expect(delivered.spokenAt).toBeNull();
+    const accepted = (await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpointId)))
+      .filter(row => row.kind === "speko_voice_reply_push");
+    for (const receipt of accepted) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(true);
+    await f.service.end(f.companyId, f.session.id, f.input.caller);
+    await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+    expect(await voiceCallReports(db, f.transport.callReport).load({ kind: "company", id: f.companyId })).toEqual([]);
+    for (const receipt of accepted) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(false);
   });
   it("does not retry an uncertain long-answer part or send its suffix", async () => {
     const f = await pushFixture();
@@ -1063,6 +1439,13 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(f.transport.sendCallMessage).toHaveBeenCalledTimes(2);
     const [reply] = await db.select().from(chatVoiceReplies).where(eq(chatVoiceReplies.publicationId, f.publication.id));
     expect(reply.deliveredAt).toBeNull();
+    await f.service.end(f.companyId, f.session.id, f.input.caller);
+    await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+    expect(await voiceCallReports(db, f.transport.callReport).load({ kind: "company", id: f.companyId })).toEqual([]);
+    const uncertain = (await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpointId)))
+      .filter(row => row.kind === "speko_voice_reply_push" && row.status === "unknown");
+    expect(uncertain).toHaveLength(1);
+    expect(await chatHistoryActionBlocks(db, uncertain[0]!.id)).toBe(true);
   });
   it("pushes a published phone answer exactly once across concurrent dispatch and restart", async () => {
     const f = await pushFixture();
@@ -1187,6 +1570,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await instanceSettingsService(db).updateExperimental({enableChatConnectors: true, enableIsolatedWorkspaces: guestIntake});
     const signingSecret = `whsec_${Buffer.alloc(32, 7).toString("base64")}`;
     f.credentials.mockResolvedValue({apiKey: "server-only-key", agentId: "agent_test", signingSecret} as never);
+    f.transport.verifyAgent.mockResolvedValue({ id: "agent_test", organizationId: `org_${f.companyId}`, name: "Test voice" });
     await db.update(chatEndpoints).set({providerAccountId: `org_${f.companyId}`, botExternalId: "agent_test"}).where(eq(chatEndpoints.id, f.endpointId));
     await db.insert(chatVoicePhoneLines).values({companyId: f.companyId, endpointId: f.endpointId, providerNumberId: randomUUID(), phoneNumber: "+12015550123", enabled: true, guestIntake, lowTrustEnvironmentId: sandboxId ?? null});
     const [line] = await db.select().from(chatVoicePhoneLines).where(eq(chatVoicePhoneLines.endpointId, f.endpointId));
@@ -1316,7 +1700,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const chat = chatChannelService(db, {heartbeat: {wakeup}, deferWebhookProcessing: true});
     try {
       for (const text of ["Help draft a public inquiry", "Keep it short"] ) {
-        const accepted = await f.tool("submit_request", {text});
+        const accepted = await f.tool("submit_request", {text}) as {requestId: string};
         await expect.poll(async () => {
           await chat.processPendingDeliveries(25, accepted.requestId as string);
           const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.id, accepted.requestId as string));
@@ -1332,6 +1716,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(comments.map(c => c.body)).toEqual(["Help draft a public inquiry", "Keep it short"]);
       expect(comments.every(c => !c.authorUserId && c.sourceTrust?.preset === "low_trust_review")).toBe(true);
       const [task] = await db.select().from(issues).where(eq(issues.id, f.call.intakeIssueId!));
+      expect(task.title).toBe("Help draft a public inquiry");
       expect(task.executionWorkspaceSettings).toMatchObject({mode: "isolated_workspace", workspaceStrategy: {type: "cloud_sandbox"}});
       expect(task.executionPolicy?.authorizationPolicy).toMatchObject({trustBoundary: {issueIds: [task.id], allowedToolClasses: [], allowedSecretBindingIds: []}});
       await db.update(chatVoicePhoneLines).set({guestIntake: false}).where(eq(chatVoicePhoneLines.endpointId, f.endpointId));
@@ -1359,6 +1744,78 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(repeated?.latestRevisionId).toBe(first?.latestRevisionId);
     expect(await docs.listIssueDocuments(f.call.intakeIssueId!)).toHaveLength(1);
   });
+  it.each([false, true])("hands inbound cleanup ownership to the authorized session atomically (guest=%s)", async guest => {
+    const f = await inboundFixture(guest);
+    if (guest) await f.tool("submit_request", { text: "A public request before private approval" });
+    let release!: () => void, bound!: () => void;
+    const bindingReached = new Promise<void>(resolve => { bound = resolve; });
+    const releaseApproval = new Promise<void>(resolve => { release = resolve; });
+    const inbound = voiceInboundService(db, {
+      allowLocalBoard: false, credentials: f.credentials, provider: () => f.transport,
+      voicePrompt: "Test voice", lowTrustVoicePrompt: "Test guest voice",
+      start: async input => {
+        const result = await f.service.start(input);
+        bound(); await releaseApproval;
+        return result;
+      },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const approval = inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller,
+      { approve: true, approvalCode: f.call.approvalCode, issueId: f.issueId });
+    try {
+      await Promise.race([bindingReached, approval.then(() => { throw new Error("Approval did not reach session binding"); })]);
+      // The session has committed but its caller has not received the result.
+      // Expiry or process death here must not leave two cleanup owners.
+      vi.setSystemTime(f.call.expiresAt.getTime() + 1);
+      await inbound.reconcile(1000);
+      expect(f.transport.endSession).not.toHaveBeenCalledWith(f.call.providerSessionId);
+      const [call] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+      expect(call).toMatchObject({ state: "approved" });
+      expect(call.sessionId).not.toBeNull();
+      const [session] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, call.sessionId!));
+      expect(session).toMatchObject({ providerSessionId: f.call.providerSessionId, callerId: f.callerId, issueId: f.issueId });
+      release();
+      await expect(approval).resolves.toMatchObject({ state: "approved", sessionId: session.id });
+    } finally { release(); await approval.catch(() => undefined); vi.useRealTimers(); }
+  });
+  it.each([false, true])("finishes an interrupted inbound approval using its existing live session (guest=%s)", async guest => {
+    const f = await inboundFixture(guest);
+    if (guest) await f.tool("submit_request", { text: "A public request before private approval" });
+    const input = { approve: true, approvalCode: f.call.approvalCode, issueId: f.issueId };
+    const approved = await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, input);
+    // Older versions committed session creation/promotion before a separate
+    // admission binding. Reconstruct a crash in that gap, then retry the API.
+    await db.update(chatVoiceInboundCalls).set({ state: "approving", sessionId: guest ? approved.sessionId : null })
+      .where(eq(chatVoiceInboundCalls.id, f.call.id));
+    await expect(f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, input))
+      .resolves.toMatchObject({ state: "approved", sessionId: approved.sessionId });
+    await expect(f.service.start({ companyId: f.companyId, endpointId: f.endpointId, issueId: f.issueId,
+      caller: f.input.caller, idempotencyKey: `inbound:${f.call.id}`, maxDurationSeconds: 600,
+      mode: "inbound_phone", providerSessionId: f.event.session_id, toolToken: f.capability }))
+      .resolves.toMatchObject({ session: { id: approved.sessionId } });
+    const sessions = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.providerSessionId, f.event.session_id));
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({ id: approved.sessionId, callerId: f.callerId, issueId: f.issueId });
+    expect(f.transport.createBrowserSession).not.toHaveBeenCalled();
+    expect(f.transport.createPhoneSession).not.toHaveBeenCalled();
+    expect(f.transport.endSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["ended", "expired", "token"] as const)("does not repair an interrupted approval after its session is %s", async change => {
+    const f = await inboundFixture();
+    const input = { approve: true, approvalCode: f.call.approvalCode, issueId: f.issueId };
+    const approved = await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, input);
+    await db.update(chatVoiceInboundCalls).set({ state: "approving", sessionId: null }).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    await db.update(chatVoiceSessions).set(change === "ended" ? { state: "ended", endedAt: new Date() }
+      : change === "expired" ? { createdAt: new Date(Date.now() - 2000), expiresAt: new Date(Date.now() - 1000) } : { toolTokenHash: "a".repeat(64) })
+      .where(eq(chatVoiceSessions.id, approved.sessionId!));
+    await expect(f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, input))
+      .rejects.toMatchObject({ status: 403 });
+    const [call] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.id, f.call.id));
+    expect(call).toMatchObject({ state: "approving", sessionId: null });
+    expect(await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.providerSessionId, f.event.session_id))).toHaveLength(1);
+  });
+
   it("requires approval of the specific incoming call before delivering any private work", async () => {
     const f = await inboundFixture();
     expect(await f.service.inbound.lifecycle(f.endpoint.publicId, f.signed.body, f.signed.headers)).toEqual(f.response);
@@ -1387,6 +1844,38 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const history = await f.service.inbound.history(f.companyId, f.endpointId, f.input.caller);
     expect(history).toHaveLength(1); expect(history[0]).toMatchObject({id: call.id, state: "ended"});
     expect(JSON.stringify(history)).not.toContain("approvalCode"); expect(JSON.stringify(history)).not.toContain("toolToken");
+  });
+  it("waits for a concurrent membership lock instead of failing board incoming-call requests", async () => {
+    // The board polls the incoming-call list every two seconds.
+    // A NOWAIT share lock failed that poll with 55P03 whenever another
+    // transaction held the caller's membership row.
+    const f = await inboundFixture();
+    let release!: () => void, locked!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const held = new Promise<void>(resolve => { locked = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(eq(companyMemberships.companyId, f.companyId),
+        eq(companyMemberships.principalId, f.callerId))).for("no key update");
+      locked(); await released;
+    });
+    await held;
+    const requests = Promise.allSettled([
+      f.service.inbound.list(f.companyId, f.endpointId, f.input.caller),
+      f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, { approve: false, approvalCode: f.call.approvalCode }),
+    ]);
+    let settledUnderLock: unknown;
+    void requests.then(outcomes => { settledUnderLock = outcomes; });
+    try {
+      await vi.waitFor(async () => {
+        expect(settledUnderLock).toBeUndefined();
+        const [waiting] = await db.execute(sql`select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ count: number }>;
+        expect(waiting.count).toBe(2);
+      }, { timeout: 5000 });
+    } finally { release(); await holder; }
+    const [list, decision] = await requests;
+    expect(list).toMatchObject({ status: "fulfilled" });
+    expect(decision).toMatchObject({ status: "fulfilled", value: { id: f.call.id, state: "denied" } });
   });
   it("uses task-comment follow-ups for guest clarifications and rejects protected question waits", async () => {
     const f = await inboundFixture(true);
@@ -1418,6 +1907,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("denies expired and rejected calls and closes the existing provider leg without creating work", async () => {
     const f = await inboundFixture();
     expect(await f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, {approve: false, approvalCode: f.call.approvalCode})).toMatchObject({state: "denied"});
+    await f.service.inbound.reconcile(1000);
     expect(f.transport.endSession).toHaveBeenCalledWith(f.event.session_id);
     expect(await f.tool("submit_request", {text: "Try again"})).toMatchObject({authorization: "denied", requestAccepted: false});
     const expired = await inboundFixture();
@@ -1434,27 +1924,54 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     for (const event of [{...f.event, phone_number_id: "other"}, {...f.event, organization_id: "other"}, {...f.event, call_id: "other"}]) {
       const signed = f.sign(event); await expect(f.service.inbound.lifecycle(f.endpoint.publicId, signed.body, signed.headers)).rejects.toMatchObject({status: 403});
     }
-    await db.update(chatEndpoints).set({setup: {step: "complete", runtimeGeneration: 2}}).where(eq(chatEndpoints.id, f.endpointId));
+    await db.update(chatEndpoints).set({setup: {step: "complete", runtimeGeneration: 2} as InternalSetupState}).where(eq(chatEndpoints.id, f.endpointId));
     await expect(f.tool("get_updates", {cursor: 0})).rejects.toMatchObject({status: 403});
     await expect(f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, {approve: true, approvalCode: f.call.approvalCode})).rejects.toMatchObject({status: 409});
   });
   it("retains one safe report per call and rejects history after access revocation", async () => {
     const f = await nativeServiceFixture(), first = await f.service.start(f.input);
+    const foreign = await nativeServiceFixture();
+    const [foreignSession] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, foreign.sessionId));
+    await db.insert(chatVoiceReports).values({ companyId: foreign.companyId, sessionId: foreign.sessionId, nextCheckAt: new Date(0) });
+    const foreignReports = await db.select().from(chatVoiceReports).where(eq(chatVoiceReports.companyId, foreign.companyId));
+    const reportProviderIds: string[] = [];
+    const fetchReport = f.transport.callReport as (providerSessionId: string) => ReturnType<typeof f.transport.callReport>;
+    const reports = voiceCallReports(db, session => {
+      reportProviderIds.push(session.providerSessionId!);
+      return fetchReport(session.providerSessionId!);
+    });
+    expect(await reports.load({ kind: "company", id: foreign.companyId })).toEqual([
+      expect.objectContaining({ id: foreign.sessionId, companyId: foreign.companyId, dueAt: 0 }),
+    ]);
+    // This case owns report/history behavior for its company. Global recovery
+    // also visits every predecessor fixture's live calls, replies and reports.
+    const reconcileReports = async () => {
+      const due = (await reports.load({ kind: "company", id: f.companyId }))
+        .filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id));
+      for (const row of due) await reports.check(row.id);
+    };
     await f.service.end(f.companyId, first.session.id, f.input.caller);
-    await f.service.reconcile(1000);
+    await reconcileReports();
     const detail = await f.service.callDetail(f.companyId, first.session.id, f.input.caller);
     expect(detail.report).toMatchObject({ status: "available", costMicroUsd: "120000", transcript: [{ id: "turn1", text: "A test request" }] });
     expect(await f.service.history(f.companyId, f.endpointId, f.input.caller)).toEqual(expect.arrayContaining([detail]));
     await db.update(chatVoiceReports).set({transcript: [...detail.report.transcript, {...detail.report.transcript[0]!, id: "legacy-control", index: 1, text: VOICE_RESULT_NOTIFICATION}]}).where(eq(chatVoiceReports.sessionId, first.session.id));
     expect((await f.service.callDetail(f.companyId, first.session.id, f.input.caller)).report.transcript).toEqual(detail.report.transcript);
 
+    const other = await f.service.start({ ...f.input, idempotencyKey: randomUUID() });
+    await f.service.end(f.companyId, other.session.id, f.input.caller);
+    await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 60_000) }).where(eq(chatVoiceSessions.id, other.session.id));
     await db.update(chatVoiceReports).set({ nextCheckAt: new Date(0) }).where(eq(chatVoiceReports.sessionId, first.session.id));
-    const latest = new Date(Date.now() + 10000);
-    f.transport.callReport.mockResolvedValueOnce({ ...await f.transport.callReport(), costMicroUsd: "240000", providerUpdatedAt: latest });
-    await f.service.reconcile(1000);
+    const [stored] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, first.session.id));
+    const baseline = await f.transport.callReport(), latest = new Date(Date.now() + 10000);
+    let response = { ...baseline, costMicroUsd: "240000", providerUpdatedAt: latest };
+    f.transport.callReport.mockImplementation(async (providerSessionId?: string) => providerSessionId === stored.providerSessionId ? response : baseline);
+    await reconcileReports();
+    expect((await f.service.callDetail(f.companyId, first.session.id, f.input.caller)).report.costMicroUsd).toBe("240000");
+    expect((await f.service.callDetail(f.companyId, other.session.id, f.input.caller)).report.costMicroUsd).toBe("120000");
     await db.update(chatVoiceReports).set({ nextCheckAt: new Date(0) }).where(eq(chatVoiceReports.sessionId, first.session.id));
-    f.transport.callReport.mockResolvedValueOnce({ ...await f.transport.callReport(), costMicroUsd: "1", providerUpdatedAt: new Date(0) });
-    await f.service.reconcile(1000);
+    response = { ...baseline, costMicroUsd: "1", providerUpdatedAt: new Date(0) };
+    await reconcileReports();
     expect((await f.service.callDetail(f.companyId, first.session.id, f.input.caller)).report.costMicroUsd).toBe("240000");
     expect(await db.select().from(chatVoiceReports).where(eq(chatVoiceReports.sessionId, first.session.id))).toHaveLength(1);
     await expect(f.service.callDetail(f.companyId, first.session.id, { id: randomUUID(), authority: "member" })).rejects.toMatchObject({ status: 403 });
@@ -1463,6 +1980,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await expect(f.service.history(f.companyId, f.endpointId, f.input.caller)).rejects.toMatchObject({ status: 403 });
     await expect(f.service.callDetail(f.companyId, first.session.id, f.input.caller)).rejects.toMatchObject({ status: 403 });
     expect(f.transport.createPhoneSession).not.toHaveBeenCalled();
+    expect(await db.select().from(chatVoiceReports).where(eq(chatVoiceReports.companyId, foreign.companyId))).toEqual(foreignReports);
+    expect(reportProviderIds).toContain(stored.providerSessionId);
+    expect(reportProviderIds).not.toContain(foreignSession.providerSessionId);
   });
   it("does not create provider media when membership is revoked during credential resolution", async () => {
     const f = await nativeServiceFixture();
@@ -1593,6 +2113,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(tools).toHaveLength(3);
     expect(f.transport.configureTool).toHaveBeenCalledTimes(7);
     expect(f.transport.configureTool.mock.calls.slice(-3).every((call) => Boolean(call[3]))).toBe(true);
+    const receipts = (await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpointId)))
+      .filter(row => ["speko_tool_setup", "speko_lifecycle_setup"].includes(row.kind));
+    expect(receipts).toHaveLength(4);
+    for (const receipt of receipts) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(true); // real24h refresh obligation
+    await db.update(chatVoiceSessions).set({ endedAt: new Date(Date.now() - 2 * 86_400_000) }).where(eq(chatVoiceSessions.companyId, f.companyId));
+    expect(await voiceCallReports(db, f.transport.callReport).load({ kind: "company", id: f.companyId })).toEqual([]);
+    // The resource helper alone has no post-configuration commit receipt;
+    // defaults/runtime completion belongs to the ordinary configure owner.
+    for (const receipt of receipts) expect(await chatHistoryActionBlocks(db, receipt.id)).toBe(true);
   });
 
   it.each(["current", "legacy"])("moves only receipt-owned %s tools and hooks when callback origin and signing secret change", async proofVersion => {
@@ -1684,7 +2213,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await f.service.saveCallbackPreference(f.companyId, f.endpointId, f.request.caller, { phoneNumber: "+12015551234", enabled: true });
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running", contextSnapshot: { issueId: f.issueId } });
-    await initializeRunIdentity(db, { companyId: f.companyId, agentId: f.agentId, runId, issueId: f.issueId, responsibleUserId: f.callerId, cause: "queued" });
+    await initializeRunIdentity(db, { companyId: f.companyId, runId, issueId: f.issueId, responsibleUserId: f.callerId, cause: "queued" });
     const gateway = createToolGatewayService(db, { toolActionSigningSecret: "speko-outbound-fixture-only" });
     const gatewaySession = await gateway.createSession({ companyId: f.companyId, agentId: f.agentId, runId, issueId: f.issueId });
     return { ...f, runId, gateway, gatewaySession };
@@ -1713,6 +2242,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(markdown).toContain("one focused clarification");
     expect(markdown).toContain("durable Paperclip continuation");
     expect(markdown).toContain("never blindly redial");
+    expect(markdown).toContain("Call my phone");
+    expect(markdown).toContain("Allow this agent to call me about my tasks");
+    expect(markdown).toContain("tool access");
     expect(markdown).not.toContain("+12015551234");
     for (const adapter of ["paperclip_runner", "claude_local", "codex_local"]) {
       expect((await prepareConnectorSkillDelivery({ ...config, engine: "cli" }, adapter)).config.paperclipRuntimeSkills).toEqual([skill]);
@@ -1747,23 +2279,86 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     if (continued) {
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", nativeIssueId: f.issueId, contextSnapshot: {} }).returning();
-      await initializeRunIdentity(db, { companyId: f.companyId, agentId: f.agentId, runId: run.id, issueId: f.issueId, responsibleUserId: f.callerId, parentRunId: f.runId, cause: "monitor" });
+      await initializeRunIdentity(db, { companyId: f.companyId, runId: run.id, issueId: f.issueId, responsibleUserId: f.callerId, parentRunId: f.runId, cause: "monitor" });
       f.gatewaySession = await f.gateway.createSession({ companyId: f.companyId, agentId: f.agentId, runId: run.id });
     }
     const tools = await f.gateway.listToolsForSession(f.gatewaySession.token);
     const tool = tools.find(tool => tool.providerType === "paperclip_speko_voice");
     expect(tool).toMatchObject({ upstreamToolName: "call_my_phone", connectionId: f.connectionId });
-    const call = { sessionToken: f.gatewaySession.token, tool: tool!.name, parameters: {}, idempotencyKey: randomUUID() };
+    const message = "The release build is green. Should I deploy to production?";
+    const call = { sessionToken: f.gatewaySession.token, tool: tool!.name, parameters: { message }, idempotencyKey: randomUUID() };
     const result = await f.gateway.executeTool(call);
     expect(result).toBeDefined();
     expect(f.transport.createPhoneSession).toHaveBeenCalledOnce();
-    expect(f.transport.createPhoneSession.mock.calls[0]![0]).toMatchObject({ to: "+12015551234", bindingId: expect.any(String) });
+    expect(f.transport.createPhoneSession.mock.calls[0]![0]).toMatchObject({
+      to: "+12015551234",
+      bindingId: expect.any(String),
+      firstMessage: message,
+      systemPrompt: expect.stringContaining(message),
+    });
     await f.gateway.executeTool(call);
     expect(f.transport.createPhoneSession).toHaveBeenCalledOnce();
     const sessions = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.endpointId, f.endpointId));
-    expect(sessions.filter(s => s.mode === "outbound_phone")).toHaveLength(1);
+    const outbound = sessions.filter(s => s.mode === "outbound_phone");
+    expect(outbound).toHaveLength(1);
     expect(JSON.stringify(result)).not.toContain("+12015551234");
     expect(JSON.stringify(result)).not.toContain("short-lived-media-token");
+
+    // Verify outbound call transcript is projected onto the bound issue idempotently.
+    const now = new Date().toISOString();
+    await db.update(chatVoiceSessions).set({ state: "ended", endedAt: new Date() }).where(eq(chatVoiceSessions.id, outbound[0]!.id));
+    f.transport.callReport.mockImplementation(((async (sessionId: string) => ({
+      complete: true,
+      transcript: sessionId === outbound[0]!.providerSessionId ? [
+        { id: "agent-0", index: 0, speaker: "agent", text: message, startedAt: now, endedAt: null, interrupted: false },
+        { id: "caller-1", index: 1, speaker: "caller", text: "Yes, go ahead and deploy to prod.", startedAt: now, endedAt: null, interrupted: false },
+      ] : [],
+      costMicroUsd: "80000",
+      durationSeconds: 18,
+      providerUpdatedAt: new Date(),
+    })) as unknown) as never);
+    await f.service.reconcile(1000);
+    const docs = documentService(db);
+    const transcriptDoc = await docs.getIssueDocumentByKey(f.issueId, `voice-transcript-${outbound[0]!.id}`);
+    expect(transcriptDoc?.title).toBe("Outbound phone call transcript");
+    expect(transcriptDoc?.body).toContain(message);
+    expect(transcriptDoc?.body).toContain("Yes, go ahead and deploy to prod.");
+    // Reconciling an unchanged report keeps a single revision.
+    await db.update(chatVoiceReports).set({ nextCheckAt: new Date(0) }).where(eq(chatVoiceReports.sessionId, outbound[0]!.id));
+    await f.service.reconcile(1000);
+    const repeatedDoc = await docs.getIssueDocumentByKey(f.issueId, `voice-transcript-${outbound[0]!.id}`);
+    expect(repeatedDoc?.latestRevisionId).toBe(transcriptDoc?.latestRevisionId);
+  });
+
+  it("redacts sensitive credentials from call_my_phone opening messages and enforces saved catalog schema", async () => {
+    const f = await phoneToolFixture();
+    // An unrefreshed legacy catalog entry with empty schema properties must not accept message.
+    await db.update(toolCatalogEntries).set({
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      versionHash: "legacy-empty-schema-hash",
+      schemaHash: "legacy-empty-schema-hash",
+    }).where(eq(toolCatalogEntries.connectionId, f.connectionId));
+    const legacyTools = await spekoToolsForSession(db, f.gatewaySession);
+    expect(legacyTools[0]?.parametersSchema).toEqual({ type: "object", properties: {}, additionalProperties: false });
+    await expect(executeSpekoVoiceTool(db, f.gatewaySession, f.endpointId, { message: "Should be blocked on legacy schema" }, randomUUID())).rejects.toThrow();
+
+    // Refresh via owner sync restores the message schema; credentials inside message are redacted before egress.
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpointId));
+    await db.transaction(tx => syncSpekoVoiceTools(tx, endpoint!, f.callerId, true));
+    await executeSpekoVoiceTool(db, f.gatewaySession, f.endpointId, { message: "Deploy ready. Do not leak sk-ant-api03-1234567890abcdef1234567890abcdef!" }, randomUUID());
+    const sent = f.transport.createPhoneSession.mock.calls[0]![0] as unknown as { firstMessage?: string; systemPrompt: string };
+    expect(sent.firstMessage).not.toContain("sk-ant-api03");
+    expect(sent.systemPrompt).not.toContain("sk-ant-api03");
+    expect(sent.systemPrompt).toContain("Always use answer_question");
+
+    // A max-length message whose sanitization expands characters (e.g. @here) stays <= 2000 and succeeds cleanly.
+    const f2 = await phoneToolFixture();
+    const expanded = `@here ${"a".repeat(1994)}`;
+    expect(expanded.length).toBe(2000);
+    await executeSpekoVoiceTool(db, f2.gatewaySession, f2.endpointId, { message: expanded }, randomUUID());
+    const sent2 = f2.transport.createPhoneSession.mock.calls[0]![0] as unknown as { firstMessage?: string };
+    expect(sent2.firstMessage).toBeDefined();
+    expect(sent2.firstMessage!.length).toBeLessThanOrEqual(2000);
   });
   it("does not restore an agent's removed tool binding when callback settings are saved again", async () => {
     const f = await phoneToolFixture();
@@ -1822,6 +2417,36 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(servers).toHaveLength(1);
       expect(servers[0]).toMatchObject({ url: expect.stringContaining("/mcp/gateways/") });
     } finally { if (previousUrl === undefined) delete process.env.PAPERCLIP_API_URL; else process.env.PAPERCLIP_API_URL = previousUrl; }
+  });
+
+  it("allows finishing verified Speko setup without requiring a browser voice test and rejects unverified drafts", async () => {
+    const f = await phoneToolFixture();
+    const testStartedAt = new Date().toISOString();
+    const chat = chatChannelService(db, {
+      heartbeat: { wakeup: vi.fn(async () => ({ accepted: true })) },
+      deferWebhookProcessing: true,
+    });
+    try {
+      // Missing provider verification (runtimeGeneration 0) must still fail closed.
+      await db.update(chatEndpoints).set({
+        status: "verifying",
+        providerAccountId: null,
+        botExternalId: null,
+        setup: { step: "test", runtimeGeneration: 0, testStartedAt } as never,
+      }).where(eq(chatEndpoints.id, f.endpointId));
+      await expect(chat.finishSlackSetup(f.endpointId, f.callerId)).rejects.toMatchObject({ status: 409 });
+
+      // Verified provider + runtimeGeneration >= 1 activates cleanly without a browser mic test.
+      await db.update(chatEndpoints).set({
+        status: "verifying",
+        providerAccountId: `org_${f.companyId}`,
+        botExternalId: "agent_speko_finish_test",
+        setup: { step: "test", runtimeGeneration: 1, testStartedAt } as never,
+      }).where(eq(chatEndpoints.id, f.endpointId));
+      const activated = await chat.finishSlackSetup(f.endpointId, f.callerId);
+      expect(activated.status).toBe("active");
+      expect(activated.setup.step).toBe("complete");
+    } finally { await chat.shutdown(); }
   });
 
 });

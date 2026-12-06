@@ -15,7 +15,7 @@ import {
 } from "./codex-native-backend.js";
 import {
   createAcpxNativeSessionBackend,
-  type CodexAcpxNativeSessionBackendOptions,
+  type AcpxNativeSessionBackendOptions,
 } from "./codex-acpx-native-backend.js";
 import { createOpenCodeNativeSessionBackend } from "./opencode-native-backend.js";
 
@@ -37,9 +37,10 @@ export interface NativeBackendFactoryOptions extends Omit<
     >;
   }) => CodexAppServerTransport;
   acpxRuntimeDirectory?: string;
+  harnessStateDirectory?: string;
   acpxEnvironment?: NodeJS.ProcessEnv;
-  acpxManagedCodexCredentialSourcePath?: string;
-  acpxDynamicToolHandler?: CodexAcpxNativeSessionBackendOptions["dynamicToolHandler"];
+  acpxManagedCredentialSourcePath?: string;
+  acpxDynamicToolHandler?: AcpxNativeSessionBackendOptions["dynamicToolHandler"];
   opencodeRuntimeDirectory?: string;
   opencodeEnvironment?: NodeJS.ProcessEnv;
   opencodeCommand?: string;
@@ -68,6 +69,7 @@ export function createNativeSessionBackend(
   }
   if (options.codexTransportFactory) {
     return createRunnerdNativeSessionBackend(input, {
+      retainedSystemInstructions: options.retainedSystemInstructions,
       completionFeedback: options.completionFeedback,
       runnerInstanceId: options.runnerInstanceId,
       onSpawn: options.onSpawn,
@@ -88,6 +90,7 @@ export function createNativeSessionBackend(
     return createOpenCodeNativeSessionBackend(input, {
       completionFeedback: options.completionFeedback,
       runtimeDirectory: options.opencodeRuntimeDirectory,
+      ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
       environment: options.opencodeEnvironment,
       command: options.opencodeCommand,
       runnerInstanceId: options.runnerInstanceId,
@@ -102,11 +105,12 @@ export function createNativeSessionBackend(
     }
     return createAcpxNativeSessionBackend(input, {
       runtimeDirectory: options.acpxRuntimeDirectory,
+      ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
       environment: options.acpxEnvironment,
-      ...(input.provider.agent === "codex"
+      ...(input.provider.agent === "codex" || input.provider.agent === "grok"
         ? {
-            managedCodexCredentialSourcePath:
-              options.acpxManagedCodexCredentialSourcePath,
+            managedCredentialSourcePath:
+              options.acpxManagedCredentialSourcePath,
           }
         : {}),
       dynamicTools: options.dynamicTools,
