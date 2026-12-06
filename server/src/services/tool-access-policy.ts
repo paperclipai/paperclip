@@ -111,8 +111,6 @@ type PolicyConditionEvaluation = {
   matchedGroups: string[];
   failedGroup?: string;
   reason?: string;
-  /** True when an argument condition could not be evaluated because the
-   *  decision has no real call arguments (listing mode). */
   argumentUnknown?: boolean;
 };
 
