@@ -1137,5 +1137,53 @@ describe("grok_local execute", () => {
       expect(prompts[1]).toContain("comment-first");
       expect(prompts[1]).toContain("comment-scope");
     });
+
+    it("classifies xAI HTTP 402 usage balance exhaustion as provider_quota", async () => {
+      const root = await makeTempRoot();
+      runProcessMock.mockResolvedValue({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: JSON.stringify({
+          type: "error",
+          error: {
+            message: "API error (status 402 Payment Required): Grok Build usage balance exhausted",
+            http_status: 402,
+          },
+        }),
+        stderr: "",
+      });
+
+      const result = await execute(await makeCtx("run-grok-402", root));
+
+      expect(result.exitCode).toBe(1);
+      expect(result.errorCode).toBe("provider_quota");
+      expect(result.errorFamily).toBe("provider_quota");
+      expect(result.resultJson?.errorFamily).toBe("provider_quota");
+    });
+
+    it("does not misclassify assistant output mentioning 402 as provider_quota", async () => {
+      const root = await makeTempRoot();
+      runProcessMock.mockResolvedValue({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({
+            type: "text",
+            data: 'Investigating "http_status": 402 Grok Build usage balance exhausted',
+          }),
+          JSON.stringify({ type: "error", error: { message: "Internal error", http_status: 500 } }),
+        ].join("\n"),
+        stderr: "",
+      });
+
+      const result = await execute(await makeCtx("run-grok-500", root));
+
+      expect(result.exitCode).toBe(1);
+      expect(result.errorCode).toBeNull();
+      expect(result.errorFamily).toBeNull();
+      expect(result.resultJson?.errorFamily).toBeUndefined();
+    });
   });
 });

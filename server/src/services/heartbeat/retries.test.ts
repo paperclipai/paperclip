@@ -305,6 +305,25 @@ describe("heartbeat retry module callbacks", () => {
       .scheduleInteractionContinuationInfrastructureRetryIfEligible(spawnFailure, { adapterType: "codex_local" } as Agent);
     expect(spawnDeps.appendRunEvent).toHaveBeenCalledWith(spawnFailure, exhaustion);
     expect(database.access).not.toHaveBeenCalled();  });
+
+  it("holds provider_quota retries without a reset timestamp for the default cooldown", () => {
+    const finishedAt = new Date("2026-10-08T12:00:00Z");
+    const run = {
+      ...unitRun(),
+      status: "failed",
+      errorCode: "provider_quota",
+      finishedAt,
+      resultJson: { errorFamily: "provider_quota" },
+    } as Run;
+    const contract = extracted.readTransientRecoveryContractFromRun(run);
+    expect(contract).toEqual({ errorFamily: "provider_quota", retryNotBefore: null });
+
+    const immediateNotBefore = extracted.resolveTransientRetryNotBefore(run, contract, new Date("2026-10-08T12:00:05Z"));
+    expect(immediateNotBefore?.toISOString()).toBe("2026-10-08T13:00:00.000Z");
+
+    const explicitOverride = extracted.resolveTransientRetryNotBefore(run, contract, new Date("2026-10-08T12:00:05Z"), 5000);
+    expect(explicitOverride).toBeNull();
+  });
 });
 
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -395,6 +414,33 @@ describePostgres("heartbeat retry module database wiring", () => {
       await db.delete(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId));
       await db.delete(projects).where(eq(projects.companyId, companyId));
     }
+  });
+
+  it("saves a one-hour cooldown retry for a provider_quota run without a reset timestamp", async () => {
+    const { run, agent, issue, companyId } = await fixture();
+    const [quotaRun] = await db.update(heartbeatRuns).set({
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+
+    const { retries } = boundRetries();
+    const scheduled = await retries.scheduleBoundedRetryForRun(quotaRun!, agent, {
+      now: new Date(now.getTime() + 1_000),
+      random: () => 0,
+    });
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    const expectedAt = new Date(now.getTime() + 60 * 60_000);
+    expect(saved?.status).toBe("scheduled_retry");
+    expect(saved?.scheduledRetryReason).toBe("transient_failure");
+    expect(saved?.scheduledRetryAt?.getTime()).toBe(expectedAt.getTime());
+    expect(saved?.contextSnapshot).toMatchObject({
+      issueId: issue.id,
+      errorFamily: "provider_quota",
+      providerQuotaRetryNotBefore: expectedAt.toISOString(),
+    });
+    expect(companyId).toBe(run.companyId);
   });
 
   it("does not retry a setup failure while its workspace's writer hold refuses a start, and retries once it is free", async () => {

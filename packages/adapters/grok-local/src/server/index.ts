@@ -68,7 +68,7 @@ export const sessionCodec: AdapterSessionCodec = {
 export { execute } from "./execute.js";
 export { listGrokSkills, syncGrokSkills } from "./skills.js";
 export { testEnvironment } from "./test.js";
-export { parseGrokJsonl, isGrokUnknownSessionError } from "./parse.js";
+export { parseGrokJsonl, isGrokProviderQuotaError, isGrokUnknownSessionError } from "./parse.js";
 export {
   GROK_DEVICE_LOGIN_COMMAND,
   GROK_DEVICE_LOGIN_URL_ORIGIN,
