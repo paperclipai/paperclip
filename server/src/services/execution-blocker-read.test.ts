@@ -545,7 +545,7 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
         expect(q.params.some((param) => typeof param === "string" && cancelledPrepSet.has(param))).toBe(false);
       }
       const prepOnlyOwnership = await captureClientQueries(planDb, () =>
-        listConversationOwnershipBlockers(planDb, companyId, [exportReconstruct!.id]),
+        listConversationOwnershipBlockers(planDb, companyId, [exportReconstruct!.id, releasedHold!.id]),
       );
       expect(prepOnlyOwnership.result.size).toBe(0);
       expect(prepOnlyOwnership.queries).toHaveLength(1);
