@@ -27,6 +27,23 @@ export const STATUS_CARD_MAX_MENTIONED_ISSUES = 200;
 
 export const STATUS_CARD_UPDATE_LIST_LIMIT = 100;
 
+export const STATUS_CARD_UPDATE_DESCRIPTION_BUDGET = 240_000;
+
+export function statusCardBaselineFingerprint(fingerprint: StatusCardFingerprint): StatusCardFingerprint {
+  const baseline: StatusCardFingerprint = {};
+  for (const [issueId, entry] of Object.entries(fingerprint)) {
+    baseline[issueId] = {
+      status: entry.status,
+      updatedAt: entry.updatedAt,
+      latestHumanCommentAt: entry.latestHumanCommentAt ?? null,
+      identifier: entry.identifier ?? null,
+      assigneeAgentId: entry.assigneeAgentId ?? null,
+      assigneeUserId: entry.assigneeUserId ?? null,
+    };
+  }
+  return baseline;
+}
+
 const ISSUE_IDENTIFIER_MENTION_PATTERN = /\b[A-Z][A-Z0-9]{0,9}-\d{1,7}\b/g;
 const ISSUE_LINK_MENTION_PATTERN = /\/issues\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b/g;
 
