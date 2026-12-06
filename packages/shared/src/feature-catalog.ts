@@ -245,6 +245,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableReplySuggestions: {
+    title: "Reply Suggestions",
+    description: "Offer explicitly marked follow-ups from completed agent replies in the desktop task composer.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableLegacyComposerSubmit: {
     title: "Command/Ctrl+Enter to Submit",
     description:

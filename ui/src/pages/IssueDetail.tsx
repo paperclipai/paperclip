@@ -1236,6 +1236,7 @@ type IssueDetailChatTabProps = {
   interruption?: Issue["interruption"];
   retryPreparing?: boolean;
   queryIssueId?: string;
+  replySuggestionRef?: string;
   hasLiveConnection: boolean;
   browsers?: import("@paperclipai/shared").TaskBrowser[];
   onOpenBrowser?: (browserId: string) => void;
@@ -1405,6 +1406,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   interruption,
   retryPreparing,
   queryIssueId,
+  replySuggestionRef,
   hasLiveConnection,
   browsers,
   onOpenBrowser,
@@ -2774,6 +2776,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               ) : null
             }
             issueBrief={issueBrief}
+            replySuggestionReads={replySuggestionRef && !historyExpanded && queuedCommentQueueEnabled ? {
+              issueId, companyId, interactionIssueRef: replySuggestionRef,
+              detailKey: queryKeys.issues.detail(replySuggestionRef),
+              commentKey: [...queryKeys.issues.comments(replySuggestionRef), "recent"],
+              runsKey: linkedRunsKey,
+              liveKey: queryKeys.issues.liveRuns(issueQueryRef),
+              activeKey: activeRunQueryEnabled ? queryKeys.issues.activeRun(issueQueryRef) : undefined,
+            } : undefined}
             comments={commentsForThread}
             interactions={presentedInteractions}
             {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
@@ -8790,6 +8800,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   interruption={issue.interruption}
                   retryPreparing={taskRetry.optimistic}
                   queryIssueId={issueId ?? issue.id}
+                  replySuggestionRef={issueId}
                   hasLiveConnection={hasLiveConnection}
                   onOpenSkill={handleOpenSkill}
                   browsers={browserQuery.data}
