@@ -393,6 +393,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     failureReason?: string | null;
     providerResourceDisposition?: ProviderResourceDisposition;
     respectCleanupDeadlines?: boolean;
+    /** Persist cleanup for background recovery without awaiting provider teardown. */
+    deferProviderCleanup?: boolean;
     trigger?: string;
     nativeLifecycleTelemetry?: {
       provider: string;
@@ -414,10 +416,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       input.providerResourceDisposition,
       status,
     );
+    const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition);
+    if (input.deferProviderCleanup) {
+      await defer("startup_recovery");
+      return;
+    }
     let neverLaunched: boolean | undefined;
     const runnerNeverLaunched = async () => neverLaunched ??= leaseOwnerRun?.runtimeMode === "native"
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
-    const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition);
     if (cancelledRun?.runtimeMode === "native" && status === "cancelled"
       && readNativeWorkspaceSyncReference(cancelledRun.runnerProfileJson?.nativeWorkspaceSync)?.state === "prepared"
       && !nativeRunHasNoWorkspaceAccess(cancelledRun) && !await runnerNeverLaunched()) {

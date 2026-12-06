@@ -180,7 +180,7 @@ const {
       blockedRunIds: [],
     })),
     reconcileHotRestartAdoption: vi.fn(async () => ({ mode: "none" })),
-    reapOrphanedRuns: vi.fn(async () => ({ reaped: 0, runIds: [] })),
+    reapOrphanedRuns: vi.fn(async (): Promise<{ reaped: number; runIds: string[] }> => ({ reaped: 0, runIds: [] })),
     registerResidualRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerActiveRunSilenceWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerIssueStateRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(),
@@ -1074,7 +1074,9 @@ describe("startServer feedback export wiring", () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
     await startServer(); await settleStartupHousekeeping();
     expect(heartbeatServiceMock.registerIssueStateRecoveryWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    // Residual crash recovery owns durable environment-release deferrals and
+    // remains active even when periodic heartbeat scheduling is disabled.
+    expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerRunDispatchWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerDeferredReceiptWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
@@ -1538,7 +1540,7 @@ describe("startServer feedback export wiring", () => {
       expect(intervalCallback).toBeNull();
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(heartbeatServiceMock.sweepStaleIssueLocks).not.toHaveBeenCalled();
-      expect(heartbeatServiceMock.reapOrphanedRuns).not.toHaveBeenCalled();
+      expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
       expect(heartbeatServiceMock.scanSilentActiveRuns).not.toHaveBeenCalled();
       expect(heartbeatServiceMock.reconcileCostAccounting).toHaveBeenCalledTimes(1);
       expect(heartbeatServiceMock.promoteDueScheduledRetries).not.toHaveBeenCalled();
@@ -1623,8 +1625,6 @@ describe("startServer feedback export wiring", () => {
       await settleStartupHousekeeping();
 
       expect(heartbeatServiceMock.reapOrphanedRuns).not.toHaveBeenCalled();
-
-
       expect(heartbeatServiceMock.tickAgentTimers).toHaveBeenCalledTimes(1);
       expect(environmentCustomImagesServiceMock.cleanupExpiredSetupSessions).toHaveBeenCalledTimes(1);
 
@@ -2012,9 +2012,73 @@ describe("startServer feedback export wiring", () => {
     await startServer();
 
     expect(heartbeatServiceMock.reconcileHotRestartAdoption).toHaveBeenCalledTimes(1);
-    expect(heartbeatServiceMock.reapOrphanedRuns).not.toHaveBeenCalled();
+    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
     expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(1);
+  });
+
+  it("reaps orphaned runs before readiness when heartbeat scheduling is disabled", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: false }));
+    const release = Promise.withResolvers<void>();
+    const orphanedRunId = "00000000-0000-4000-8000-000000000001";
+    heartbeatServiceMock.reapOrphanedRuns.mockImplementationOnce(async () => {
+      expect(getStartupRecoveryState().phase).toBe("recovering");
+      await release.promise;
+      return { reaped: 1, runIds: [orphanedRunId] };
+    });
+
+    const starting = startServer();
+    await vi.waitFor(() => expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true }));
+    expect(getStartupRecoveryState().phase).toBe("recovering");
+    expect(heartbeatServiceMock.registerResidualRecoveryWork).not.toHaveBeenCalled();
+
+    release.resolve();
+    await expect(starting).resolves.toBeDefined();
+    expect(getStartupRecoveryState().phase).toBe("ready");
+    expect(getStartupRecoveryState().orphanRecovery).toEqual({ status: "complete" });
+    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledExactlyOnceWith({ startupFencingOnly: true });
+    expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledOnce();
+    expect(heartbeatServiceMock.registerResidualRecoveryWork.mock.calls[0]?.[0])
+      .toBe((await createAppMock.mock.results.at(-1)!.value).locals.deliveryWork);
+    expect(heartbeatServiceMock.registerResidualRecoveryWork.mock.calls[0]?.[1]()).toBe(true);
+    expect(logger.info).toHaveBeenCalledWith(
+      { reaped: 1, runIds: [orphanedRunId] },
+      "startup reap of orphaned heartbeat runs complete",
+    );
+  });
+
+  it("preserves scheduler-disabled worktree suppression and reports its reason", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: false }));
+    resolveHeartbeatSchedulingSuppressionMock.mockReturnValueOnce({
+      suppressed: true,
+      reason: "worktree_instance",
+    });
+
+    await expect(startServer()).resolves.toBeDefined();
+
+    expect(heartbeatServiceMock.reapOrphanedRuns).not.toHaveBeenCalled();
+    expect(getStartupRecoveryState()).toMatchObject({
+      phase: "ready",
+      orphanRecovery: { status: "suppressed", reason: "worktree_instance" },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      { reason: "worktree_instance" },
+      "startup orphan recovery suppressed for this runtime instance",
+    );
+  });
+
+  it("never reports ready when scheduler-disabled startup orphan recovery fails", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: false }));
+    const failure = new Error("orphan recovery unavailable");
+    heartbeatServiceMock.reapOrphanedRuns
+      .mockRejectedValueOnce(failure)
+      .mockRejectedValueOnce(failure);
+
+    await expect(startServer()).rejects.toThrow("orphan recovery unavailable");
+
+    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledTimes(2);
+    expect(getStartupRecoveryState().phase).not.toBe("ready");
+    expect(fakeServer.close).toHaveBeenCalledOnce();
   });
 
   it.each(["recoverPendingSessionGoalActions", "recoverActiveSessionGoals"] as const)("continues independent recovery after %s startup failure", async method => {

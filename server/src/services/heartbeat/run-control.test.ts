@@ -935,6 +935,26 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(Date.parse(second.retryAt) - before).toBeGreaterThanOrEqual(60_000);
   });
 
+  it("defers provider cleanup during startup fencing", async () => {
+    const { company, agent, runId, deferral } = await deferralFixture("legacy");
+    const deps = callbacks(db);
+
+    await createHeartbeatRunControl(db, deps).releaseEnvironmentLeasesForRun({
+      runId,
+      companyId: company.id,
+      agentId: agent.id,
+      status: "failed",
+      deferProviderCleanup: true,
+    });
+
+    expect(deps.envOrchestrator.releaseForRun).not.toHaveBeenCalled();
+    expect(await deferral()).toMatchObject({
+      reason: "startup_recovery",
+      attempts: 1,
+      providerResourceDisposition: null,
+    });
+  });
+
   it("never gives up on a failing release: hourly retries after the fast backoff, then release and wake the stopping agent", async () => {
     const { company, agent, runId, deferral } = await deferralFixture("legacy");
     const leaseId = (await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId)))[0]!.id;

@@ -148,7 +148,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
-import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
+import { setStartupOrphanRecoveryState, setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
   StartupRefusalError,
@@ -1660,6 +1660,40 @@ async function startServerWithDatabaseTeardown(
   trackHeartbeatSchedulerWork(startupTimeline.background("github_connections",
     () => Promise.all([githubEventWorker.ready, githubContinuityWorker.ready])));
 
+  const reapStartupOrphanedRuns = async (recoveryHeartbeat: typeof accountingHeartbeat) => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const result = await timeStartupRecovery("orphan_reaping", () => recoveryHeartbeat.reapOrphanedRuns({
+          startupFencingOnly: true,
+        }));
+        logger.info(
+          { reaped: result.reaped, runIds: result.runIds },
+          "startup reap of orphaned heartbeat runs complete",
+        );
+        setStartupOrphanRecoveryState({ status: "complete" });
+        return;
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) logger.warn({ err, attempt }, "startup reap failed, retrying");
+      }
+    }
+    logger.error({ err: lastError }, "startup reap of orphaned heartbeat runs failed after retry");
+    throw lastError;
+  };
+
+  if (!heartbeat) {
+    const heartbeatSchedulingSuppression = await startupTimeline.precondition("scheduling_suppression", () => accountingHeartbeat.resolveSchedulingSuppression());
+    if (heartbeatSchedulingSuppression.suppressed) {
+      const reason = heartbeatSchedulingSuppression.reason ?? "unknown";
+      setStartupOrphanRecoveryState({ status: "suppressed", reason });
+      logger.warn({ reason }, "startup orphan recovery suppressed for this runtime instance");
+    } else {
+      await startupTimeline.precondition("plugin_workers", () => timeStartupRecovery("plugin_workers", () => app.locals.bundledPluginsStartup));
+      await startupTimeline.precondition("orphan_reaping", () => reapStartupOrphanedRuns(accountingHeartbeat));
+    }
+  }
+
   if (heartbeat) {
     const secretProposals = createSecretProposalsService(db as any);
     const decisionExecutor = decisionService(db as any, decisionServiceOptions);
@@ -1804,6 +1838,7 @@ async function startServerWithDatabaseTeardown(
     // Reap orphaned runs before timer ticks start so wakeups cannot coalesce
     // into a dead "running" row during startup recovery.
     if (heartbeatSchedulingSuppression.suppressed) {
+      setStartupOrphanRecoveryState({ status: "suppressed", reason: heartbeatSchedulingSuppression.reason ?? "unknown" });
       logger.warn(
         { reason: heartbeatSchedulingSuppression.reason },
         "heartbeat scheduling suppressed for this runtime instance",
@@ -1849,9 +1884,11 @@ async function startServerWithDatabaseTeardown(
         } catch (err) {
           logger.error(
             { err },
-            "startup hot-restart adoption reconciliation failed - recovery deadlines remain registered",
+            "startup hot-restart adoption reconciliation failed - startup orphan recovery remains authoritative",
           );
         }
+
+        await reapStartupOrphanedRuns(heartbeat);
 
         const recoveredGoalActions = await timeStartupRecovery("goal_actions", () => heartbeat.recoverPendingSessionGoalActions()).catch(err => {
           logger.error({ err }, "startup session-goal action recovery failed");
@@ -2120,10 +2157,14 @@ async function startServerWithDatabaseTeardown(
         if (!heartbeatSchedulerStopped) startHeartbeatScheduler();
       }));
   } else {
-    // The heartbeat scheduler is disabled, but the orphan-sandbox cleanup sweep
-    // is still required. A failed acquire can leak a paid provider sandbox, so
-    // this path registers the same startup recovery and pending-work deadlines
-    // as the enabled path.
+    // Disabling periodic heartbeat scheduling does not disable crash recovery.
+    // Startup fencing persists active environment leases as release deferrals;
+    // residual recovery is their durable, notification-driven consumer.
+    trackHeartbeatSchedulerWork(startupTimeline.background("residual_recovery", () =>
+      accountingHeartbeat.registerResidualRecoveryWork(deliveryWork,
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready));
+    // A failed acquire can also leak a paid provider sandbox, so keep the
+    // pending_cleanup worker and its deadlines independent of the scheduler.
     trackHeartbeatSchedulerWork(startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup));
   }
   
