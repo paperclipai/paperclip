@@ -27,12 +27,18 @@ vi.mock("./AttentionCloseMenu", () => ({
 vi.mock("./IssueThreadInteractionCard", async () => {
   const { DecisionCardFooter } = await import("./DecisionCardFooter");
   return {
-    IssueThreadInteractionCard: () => (
-      <DecisionCardFooter><button type="button">Confirm</button></DecisionCardFooter>
+    IssueThreadInteractionCard: ({ interaction, onAcceptInteraction }: {
+      interaction: IssueThreadInteraction;
+      onAcceptInteraction: (target: IssueThreadInteraction) => Promise<void>;
+    }) => (
+      <DecisionCardFooter>
+        <button type="button" onClick={() => void onAcceptInteraction(interaction).catch(() => {})}>Confirm</button>
+      </DecisionCardFooter>
     ),
   };
 });
 
+import { issuesApi } from "../api/issues";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 
 const CONFIRMATION = {
@@ -96,6 +102,23 @@ describe("AttentionInteractionResolver Cancel…", () => {
 
     expect(onCancelRequest).toHaveBeenCalledWith("");
     expect(order).toEqual(["confirm", "close"]);
+  });
+
+  it("holds Cancel… while the card's own answer is sending", async () => {
+    let finishAccept!: () => void;
+    vi.mocked(issuesApi.acceptInteraction).mockImplementation(
+      () => new Promise(resolve => { finishAccept = () => resolve(CONFIRMATION as never); }),
+    );
+    await render(CONFIRMATION, vi.fn(async () => {}));
+
+    // React Query publishes a mutation's state on a later macrotask.
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+    const confirm = [...container.querySelectorAll("button")].find(button => button.textContent === "Confirm")!;
+    await act(async () => { confirm.click(); await settle(); });
+    expect(cancelButton()!.disabled).toBe(true);
+
+    await act(async () => { finishAccept(); await settle(); });
+    expect(cancelButton()!.disabled).toBe(false);
   });
 
   it("offers Cancel… only on a pending request whose caller can close it", async () => {

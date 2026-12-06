@@ -13,6 +13,9 @@ import { cn } from "@/lib/utils";
 export interface DecisionCardCancel {
   /** Rejects when the close failed; the panel stays open with the note. */
   onCancel: (reason: string) => Promise<void>;
+  /** Another answer to this decision is sending, here or in another view of it.
+   * Cancel waits for it so the two choices can't race. */
+  busy?: boolean;
 }
 
 export const DecisionCardCancelContext = createContext<DecisionCardCancel | null>(null);
@@ -55,7 +58,7 @@ function CancelableDecisionCardFooter({ cancel, leading, children, className }: 
   const [working, setWorking] = useState(false);
 
   async function submit() {
-    if (working) return;
+    if (working || cancel.busy) return;
     setWorking(true);
     try {
       await cancel.onCancel(reason);
@@ -71,7 +74,7 @@ function CancelableDecisionCardFooter({ cancel, leading, children, className }: 
   if (!open) {
     return (
       <FooterRow leading={leading} className={className}>
-        <Button type="button" size="sm" variant="ghost" data-decision-cancel onClick={() => setOpen(true)}>
+        <Button type="button" size="sm" variant="ghost" data-decision-cancel disabled={cancel.busy} onClick={() => setOpen(true)}>
           Cancel…
         </Button>
         {children}
@@ -96,7 +99,7 @@ function CancelableDecisionCardFooter({ cancel, leading, children, className }: 
         <Button type="button" size="sm" variant="ghost" disabled={working} onClick={() => setOpen(false)}>
           Back
         </Button>
-        <Button type="button" size="sm" disabled={working} onClick={() => void submit()}>
+        <Button type="button" size="sm" disabled={working || cancel.busy} onClick={() => void submit()}>
           {working ? <><Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />Cancelling…</> : "Cancel request"}
         </Button>
       </FooterRow>

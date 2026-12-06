@@ -96,9 +96,6 @@ export function AttentionInteractionResolver({
   const cancelRequestRef = useRef(onCancelRequest);
   cancelRequestRef.current = onCancelRequest;
   const canCancel = Boolean(onCancelRequest);
-  const cancel = useMemo<DecisionCardCancel | null>(() => canCancel
-    ? { onCancel: async (reason) => { await confirmAction(); await cancelRequestRef.current?.(reason); } }
-    : null, [canCancel, confirmAction]);
 
   const hydratedInitialInteraction = useMemo<IssueThreadInteraction | null>(() => {
     return initialInteraction && initialInteraction.id === interactionId && isIssueThreadInteraction(initialInteraction)
@@ -169,6 +166,13 @@ export function AttentionInteractionResolver({
     }) => issuesApi.submitInteractionVerdicts(issueId, input.interactionId, input.verdicts),
     onSuccess: invalidate,
   });
+
+  // An answer already on its way and a cancel must not both reach the server.
+  const answering = acceptMutation.isPending || rejectMutation.isPending
+    || respondMutation.isPending || verdictsMutation.isPending;
+  const cancel = useMemo<DecisionCardCancel | null>(() => canCancel
+    ? { busy: answering, onCancel: async (reason) => { await confirmAction(); await cancelRequestRef.current?.(reason); } }
+    : null, [answering, canCancel, confirmAction]);
 
   if (!interaction && isLoading) {
     return (

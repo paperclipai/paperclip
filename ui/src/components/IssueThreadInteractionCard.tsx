@@ -59,7 +59,7 @@ import { QuestionForm } from "./task-chat/QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
-import { DecisionCardCancelContext, DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionCardCancelContext, DecisionCardFooter, type DecisionCardCancel } from "./DecisionCardFooter";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
@@ -3092,7 +3092,7 @@ function RequestConfirmationCard({
   onUploadImage?: (file: File) => Promise<string>;
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
-  const [localWorking, setWorking] = useState<"accept" | "reject" | null>(null);
+  const [localWorking, setWorking] = useState<"accept" | "reject" | "cancel" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
   const target = interaction.payload.target;
@@ -3103,6 +3103,27 @@ function RequestConfirmationCard({
   const [sharedDraft] = useReviseDraft(draftKey);
   // Either view sending disables both, so one decision can't be sent twice.
   const working = localWorking ?? sharedDraft.working;
+  // The inbox card's Cancel… is one more answer: it takes the same in-flight
+  // slot, so Approve and Request changes wait for it in every view, and it
+  // waits for them.
+  const outerCancel = useContext(DecisionCardCancelContext);
+  const answerSending = working !== null && working !== "cancel";
+  const cancel = useMemo<DecisionCardCancel | null>(() => outerCancel ? {
+    busy: outerCancel.busy || answerSending,
+    onCancel: async (reason) => {
+      if (answerSending || (draftKey && !claimReviseDraftWork(draftKey, "cancel"))) {
+        throw new Error("Another answer to this decision is already sending.");
+      }
+      setWorking("cancel");
+      try {
+        await outerCancel.onCancel(reason);
+        if (draftKey) clearReviseDraft(draftKey);
+      } finally {
+        setWorking(null);
+        if (draftKey) releaseReviseDraftWork(draftKey);
+      }
+    },
+  } : null, [outerCancel, answerSending, draftKey]);
   const [shots, setShots] = useState<{ name: string; url: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -3205,6 +3226,7 @@ function RequestConfirmationCard({
     : null;
 
   return (
+    <DecisionCardCancelContext.Provider value={cancel}>
     <div className="space-y-4">
       {interaction.status === "pending" && compact ? (
         <div className="space-y-3">
@@ -3333,6 +3355,7 @@ function RequestConfirmationCard({
         <RequestConfirmationResolution interaction={interaction} />
       )}
     </div>
+    </DecisionCardCancelContext.Provider>
   );
 }
 
