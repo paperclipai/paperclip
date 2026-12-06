@@ -600,12 +600,10 @@ function TaskSidePanelForScope({
   const scrollTabId = activeTab && activeTab.contentMode !== "full-bleed" ? activeTab.id : null;
   const annotation = parseDocumentAnnotationHash(location.hash);
   const hasScrollAnchor = Boolean(activeTab?.payload.kind === "issue-document" &&
-    ((annotation?.documentKey === activeTab.payload.documentKey &&
-      annotation.revisionId === activeTab.payload.revisionId &&
-      (annotation.documentIssueId ?? issue.id) === (activeTab.payload.documentIssueId ?? issue.id) &&
-      (annotation.threadId || annotation.commentId || annotation.interactionId || annotation.image)) ||
-     (activeTab.id === "document:plan" && documentDeepLink?.focusActivePlan &&
-       documentDeepLink.documentKey === "plan")));
+    annotation?.documentKey === activeTab.payload.documentKey &&
+    annotation.revisionId === activeTab.payload.revisionId &&
+    (annotation.documentIssueId ?? issue.id) === (activeTab.payload.documentIssueId ?? issue.id) &&
+    (annotation.threadId || annotation.commentId || annotation.interactionId || annotation.image));
   const scrollAnchorRef = useRef(hasScrollAnchor);
 
   const captureScroll = useCallback((id: string | null, viewport: HTMLDivElement | null) => {
