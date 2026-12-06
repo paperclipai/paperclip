@@ -52,8 +52,20 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
   if (isAwsConfigurationFailureCode(failure.code)) return 422;
   if (ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
+  if (OAUTH_CLIENT_SETUP_FAILURE_CODES.has(failure.code)) return 422;
   return 502;
 }
+
+/**
+ * The connection or this server has no usable OAuth client for the provider.
+ * An administrator fixes this in setup, so it is not a server fault.
+ */
+const OAUTH_CLIENT_SETUP_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "oauth_client_not_configured",
+  "oauth_client_registration_unavailable",
+  "oauth_manual_client_required",
+  "oauth_instance_client_endpoint_mismatch",
+]);
 
 const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
   "onepassword_credential_invalid",
@@ -132,6 +144,9 @@ export function sanitizeHttpFailure(error: unknown): {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(code)) {
+      return { status: "error", message: error.message, code };
+    }
+    if (typeof code === "string" && OAUTH_CLIENT_SETUP_FAILURE_CODES.has(code)) {
       return { status: "error", message: error.message, code };
     }
     if (code === "aws_unavailable") return { status: "degraded", message: error.message, code };
