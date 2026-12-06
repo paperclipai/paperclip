@@ -89,6 +89,61 @@ function resolveOpenCodeBiller(env: Record<string, string>, provider: string | n
   return provider === "openai" ? inferOpenAiCompatibleBiller(env, "openai") ?? "unknown" : provider ?? "unknown";
 }
 
+// Detect transient network errors that warrant retry (ECONNRESET, ECONNREFUSED,
+// ENOTFOUND, ETIMEDOUT, ECONNABORTED, and generic AbortError from fetch).
+// Does NOT match timeout errors from the opencode process itself, exit code
+// failures, prompt-build errors, or parsing errors.
+function isTransientError(err: unknown): boolean {
+  if (err instanceof Error) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code && ["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNABORTED"].includes(code)) {
+      return true;
+    }
+    if (err.message.includes("ECONNRESET") || err.message.includes("ECONNREFUSED") || err.message.includes("ETIMEDOUT")) {
+      return true;
+    }
+    if (err.name === "AbortError" || err.message.toLowerCase().includes("aborted")) {
+      return true;
+    }
+  }
+  if (err instanceof TypeError && err.message.toLowerCase().includes("fetch")) {
+    return true;
+  }
+  const msg = String(err ?? "");
+  return msg.includes("ECONNRESET") || msg.includes("ECONNREFUSED") || msg.includes("ETIMEDOUT") || msg.includes("socket hang up");
+}
+
+const RETRY_MAX_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 2000;
+const RETRY_MAX_DELAY_MS = 30000;
+const RETRY_MAX_TOTAL_WAIT_MS = 120000;
+
+async function runWithRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
+  let lastErr: unknown;
+  let totalMs = 0;
+  for (let attempt = 0; attempt < RETRY_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientError(err)) {
+        throw err; // not transient -> fail immediately
+      }
+      if (attempt === RETRY_MAX_ATTEMPTS - 1) {
+        throw err; // last attempt exhausted
+      }
+      const delay = Math.min(RETRY_BASE_DELAY_MS * 2 ** attempt, RETRY_MAX_DELAY_MS);
+      if (totalMs + delay >= RETRY_MAX_TOTAL_WAIT_MS) {
+        throw err; // would exceed total budget
+      }
+      console.warn(`[opencode-local] ${label} transient error on attempt ${attempt + 1}/${RETRY_MAX_ATTEMPTS - 1}, retrying in ${delay}ms: ${err instanceof Error ? err.message : String(err)}`);
+      await new Promise((r) => setTimeout(r, delay));
+      totalMs += delay;
+    }
+  }
+  throw lastErr;
+}
+
 const REMOTE_OPENCODE_MODELS_PROBE_DEFAULT_TIMEOUT_SEC = 20;
 const REMOTE_OPENCODE_MODELS_PROBE_SANDBOX_TIMEOUT_SEC = 120;
 
@@ -806,7 +861,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         };
       };
 
-      const initial = await runAttempt(sessionId);
+      const initial = await runWithRetry(() => runAttempt(sessionId), "initial execution");
       const initialFailed =
         !initial.proc.timedOut && ((initial.proc.exitCode ?? 0) !== 0 || Boolean(initial.parsed.errorMessage));
       if (
@@ -818,7 +873,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           "stdout",
           `[paperclip] OpenCode session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
         );
-        const retry = await runAttempt(null);
+        const retry = await runWithRetry(() => runAttempt(null), "session retry");
         return toResult(retry, true);
       }
 
