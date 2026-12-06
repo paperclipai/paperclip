@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { assertPublicRemoteHttpEndpoint } from "../services/remote-http-endpoint-guard.js";
+import {
+  assertPublicRemoteHttpEndpoint,
+  isAlwaysDeniedLinkLocalIp,
+  isPrivateOrReservedIp,
+  normalizeIpAddress,
+} from "../services/remote-http-endpoint-guard.js";
 import { readRemoteConnectionFailure } from "../services/remote-connection-failure.js";
 
 function guardError(message: string, code: string) {
@@ -71,7 +76,7 @@ describe("remote HTTP endpoint guard", () => {
     },
   );
 
-  it.each(["127.0.0.1", "10.1.2.3", "fd00::1"])(
+  it.each(["127.0.0.1", "10.1.2.3", "fd00::1", "64:ff9b:1::10.0.0.1"])(
     "allows intended private address %s when private networking is allowed",
     async (address) => {
       const url = address.includes(":") ? `http://[${address}]/mcp` : `http://${address}/mcp`;
@@ -88,11 +93,63 @@ describe("remote HTTP endpoint guard", () => {
     "http://[2001:20::1]/mcp",
     "http://[2001:2f::1]/mcp",
     "http://[64:ff9b:1::1]/mcp",
+    "http://[::127.0.0.1]/mcp",
+    "http://[::169.254.169.254]/latest/meta-data/",
+    "http://[::ffff:0:127.0.0.1]/mcp",
+    "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+    "http://[fec0::1]/mcp",
+    "http://[2001:0db8::1]/mcp",
+    "http://[2001:0020::1]/mcp",
   ])("rejects reserved IPv6 endpoint %s", async (url) => {
     await expect(assertPublicRemoteHttpEndpoint(
       new URL(url),
       {},
       guardError,
     )).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it.each([
+    "::169.254.169.254",
+    "::ffff:0:169.254.169.254",
+    "64:ff9b::169.254.169.254",
+    "64:ff9b:1::169.254.169.254",
+    "64:ff9b:1:abcd::a9fe:a9fe",
+    "64:ff9b:1:a9fe:a9:fe00::",
+    "64:ff9b:1:12a9:fe:a9fe::",
+    "64:ff9b:1:1234:a9:fea9:fe00:0",
+    "2002:a9fe:a9fe::1",
+    "0:0:0:0:0:ffff:169.254.169.254",
+    "0:0:0:0:0:ffff:a9fe:a9fe",
+  ])("always rejects embedded or uncompressed link-local IPv6 %s when private networking is allowed", async (address) => {
+    await expect(assertPublicRemoteHttpEndpoint(
+      new URL("https://operator-endpoint.example/mcp"),
+      { allowPrivateNetwork: true, lookup: async () => [{ address, family: 6 }] },
+      guardError,
+    )).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it.each([
+    "0:0:0:0:0:0:0:1",
+    "0:0:0:0:0:ffff:127.0.0.1",
+    "0:0:0:0:0:ffff:7f00:1",
+    "2001:0db8::1",
+  ])("rejects uncompressed or leading-zero private IPv6 DNS answer %s", async (address) => {
+    await expect(assertPublicRemoteHttpEndpoint(
+      new URL("https://evil.example/mcp"),
+      { lookup: async () => [{ address, family: 6 }] },
+      guardError,
+    )).rejects.toMatchObject({ code: "remote_http_private_endpoint" });
+  });
+
+  it("distinguishes short hex first-hextet public IPv6 prefixes from link-local, unique-local, and multicast ranges", () => {
+    expect(isAlwaysDeniedLinkLocalIp("fe8::1")).toBe(false);
+    expect(isPrivateOrReservedIp("fe8::1")).toBe(false);
+    expect(isPrivateOrReservedIp("fc::1")).toBe(false);
+    expect(isPrivateOrReservedIp("ff::1")).toBe(false);
+    expect(isPrivateOrReservedIp("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
+    expect(normalizeIpAddress("0:0:0:0:0:ffff:169.254.169.254")).toBe("169.254.169.254");
+    expect(normalizeIpAddress("0:0:0:0:0:ffff:a9fe:a9fe")).toBe("169.254.169.254");
+    expect(normalizeIpAddress("0:0:0:0:0:0:0:1")).toBe("::1");
+    expect(normalizeIpAddress("2001:0db8:0000:0000:0000:0000:0000:0001")).toBe("2001:db8::1");
   });
 });
