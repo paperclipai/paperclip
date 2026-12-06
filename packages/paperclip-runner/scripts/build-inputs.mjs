@@ -3,7 +3,7 @@
 // nothing it depends on has changed.
 //
 // server's `prepare:runner-vendor` runs the Runner's full `build`, because a
-// standalone `pnpm --filter @paperclipai/server build` (the Dockerfile's path)
+// standalone `pnpm --filter @paperclipai/server build`
 // must produce a current vendored Runner on its own. Inside `pnpm -r build`
 // the same command has just built the Runner a few seconds earlier, and the
 // rebuild cost 12-16s on the CI Build job's critical path (six master runs,
@@ -32,12 +32,12 @@
 // build's `--finish` drops the stamp if its inputs did.
 //
 // Inputs: every file under packages/paperclip-runner except its build outputs
-// (dist, dist-browser, runner/target), node_modules and dot-directories (tool
+// (dist, dist-browser, runner/target, provider-assets), node_modules and dot-directories (tool
 // caches); every file under packages/paperclip-eval-kernel except dist and
 // node_modules, because build:typescript builds that package first; every
 // file under the root patches directory, because check:acpx-profiles hashes
 // the acpx patch and build-verified-provider-entrypoints.mjs copies the pi-acp
-// and brace-expansion patches into dist; and the root files the Runner's
+// patch into dist; and the root files the Runner's
 // tsconfig and dependency graph read. The toolchain pins live inside the
 // package (rust-toolchain.toml, runner/Cargo.lock), and the TypeScript version
 // comes from pnpm-lock.yaml, so both are covered.
@@ -76,7 +76,14 @@ const ROOT_INPUT_FILES = [
 ];
 const OUTPUT_DIRECTORY_RELATIVE = "dist";
 const SKIPPED_DIRECTORY_NAMES = new Set(["node_modules", "dist", "dist-browser"]);
-const RUNNER_SKIPPED_DIRECTORIES = new Set([`${RUNNER_PACKAGE_RELATIVE}/runner/target`]);
+// provider-assets is written by the build itself (install-copilot-assets.mjs,
+// the last step of build:typescript) from a lockfile-pinned package. Counting
+// it as an input made the first build in every fresh checkout see its inputs
+// change while it ran, so that build never recorded a stamp.
+const RUNNER_SKIPPED_DIRECTORIES = new Set([
+  `${RUNNER_PACKAGE_RELATIVE}/runner/target`,
+  `${RUNNER_PACKAGE_RELATIVE}/provider-assets`,
+]);
 
 export function runnerPackageRootFromScripts() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

@@ -1,3 +1,4 @@
+import { connectPostgres } from "./postgres-connection.js";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -367,6 +368,9 @@ function formatSqlValue(
   if (dataType === "json" || dataType === "jsonb") {
     return formatSqlLiteral(JSON.stringify(val));
   }
+  if (dataType === "bytea" && val instanceof Uint8Array) {
+    return `decode('${Buffer.from(val).toString("hex")}', 'hex')`;
+  }
   if (typeof val === "boolean") return val ? "true" : "false";
   if (typeof val === "number") return String(val);
   if (val instanceof Date) return formatSqlLiteral(val.toISOString());
@@ -670,7 +674,7 @@ async function cancelBackendQueries(
   backendPids: number[],
 ): Promise<void> {
   if (backendPids.length === 0) return;
-  const canceller = postgres(connectionString, { max: 1, connect_timeout: connectTimeout, onnotice: () => {} });
+  const canceller = connectPostgres(connectionString, { max: 1, connect_timeout: connectTimeout, onnotice: () => {} });
   try {
     for (const pid of backendPids) {
       await canceller`SELECT pg_cancel_backend(${pid})`;
@@ -1001,7 +1005,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  let sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
   let sqlClosed = false;
   const closeSql = async () => {
     if (sqlClosed) return;
@@ -1057,7 +1061,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
-        sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
       }
       if (dumped) {
@@ -1483,8 +1487,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       if (excludedTableNames.has(currentTableKey) || (count[0]?.n ?? 0) === 0) continue;
 
       // Get column info for this table
-      const cols = await sql<{ column_name: string; data_type: string }[]>`
-        SELECT column_name, data_type
+      const cols = await sql<{ column_name: string; data_type: string; udt_schema: string; udt_name: string }[]>`
+        SELECT column_name, data_type, udt_schema, udt_name
         FROM information_schema.columns
         WHERE table_schema = ${schema_name} AND table_name = ${tablename}
         ORDER BY ordinal_position
@@ -1498,7 +1502,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
         emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
         await jsWriter.writeRaw("\n");
-        const copySql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         activeCopySql = copySql;
         let copyBackendPid: number | null = null;
         try {
@@ -1526,8 +1530,13 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         continue;
       }
 
+      const binaryArray = (column: (typeof cols)[number]) => column.data_type === "ARRAY"
+        && column.udt_schema === "pg_catalog" && column.udt_name === "_bytea";
+      const projection = cols.some(binaryArray) ? cols.map(column => binaryArray(column)
+        ? `${quoteIdentifier(column.column_name)}::text AS ${quoteIdentifier(column.column_name)}`
+        : quoteIdentifier(column.column_name)).join(", ") : "*";
       const rowCursor = sql
-        .unsafe(`SELECT * FROM ${qualifiedTableName}`)
+        .unsafe(`SELECT ${projection} FROM ${qualifiedTableName}`)
         .values()
         .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<unknown[][]>;
       for await (const rows of rowCursor) {
@@ -1646,7 +1655,7 @@ export async function runDatabaseRestore(opts: RunDatabaseRestoreOptions): Promi
     }
   }
 
-  const sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  const sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
 
   try {
     await sql`SELECT 1`;
