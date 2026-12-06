@@ -59,7 +59,7 @@ import { QuestionForm } from "./task-chat/QuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
-import { DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionCardCancelContext, DecisionCardFooter } from "./DecisionCardFooter";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
@@ -2606,6 +2606,7 @@ function ConfirmationActionRow({
   stackActionsOnMobile?: boolean;
 }) {
   const [localRevising, setLocalRevising] = useState(false);
+  const cancelOffered = useContext(DecisionCardCancelContext) !== null;
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   const [localReason, setLocalReason] = useState("");
   const [attempted, setAttempted] = useState(false);
@@ -2718,6 +2719,8 @@ function ConfirmationActionRow({
             <p className="text-xs text-destructive">Add a note describing the changes you want.</p>
           ) : null}
           {revisePanelChildren}
+          {/* The revise panel is not where a request is cancelled. */}
+          <DecisionCardCancelContext.Provider value={null}>
           <DecisionCardFooter leading={footerSlot}>
             <div className="flex flex-wrap justify-end gap-2">
               <Button
@@ -2732,7 +2735,8 @@ function ConfirmationActionRow({
                   setAttempted(false);
                 }}
               >
-                Cancel
+                {/* Beside "Cancel…" (close the request), this only closes the panel. */}
+                {cancelOffered ? "Back" : "Cancel"}
               </Button>
               <Button
                 size="sm"
@@ -2751,6 +2755,7 @@ function ConfirmationActionRow({
               </Button>
             </div>
           </DecisionCardFooter>
+          </DecisionCardCancelContext.Provider>
         </div>
       ) : null}
 

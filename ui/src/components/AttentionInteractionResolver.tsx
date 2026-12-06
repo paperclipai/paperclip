@@ -18,7 +18,7 @@ import {
   type SuggestTasksInteraction,
 } from "../lib/issue-thread-interactions";
 import { useAttentionActionConfirmation } from "./AttentionCloseMenu";
-import { DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionCardCancelContext, DecisionCardFooter, type DecisionCardCancel } from "./DecisionCardFooter";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 
 interface AttentionInteractionResolverProps {
@@ -42,6 +42,12 @@ interface AttentionInteractionResolverProps {
   onResolved?: (interaction?: IssueThreadInteraction) => void;
   /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
   initialInteraction?: IssueThreadInteraction | null;
+  /**
+   * Offer "Cancel…" in the card's footer: close the request for
+   * everyone and send the note to the agent. The caller runs the withdraw;
+   * the promise rejects when it failed.
+   */
+  onCancelRequest?: (reason: string) => Promise<void>;
 }
 
 export function replaceResolvedInteraction(
@@ -62,9 +68,11 @@ export function replaceResolvedInteraction(
  * confirmations and questions are answerable in-row without leaving the queue
  * (converged PAP-12628). Reviews never reach here — they deep-link.
  *
- * There is no Cancel here: closing a request is the card's Close… menu
- * ("Withdraw request"), which works for every interaction kind (PAP-749 plan
- * §2, Rule 6). The task page keeps its own controls.
+ * Closing a request runs the card's withdraw (PAP-749 plan §2, Rule 6), which
+ * works for every interaction kind. It is in the Close… menu ("Withdraw
+ * request") and, when the caller passes `onCancelRequest`, in the card's own
+ * footer as "Cancel…" with a note for the agent. The task page
+ * keeps its own controls.
  */
 export function AttentionInteractionResolver({
   companyId,
@@ -80,9 +88,13 @@ export function AttentionInteractionResolver({
   shareReviseDraft,
   onResolved,
   initialInteraction,
+  onCancelRequest,
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
   const confirmAction = useAttentionActionConfirmation();
+  const cancel = useMemo<DecisionCardCancel | null>(() => onCancelRequest
+    ? { onCancel: async (reason) => { await confirmAction(); await onCancelRequest(reason); } }
+    : null, [confirmAction, onCancelRequest]);
 
   const hydratedInitialInteraction = useMemo<IssueThreadInteraction | null>(() => {
     return initialInteraction && initialInteraction.id === interactionId && isIssueThreadInteraction(initialInteraction)
@@ -176,7 +188,7 @@ export function AttentionInteractionResolver({
     );
   }
 
-  return (
+  const card = (
     <IssueThreadInteractionCard
       interaction={interaction}
       presentationVariant={presentation}
@@ -206,4 +218,7 @@ export function AttentionInteractionResolver({
       }}
     />
   );
+  return cancel && interaction.status === "pending"
+    ? <DecisionCardCancelContext.Provider value={cancel}>{card}</DecisionCardCancelContext.Provider>
+    : card;
 }
