@@ -37,8 +37,8 @@ import { readNativeContinuationSource } from "./native-runtime/native-continuati
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
-import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition, selectParticipationCandidates } from "./issue-participation-candidates.js";
-import { selectUpdatedCandidatePage } from "./issue-updated-candidates.js";
+import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
+import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
   mapWithConcurrency,
@@ -8461,53 +8461,32 @@ export function issueService(db: Db) {
       // Phase 1 of two-phase candidate paths: rank page ids first (with exact
       // canonical last-activity timestamps when computed), so the select-list
       // subqueries below run only for the returned page instead of every row.
-      const useUpdatedCandidates =
-        !participationCandidates &&
-        filters?.sortField === "updated" &&
-        filters?.sortDir !== "asc" &&
-        limit !== undefined &&
-        offset + limit <= 5000 &&
-        !hasSearch &&
-        !filters?.oneChildPerParent &&
-        !filters?.issueIds;
-      let pageIds: string[] | null = null;
-      let precomputedLastActivity: Map<string, { latestCommentAt: Date | null; latestLogAt: Date | null }> | null = null;
-      if (participationCandidates) {
-        const selected = await timePhase("candidates", () => selectParticipationCandidates(db, {
-          companyId,
-          touchedByUserId,
-          inboxArchivedByUserId,
-          baseConditions: conditions,
-          priorityOrder,
-          sortField: filters?.sortField,
-          sortDir: filters?.sortDir,
-          limit,
-          offset,
-        }));
-        pageIds = selected.ids;
-        precomputedLastActivity = selected.lastActivityByIssueId;
-      } else if (useUpdatedCandidates) {
-        const selected = await timePhase("candidates", () => selectUpdatedCandidatePage(db, {
-          companyId,
-          baseConditions: conditions,
-          limit,
-          offset,
-        }));
-        pageIds = selected.map((row) => row.id);
-        precomputedLastActivity = new Map(
-          selected.map((row) => [
-            row.id,
-            { latestCommentAt: row.latestCommentAt, latestLogAt: row.latestLogAt },
-          ]),
-        );
-      }
+      const candidateSelection = await selectIssueListCandidatePage(db, {
+        companyId,
+        filters,
+        participationCandidates,
+        touchedByUserId,
+        inboxArchivedByUserId,
+        hasSearch,
+        taskSearch,
+        baseConditions: conditions,
+        priorityOrder,
+        limit,
+        offset,
+        measure: (fn) => timePhase("candidates", fn),
+      });
+      const pageIds = candidateSelection?.ids ?? null;
+      const precomputedLastActivity = candidateSelection?.lastActivityByIssueId ?? null;
       if (pageIds?.length === 0) return [];
       const issueSource = (filters?.oneChildPerParent
         ? db.selectDistinctOn([issues.parentId], selectedFields)
         : db.select(selectedFields)).from(issues);
-      const searchedSource = hasSearch
+      const searchedSource = hasSearch && !pageIds
         ? issueSource.innerJoin(sql`(
-            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
+            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
+              includeDisplayStatus: false,
+              scopeFilter: and(...conditions),
+            })}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
           ) task_search`, sql`task_search.id = ${issues.id}`)
         : issueSource;
