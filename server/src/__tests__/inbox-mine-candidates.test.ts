@@ -588,190 +588,47 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const otherUserId = `srch-ord-other-${randomUUID()}`;
     await ctx.db.insert(companies).values({ id: companyId, name: "Search order candidates", issuePrefix: "CRTD" });
 
-    const rowsToInsert: Array<typeof issues.$inferInsert> = [];
-    for (let i = 0; i < 24; i++) {
-      rowsToInsert.push({
-        companyId,
-        identifier: `CRTD-${i + 1}`,
-        title: "Hourly Sentry triage and repair",
-        status: "done",
-        priority: i % 2 === 0 ? "high" : "medium",
-        createdByUserId: userId,
-        createdAt: at(10 + i),
-        updatedAt: at(10 + i),
-      });
-    }
-    // Exact timestamp ties for deterministic `id` tie-breaking in both `asc` and `desc`.
-    const tieCreatedA = randomUUID();
-    const tieCreatedB = randomUUID();
-    const newerCommentOnlyId = randomUUID();
-    const newerSplitMatchId = randomUUID();
-    const newerDescOnlyId = randomUUID();
-    const zebraCommentId = randomUUID();
-    const zebraDocId = randomUUID();
-    const shortApiMatchId = randomUUID();
-    const shortApiFalsePositiveId = randomUUID();
-    const fuzzyTargetId = randomUUID();
-    const literalBlocksFuzzyId = randomUUID();
-    const privateMatchId = randomUUID();
-    const deletedCommentIssueId = randomUUID();
-    rowsToInsert.push(
-      {
-        id: tieCreatedA,
-        companyId,
-        identifier: "CRTD-801",
-        title: "Hourly Sentry triage and repair",
-        status: "done",
-        priority: "low",
-        createdByUserId: userId,
-        createdAt: at(50),
-        updatedAt: at(50),
-      },
-      {
-        id: tieCreatedB,
-        companyId,
-        identifier: "CRTD-802",
-        title: "Hourly Sentry triage and repair",
-        status: "done",
-        priority: "critical",
-        createdByUserId: userId,
-        createdAt: at(50),
-        updatedAt: at(50),
-      },
-      {
-        id: newerDescOnlyId,
-        companyId,
-        identifier: "CRTD-803",
-        title: "Post-rollout follow-up",
-        description: "Covers hourly sentry triage and repair checks",
-        status: "done",
-        priority: "low",
-        createdByUserId: userId,
-        createdAt: at(80),
-        updatedAt: at(80),
-      },
-      {
-        id: newerSplitMatchId,
-        companyId,
-        identifier: "CRTD-804",
-        title: "Hourly ops review",
-        description: "Sentry alert digest attached",
-        status: "done",
-        priority: "medium",
-        createdByUserId: userId,
-        createdAt: at(90),
-        updatedAt: at(90),
-      },
-      {
-        id: newerCommentOnlyId,
-        companyId,
-        identifier: "CRTD-805",
-        title: "Unrelated fresh task",
-        description: "Standard handoff",
-        status: "done",
-        priority: "low",
-        createdByUserId: userId,
-        createdAt: at(100),
-        updatedAt: at(100),
-      },
-      {
-        id: deletedCommentIssueId,
-        companyId,
-        identifier: "CRTD-806",
-        title: "Fresh task with deleted comment",
-        status: "done",
-        priority: "high",
-        createdByUserId: userId,
-        createdAt: at(110),
-        updatedAt: at(110),
-      },
-      {
-        id: zebraCommentId,
-        companyId,
-        identifier: "CRTD-901",
-        title: "Ops audit",
-        status: "todo",
-        priority: "medium",
-        createdByUserId: userId,
-        createdAt: at(40),
-        updatedAt: at(40),
-      },
-      {
-        id: zebraDocId,
-        companyId,
-        identifier: "CRTD-902",
-        title: "Quarterly runbook",
-        status: "todo",
-        priority: "high",
-        createdByUserId: userId,
-        createdAt: at(45),
-        updatedAt: at(45),
-      },
-      {
-        id: shortApiMatchId,
-        companyId,
-        identifier: "CRTD-903",
-        title: "API gateway retry policy",
-        status: "todo",
-        priority: "medium",
-        createdByUserId: userId,
-        createdAt: at(60),
-        updatedAt: at(60),
-      },
-      {
-        id: shortApiFalsePositiveId,
-        companyId,
-        identifier: "CRTD-904",
-        title: "Capistrano deploy script",
-        status: "todo",
-        priority: "medium",
-        createdByUserId: userId,
-        createdAt: at(65),
-        updatedAt: at(65),
-      },
-      {
-        id: fuzzyTargetId,
-        companyId,
-        identifier: "CRTD-905",
-        title: "Quantumflux telemetry bridge",
-        status: "in_progress",
-        priority: "high",
-        createdByUserId: userId,
-        createdAt: at(70),
-        updatedAt: at(70),
-      },
-      {
-        id: literalBlocksFuzzyId,
-        companyId,
-        identifier: "CRTD-906",
-        title: "Nebulawave router",
-        status: "in_progress",
-        priority: "medium",
-        createdByUserId: userId,
-        createdAt: at(72),
-        updatedAt: at(72),
-      },
-      {
-        id: privateMatchId,
-        companyId,
-        identifier: "CRTD-907",
-        title: "Hourly Sentry triage and repair",
-        status: "done",
-        priority: "critical",
-        visibility: "private",
-        privacyRootIssueId: privateMatchId,
-        createdByUserId: otherUserId,
-        responsibleUserId: otherUserId,
-        createdAt: at(120),
-        updatedAt: at(120),
-      },
-    );
-    await ctx.db.insert(issues).values(rowsToInsert);
+    const makeRow = (
+      identifier: string,
+      title: string,
+      minute: number,
+      extra: Partial<typeof issues.$inferInsert> = {},
+    ): typeof issues.$inferInsert => ({
+      id: randomUUID(), companyId, identifier, title, status: "done", priority: "medium",
+      createdByUserId: userId, createdAt: at(minute), updatedAt: at(minute), ...extra,
+    });
+    const tieCreatedA = randomUUID(), tieCreatedB = randomUUID();
+    const newerCommentOnlyId = randomUUID(), newerSplitMatchId = randomUUID(), newerDescOnlyId = randomUUID();
+    const zebraCommentId = randomUUID(), zebraDocId = randomUUID();
+    const shortApiMatchId = randomUUID(), shortApiFalsePositiveId = randomUUID();
+    const fuzzyTargetId = randomUUID(), literalBlocksFuzzyId = randomUUID();
+    const privateMatchId = randomUUID(), deletedCommentIssueId = randomUUID();
+
+    await ctx.db.insert(issues).values([
+      ...Array.from({ length: 24 }, (_, i) =>
+        makeRow(`CRTD-${i + 1}`, "Hourly Sentry triage and repair", 10 + i, { priority: i % 2 === 0 ? "high" : "medium" }),
+      ),
+      makeRow("CRTD-801", "Hourly Sentry triage and repair", 50, { id: tieCreatedA, priority: "low" }),
+      makeRow("CRTD-802", "Hourly Sentry triage and repair", 50, { id: tieCreatedB, priority: "critical" }),
+      makeRow("CRTD-803", "Post-rollout follow-up", 80, { id: newerDescOnlyId, priority: "low", description: "Covers hourly sentry triage and repair checks" }),
+      makeRow("CRTD-804", "Hourly ops review", 90, { id: newerSplitMatchId, description: "Sentry alert digest attached" }),
+      makeRow("CRTD-805", "Unrelated fresh task", 100, { id: newerCommentOnlyId, priority: "low", description: "Standard handoff" }),
+      makeRow("CRTD-806", "Fresh task with deleted comment", 110, { id: deletedCommentIssueId, priority: "high" }),
+      makeRow("CRTD-901", "Ops audit", 40, { id: zebraCommentId, status: "todo" }),
+      makeRow("CRTD-902", "Quarterly runbook", 45, { id: zebraDocId, status: "todo", priority: "high" }),
+      makeRow("CRTD-903", "API gateway retry policy", 60, { id: shortApiMatchId, status: "todo" }),
+      makeRow("CRTD-904", "Capistrano deploy script", 65, { id: shortApiFalsePositiveId, status: "todo" }),
+      makeRow("CRTD-905", "Quantumflux telemetry bridge", 70, { id: fuzzyTargetId, status: "in_progress", priority: "high" }),
+      makeRow("CRTD-906", "Nebulawave router", 72, { id: literalBlocksFuzzyId, status: "in_progress" }),
+      makeRow("CRTD-907", "Hourly Sentry triage and repair", 120, {
+        id: privateMatchId, priority: "critical", visibility: "private", privacyRootIssueId: privateMatchId,
+        createdByUserId: otherUserId, responsibleUserId: otherUserId,
+      }),
+    ]);
 
     // Two issues within the same millisecond differing only by microseconds:
     // the comment match sits 800us newer than the title match to guard against JS Date truncation.
-    const microOlderTitleId = randomUUID();
-    const microNewerCommentId = randomUUID();
+    const microOlderTitleId = randomUUID(), microNewerCommentId = randomUUID();
     await ctx.db.$client`
       INSERT INTO issues (id, company_id, identifier, title, status, priority, created_by_user_id, created_at, updated_at)
       VALUES
@@ -810,28 +667,19 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       };
 
       // Bounded created-desc shape: newer comment/split/desc/microsecond matches must outrank older title matches.
-      const top2 = await assertParity(
-        "created-desc-limit2",
-        { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "created", sortDir: "desc", listProjection: "index" },
-        2,
-      );
+      const baseHourly: IssueFilters = { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index" };
+      const top2 = await assertParity("created-desc-limit2", { ...baseHourly, sortField: "created", sortDir: "desc" }, 2);
       expect(top2.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
-
-      const pageWithMicro = await assertParity(
-        "created-desc-microsecond-and-offset",
-        { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "created", sortDir: "desc", listProjection: "index" },
-        5,
-        2,
-      );
+      const pageWithMicro = await assertParity("created-desc-microsecond-and-offset", { ...baseHourly, sortField: "created", sortDir: "desc" }, 5, 2);
       expect(pageWithMicro.map((row) => row.id).slice(0, 3)).toEqual([newerDescOnlyId, microNewerCommentId, microOlderTitleId]);
 
-      // Default `sortDir` semantics (`created` -> DESC, `id` -> ASC) and both explicit directions + offsets.
-      await assertParity("created-default-desc", { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "created", listProjection: "index" }, 8, 1);
-      await assertParity("created-asc", { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "created", sortDir: "asc", listProjection: "index" }, 8, 2);
-      await assertParity("id-default-asc", { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "id", listProjection: "index" }, 8, 2);
-      await assertParity("id-desc", { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "id", sortDir: "desc", listProjection: "index" }, 8, 2);
-      const idPage1 = await assertParity("id-asc-cursor-p1", { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "id", sortDir: "asc", listProjection: "index" }, 4);
-      await assertParity("id-asc-cursor-p2", { readCondition, q: "Hourly Sentry triage and repair", status: "done", sortField: "id", sortDir: "asc", afterId: idPage1.at(-1)!.id, listProjection: "index" }, 4);
+      // Default `sortDir` semantics (`created` -> DESC, `id` -> ASC) and both explicit directions + offsets + `afterId`.
+      await assertParity("created-default-desc", { ...baseHourly, sortField: "created" }, 8, 1);
+      await assertParity("created-asc", { ...baseHourly, sortField: "created", sortDir: "asc" }, 8, 2);
+      await assertParity("id-default-asc", { ...baseHourly, sortField: "id" }, 8, 2);
+      await assertParity("id-desc", { ...baseHourly, sortField: "id", sortDir: "desc" }, 8, 2);
+      const idPage1 = await assertParity("id-asc-cursor-p1", { ...baseHourly, sortField: "id", sortDir: "asc" }, 4);
+      await assertParity("id-asc-cursor-p2", { ...baseHourly, sortField: "id", sortDir: "asc", afterId: idPage1.at(-1)!.id }, 4);
 
       // Single common term, short word-boundary term, rare comment+doc, identifier, fuzzy fallback, and offset past literal match.
       await assertParity("single-common-created-desc", { readCondition, q: "repair", sortField: "created", sortDir: "desc", listProjection: "index" }, 10, 2);
@@ -845,22 +693,12 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       await assertParity("ident-compact-id", { readCondition, q: "crtd901", sortField: "id", sortDir: "asc", listProjection: "index" }, 5);
       const fuzzyRows = await assertParity("fuzzy-created-desc", { readCondition, q: "Quantumflx telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
       expect(fuzzyRows.map((row) => row.id)).toEqual([fuzzyTargetId]);
-      const pastSingleLiteral = await assertParity("offset-past-literal-no-fuzzy", { readCondition, q: "nebulawave telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5, 1);
-      expect(pastSingleLiteral).toEqual([]);
-      const emptyQuoted = await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
-      expect(emptyQuoted).toEqual([]);
+      expect(await assertParity("offset-past-literal-no-fuzzy", { readCondition, q: "nebulawave telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5, 1)).toEqual([]);
+      expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
 
-      // Prove the two-phase `selectSearchOrderCandidatePage` path runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` activity probes).
+      // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
       const captured = await captureClientQueries(planDb, () =>
-        svc.list(companyId, {
-          readCondition,
-          q: "Hourly Sentry triage and repair",
-          status: "done",
-          sortField: "created",
-          sortDir: "desc",
-          listProjection: "index",
-          limit: 2,
-        }),
+        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
       );
       expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
       expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
