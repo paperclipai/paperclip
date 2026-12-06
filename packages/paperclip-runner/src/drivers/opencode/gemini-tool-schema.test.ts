@@ -6,8 +6,6 @@ import { geminiCompatibleToolInputSchema, isGeminiModel } from "./gemini-tool-sc
 
 type Schema = Record<string, unknown>;
 
-// Every schema form Vertex AI rejected for Paperclip's tools, as reported by
-// `streamGenerateContent` through OpenCode 1.18.34.
 function geminiViolations(node: unknown, path = "#"): string[] {
   if (typeof node !== "object" || node === null) return [];
   if (Array.isArray(node)) return node.flatMap((item, index) => geminiViolations(item, `${path}/${index}`));
@@ -56,7 +54,6 @@ describe("geminiCompatibleToolInputSchema", () => {
     expect(geminiCompatibleToolInputSchema({ const: "human_only" })).toEqual({ const: "human_only", type: "string" });
     expect(geminiCompatibleToolInputSchema({ enum: ["start", "stop"] })).toEqual({ enum: ["start", "stop"], type: "string" });
     expect(geminiCompatibleToolInputSchema({ enum: [1, "1"] })).toEqual({ enum: ["1"], type: "string" });
-    // A mixed enum the original would not accept in string form is left alone.
     expect(geminiCompatibleToolInputSchema({ enum: [1, "two"] })).toEqual({ enum: [1, "two"] });
   });
 
@@ -76,7 +73,6 @@ describe("geminiCompatibleToolInputSchema", () => {
   it("leaves no form Vertex rejects in any Paperclip tool schema", () => {
     const schemas = [...inputSchemas(PAPERCLIP_PROTOCOL_ACTIONS), ...inputSchemas(CAPABILITY_SEMANTIC_TOOL_CATALOG)];
     expect(schemas.length).toBeGreaterThan(50);
-    // The catalog does contain them before the rewrite (for example request_human_input).
     expect(schemas.flatMap(schema => geminiViolations(schema)).length).toBeGreaterThan(0);
     expect(schemas.flatMap(schema => geminiViolations(geminiCompatibleToolInputSchema(schema)))).toEqual([]);
   });

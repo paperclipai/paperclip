@@ -44,10 +44,6 @@ export interface OpenCodeMcpBridgeOptions {
   maxBodyBytes?: number;
   secret?: string;
   onDiagnostic?: (message: string) => void;
-  /**
-   * "gemini" advertises Gemini-compatible copies of the tool schemas (see
-   * gemini-tool-schema.ts). Calls are still validated against the originals.
-   */
   toolSchemaDialect?: "gemini";
 }
 

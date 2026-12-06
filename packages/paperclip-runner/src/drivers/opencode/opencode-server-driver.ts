@@ -2686,7 +2686,6 @@ async function startRuntime(input: {
   }
   const bridge = await startOpenCodeMcpBridge({
     tools: input.options.dynamicTools,
-    // Gemini rejects JSON Schema forms that OpenCode passes through unchanged.
     ...(isGeminiModel(input.options.model) ? { toolSchemaDialect: "gemini" as const } : {}),
     handler: input.dispatch,
     onRejectedCall: input.onRejectedCall,
