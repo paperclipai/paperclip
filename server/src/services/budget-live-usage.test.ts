@@ -48,8 +48,12 @@ describe("live run budget pricing", () => {
     expect(liveRunUsageCostCents({ ...openai, ...override })).toBeNull();
   });
 
+  it("projects uncataloged Claude family models at the conservative family maximum", () => {
+    expect(liveRunUsageCostCents({ ...anthropic, model: "claude-sonnet-latest" })).toBe("23.3951400");
+  });
+
   it.each([
-    { biller: "aws_bedrock" }, { model: "claude-sonnet-latest" }, { pricingContext: { serviceTier: "priority" } },
+    { biller: "aws_bedrock" }, { model: "claude-unknown-1" }, { pricingContext: { serviceTier: "priority" } },
     { usage: { inputTokens: 1, outputTokens: 1 } },
     { usage: { inputTokens: 1, cacheWriteTokens: 2, cachedInputTokens: 0, outputTokens: 1 } },
   ] as Partial<AdapterUsageCheckpoint>[])("retains Anthropic rate-card restrictions: %j", override => {

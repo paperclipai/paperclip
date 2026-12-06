@@ -4,8 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
-import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
+import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
+import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 
 const sockets = vi.hoisted(() => ({ create: null as (() => unknown) | null }));
 vi.mock("ws", async importOriginal => {
@@ -1390,5 +1391,160 @@ describe("plugin task configured environment", () => {
       ...(configuredEnvironmentVersion === 1 ? { configuredEnvironment } : {}),
     }, { expectedTaskId: "task" });
     expect(owner.configuredEnvironmentDelivered()).toBeUndefined();
+  });
+});
+
+describe("verifyPluginRunnerTaskReattachment", () => {
+  it("throws structured process_not_running with exited diagnostics when stopped with sessionStateAvailable", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "completed", executionStopped: true, sessionStateAvailable: true };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            ...requirements.identity,
+            lifecycle: "recoverable_failure",
+            recoverableFailure: "transport_reconnect_grace_exceeded",
+            diagnostics: ["Authorization: Bearer secret-token-value"],
+            outbox: [],
+          },
+        };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect((caught as Error).message).toBe("runner_remote_process_identity_unavailable");
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerLifecycle: "recoverable_failure",
+      runnerSettled: true,
+      runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
+      runnerDiagnostics: [expect.not.stringContaining("secret-token-value")],
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+  });
+
+  it("throws structured process_not_running without reading state when sessionStateAvailable is false", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", executionStopped: true, sessionStateAvailable: false };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+  });
+
+  it("still throws process_not_running when best-effort read_state fails or mismatches identity", async () => {
+    const failingTask = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "completed", executionStopped: true, sessionStateAvailable: true };
+      }
+      throw new Error("state read transient failure");
+    });
+    const caughtFailed = await verifyPluginRunnerTaskReattachment(failingTask, requirements.identity).catch(error => error);
+    expect(caughtFailed).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caughtFailed)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+    });
+
+    const mismatchedTask = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "completed", executionStopped: true, sessionStateAvailable: true };
+      }
+      return {
+        kind: "state",
+        taskId: "task",
+        state: {
+          schema: "paperclip.runner.durable.state.v1",
+          ...requirements.identity,
+          runId: "different-run",
+          lifecycle: "failed",
+          outbox: [],
+        },
+      };
+    });
+    const caughtMismatch = await verifyPluginRunnerTaskReattachment(mismatchedTask, requirements.identity).catch(error => error);
+    expect(caughtMismatch).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caughtMismatch)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+    });
+  });
+
+  it.each([
+    ["non-status response", { kind: "accepted", taskId: "task" }],
+    ["non-running phase without executionStopped", { kind: "status", taskId: "task", phase: "completed", executionStopped: false }],
+    ["malformed status payload", { kind: "status", taskId: "" }],
+  ])("reports probe_failed instead of process_not_running for %s", async (_label, response) => {
+    const task = vi.fn(async (_operation: any): Promise<unknown> => response);
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "probe_failed",
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+  });
+
+  it("attaches probe_transport_failed when the status RPC rejects", async () => {
+    const rpcError = new Error("plugin rpc transport timeout");
+    const task = vi.fn(async (): Promise<unknown> => {
+      throw rpcError;
+    });
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBe(rpcError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "probe_transport_failed",
+    });
+  });
+
+  it("maps adoption activation reattachment errors through mapReattachmentError", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "completed", executionStopped: true, sessionStateAvailable: false };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    const mapped = new RemoteRunnerRecoveryError({
+      stage: "process_verification",
+      reason: "process_not_running",
+      providerTurnIssued: false,
+    });
+    const mapReattachmentError = vi.fn(() => mapped);
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      task,
+      projectIds: [],
+      harness: "codex",
+      adoptIdentity: requirements.identity,
+      mapReattachmentError,
+    });
+    const registration = await owner.registration({} as never, "run");
+    registration.activate();
+    const caught = await registration.ready().catch(error => error);
+    await registration.release("detach");
+    expect(mapReattachmentError).toHaveBeenCalledOnce();
+    expect(caught).toBe(mapped);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      providerTurnIssued: false,
+    });
   });
 });

@@ -2,7 +2,7 @@ import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { saveTaskCollectionPreferences } from "../lib/task-collection-preferences";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
-import { topRenderedNavEntryRefs, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
+import { topRenderedNavEntryTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useIssueHierarchyContext } from "../hooks/useIssueHierarchyContext";
 import { includeIssueHierarchyContext } from "../lib/issue-hierarchy-context";
@@ -1418,11 +1418,11 @@ export function IssuesList({
   ]);
   // The top rows the list renders, in display order (collapsed groups and
   // parents hide theirs), so the preload warms what a person can click.
-  const preloadTaskRefs = useMemo(
-    () => preloadTaskChats ? topRenderedNavEntryRefs(flatNavEntries, renderedIssueRowLimit) : [],
+  const preloadTaskTargets = useMemo(
+    () => preloadTaskChats ? topRenderedNavEntryTargets(flatNavEntries, renderedIssueRowLimit) : [],
     [flatNavEntries, preloadTaskChats, renderedIssueRowLimit],
   );
-  usePreloadTaskChats(selectedCompanyId, preloadTaskRefs, !isLoading && !error && (!hierarchyEnabled || !hierarchy.isLoading) && preloadTaskRefs.length > 0);
+  usePreloadTaskChats(selectedCompanyId, preloadTaskTargets, !isLoading && !error && (!hierarchyEnabled || !hierarchy.isLoading) && preloadTaskTargets.length > 0);
 
   const listNavStateRef = useRef({
     flatNavEntries,
@@ -2030,6 +2030,8 @@ export function IssuesList({
         <KanbanBoard
           issues={filtered}
           agents={agents}
+          projectById={projectById}
+          showProjects={visibleIssueColumnSet.has("project")}
           liveIssueIds={liveIssueIds}
           compactCards={boardCompactCards}
           collapsedStatuses={boardCollapsedStatuses}

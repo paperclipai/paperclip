@@ -2541,17 +2541,23 @@ impl CodexProvider {
         Ok(())
     }
 
-    /// Provider evidence for a `turn/start` whose outcome a process loss hid.
-    /// Returns `true` only when this resumed Codex thread has no active turn
-    /// and its newest recorded turn is absent or one Paperclip already settled:
-    /// Codex records a turn in the thread before it runs anything, so the
-    /// ambiguous start never created one. Any other history, an incomplete
-    /// page, or another provider returns `false` and keeps the start ambiguous.
+    /// Provider evidence for a `turn/start` whose outcome a process loss or a
+    /// transport timeout hid. Returns `true` only when this resumed thread has
+    /// no active turn and its newest recorded turn is absent or one Paperclip
+    /// already settled: the provider records a turn before it runs anything,
+    /// so the ambiguous start never created one. Codex lists its thread turns.
+    /// The OpenCode proxy answers from the session's stored messages: OpenCode
+    /// stores the user message of a prompt before it runs the prompt, so a
+    /// session with no message never received it. Any other history, an
+    /// incomplete page, or another provider returns `false` and keeps the
+    /// start ambiguous.
     pub(crate) fn ambiguous_turn_start_never_created_a_turn(
         &mut self,
         settled_provider_turn_ids: &BTreeSet<String>,
     ) -> Result<bool, LocalRunnerError> {
-        if self.config.provider != "codex" || self.active_provider_turn_id.is_some() {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode")
+            || self.active_provider_turn_id.is_some()
+        {
             return Ok(false);
         }
         let page = self.request("thread/turns/list", self.newest_turn_page_params())?;
@@ -5205,6 +5211,73 @@ mod tests {
             Value::Null
         )));
         assert!(!proves(page(json!([{"status": "completed"}]), Value::Null)));
+    }
+
+    /// A provider whose resumed history page is `page`. It answers only the
+    /// requests the ambiguous-start probe sends after a resume.
+    #[cfg(unix)]
+    fn history_probe_provider(provider: &str, page: &str) -> CodexProvider {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"history-probe-thread"}}}' ;;
+    *'"method":"thread/turns/list"'*) printf '{"id":3,"result":%s}\n' "$HISTORY_PAGE" ;;
+  esac
+done
+"#;
+        let config = CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "history-probe-fixture".to_owned(),
+            command: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), format!("HISTORY_PAGE='{page}'\n{script}")],
+            cwd: std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            model: None,
+            provider_session_id: None,
+            instructions: "Test only.".to_owned(),
+            approval_policy: "never".to_owned(),
+            externally_sandboxed: false,
+            read_only: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+        let mut started = CodexProvider::start(&config, None).unwrap();
+        // The probe reads only the configured provider kind; the launch
+        // contract of the real OpenCode proxy is not under test here.
+        started.config.provider = provider.to_owned();
+        started
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_start_probe_reads_opencode_history_and_refuses_other_providers() {
+        let settled = BTreeSet::from(["turn-settled".to_owned()]);
+        // The OpenCode proxy reports a session without any stored message:
+        // OpenCode never received the cut-off prompt.
+        let mut empty = history_probe_provider("opencode", r#"{"data":[],"nextCursor":null}"#);
+        assert!(empty
+            .ambiguous_turn_start_never_created_a_turn(&settled)
+            .unwrap());
+        empty.process.terminate_group_immediately().unwrap();
+        // A stored message that Paperclip never settled may be the prompt.
+        let mut stored = history_probe_provider(
+            "opencode",
+            r#"{"data":[{"id":"msg_unsettled","status":"unsettled"}],"nextCursor":null}"#,
+        );
+        assert!(!stored
+            .ambiguous_turn_start_never_created_a_turn(&settled)
+            .unwrap());
+        stored.process.terminate_group_immediately().unwrap();
+        // Cursor Cloud keeps no history the probe can read.
+        let mut cursor = history_probe_provider("cursor_cloud", r#"{"data":[],"nextCursor":null}"#);
+        assert!(!cursor
+            .ambiguous_turn_start_never_created_a_turn(&settled)
+            .unwrap());
+        cursor.process.terminate_group_immediately().unwrap();
     }
 
     #[test]
