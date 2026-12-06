@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildLocalProcessSandboxSpawnTarget,
+  collectSandboxTempDirectories,
   parseLocalProcessFilesystemScope,
   parseLocalProcessNetworkAllowlist,
   parseLocalProcessNetworkScope,
@@ -101,6 +102,53 @@ describe("local process sandbox", () => {
     expect(target.args).toContain(workspace);
     expect(target.args).toContain(managedHome);
     expect(target.args.slice(-3)).toEqual([process.execPath, "-e", "console.log('ok')"]);
+  });
+
+  it("collects deduplicated temp directories outside existing sandbox mounts", () => {
+    expect(
+      collectSandboxTempDirectories(
+        {
+          TMPDIR: "/tmp/paperclip-run-issue-1/",
+          TEMP: "/tmp/paperclip-run-issue-1",
+          TMP: "/tmp",
+          PAPERCLIP_RUN_SCRATCH_DIR: "/home/alice/tmp",
+          PAPERCLIP_TMPDIR: "/home/alice/work/tmp",
+          PAPERCLIP_TASK_SCRATCH_DIR: "/app/tmp",
+          PAPERCLIP_SCRATCH_DIR: "relative/path",
+        },
+        ["/home/alice/work", "/app"],
+      ),
+    ).toEqual(["/tmp/paperclip-run-issue-1", "/home/alice/tmp"]);
+  });
+
+  it.runIf(process.platform === "linux")("creates configured TMPDIR subdirectories inside the sandbox tmpfs", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-tmpdir-"));
+    cleanup.push(root);
+    const workspace = path.join(root, "work");
+    await fs.mkdir(workspace);
+    const runTmpDir = "/tmp/paperclip-run-issue-1-run-abc";
+    const siblingTmpDir = path.join(root, "tmp");
+
+    const target = await buildLocalProcessSandboxSpawnTarget({
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: workspace,
+      env: {
+        TMPDIR: runTmpDir,
+        TEMP: siblingTmpDir,
+        PAPERCLIP_RUN_SCRATCH_DIR: runTmpDir,
+      },
+      options: {
+        workspaceDir: workspace,
+        filesystemScope: "workspace",
+      },
+    });
+
+    const dirPairs = target.args
+      .map((arg, index) => (arg === "--dir" ? target.args[index + 1] : null))
+      .filter((entry): entry is string => entry !== null);
+    expect(dirPairs.filter((entry) => entry === runTmpDir)).toHaveLength(1);
+    expect(dirPairs.filter((entry) => entry === siblingTmpDir)).toHaveLength(1);
   });
 
   it.runIf(process.platform === "linux")("mounts /usr before the compatibility symlink targets", async () => {
@@ -427,6 +475,35 @@ describe("local process sandbox", () => {
 
       expect(result.exitCode, result.stderr).toBe(0);
       await expect(fs.readFile(path.join(workspace, "workspace-ok.txt"), "utf8")).resolves.toBe("ok");
+    },
+  );
+
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP))(
+    "creates a TMPDIR subdirectory inside the confined tmpfs for mkdtemp",
+    async () => {
+      const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-fs-tmpdir-integration-"));
+      cleanup.push(workspace);
+      const runTmpDir = "/tmp/paperclip-run-sandbox-tmpdir-test";
+      const script = [
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const dir = fs.mkdtempSync(path.join(process.env.TMPDIR, 'sub-'));",
+        "fs.writeFileSync(path.join(dir, 'ok.txt'), 'ok');",
+      ].join("\n");
+      const result = await runChildProcess("filesystem-sandbox-tmpdir-test", process.execPath, ["-e", script], {
+        cwd: workspace,
+        env: { TMPDIR: runTmpDir },
+        timeoutSec: 10,
+        graceSec: 1,
+        onLog: async () => {},
+        localProcessSandbox: {
+          workspaceDir: workspace,
+          filesystemScope: "workspace",
+          command: process.env.PAPERCLIP_TEST_BWRAP,
+        },
+      });
+
+      expect(result.exitCode, result.stderr).toBe(0);
     },
   );
 

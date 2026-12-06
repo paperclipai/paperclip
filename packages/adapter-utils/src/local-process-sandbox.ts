@@ -39,6 +39,41 @@ export interface LocalProcessSandboxSpawnTarget {
   cleanup?: () => Promise<void>;
 }
 
+const SANDBOX_TEMP_ENV_KEYS = [
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "PAPERCLIP_RUN_SCRATCH_DIR",
+  "PAPERCLIP_TASK_SCRATCH_DIR",
+  "PAPERCLIP_SCRATCH_DIR",
+  "PAPERCLIP_TMPDIR",
+] as const;
+
+export function collectSandboxTempDirectories(
+  env: Record<string, string | undefined> | undefined,
+  mountedRoots: Iterable<string>,
+): string[] {
+  if (!env) return [];
+  const mounts = Array.from(mountedRoots, (root) => path.posix.resolve(root));
+  const seen = new Set<string>(["/", "/proc", "/dev", "/tmp", ...mounts]);
+  const dirs: string[] = [];
+  for (const key of SANDBOX_TEMP_ENV_KEYS) {
+    const raw = env[key]?.trim();
+    if (!raw || !path.posix.isAbsolute(raw)) continue;
+    const normalized = path.posix.resolve(raw);
+    if (seen.has(normalized)) continue;
+    const coveredByMount = mounts.some((root) => {
+      if (root === "/" || root === "/tmp") return false;
+      const relative = path.posix.relative(root, normalized);
+      return !relative.startsWith("..") && !path.posix.isAbsolute(relative);
+    });
+    if (coveredByMount) continue;
+    seen.add(normalized);
+    dirs.push(normalized);
+  }
+  return dirs;
+}
+
 interface NetworkAllowlistRule {
   hostname: string;
   port: string | null;
@@ -344,6 +379,7 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
   executable: string;
   args: string[];
   cwd: string;
+  env?: Record<string, string | undefined>;
   options: LocalProcessSandboxOptions;
 }): Promise<LocalProcessSandboxSpawnTarget> {
   if (process.platform !== "linux") {
@@ -427,6 +463,13 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       addParentDirectories(args, created, aliasPath);
       args.push("--bind", aliasTarget, aliasPath);
       created.add(aliasPath);
+      mounted.add(aliasPath);
+    }
+    for (const tempDir of collectSandboxTempDirectories(input.env ?? process.env, mounted)) {
+      addParentDirectories(args, created, tempDir);
+      if (created.has(tempDir)) continue;
+      args.push("--dir", tempDir);
+      created.add(tempDir);
     }
 
     if (networkScope === "allowlist") {
