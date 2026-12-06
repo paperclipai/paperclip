@@ -8,7 +8,10 @@ import { attentionRoutes } from "../routes/attention.js";
 import { errorHandler } from "../middleware/index.js";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
 import { issueService } from "../services/issues.js";
-import { hydrateSuccessfulRunHandoffLiveness } from "../services/successful-run-handoff-state.js";
+import {
+  hydrateSuccessfulRunHandoffLiveness,
+  selectLatestSuccessfulRunHandoffActivityRows,
+} from "../services/successful-run-handoff-state.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
 import { documentService } from "../services/documents.js";
@@ -872,6 +875,55 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         detectedProgressSummary: null,
         createdAt: new Date(baseMs).toISOString(),
       };
+      // Seed historical runs (to ensure generic plans do not scan historical context_snapshot rows)
+      // and live runs (both issueId and fallback taskId), plus multiple handoff transitions per issue.
+      const liveIssueRunId = randomUUID();
+      const liveTaskFallbackRunId = randomUUID();
+      const decoyCompanyId = randomUUID();
+      await db.insert(companies).values({ id: decoyCompanyId, name: "Handoff decoy", issuePrefix: `D${decoyCompanyId.slice(0, 6)}` });
+      await db.$client`
+        insert into heartbeat_runs (id, company_id, agent_id, status, context_snapshot, created_at)
+        select
+          gen_random_uuid(),
+          ${companyId},
+          ${agentId},
+          'succeeded',
+          jsonb_build_object('issueId', case when g % 2 = 0 then ${issueId}::text else ${altIssueId}::text end),
+          ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval)
+        from generate_series(1, 200) g
+      `;
+      await db.insert(heartbeatRuns).values([
+        { id: liveIssueRunId, companyId, agentId, status: "running", contextSnapshot: { issueId } },
+        { id: liveTaskFallbackRunId, companyId, agentId, status: "scheduled_retry", contextSnapshot: { taskId: altIssueId } },
+        { id: randomUUID(), companyId, agentId, status: "queued", contextSnapshot: null },
+        { id: randomUUID(), companyId, agentId, status: "queued", contextSnapshot: ["non-object"] as unknown as Record<string, unknown> },
+      ]);
+      const handoffOlderId = randomUUID();
+      const handoffLatestId = randomUUID();
+      const handoffTieLoId = "00000000-0000-0000-0000-000000000001";
+      const handoffTieHiId = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+      const tieAt = new Date(baseMs + 5_000);
+      await db.insert(activityLog).values([
+        { id: handoffOlderId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs) },
+        { id: handoffLatestId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_resolved", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 1_000) },
+        { id: handoffTieLoId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: altIssueId, createdAt: tieAt },
+        { id: handoffTieHiId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_escalated", entityType: "issue", entityId: altIssueId, createdAt: tieAt },
+        { id: randomUUID(), companyId, actorType: "system", actorId: "heartbeat", action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 2_000) },
+        { id: randomUUID(), companyId: decoyCompanyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 9_000) },
+      ]);
+      await db.$client`analyze heartbeat_runs, activity_log`;
+
+      const latestActivity = await captureCalls(() =>
+        selectLatestSuccessfulRunHandoffActivityRows(planDb, companyId, [issueId, altIssueId, issueId]),
+      );
+      expect(latestActivity.result).toHaveLength(2);
+      const byEntity = new Map(latestActivity.result.map((row) => [row.entityId, row]));
+      expect(byEntity.get(issueId)?.action).toBe("issue.successful_run_handoff_resolved");
+      expect(byEntity.get(altIssueId)?.action).toBe("issue.successful_run_handoff_escalated");
+      const activityQuery = latestActivity.queries.find((q) => q.query.includes('from "activity_log"'));
+      expect(activityQuery?.query).toContain("distinct on");
+      expect(activityQuery?.query).toContain("'issue.successful_run_handoff_required'");
+
       const handoff = await captureCalls(() =>
         hydrateSuccessfulRunHandoffLiveness(
           planDb,
@@ -882,6 +934,19 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           ]),
         ),
       );
+      expect(handoff.result.get(issueId)).toMatchObject({ hasLiveContinuation: true, liveRunId: liveIssueRunId });
+      expect(handoff.result.get(altIssueId)).toMatchObject({ hasLiveContinuation: true, liveRunId: liveTaskFallbackRunId });
+      const handoffRunQuery = handoff.queries.find((q) => q.query.includes('from "heartbeat_runs"'));
+      expect(handoffRunQuery).toBeDefined();
+      const handoffRunNodes = await explainGeneric(handoffRunQuery!);
+      expect(
+        handoffRunNodes.some(
+          (n) =>
+            n.index === "heartbeat_runs_company_status_process_started_idx" ||
+            n.index === "heartbeat_runs_company_status_last_output_idx",
+        ),
+      ).toBe(true);
+      expect(handoffRunNodes.some((n) => n.index === "heartbeat_runs_company_ctx_issue_created_idx")).toBe(false);
       const handoffWakeQuery = handoff.queries.find((q) => q.query.includes('from "agent_wakeup_requests"'));
       expect(handoffWakeQuery).toBeDefined();
       const handoffWakeNodes = await explainGeneric(handoffWakeQuery!);

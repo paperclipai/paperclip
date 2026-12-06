@@ -8,6 +8,7 @@ import { agents, agentWakeupRequests, approvals, chatActions, chatEndpoints, com
   nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
+import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "../services/native-runtime/native-agent-blocker.js";
 import { readNativeSessionResumptionAgent } from "../services/native-runtime/native-session-resumption-admission.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -883,5 +884,210 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     });
     const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
     expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+
+  it("keeps generic plans indexed, short-circuits lateral fallback scans, skips admission waits for started tasks, and reports OTel sub-phases", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Plan proof", issuePrefix: `P${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Plan agent", adapterType: "paperclip_runner" });
+    const [startedTodo, unstartedTodo, blockedSucceeded, failedWithApproval, nonObjectResult] = await db.insert(issues).values([
+      { companyId, title: "Started todo", status: "todo", assigneeAgentId: agentId },
+      { companyId, title: "Unstarted todo", status: "todo", assigneeAgentId: agentId },
+      { companyId, title: "Blocked after success", status: "blocked", assigneeAgentId: agentId },
+      { companyId, title: "Failed with approval", status: "in_progress", assigneeAgentId: agentId },
+      { companyId, title: "Non-object resultJson", status: "in_progress", assigneeAgentId: agentId },
+    ]).returning();
+
+    // Seed 25 native runs (with native_issue_id, issue_id, and context_snapshot.issueId all set) on startedTodo
+    // so firstClassCandidate and legacyCandidate must short-circuit via created_at >= native.created_at.
+    await db.$client`
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, runtime_mode, native_issue_id, issue_id, status, created_at, finished_at, context_snapshot, result_json)
+      select ${companyId}, ${agentId}, 'issue', 'native', ${startedTodo!.id}, ${startedTodo!.id}, 'succeeded',
+        now() - ((30 - g) * interval '1 minute'), now() - ((30 - g) * interval '1 minute') + interval '10 seconds',
+        jsonb_build_object('issueId', ${startedTodo!.id}::text), jsonb_build_object('ok', true)
+      from generate_series(1, 25) g
+    `;
+    const blockedRunId = randomUUID(), failedRunId = randomUUID(), nonObjRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: blockedRunId, companyId, agentId, nativeIssueId: blockedSucceeded!.id, issueId: blockedSucceeded!.id, scopeKind: "issue",
+        runtimeMode: "native", status: "succeeded", createdAt: new Date(Date.now() - 30_000), finishedAt: new Date(Date.now() - 10_000),
+        contextSnapshot: { issueId: blockedSucceeded!.id } },
+      { id: failedRunId, companyId, agentId, nativeIssueId: failedWithApproval!.id, issueId: failedWithApproval!.id, scopeKind: "issue",
+        runtimeMode: "native", status: "failed", errorCode: "native_restart_recovery_blocked",
+        createdAt: new Date(Date.now() - 30_000), finishedAt: new Date(Date.now() - 10_000),
+        contextSnapshot: { issueId: failedWithApproval!.id } },
+      { id: nonObjRunId, companyId, agentId, nativeIssueId: nonObjectResult!.id, issueId: nonObjectResult!.id, scopeKind: "issue",
+        runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+        createdAt: new Date(Date.now() - 30_000), finishedAt: new Date(Date.now() - 10_000),
+        contextSnapshot: { issueId: nonObjectResult!.id }, resultJson: ["not-an-object"] as unknown as Record<string, unknown> },
+    ]);
+
+    // Seed historical wakeups, approvals, recovery actions, and status_decisions noise so generic plans prove index usage.
+    await db.$client`
+      insert into agent_wakeup_requests (company_id, agent_id, source, reason, status, requested_by_actor_type, requested_at, payload)
+      select ${companyId}, ${agentId}, 'on_demand', 'issue_commented', 'completed', 'user',
+        now() - (g * interval '1 minute'), jsonb_build_object('issueId', ${startedTodo!.id}::text)
+      from generate_series(1, 600) g
+    `;
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "assignment", reason: "budget.blocked", status: "skipped",
+      requestedAt: new Date(), payload: { issueId: unstartedTodo!.id },
+    });
+    await db.$client`
+      insert into approvals (company_id, type, status, payload)
+      select ${companyId}, 'hire_agent', 'approved', '{}'::jsonb
+      from generate_series(1, 1500) g
+    `;
+    const [pendingApproval] = await db.insert(approvals).values({
+      companyId, type: "hire_agent", status: "pending", payload: {},
+    }).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: failedWithApproval!.id, approvalId: pendingApproval!.id });
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: failedWithApproval!.id, kind: "active_run_watchdog", status: "active", ownerType: "system",
+      cause: "native_restart_recovery_blocked", fingerprint: `replay-blocked:${failedRunId}`, nextAction: "recover",
+      evidence: { runId: failedRunId, automaticRecovery: { replay: "blocked" } },
+    });
+    // Seed status_decisions noise + one blocker handoff decision for blockedSucceeded
+    await db.$client.unsafe("alter table status_decisions disable trigger all");
+    try {
+      await db.$client`
+        insert into status_decisions (company_id, issue_id, run_id, assessment_id, decision_version, policy_version, from_status, to_status, reason_code, decision_json, decision_digest, application_state)
+        select ${companyId}, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), g, 'v1', 'in_progress', 'done',
+          'work_completed', '{}'::jsonb, md5(${companyId}::text || '-' || g::text), 'applied'
+        from generate_series(1, 1200) g
+      `;
+      await db.$client`
+        insert into status_decisions (company_id, issue_id, run_id, assessment_id, decision_version, policy_version, from_status, to_status, reason_code, decision_json, decision_digest, application_state)
+        values (${companyId}, ${blockedSucceeded!.id}, ${blockedRunId}, gen_random_uuid(), 1, 'v1', 'in_progress', 'blocked',
+          ${NATIVE_AGENT_BLOCKER_HANDOFF_CODE}, '{}'::jsonb, md5(${blockedRunId}::text), 'applied')
+      `;
+    } finally {
+      await db.$client.unsafe("alter table status_decisions enable trigger all");
+    }
+    await db.$client`analyze heartbeat_runs, agent_wakeup_requests, approvals, issue_approvals, status_decisions, issue_recovery_actions`;
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      type Captured = { query: string; params: unknown[] };
+      const captureCalls = async <T>(fn: () => Promise<T>): Promise<{ result: T; queries: Captured[] }> => {
+        const queries: Captured[] = [];
+        const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
+        const origUnsafe = client.unsafe.bind(client);
+        client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
+          if (typeof query === "string") queries.push({ query, params: Array.isArray(params) ? params : [] });
+          return origUnsafe(query, params, opts);
+        };
+        try { return { result: await fn(), queries }; }
+        finally { client.unsafe = origUnsafe; }
+      };
+      const explainGeneric = async (q: Captured) => {
+        const stmt = `ti_plan_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+        const literalize = (v: unknown): string => {
+          if (v === null || v === undefined) return "NULL";
+          if (typeof v === "number" || typeof v === "boolean") return String(v);
+          if (v instanceof Date) return `'${v.toISOString()}'`;
+          if (Array.isArray(v)) return `ARRAY[${v.map((x) => `'${String(x).replace(/'/g, "''")}'`).join(",")}]::text[]`;
+          return `'${String(v).replace(/'/g, "''")}'`;
+        };
+        await planDb.$client.unsafe("set plan_cache_mode = force_generic_plan");
+        try {
+          await planDb.$client.unsafe(`prepare ${stmt} as ${q.query}`);
+          const execSql = q.params.length
+            ? `explain (analyze, buffers, format json) execute ${stmt}(${q.params.map(literalize).join(", ")})`
+            : `explain (analyze, buffers, format json) execute ${stmt}`;
+          const [exp] = await planDb.$client.unsafe(execSql);
+          const nodes: Array<{ type: string; relation?: string; index?: string; removed: number }> = [];
+          const visit = (node: Record<string, unknown>) => {
+            nodes.push({
+              type: String(node["Node Type"] ?? ""),
+              relation: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
+              index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
+              removed: Number(node["Rows Removed by Filter"] ?? 0),
+            });
+            for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) visit(child);
+          };
+          visit(exp["QUERY PLAN"][0].Plan);
+          return nodes;
+        } finally {
+          await planDb.$client.unsafe(`deallocate ${stmt}`).catch(() => {});
+          await planDb.$client.unsafe("reset plan_cache_mode").catch(() => {});
+        }
+      };
+
+      // 1. Started-only todo list must NOT query admissionWaits at all.
+      const startedOnly = await captureCalls(() => taskInterruptionPresentations(planDb, companyId, [startedTodo!]));
+      expect(startedOnly.queries.some((q) => q.query.includes("accounting.unpriced_usage") && !q.query.includes('"chat_actions"'))).toBe(false);
+
+      // 2. Full mixed batch: verify outputs, observed sub-phases, pre-filtered continuation skip, and generic plans.
+      const observedPhases: string[] = [];
+      const mixed = await captureCalls(() =>
+        taskInterruptionPresentations(
+          planDb,
+          companyId,
+          [startedTodo!, unstartedTodo!, blockedSucceeded!, failedWithApproval!, nonObjectResult!],
+          {
+            observePhase: (phase, read) => {
+              observedPhases.push(phase);
+              return read();
+            },
+          },
+        ),
+      );
+      expect(mixed.result.get(startedTodo!.id)).toMatchObject({ state: "resolved", canRetry: false });
+      expect(mixed.result.get(unstartedTodo!.id)).toMatchObject({ state: "working", retryWait: { reason: "budget.blocked" } });
+      expect(mixed.result.get(blockedSucceeded!.id)).toMatchObject({ responsibility: "user", state: "waiting_for_user", userAction: "unblock", canRetry: true });
+      expect(mixed.result.get(failedWithApproval!.id)).toMatchObject({ responsibility: "user", state: "waiting_for_user", userAction: "approval" });
+      expect(mixed.result.get(nonObjectResult!.id)).toMatchObject({ state: "failed", canRetry: true });
+      expect(observedPhases).toEqual(expect.arrayContaining(["wave1_runs", "wave1_waits", "wave1_gates", "wave2"]));
+      expect(observedPhases).not.toContain("fresh_continuation");
+
+      // Wave 1 waits: must use partial active-issue index under generic plan
+      const waitsQ = mixed.queries.find((q) => q.query.includes('"agent_wakeup_requests"') && q.query.includes('"chat_actions"'));
+      expect(waitsQ).toBeDefined();
+      const waitsNodes = await explainGeneric(waitsQ!);
+      expect(waitsNodes.some((n) => n.index === "agent_wakeup_requests_company_active_issue_idx")).toBe(true);
+      expect(waitsNodes.some((n) => n.type === "Seq Scan" && n.relation === "agent_wakeup_requests")).toBe(false);
+
+      // Wave 1 gates: must not Seq Scan approvals under generic plan
+      const gatesQ = mixed.queries.find((q) => q.query.includes('"issue_approvals"') && q.query.includes('"issue_thread_interactions"'));
+      expect(gatesQ).toBeDefined();
+      const gatesNodes = await explainGeneric(gatesQ!);
+      expect(gatesNodes.some((n) => n.type === "Seq Scan" && n.relation === "approvals")).toBe(false);
+
+      // Wave 1 runs: firstClass and legacy lateral probes must short-circuit via created_at >= native.created_at (not scan all 25 runs)
+      const runsQ = mixed.queries.find((q) => q.query.includes("native_interruption_run"));
+      expect(runsQ).toBeDefined();
+      const runsNodes = await explainGeneric(runsQ!);
+      const firstClassNode = runsNodes.find((n) => n.index === "heartbeat_runs_company_issue_created_idx");
+      const legacyNode = runsNodes.find((n) => n.index === "heartbeat_runs_company_ctx_issue_created_idx");
+      expect(firstClassNode?.removed ?? 0).toBeLessThanOrEqual(2);
+      expect(legacyNode?.removed ?? 0).toBeLessThanOrEqual(2);
+
+      // Wave 2 status_decisions: must use company/issue/run unique index instead of Seq Scan under generic plan
+      const sdQ = mixed.queries.find((q) => q.query.includes('from "status_decisions"'));
+      expect(sdQ).toBeDefined();
+      const sdNodes = await explainGeneric(sdQ!);
+      expect(sdNodes.some((n) => n.index === "status_decisions_company_issue_run_assessment_id_uq")).toBe(true);
+      expect(sdNodes.some((n) => n.type === "Seq Scan" && n.relation === "status_decisions")).toBe(false);
+
+      // 3. Clearing the approval on failedWithApproval must allow fresh_continuation to fire and project working.
+      await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, pendingApproval!.id));
+      const continuedPhases: string[] = [];
+      const continued = await taskInterruptionPresentations(
+        planDb,
+        companyId,
+        [failedWithApproval!],
+        {
+          observePhase: (phase, read) => {
+            continuedPhases.push(phase);
+            return read();
+          },
+        },
+      );
+      expect(continuedPhases).toContain("fresh_continuation");
+      expect(continued.get(failedWithApproval!.id)).toMatchObject({ state: "working", canRetry: false });
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 });
