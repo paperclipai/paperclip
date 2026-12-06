@@ -27,6 +27,15 @@ describe("complete Anthropic receipt pricing", () => {
     expect(priced.usage).toBe(receipt.usage);
     expect(receipt.costStatus).toBe("unpriced");
   });
+  it("prices OpenCode's provider-qualified Anthropic model IDs with the same rate card", () => {
+    const priced = priceAnthropicReceipt({ ...receipt, model: "anthropic/claude-opus-5-5" });
+    expect(priced.costUsdExact).toBe("0.270291600");
+    expect(priced.costStatus).toBe("estimated");
+    expect(priced.model).toBe("anthropic/claude-opus-5-5");
+    expect(priced.pricingProvenance?.evidence).not.toContain("family maximum");
+    expect(priceAnthropicReceipt({ ...receipt, model: "anthropic/claude-haiku-9" }).pricingProvenance)
+      .toMatchObject({ version: "anthropic-haiku-family-max-2026-12-03" });
+  });
   it("keeps a producer's lower-bound note in the rate-card provenance", () => {
     const priced = priceAnthropicReceipt({ ...receipt, pricingProvenance: { source: "unknown", evidence: "observed usage is a lower bound" } });
     expect(priced.pricingProvenance).toMatchObject({ source: "rate_card" });
@@ -123,7 +132,7 @@ describe("complete Anthropic receipt pricing", () => {
   });
   it.each([
     { complete: false }, { billingType: "unknown" }, { billingType: "subscription_included" },
-    { provider: "unknown" }, { biller: "aws_bedrock" }, { model: "claude-unknown-1" }, { model: "constructor" }, { model: "toString" }, { model: "__proto__" },
+    { provider: "unknown" }, { biller: "aws_bedrock" }, { model: "claude-unknown-1" }, { model: "openrouter/anthropic/claude-opus-5-5" }, { model: "anthropic/" }, { model: "constructor" }, { model: "toString" }, { model: "__proto__" },
     { usageBasis: "session_cumulative" }, { costUsd: 0.12 }, { costUsdExact: "0.12" }, { cacheAdjustedCostUsd: 0.12 },
     { pricingContext: { serviceTier: "priority" } }, { usageByModel: [{ model: "other", usage: { inputTokens: 1, outputTokens: 1 }, costUsd: 1 }] },
     { usage: undefined }, { usage: { inputTokens: 1, outputTokens: 1 } },
