@@ -547,6 +547,30 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
         now() - (g * interval '1 minute'), jsonb_build_object('issueId', gen_random_uuid()::text)
       from generate_series(1, 800) g
     `;
+    // Seed historical non-restore-hold recovery actions on both the target issues and
+    // background issues so loadRestoreHolds selects the partial restore-hold index
+    // without an Incremental Sort or scanning non-hold rows.
+    const targetIssueIdsForNoise = [blockedHold!.id, recoveredHold!.id, releasedHold!.id, ...extraExportIssues.map((i) => i!.id)];
+    await db.$client`
+      insert into issue_recovery_actions (company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, next_action, evidence, created_at, updated_at)
+      select ${companyId}, issue_id, 'active_run_watchdog', 'resolved', 'system', 'native_restart_recovery_blocked',
+        'noise-target-' || issue_id::text || '-' || g, 'Done.', '{}'::jsonb,
+        now() - ((200 + g) * interval '1 minute'), now() - ((200 + g) * interval '1 minute')
+      from unnest(${targetIssueIdsForNoise}::uuid[]) as issue_id cross join generate_series(1, 30) g
+    `;
+    await db.$client`
+      with noise_issues as (
+        insert into issues (company_id, title, status, assignee_agent_id)
+        select ${companyId}, 'Noise recovery ' || g, 'done', ${agentId}
+        from generate_series(1, 100) g
+        returning id
+      )
+      insert into issue_recovery_actions (company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, next_action, evidence, created_at, updated_at)
+      select ${companyId}, n.id, 'active_run_watchdog', 'resolved', 'system', 'native_restart_recovery_blocked',
+        'noise-bg-' || n.id::text || '-' || g, 'Done.', '{}'::jsonb,
+        now() - ((500 + g) * interval '1 minute'), now() - ((500 + g) * interval '1 minute')
+      from noise_issues n cross join generate_series(1, 10) g
+    `;
     await db.$client`analyze issue_recovery_actions, heartbeat_runs, workspace_operations, environment_leases, heartbeat_run_events, agent_wakeup_requests, execution_workspaces, execution_workspace_snapshots, issues`;
 
     const planDb = createDb(database.connectionString, { maxConnections: 1 });
@@ -581,6 +605,14 @@ describe.skipIf(!support.supported)("task interruption query plans and sub-phase
       const holdQ = restoreHoldQueries.find((q) => q.query.includes('from "issue_recovery_actions"'));
       expect(holdQ).toBeDefined();
       const holdNodes = await explainGenericPlan(planDb, holdQ!);
+      const holdIndexNode = holdNodes.find((n) => n.index === "issue_recovery_actions_company_source_restore_hold_idx");
+      expect(holdIndexNode, `holdNodes: ${JSON.stringify(holdNodes)}`).toBeDefined();
+      expect(holdNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
+      expect(
+        holdNodes.filter((n) => n.type === "Sort" || n.type === "Incremental Sort"),
+        `holdNodes: ${JSON.stringify(holdNodes)}`,
+      ).toEqual([]);
+      expect(holdIndexNode!.removed, `holdNodes: ${JSON.stringify(holdNodes)}`).toBeLessThanOrEqual(2);
       expect(holdNodes.some((n) => n.index === "heartbeat_runs_pkey"), `holdNodes: ${JSON.stringify(holdNodes)}`).toBe(true);
       expect(holdNodes.some((n) => n.index === "heartbeat_runs_company_status_process_started_idx")).toBe(false);
       expect(holdNodes.some((n) => n.index === "workspace_operations_company_run_started_idx"), `holdNodes: ${JSON.stringify(holdNodes)}`).toBe(true);

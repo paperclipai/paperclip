@@ -7,6 +7,7 @@ import { agents, chatActions, chatConversations, chatEndpointResources, chatEndp
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureReviewWaitQueries, seedGitHubReviewWait, setGitHubReviewAssessment,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";
+import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { readInheritedGitHubReviewWait, readInheritedGitHubReviewWaits } from "../services/chat-channels/github/review-wait.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
@@ -573,6 +574,53 @@ describe("inherited GitHub review wait projection", () => {
     expect(heartbeatScans.length).toBeGreaterThan(0);
     for (const scan of heartbeatScans) {
       expect(scan.actualLoops).toBeLessThanOrEqual(runs.length);
+    }
+
+    // Generic prepared plan: chat_github_reviews_company_endpoint_issue_latest_idx
+    // must satisfy latestGitHubReviewSubquery (ORDER BY created_at DESC, id DESC LIMIT 1)
+    // without a Sort or Seq Scan on chat_github_reviews.
+    const planConnectionString = process.env.PAPERCLIP_TEST_DATABASE_URL ?? temporary.connectionString;
+    const planDb = createDb(planConnectionString, { maxConnections: 1 });
+    try {
+      const genericRun = await captureClientQueries(planDb, () => readInheritedGitHubReviewWaits(planDb, runs));
+      expect(genericRun.result.map(wait => wait?.kind)).toEqual(runs.map(() => "published"));
+      const genericReviewQ = genericRun.queries.find((q) => /from "chat_github_reviews"/i.test(q.query));
+      expect(genericReviewQ).toBeDefined();
+      const reviewTree = await explainGenericPlanTree(planDb, genericReviewQ!);
+      let latestReviewAncestors: Record<string, unknown>[] | null = null;
+      let hasReviewSeqScan = false;
+      const walkReviewTree = (node: Record<string, unknown>, ancestors: Record<string, unknown>[]) => {
+        if (node["Node Type"] === "Seq Scan" && node["Relation Name"] === "chat_github_reviews") {
+          hasReviewSeqScan = true;
+        }
+        if (node["Index Name"] === "chat_github_reviews_company_endpoint_issue_latest_idx") {
+          latestReviewAncestors = ancestors;
+        }
+        for (const child of (node.Plans as Array<Record<string, unknown>> | undefined) ?? []) {
+          walkReviewTree(child, [...ancestors, node]);
+        }
+      };
+      walkReviewTree(reviewTree, []);
+      expect(latestReviewAncestors, `reviewTree: ${JSON.stringify(reviewTree)}`).not.toBeNull();
+      expect(hasReviewSeqScan, `reviewTree: ${JSON.stringify(reviewTree)}`).toBe(false);
+      // Walk up the real ancestor chain to the lateral `latest_github_review` Limit and
+      // confirm no Sort or Incremental Sort sits between that Limit and the ordered index scan.
+      const ancestors = latestReviewAncestors!;
+      let nearestLimitIdx = -1;
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        if (ancestors[i]!["Node Type"] === "Limit") {
+          nearestLimitIdx = i;
+          break;
+        }
+      }
+      expect(nearestLimitIdx, `ancestors: ${JSON.stringify(ancestors.map(a => a["Node Type"]))}`).toBeGreaterThanOrEqual(0);
+      const innerNodes = ancestors.slice(nearestLimitIdx + 1).map(a => String(a["Node Type"] ?? ""));
+      expect(
+        innerNodes.filter(type => type === "Sort" || type === "Incremental Sort"),
+        `innerNodes: ${JSON.stringify(innerNodes)}`,
+      ).toEqual([]);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
     }
   });
 });
