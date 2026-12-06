@@ -27,4 +27,5 @@ export interface AdapterRegistryEntry {
    * secrets here.
    */
   defaultEnv?: Record<string, string>;
+  tracksLocalChildProcess?: boolean;
 }

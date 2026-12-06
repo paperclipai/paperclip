@@ -48,11 +48,15 @@ const native = vi.hoisted(() => ({
 const hotRestart = vi.hoisted(() => ({
   read: vi.fn<() => Promise<HotRestartIntent | null>>(async () => null),
   write: vi.fn(async () => undefined),
+  report: vi.fn(async (report: unknown) => report),
+  remove: vi.fn(async () => undefined),
 }));
 vi.mock("../hot-restart.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../hot-restart.js")>(),
   readHotRestartIntent: hotRestart.read,
   writeHotRestartShutdownSnapshot: hotRestart.write,
+  writeHotRestartReport: hotRestart.report,
+  removeHotRestartIntent: hotRestart.remove,
 }));
 vi.mock("../native-runtime/index.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../native-runtime/index.js")>(),
@@ -217,6 +221,57 @@ describePostgres("heartbeat recovery module ownership", () => {
     await db.insert(issues).values({ id: issueId, companyId, title: "Recover this run", status: "in_progress", assigneeAgentId: agentId });
     return (await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", runtimeMode: "legacy" }).returning())[0];
   }
+
+  it.each([
+    { flagged: false, list: "skippedRunIds" as const, reason: "adapter_not_local_child_process" },
+    { flagged: true, list: "lostRunIds" as const, reason: "missing_process_metadata" },
+  ])("gates a hot-restart adoption candidate on the registry tracksLocalChildProcess flag (flagged=$flagged)", async ({ flagged, list, reason }) => {
+    const run = await seedRun(), deps = callbacks(db);
+    await db.update(agents).set({ adapterType: "acme_local" }).where(eq(agents.id, run.agentId));
+    hotRestart.read.mockResolvedValue({
+      version: 1,
+      requestedAt: new Date().toISOString(),
+      previousServerPid: process.pid,
+      previousServerVersion: null,
+      drainRequired: false,
+      requestedByRunId: null,
+      preflightActiveRunIds: [run.id],
+      shutdownSnapshot: {
+        capturedAt: new Date().toISOString(),
+        signal: "SIGTERM",
+        activeRuns: [{
+          runId: run.id,
+          companyId: run.companyId,
+          agentId: run.agentId,
+          adapterType: "acme_local",
+          status: "running",
+          processPid: null,
+          processGroupId: null,
+          issueId: run.issueId,
+          runtimeMode: "legacy",
+        }],
+      },
+    });
+    const previous = process.env.PAPERCLIP_ADAPTERS;
+    if (flagged) {
+      process.env.PAPERCLIP_ADAPTERS = JSON.stringify([{ adapterType: "acme_local", tracksLocalChildProcess: true }]);
+    } else {
+      delete process.env.PAPERCLIP_ADAPTERS;
+    }
+    try {
+      const result = await createHeartbeatRecovery(db, deps).reconcileHotRestartAdoption();
+      expect(result.mode).toBe("reported");
+      expect(result[list]).toEqual([run.id]);
+      expect(hotRestart.report).toHaveBeenCalledWith(expect.objectContaining({
+        runs: [expect.objectContaining({ runId: run.id, reason })],
+      }));
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_ADAPTERS;
+      else process.env.PAPERCLIP_ADAPTERS = previous;
+      hotRestart.read.mockResolvedValue(null);
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
 
   it.each(["unlaunched", "dispatched", "reassigned", "ambiguous"] as const)("claims the same expired portable preparation only with its original task lock (%s)", async state => {
     const run = await seedRun(), deps = callbacks(db);
