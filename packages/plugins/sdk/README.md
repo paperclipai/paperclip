@@ -177,6 +177,8 @@ installations get them through an install of that connector.
 
 **Jobs:** Declare in `manifest.jobs` with `jobKey`, `displayName`, `schedule` (cron). Register handler with `ctx.jobs.register(jobKey, fn)`. **Webhooks:** Declare in `manifest.webhooks` with `endpointKey`; handle in `onWebhook(input)`. **State:** `ctx.state.get/set/delete(scopeKey)`; scope kinds: `instance`, `company`, `project`, `project_workspace`, `agent`, `issue`, `goal`, `run`.
 
+`ctx.state.get` returns `null` for both a missing key and a stored JSON `null`. Plugins cannot use this result to tell these cases apart.
+
 **Trusted local folders:** Declare `manifest.localFolders[]` and the `local.folders` capability when a plugin needs an operator-configured company-scoped folder. Use `ctx.localFolders.configure()`, `status()`, `readText()`, and `writeTextAtomic()` instead of resolving arbitrary filesystem paths yourself. The host validates absolute roots, read/write access, required relative folders/files, traversal attempts, symlink escapes, and writes through temp-file-plus-rename atomic replacement.
 
 ## Events
@@ -336,6 +338,7 @@ the task is idle. An optional activity mapping also opens it automatically:
 ```ts
 taskSidePanel: {
   availabilityPath: "/agents/:entityId/view/availability",
+  closePath: "/agents/:entityId/view/close",
   activation: { namespace: "example.runtime", activityKey: "desktop.used" },
 }
 ```
@@ -345,6 +348,18 @@ Declare the exact availability path as a board-only GET API route with
 namespace/activity pair to installed agent detail tabs. Runner knows no plugin
 or UI slot. Declarations without `activation` support manual task-panel selection.
 Activity controls automatic opening and grants no access permission.
+
+Core mounts only the active task panel tab, and it unmounts a plugin view in
+the same way when the person switches tabs or closes the tab. To release a
+resource when the person closes the tab, declare an optional `closePath`. Core
+then sends a POST to that path, with `:entityId` replaced by the agent ID and
+the same `runId` and `issueId` query parameters as the availability request.
+When no run is active, Core leaves out `runId`. Core sends the request when the
+person closes the tab, also when the tab is not the active tab. Core does not
+send it when the person switches tabs or leaves the task, or when Core removes
+the tab because the view is no longer available. Core does not wait for the
+response and ignores failures. Declare the exact close path as a board-only
+POST API route with `companyResolution: { from: "agent", param: "entityId" }`.
 
 #### Runtime activity recording
 

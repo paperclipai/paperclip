@@ -38,6 +38,7 @@ import { resolveRoutineAddress, routinePath, type RoutineView } from "@/componen
 import { routineAutomationState } from "@/components/routine-page/routine-summary";
 import { useRoutineFormOptions } from "@/components/routine-page/useRoutineFormOptions";
 import { useRoutineWebhookDialog } from "@/components/routine-page/useRoutineWebhookDialog";
+import { useRoutineEditRequest } from "@/components/routine-page/useRoutineEditRequest";
 import { RoutineAuditActivity } from "@/pages/audit/RoutineAuditActivity";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
@@ -47,6 +48,7 @@ import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
+import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
@@ -448,6 +450,14 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       ) : null,
     [archived, hasRoutine, runPending, view],
   );
+  // The list's "Edit" action lands here with `?edit=1`; wait for the routine and
+  // the responsibilities flag so the form never opens on partial data.
+  const responsibilitiesFlag = useResponsibilitiesEnabled();
+  const editRequest = useRoutineEditRequest({
+    ready: view === "routine" && hasRoutine && responsibilitiesFlag.loaded,
+    canEdit: !archived,
+    open: () => void handlers.current.edit(),
+  });
   useEffect(() => {
     if (!actionsInToolbar) return;
     setBreadcrumbToolbar(actions);
@@ -511,6 +521,10 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...options.loadErrors,
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
+      : []),
+    // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
+    ...(editRequest.pending && responsibilitiesFlag.error
+      ? [{ action: "load your settings to open the editor", error: responsibilitiesFlag.error, retry: responsibilitiesFlag.retry, retrying: false }]
       : []),
   ];
   const webhooks = routine.triggers.filter((trigger) => trigger.kind === "webhook");

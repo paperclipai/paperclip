@@ -327,6 +327,11 @@ export const toolsApi = {
   },
   connectApp: (companyId: string, input: ConnectToolApp) =>
     api.post<ConnectToolAppResult>(`/companies/${companyId}/tools/apps/connect`, input),
+  probeGenericMcp: (companyId: string, input: { link: string }) =>
+    api.post<import("@paperclipai/shared").GenericMcpProbeResult>(
+      `/companies/${companyId}/tools/apps/probe-mcp`,
+      input,
+    ),
   createMachineSignIn: (companyId: string, input: import("@paperclipai/shared").CreateMachineSignIn) =>
     api.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/companies/${companyId}/tools/machine-sign-in`, input),
   getAwsSetup: (connectionId: string, accessLevel?: "read_only" | "full") =>

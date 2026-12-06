@@ -3,6 +3,47 @@
   "evidenceLevel": "Official documentation and public MCP metadata; no account-bound read/write proof. Runtime discovery never expands this allowlist.",
   "methods": [
     {
+      "app": "linkedin",
+      "method": "managed",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "w_member_social"
+      ],
+      "capability": "write",
+      "supportedActions": "Verify connected member identity (linkedin_get_profile) and publish or delete personal LinkedIn posts (linkedin_create_post, linkedin_delete_post) via the reviewed REST adapter. Company Page management, post reading (r_member_social), analytics, and DMs are excluded in v1.",
+      "evidence": [
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2",
+        "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api"
+      ],
+      "reviewedAt": "2026-12-01",
+      "liveProof": "not-run"
+    },
+    {
+      "app": "linkedin",
+      "method": "oauth-own-app",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "w_member_social"
+      ],
+      "capability": "write",
+      "supportedActions": "Verify connected member identity (linkedin_get_profile) and publish or delete personal LinkedIn posts (linkedin_create_post, linkedin_delete_post) using a customer-owned LinkedIn Developer App with OIDC Sign In and Share on LinkedIn enabled.",
+      "evidence": [
+        "https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin",
+        "https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow"
+      ],
+      "reviewedAt": "2026-12-01",
+      "liveProof": "not-run"
+    },
+    {
       "app": "google-workspace",
       "method": "paperclip-workspace",
       "auth": "oauth",
@@ -3011,6 +3052,63 @@
       "reviewedAt": "2026-11-18",
       "liveProof": "2026-11-18 spike in the Paperclip dev AWS account (doc/plans/2026-11-17-aws-connector-and-minted-credentials.md, Spike findings): a Paperclip-signed connection token assumed its role, another connection's token was denied, the bearer exchange and tools/list passed, and run_script read and wrote. A read-only session read and AWS refused its write. Both access-key paths obtained a bearer. The production connector path itself is not yet live-tested.",
       "keyPermissions": "Use a dedicated IAM user for this connection. It needs AWSMCPSignInOAuthAccessPolicy, sts:GetFederationToken, and the permissions agents should have; Paperclip cannot raise them."
+    },
+    {
+      "app": "spreadjam",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Read AI search visibility analytics, prompts, citations, brand profiles, plan actions, content, and credits; run research requests, update prompts and actions, and manage or publish content under the signed-in user's Jam workspace role.",
+      "providerDefaultReason": "SpreadJam's OAuth authorization server advertises no scopes_supported and documents that there are no OAuth scopes; an OAuth grant inherits the signed-in user's Jam workspace permissions, and individual tools are governed by Paperclip's action policies.",
+      "evidence": [
+        "https://docs.spreadjam.com/api-reference/mcp",
+        "https://docs.spreadjam.com/onboard-with-your-agent/other-clients",
+        "https://api.spreadjam.com/.well-known/oauth-protected-resource",
+        "https://api.spreadjam.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public MCP and OAuth metadata, official docs, and local non-registering preflight verified. No live SpreadJam account token, tool execution, or revocation run was completed in this change."
+    },
+    {
+      "app": "spreadjam",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Full SpreadJam workspace MCP tool surface (visibility analytics, prompts, citations, research, actions, content, credits, and webhooks) matching the API key creator's workspace role. Keys cannot create new keys and can only revoke themselves.",
+      "evidence": [
+        "https://docs.spreadjam.com/api-reference/mcp",
+        "https://docs.spreadjam.com/api-reference/overview",
+        "https://docs.spreadjam.com/onboard-with-your-agent/other-clients"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "keyPermissions": "Create a workspace API key in SpreadJam under Settings → Developer → Create API key (keys start with sk_ and are shown once). Keys act with their creator's workspace role on live data; Paperclip cannot narrow an existing key. Keep publishing, deleting, and credit-spending tools on Ask first before agents run unattended.",
+      "evidenceLimit": "Public API documentation and schema validation only; no live API key call was executed in this change."
+    },
+    {
+      "app": "okara",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "mcp:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect SEO audits, Search Console and analytics performance, AI search citations, brand voice, and Reddit threads; draft posts, articles, replies, and paused campaign plans across projects accessible to the signed-in Okara user. External publishing (mcp:publish) and paid ad spend (mcp:spend) are intentionally omitted from default OAuth scopes.",
+      "evidence": [
+        "https://okara.ai/mcp",
+        "https://okara.ai/.well-known/oauth-protected-resource",
+        "https://okara.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-04",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public MCP and OAuth metadata and local non-registering preflight verified. mcp:publish and mcp:spend are intentionally withheld from default OAuth scopes so external publishing and ad spend stay opt-in. No live Okara account token, tool discovery, or governed write run was completed in this change."
     }
   ]
 }

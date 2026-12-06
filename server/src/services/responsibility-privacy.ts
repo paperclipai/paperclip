@@ -32,7 +32,9 @@ export function dashboardConversationCondition(actor: AuthorizationActor) {
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
-  return sql<boolean>`(${issues.originKind} not in (${personalConversationKinds}) or (${owner} is not null and ${allowed}))`;
+  // Strictly true or false: callers like approvalReadSqlCondition and
+  // executionWorkspaceReadSqlCondition negate issueReadSqlCondition.
+  return sql<boolean>`coalesce(${issues.originKind} not in (${personalConversationKinds}) or (${owner} is not null and ${allowed}), false)`;
 }
 
 const entities = ["responsibility", "responsibility_area", "responsibility_dashboard_version"];
