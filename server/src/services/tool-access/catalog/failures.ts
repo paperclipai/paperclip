@@ -51,8 +51,15 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code === "cognee_access_unverified" || failure.code === "memory_api_key_rejected") return 422;
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
   if (isAwsConfigurationFailureCode(failure.code)) return 422;
+  if (ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
   return 502;
 }
+
+const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "onepassword_credential_invalid",
+  "onepassword_auth_expired",
+  "onepassword_access_denied",
+]);
 
 function isAwsConfigurationFailureCode(code: string): boolean {
   return code.startsWith("aws_") && code !== "aws_unavailable";
@@ -122,6 +129,9 @@ export function sanitizeHttpFailure(error: unknown): {
       };
     }
     if (typeof code === "string" && isAwsConfigurationFailureCode(code)) {
+      return { status: "error", message: error.message, code };
+    }
+    if (typeof code === "string" && ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(code)) {
       return { status: "error", message: error.message, code };
     }
     if (code === "aws_unavailable") return { status: "degraded", message: error.message, code };
