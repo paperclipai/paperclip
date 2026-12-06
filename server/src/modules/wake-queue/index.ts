@@ -41,7 +41,17 @@ export type {
 } from "./application/types.js";
 export { createAutomaticGoalCommentSteering } from "./application/automatic-goal-comment-steering.js";
 export { WakeQueueApplicationError } from "./application/types.js";
-export { hasRetainedExternalChatRetry } from "./domain/context.js";
+export { hasRetainedExternalChatRetry, INTERACTION_CONTINUATION_CONTEXT_KEYS } from "./domain/context.js";
+export {
+  carriesWorkBeyondQueuedComments,
+  decideExecutionWakeFreshness,
+  decideParkedStageScan,
+  EXECUTION_STAGE_WAKE_REASONS,
+  settleWakeAfterDeliveredComments,
+  STALE_EXECUTION_WAKE_REASON,
+  withoutStaleStageOnResumedReceipt,
+} from "./domain/execution-wake-freshness.js";
+export type { ExecutionWakeFreshness, ExecutionWakeFreshnessFacts } from "./domain/execution-wake-freshness.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON } from "./domain/policy.js";
 export { QUEUED_MESSAGE_DISCARD_REASON } from "./domain/values.js";
 export type {

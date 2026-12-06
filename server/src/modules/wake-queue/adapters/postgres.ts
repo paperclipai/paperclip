@@ -73,7 +73,7 @@ import {
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
-import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { deferredWakePreservesIndependentContinuation } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
@@ -213,20 +213,8 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
   const deferredContextSeed = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   const deferredCommentIds = extractWakeCommentIds(deferredContextSeed);
   const wakeReason = readNonEmptyString(deferredContextSeed.wakeReason);
-  const queuedReason = wakeReason ?? readNonEmptyString(row.reason);
-  const queuedWakeIsCommentOnly =
-    !queuedReason ||
-    queuedReason === "issue_commented" ||
-    queuedReason === "issue_reopened_via_comment" ||
-    queuedReason === "issue_comment_mentioned" ||
-    // An inbound chat message wake carries only its saved messages. When a
-    // completed run already received them, nothing is left to start, and a
-    // reviewed chat run with no message cannot be attested.
-    (queuedReason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON && payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION);
-  const preservesIndependentContinuation =
-    hasInteractionContinuationWakeContext(deferredContextSeed) ||
-    deferredContextSeed.resumeIntent === true ||
-    !queuedWakeIsCommentOnly;
+  const commentOnly = (wakeReason ?? row.reason) === EXTERNAL_CHAT_MESSAGE_WAKE_REASON && payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION;
+  const preservesIndependentContinuation = deferredWakePreservesIndependentContinuation({ rowReason: row.reason, deferredContextSeed, commentOnly });
 
   return {
     id: row.id,
@@ -1309,6 +1297,7 @@ const issueAdmissionFields = {
   conversationState: issues.conversationState,
   status: issues.status,
   statusVersion: issues.statusVersion,
+  executionState: issues.executionState,
   projectId: issues.projectId,
   projectWorkspaceId: issues.projectWorkspaceId,
   executionWorkspaceId: issues.executionWorkspaceId,
