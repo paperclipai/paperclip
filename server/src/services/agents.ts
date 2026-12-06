@@ -19,6 +19,7 @@ import {
   containsRedactedMarker,
   configPatchFromSnapshot,
 } from "../lib/agent-records.js";
+import type { UpdateAgentOptions } from "../lib/agent-records.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 
 export { hasAgentShortnameCollision, deduplicateAgentName } from "../lib/agent-records.js";
@@ -95,6 +96,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       id: string,
       revisionId: string,
       actor: { agentId?: string | null; userId?: string | null },
+      options?: { expectedConfiguration?: UpdateAgentOptions["expectedConfiguration"] },
     ) => {
       const revision = await db
         .select()
@@ -108,6 +110,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
 
       const patch = configPatchFromSnapshot(revision.afterConfig);
       return updateAgent(id, patch, {
+        ...(options?.expectedConfiguration ? { expectedConfiguration: options.expectedConfiguration } : {}),
         recordRevision: {
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,
