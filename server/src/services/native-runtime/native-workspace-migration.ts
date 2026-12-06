@@ -64,8 +64,11 @@ export async function readNativeWorkspaceMigration(db: Pick<Db, "select">, works
       const session = object(value);
       return [session.sourceRunId, session.agentId, session.issueId, session.sessionId].every(uuid) && absolute(session.logicalCwd);
     })) throw new Error("native_workspace_migration_receipt_invalid");
-  if (path.posix.dirname(migration.remoteCwd as string) === "/") return null;
   return { ...(migration as NativeWorkspaceMigration), operationId: row.operationId };
+}
+
+export function migratedRemoteRoot(migration: Pick<NativeWorkspaceMigration, "remoteCwd"> | null): string | null {
+  return migration && path.posix.dirname(migration.remoteCwd) !== "/" ? migration.remoteCwd : null;
 }
 
 export function nativeWorkspaceMigrationMarker(operationId: string) {
@@ -73,6 +76,7 @@ export function nativeWorkspaceMigrationMarker(operationId: string) {
 }
 
 export function migratedNativeExecutionCwd(migration: NativeWorkspaceMigration | null, input: { agentId: string; issueId: string; sessionId: string }) {
+  if (!migratedRemoteRoot(migration)) return null;
   return migration?.sessions.find(session => session.agentId === input.agentId && session.issueId === input.issueId
     && session.sessionId === input.sessionId)?.logicalCwd ?? null;
 }
