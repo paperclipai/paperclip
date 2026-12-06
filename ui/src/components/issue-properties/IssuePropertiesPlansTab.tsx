@@ -5,6 +5,7 @@ import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { IssuePlanDecompositionsSection } from "@/components/IssuePlanDecompositionsSection";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { MarkdownDocumentOutline } from "@/components/MarkdownDocumentOutline";
 import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { useLocation } from "@/lib/router";
@@ -109,7 +110,9 @@ export function IssuePropertiesPlansTab({ issue }: IssuePropertiesPlansTabProps)
             onPanelOpenChange={setAnnotationPanelOpen}
             panelPlacement="popover"
           >
-            <MarkdownBody>{planDocument.body}</MarkdownBody>
+            <MarkdownDocumentOutline key={issue.id}>
+              <MarkdownBody>{planDocument.body}</MarkdownBody>
+            </MarkdownDocumentOutline>
           </IssueDocumentAnnotations>
         </section>
       ) : null}

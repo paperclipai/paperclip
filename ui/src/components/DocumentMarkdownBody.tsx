@@ -2,15 +2,17 @@ import { useCallback, useEffect, useRef, useState, type ComponentProps } from "r
 import { useLocation, useNavigate } from "react-router-dom";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
+import { MarkdownDocumentOutline } from "./MarkdownDocumentOutline";
 import { MarkdownBody } from "./MarkdownBody";
 
 type DocumentMarkdownBodyProps = Omit<ComponentProps<typeof MarkdownBody>, "onImageClick"> & {
   documentKey: string;
+  fold?: boolean;
   revisionId?: string;
   currentIssueId?: string;
 };
 
-export function DocumentMarkdownBody({ documentKey, revisionId, documentIssueId, currentIssueId, ...props }: DocumentMarkdownBodyProps) {
+export function DocumentMarkdownBody({ documentKey, fold, revisionId, documentIssueId, currentIssueId, ...props }: DocumentMarkdownBodyProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const locationRef = useRef(location);
@@ -65,7 +67,9 @@ export function DocumentMarkdownBody({ documentKey, revisionId, documentIssueId,
 
   return (
     <div ref={containerRef}>
-      <MarkdownBody replayContent="work" {...props} documentIssueId={documentIssueId} onImageClick={openImage} />
+      <MarkdownDocumentOutline key={JSON.stringify([documentIssueId ?? currentIssueId, documentKey, revisionId])} fold={fold}>
+        <MarkdownBody replayContent="work" {...props} documentIssueId={documentIssueId} onImageClick={openImage} />
+      </MarkdownDocumentOutline>
       <ImageGalleryModal
         items={items}
         initialIndex={(image ?? 1) - 1}

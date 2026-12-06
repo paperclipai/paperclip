@@ -116,17 +116,16 @@ function renderFoldableBody(
   externalReferences?: MarkdownExternalReferenceMap,
   galleryTarget?: { documentKey: string; revisionId?: string; currentIssueId?: string },
 ) {
+  if (galleryTarget) {
+    return (
+      <DocumentMarkdownBody {...galleryTarget} fold className={className} softBreaks={false} externalReferences={externalReferences}>
+        {body}
+      </DocumentMarkdownBody>
+    );
+  }
   return (
     <FoldCurtain>
-      {galleryTarget ? (
-        <DocumentMarkdownBody {...galleryTarget} className={className} softBreaks={false} externalReferences={externalReferences}>
-          {body}
-        </DocumentMarkdownBody>
-      ) : (
-        <MarkdownBody className={className} softBreaks={false} externalReferences={externalReferences}>
-          {body}
-        </MarkdownBody>
-      )}
+      <MarkdownBody className={className} softBreaks={false} externalReferences={externalReferences}>{body}</MarkdownBody>
     </FoldCurtain>
   );
 }
