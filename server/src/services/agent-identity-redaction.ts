@@ -1,3 +1,4 @@
+import { createGitHubTokenStreamRedactor, redactGitHubTokenValues } from "./github-token-redaction.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
 
@@ -62,6 +63,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   const secretSources: string[] = [];
   const secretValues: string[] = [];
   const pending = new Map<string, string>();
+  const githubTokens = createGitHubTokenStreamRedactor();
   const seenStreams = new Set<string>();
   const maskedPending = new Map<string, number>();
   const deltaStreams = new Map<string, {
@@ -76,7 +78,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       secretValues.splice(0, secretValues.length, ...secretOutputForms(secretSources));
     },
     redact<T>(value: T, key?: string): T {
-      return redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key);
+      return redactGitHubTokenValues(redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key));
     },
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
@@ -124,7 +126,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         output += text.slice(cursor, from) + REDACTED_EVENT_VALUE;
         cursor = Math.min(to, end);
       }
-      return output + text.slice(cursor, end);
+      return githubTokens.chunk(stream, output + text.slice(cursor, end));
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
@@ -132,10 +134,11 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       const heldMasked = maskedPending.has(stream);
       pending.delete(stream);
       maskedPending.delete(stream);
-      if (held && heldMasked) return REDACTED_EVENT_VALUE;
+      const tail = held && heldMasked ? REDACTED_EVENT_VALUE
+        : held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
       // ordinary endings such as a dash; longer interrupted fragments stay hidden.
-      return held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
+      return githubTokens.chunk(stream, tail) + githubTokens.finish(stream);
     },
     /** Delta payloads can repeat output under text and provider-specific fields. */
     delta<T>(stream: string, value: T, itemId?: string): T {
@@ -149,7 +152,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           if (!/^(text|delta|output|patch)$/.test(field)) return redactor.redact(entry, field || undefined);
           const key = `${stream}:${path}`;
           const output = redactor.chunk(key, entry);
-          if (pending.has(key)) paths.push(key);
+          if (pending.has(key) || githubTokens.hasPending(key)) paths.push(key);
           return output;
         }
         if (Array.isArray(entry)) return entry.map((child, index) => visit(child, `${path}.${index}`, field));
@@ -160,7 +163,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       };
       const result = visit(value, "", "") as T;
       for (const previous of deltaStreams.get(stream)?.paths ?? []) {
-        if (pending.has(previous) && !paths.includes(previous)) paths.push(previous);
+        if ((pending.has(previous) || githubTokens.hasPending(previous)) && !paths.includes(previous)) paths.push(previous);
       }
       if (paths.length) deltaStreams.set(stream, { scope, itemId, paths,
         payload: Object.fromEntries(["itemId", "providerItemId", "kind", "channel", "stream"]
