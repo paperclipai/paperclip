@@ -314,6 +314,117 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
   }
 }
 
+type MigrationSummary =
+  | "skipped"
+  | "already applied"
+  | "applied (empty database)"
+  | "applied (pending migrations)";
+
+function formatPendingMigrationSummary(migrations: string[]): string {
+  if (migrations.length === 0) return "none";
+  return migrations.length > 3
+    ? `${migrations.slice(0, 3).join(", ")} (+${migrations.length - 3} more)`
+    : migrations.join(", ");
+}
+
+async function promptApplyMigrations(migrations: string[]): Promise<boolean> {
+  if (process.env.PAPERCLIP_MIGRATION_AUTO_APPLY === "true") return true;
+  if (process.env.PAPERCLIP_MIGRATION_PROMPT === "never") return false;
+  if (!stdin.isTTY || !stdout.isTTY) return true;
+
+  const prompt = createInterface({ input: stdin, output: stdout });
+  try {
+    const answer = (await prompt.question(
+      `Apply pending migrations (${formatPendingMigrationSummary(migrations)}) now? (y/N): `,
+    )).trim().toLowerCase();
+    return answer === "y" || answer === "yes";
+  } finally {
+    prompt.close();
+  }
+}
+
+type EnsureMigrationsOptions = {
+  autoApply?: boolean;
+};
+
+async function ensureMigrations(
+  connectionString: string,
+  label: string,
+  opts?: EnsureMigrationsOptions,
+): Promise<MigrationSummary> {
+  const autoApply = opts?.autoApply === true;
+  let state = await inspectMigrations(connectionString);
+  if (state.status === "needsMigrations" && state.reason === "pending-migrations") {
+    const repair = await reconcilePendingMigrationHistory(connectionString);
+    if (repair.repairedMigrations.length > 0) {
+      logger.warn(
+        { repairedMigrations: repair.repairedMigrations },
+        `${label} had drifted migration history; repaired migration journal entries from existing schema state.`,
+      );
+      state = await inspectMigrations(connectionString);
+      if (state.status === "upToDate") return "already applied";
+    }
+  }
+  if (state.status === "upToDate") return "already applied";
+  if (state.status === "needsMigrations" && state.reason === "no-migration-journal-non-empty-db") {
+    logger.warn(
+      { tableCount: state.tableCount },
+      `${label} has existing tables but no migration journal. Run migrations manually to sync schema.`,
+    );
+    const apply = autoApply ? true : await promptApplyMigrations(state.pendingMigrations);
+    if (!apply) {
+      throw new Error(
+        `${label} has pending migrations (${formatPendingMigrationSummary(state.pendingMigrations)}). ` +
+          "Refusing to start against a stale schema. Run pnpm db:migrate or set PAPERCLIP_MIGRATION_AUTO_APPLY=true.",
+      );
+    }
+
+    logger.info({ pendingMigrations: state.pendingMigrations }, `Applying ${state.pendingMigrations.length} pending migrations for ${label}`);
+    await applyPendingMigrations(connectionString);
+    return "applied (pending migrations)";
+  }
+
+  const apply = autoApply ? true : await promptApplyMigrations(state.pendingMigrations);
+  if (!apply) {
+    // A database with zero applied migrations and zero tables has
+    // never been migrated: under a managed-cloud supervisor that is
+    // the expected first-boot race (the harness migrates and
+    // restarts), so the refusal carries the supervised-transient
+    // class. Applied history — or pre-existing tables beside an empty
+    // journal — means drift and keeps the plain, always-reported
+    // Error.
+    throw migrationRefusalError(
+      state,
+      `${label} has pending migrations (${formatPendingMigrationSummary(state.pendingMigrations)}). ` +
+        "Refusing to start against a stale schema. Run pnpm db:migrate or set PAPERCLIP_MIGRATION_AUTO_APPLY=true.",
+    );
+  }
+
+  logger.info({ pendingMigrations: state.pendingMigrations }, `Applying ${state.pendingMigrations.length} pending migrations for ${label}`);
+  await applyPendingMigrations(connectionString);
+  return "applied (pending migrations)";
+}
+
+function embeddedPostgresLogAppender(logBuffer: ReturnType<typeof createEmbeddedPostgresLogBuffer>) {
+  const verboseEmbeddedPostgresLogs = process.env.PAPERCLIP_EMBEDDED_POSTGRES_VERBOSE === "true";
+  return (message: unknown) => {
+    logBuffer.append(message);
+    if (!verboseEmbeddedPostgresLogs) {
+      return;
+    }
+    const lines = typeof message === "string"
+      ? message.split(/\r?\n/)
+      : message instanceof Error
+        ? [message.message]
+        : [String(message ?? "")];
+    for (const lineRaw of lines) {
+      const line = lineRaw.trim();
+      if (!line) continue;
+      logger.info({ embeddedPostgresLog: line }, "embedded-postgres");
+    }
+  };
+}
+
 export async function startServer(): Promise<StartedServer> {
   const startupDatabase: StartupDatabaseTeardown = { close: null };
   try {
@@ -345,97 +456,6 @@ async function startServerWithDatabaseTeardown(
     assertEphemeralServerConfig(startupConfig);
     ensureDecisionSigningSecret();
     initializeRuntimeConfigConsumers(startupConfig);
-  }
-  
-  type MigrationSummary =
-    | "skipped"
-    | "already applied"
-    | "applied (empty database)"
-    | "applied (pending migrations)";
-  
-  function formatPendingMigrationSummary(migrations: string[]): string {
-    if (migrations.length === 0) return "none";
-    return migrations.length > 3
-      ? `${migrations.slice(0, 3).join(", ")} (+${migrations.length - 3} more)`
-      : migrations.join(", ");
-  }
-  
-  async function promptApplyMigrations(migrations: string[]): Promise<boolean> {
-    if (process.env.PAPERCLIP_MIGRATION_AUTO_APPLY === "true") return true;
-    if (process.env.PAPERCLIP_MIGRATION_PROMPT === "never") return false;
-    if (!stdin.isTTY || !stdout.isTTY) return true;
-  
-    const prompt = createInterface({ input: stdin, output: stdout });
-    try {
-      const answer = (await prompt.question(
-        `Apply pending migrations (${formatPendingMigrationSummary(migrations)}) now? (y/N): `,
-      )).trim().toLowerCase();
-      return answer === "y" || answer === "yes";
-    } finally {
-      prompt.close();
-    }
-  }
-  
-  type EnsureMigrationsOptions = {
-    autoApply?: boolean;
-  };
-  
-  async function ensureMigrations(
-    connectionString: string,
-    label: string,
-    opts?: EnsureMigrationsOptions,
-  ): Promise<MigrationSummary> {
-    const autoApply = opts?.autoApply === true;
-    let state = await inspectMigrations(connectionString);
-    if (state.status === "needsMigrations" && state.reason === "pending-migrations") {
-      const repair = await reconcilePendingMigrationHistory(connectionString);
-      if (repair.repairedMigrations.length > 0) {
-        logger.warn(
-          { repairedMigrations: repair.repairedMigrations },
-          `${label} had drifted migration history; repaired migration journal entries from existing schema state.`,
-        );
-        state = await inspectMigrations(connectionString);
-        if (state.status === "upToDate") return "already applied";
-      }
-    }
-    if (state.status === "upToDate") return "already applied";
-    if (state.status === "needsMigrations" && state.reason === "no-migration-journal-non-empty-db") {
-      logger.warn(
-        { tableCount: state.tableCount },
-        `${label} has existing tables but no migration journal. Run migrations manually to sync schema.`,
-      );
-      const apply = autoApply ? true : await promptApplyMigrations(state.pendingMigrations);
-      if (!apply) {
-        throw new Error(
-          `${label} has pending migrations (${formatPendingMigrationSummary(state.pendingMigrations)}). ` +
-            "Refusing to start against a stale schema. Run pnpm db:migrate or set PAPERCLIP_MIGRATION_AUTO_APPLY=true.",
-        );
-      }
-  
-      logger.info({ pendingMigrations: state.pendingMigrations }, `Applying ${state.pendingMigrations.length} pending migrations for ${label}`);
-      await applyPendingMigrations(connectionString);
-      return "applied (pending migrations)";
-    }
-  
-    const apply = autoApply ? true : await promptApplyMigrations(state.pendingMigrations);
-    if (!apply) {
-      // A database with zero applied migrations and zero tables has
-      // never been migrated: under a managed-cloud supervisor that is
-      // the expected first-boot race (the harness migrates and
-      // restarts), so the refusal carries the supervised-transient
-      // class. Applied history — or pre-existing tables beside an empty
-      // journal — means drift and keeps the plain, always-reported
-      // Error.
-      throw migrationRefusalError(
-        state,
-        `${label} has pending migrations (${formatPendingMigrationSummary(state.pendingMigrations)}). ` +
-          "Refusing to start against a stale schema. Run pnpm db:migrate or set PAPERCLIP_MIGRATION_AUTO_APPLY=true.",
-      );
-    }
-
-    logger.info({ pendingMigrations: state.pendingMigrations }, `Applying ${state.pendingMigrations.length} pending migrations for ${label}`);
-    await applyPendingMigrations(connectionString);
-    return "applied (pending migrations)";
   }
   
   function isPostgresConnectionString(connectionString: string): boolean {
@@ -575,23 +595,7 @@ async function startServerWithDatabaseTeardown(
     const configuredPort = config.embeddedPostgresPort;
     let port = configuredPort;
     const logBuffer = createEmbeddedPostgresLogBuffer(120);
-    const verboseEmbeddedPostgresLogs = process.env.PAPERCLIP_EMBEDDED_POSTGRES_VERBOSE === "true";
-    const appendEmbeddedPostgresLog = (message: unknown) => {
-      logBuffer.append(message);
-      if (!verboseEmbeddedPostgresLogs) {
-        return;
-      }
-      const lines = typeof message === "string"
-        ? message.split(/\r?\n/)
-        : message instanceof Error
-          ? [message.message]
-          : [String(message ?? "")];
-      for (const lineRaw of lines) {
-        const line = lineRaw.trim();
-        if (!line) continue;
-        logger.info({ embeddedPostgresLog: line }, "embedded-postgres");
-      }
-    };
+    const appendEmbeddedPostgresLog = embeddedPostgresLogAppender(logBuffer);
     const logEmbeddedPostgresFailure = (phase: "initialise" | "start", err: unknown) => {
       const recentLogs = logBuffer.getRecentLogs();
       if (recentLogs.length > 0) {
@@ -983,9 +987,6 @@ async function startServerWithDatabaseTeardown(
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
   const accountingHeartbeat = heartbeat ?? heartbeatService(db as any, { pluginWorkerManager });
-  // A native run whose controller the ownership reconciler proves gone is re-checked here,
-  // so a crashed old server's runs end or resume without another server boot.
-  if (heartbeat) registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds));
   const decisionServiceOptions = {
     wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat?.wakeup ?? null),
   };
@@ -1092,6 +1093,11 @@ async function startServerWithDatabaseTeardown(
   await cancellationDelivery?.ready;
   await runtimeResponseDelivery?.ready;
 
+  // A native run whose controller the ownership reconciler proves gone is re-checked here,
+  // so a crashed old server's runs end or resume without another server boot.
+  const unregisterNativeRestartRecheck = heartbeat
+    ? registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds))
+    : undefined;
   let startupListenerBound = false;
   try {
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
@@ -2244,7 +2250,11 @@ async function startServerWithDatabaseTeardown(
     if (abortedUploads) logger.info({ signal, abortedUploads }, "aborted in-flight multipart uploads before exit");
   };
 
-  const performShutdown = async (
+  function performShutdown(signal: "SIGINT" | "SIGTERM", exitProcess: boolean) {
+    return shutDownRuntime(signal, exitProcess).finally(unregisterNativeRestartRecheck);
+  }
+
+  const shutDownRuntime = async (
     signal: "SIGINT" | "SIGTERM",
     exitProcess: boolean,
   ) => {
@@ -2483,6 +2493,7 @@ async function startServerWithDatabaseTeardown(
     shutdown: (signal = "SIGTERM") => shutdown(signal, false),
   };
   } catch (error) {
+    unregisterNativeRestartRecheck?.();
     if (startupListenerBound) {
       await new Promise<void>((resolveClose) => {
         try {
