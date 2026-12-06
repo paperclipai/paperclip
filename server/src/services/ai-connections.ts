@@ -44,6 +44,7 @@ import {
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
+import { codexCredentialNeedsRenewal } from "./codex-credential-renewal.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
@@ -63,6 +64,24 @@ function canUseCredential(
   return grant.kind === "organization" && (
     audience.length === 0 || audience.some((member) => member.subjectType === "user" && member.subjectId === userId)
   );
+}
+
+/** The provider exchanged the saved single-use refresh token, but its replacement could not be saved. */
+class UnsavedCredentialReplacementError extends Error {
+  constructor(cause: unknown) {
+    super("The renewed AI credential could not be saved", { cause });
+    this.name = "UnsavedCredentialReplacementError";
+  }
+}
+
+function isCredentialContention(error: unknown) {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const value = current as { code?: unknown; cause?: unknown };
+    if (value.code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE || value.code === "55P03") return true;
+    current = value.cause;
+  }
+  return false;
 }
 
 export function aiConnectionService(db: Db) {
@@ -1041,10 +1060,12 @@ export function aiConnectionService(db: Db) {
     return pending.value;
   }
 
-  async function runtimeCredential(row: Parameters<typeof credential>[0]) {
+  async function runtimeCredential(row: Parameters<typeof credential>[0], options: { heartbeatRunId?: string | null } = {}) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     if (!metadata.success || !["openai", "google"].includes(metadata.data.provider) || metadata.data.method !== "subscription") return credential(row);
-    if (!(await quotaCredentialRecovery(row.connection.companyId, row.grant.id).read())) return credential(row);
+    if (!(await quotaCredentialRecovery(row.connection.companyId, row.grant.id).read())) {
+      return metadata.data.provider === "openai" ? renewedCodexCredential(row, options.heartbeatRunId ?? null) : credential(row);
+    }
     let savingReplacement = false;
     return withAccountHomeSecretMutationLock(undefined, row.connection.companyId, async () => {
       if (metadata.data.provider === "google") {
@@ -1102,16 +1123,28 @@ export function aiConnectionService(db: Db) {
       }
       // Drizzle wraps Postgres errors in `cause`. Contention is a temporary
       // pre-provider wait, not evidence that this account needs reconnecting.
-      let current: unknown = error;
-      for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
-        const value = current as { code?: unknown; cause?: unknown };
-        if (value.code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE || value.code === "55P03") {
-          throw unprocessable("AI credentials are being updated. Retry shortly.", { code: "ai_connection_busy" });
-        }
-        current = value.cause;
+      if (isCredentialContention(error)) {
+        throw unprocessable("AI credentials are being updated. Retry shortly.", { code: "ai_connection_busy" });
       }
       throw error;
     });
+  }
+
+  async function renewedCodexCredential(row: Parameters<typeof credential>[0], admittedRunId: string | null) {
+    const current = await credential(row);
+    if (!codexCredentialNeedsRenewal(current)) return current;
+    try {
+      return await refreshQuotaCredential(row, current, new AbortController().signal, { admittedRunId });
+    } catch (error) {
+      // After an exchange, the saved refresh token is spent. Defer the run
+      // rather than hand it a credential that can no longer refresh.
+      if (error instanceof UnsavedCredentialReplacementError || isCredentialContention(error)) {
+        throw unprocessable("AI credentials are being updated. Retry shortly.", { code: "ai_connection_busy" });
+      }
+      if (error instanceof Error && error.message === "credential_in_use") return credential(row);
+      logger.warn({ grantId: row.grant.id, reason: error instanceof Error ? error.message : "unknown" }, "Codex credential renewal before execution failed");
+      return credential(row);
+    }
   }
 
   /** A late failure must never invalidate credentials that were refreshed or reconnected meanwhile. */
@@ -1168,7 +1201,7 @@ export function aiConnectionService(db: Db) {
     });
   }
   /** Refresh only the selected vaulted identity, serializing rotation and reconnect. */
-  async function refreshQuotaCredential(row: Parameters<typeof credential>[0], failedValue: string, signal: AbortSignal) {
+  async function refreshQuotaCredential(row: Parameters<typeof credential>[0], failedValue: string, signal: AbortSignal, execution?: { admittedRunId: string | null }) {
     return withAccountHomeSecretMutationLock(undefined, row.connection.companyId, async () => {
       const recovery = quotaCredentialRecovery(row.connection.companyId, row.grant.id);
       let replacement: { value: string; secretId: string; version: number; epoch: number; base: string; grantUpdatedAt: number; versionSelector: "latest" | number } | undefined;
@@ -1210,13 +1243,18 @@ export function aiConnectionService(db: Db) {
         if (current !== failedValue && !pending) return current;
         // An active provider may rotate this single-use token itself. Defer polling
         // until its credential write-back instead of invalidating its live copy.
+        // Before a run, only a running run that recorded this grant holds a copy:
+        // a queued run receives the credential at its own admission, under this lock.
         const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId))).where(and(
-          eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]),
-          or(sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'grantId' = ${grant.id}`,
-            sql`${agents.runtimeConfig}->'aiConnection'->>'provider' = 'openai'`, eq(agents.adapterType, "codex_local")),
-        )).limit(1);
-        if (active && !pending && !replacement) throw new Error("provider_unavailable");
+          .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId))).where(execution
+          ? and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"),
+            sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'grantId' = ${grant.id}`,
+            execution.admittedRunId ? ne(heartbeatRuns.id, execution.admittedRunId) : undefined)
+          : and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]),
+            or(sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'grantId' = ${grant.id}`,
+              sql`${agents.runtimeConfig}->'aiConnection'->>'provider' = 'openai'`, eq(agents.adapterType, "codex_local")),
+          )).limit(1);
+        if (active && !pending && !replacement) throw new Error(execution ? "credential_in_use" : "provider_unavailable");
         let refreshed = replacement?.value ?? pending?.value;
         if (!refreshed) {
           const auth = JSON.parse(current);
@@ -1252,7 +1290,7 @@ export function aiConnectionService(db: Db) {
         // Persist the rotated token even if the quota deadline expires after the
         // successful exchange; losing it would strand all subsequent executions.
         await secretService(tx).rotate(ref.secretId, { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
-        await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "quota",
+        await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: execution ? "execution_renewal" : "quota",
           action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: row.connection.id,
           details: { provider: "openai", grantId: grant.id } });
         return refreshed;
@@ -1265,7 +1303,8 @@ export function aiConnectionService(db: Db) {
           await recovery.clear().catch((error) => logger.warn({ err: error, grantId: row.grant.id }, "Saved quota credential recovery cleanup pending"));
           return value;
         } catch (error) {
-          if (!replacement || attempt >= 2) throw error;
+          if (!replacement) throw error;
+          if (attempt >= 2) throw execution ? new UnsavedCredentialReplacementError(error) : error;
           // Retry only the returned value. Required database reads still fail
           // closed; exhaustion is an error, never a successful refresh.
         }
