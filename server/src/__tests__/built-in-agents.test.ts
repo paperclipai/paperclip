@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
+  agentRuntimeState,
   heartbeatRuns,
   agentWakeupRequests,
   routineRuns,
@@ -182,6 +183,7 @@ describeEmbeddedPostgres("built-in agents", () => {
     await db.delete(agentConfigRevisions);
     await db.delete(activityLog);
     await db.delete(approvals);
+    await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(budgetPolicies);
     await db.delete(companies);

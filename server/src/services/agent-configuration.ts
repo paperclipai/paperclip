@@ -11,9 +11,15 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import {
+  PROVIDER_LIMIT_ADMISSION_PROBE_KEY,
+  PROVIDER_RATE_LIMITS_STATE_KEY,
+  agentHarnessType,
+  extractAgentMentionIds,
+  normalizeAgentUrlKey,
+} from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -26,6 +32,11 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import {
+  markAgentProviderLimitAccountChange,
+  preservedAccountRuntimeState,
+  providerLimitAccountChangeState,
+} from "./agent-provider-rate-limits.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -172,15 +183,55 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
-  const changedExecution = updated.adapterType !== existing.adapterType
-    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
-      (key) => priorAdapterConfig[key] !== afterConfig[key],
-    ));
+  const harnessChanged = updated.adapterType !== existing.adapterType
+    || agentHarnessType(existing.adapterType, priorAdapterConfig) !== agentHarnessType(updated.adapterType, afterConfig);
+  const modelChanged = updated.adapterType === "paperclip_runner"
+    && priorAdapterConfig.model !== afterConfig.model;
+  const changedExecution = harnessChanged || modelChanged;
   if (changedExecution) {
+    const now = new Date();
+    const actorAgentId = options?.recordRevision?.createdByAgentId;
+    const actorUserId = options?.recordRevision?.createdByUserId;
     await notifyExternalConversationSettlement(txDb, { companyId: existing.companyId });
     await txDb.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)));
-    await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })
-      .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
+    const [runtimeBefore] = await txDb
+      .select({ stateJson: agentRuntimeState.stateJson })
+      .from(agentRuntimeState)
+      .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)))
+      .limit(1);
+    const stateJson = harnessChanged
+      ? providerLimitAccountChangeState(now)
+      : preservedAccountRuntimeState(runtimeBefore?.stateJson);
+    const harnessCutoffPatch = JSON.stringify(providerLimitAccountChangeState(now));
+    await txDb
+      .insert(agentRuntimeState)
+      .values({
+        agentId: id,
+        companyId: existing.companyId,
+        adapterType: updated.adapterType,
+        sessionId: null,
+        stateJson,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: agentRuntimeState.agentId,
+        set: {
+          adapterType: updated.adapterType,
+          sessionId: null,
+          updatedAt: now,
+          ...(harnessChanged
+            ? {
+              stateJson: sql`(coalesce(${agentRuntimeState.stateJson}, '{}'::jsonb) - ${PROVIDER_RATE_LIMITS_STATE_KEY} - ${PROVIDER_LIMIT_ADMISSION_PROBE_KEY}) || ${harnessCutoffPatch}::jsonb`,
+            }
+            : { stateJson }),
+        },
+      });
+    if (harnessChanged) {
+      await releaseProviderLimitWaits(txDb, {
+        companyId: existing.companyId, agentId: id, reason: "ai_connection_changed", publications,
+        actor: actorAgentId ? { actorType: "agent", actorId: actorAgentId } : actorUserId ? { actorType: "user", actorId: actorUserId } : undefined,
+      });
+    }
   }
 
   if (Object.prototype.hasOwnProperty.call(normalizedPatch, "adapterConfig")) {
@@ -204,6 +255,8 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     // it rechecks now, against the account the agent uses from here on.
     const actorAgentId = options?.recordRevision?.createdByAgentId;
     const actorUserId = options?.recordRevision?.createdByUserId;
+    const now = new Date();
+    await markAgentProviderLimitAccountChange(txDb, { companyId: existing.companyId, agentId: id }, now);
     await releaseProviderLimitWaits(txDb, {
       companyId: existing.companyId, agentId: id, reason: "ai_connection_changed", publications,
       actor: actorAgentId ? { actorType: "agent", actorId: actorAgentId } : actorUserId ? { actorType: "user", actorId: actorUserId } : undefined,
