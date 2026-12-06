@@ -5,5 +5,11 @@
   "packageManager": "pnpm@9.15.4",
   "engines": {
     "node": ">=24.11.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "tar@<8.0.0": "^8.0.0",
+      "ws@<8.23.0": "^8.23.0"
+    }
   }
 }
