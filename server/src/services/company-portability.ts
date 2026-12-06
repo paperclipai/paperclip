@@ -6,6 +6,7 @@ import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
 import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { ensureGatewayDeviceKey, preserveExistingGatewayDeviceKey } from "./openclaw-gateway-device-key.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
@@ -1224,7 +1225,7 @@ function applyImportAdapterRunDefaults(
   if (adapterType === "codex_local") {
     appendCodexImportArg(next, "--skip-git-repo-check");
   }
-  return next;
+  return ensureGatewayDeviceKey(adapterType, next);
 }
 
 function normalizeRoutineTriggerExtension(value: unknown): CompanyPortabilityIssueRoutineTriggerManifestEntry | null {
@@ -5745,7 +5746,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
-            baseAdapterConfig,
+            preserveExistingGatewayDeviceKey(selectedAdapterType, baseAdapterConfig, existingImportAgent),
             desiredSkills,
             mode,
             runner,
