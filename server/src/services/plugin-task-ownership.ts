@@ -107,7 +107,6 @@ async function ownershipClaim(db: Db, input: {
         typeof source.metadata.driverKey !== "string" || source.metadata.driverKey !== target.metadata.driverKey ||
         source.metadata.runnerTaskLease !== true || target.metadata.runnerTaskLease !== true ||
         source.metadata.runnerTaskRetiring === true || source.metadata.reusableLeaseSuccessor !== undefined ||
-        source.metadata.runnerTaskSourceConsumer !== undefined ||
         !["retained", "released", "expired"].includes(source.status) ||
         target.status !== "active" || target.releasedAt || target.metadata.runnerTaskRetiring === true ||
         target.expiresAt && target.expiresAt.getTime() <= Date.now() ||

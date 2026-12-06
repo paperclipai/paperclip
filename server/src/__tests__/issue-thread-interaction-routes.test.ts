@@ -639,6 +639,7 @@ describe("issue thread interaction routes", () => {
       }));
       expect(list).toHaveBeenCalledWith("company-1", ISSUE_ID, {
         actor: owner, userId: owner.userId, cursor: "prior-page", limit: 100,
+        conversation: expect.objectContaining({ id: ISSUE_ID, companyId: "company-1" }),
       });
       expect(mockLogActivity).not.toHaveBeenCalled();
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
@@ -649,6 +650,7 @@ describe("issue thread interaction routes", () => {
       expect(response.status).toBe(200);
       expect(list).toHaveBeenCalledWith("company-1", ISSUE_ID, {
         actor: owner, userId: owner.userId,
+        conversation: expect.objectContaining({ id: ISSUE_ID, companyId: "company-1" }),
       });
     });
 
@@ -872,7 +874,7 @@ describe("issue thread interaction routes", () => {
       .get("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
       .expect(200, []);
 
-    expect(mockInteractionService.listForIssue).toHaveBeenCalledExactlyOnceWith(ISSUE_ID);
+    expect(mockInteractionService.listForIssue).toHaveBeenCalledExactlyOnceWith(ISSUE_ID, expect.objectContaining({ id: ISSUE_ID, status }));
     expect(mockInteractionService.expireRequestConfirmationsSupersededByHistoricalComments).not.toHaveBeenCalled();
     expect(mockInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
     expect(mockLogActivity).not.toHaveBeenCalled();

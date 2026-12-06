@@ -36,6 +36,7 @@ import {
   asNumber,
   asString,
   asStringArray,
+  commandPathCandidates,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
@@ -99,7 +100,7 @@ export async function resolveCodexExecutionEngineForRun(
     executionTarget: input.executionTarget,
     legacyRemoteExecution: input.executionTransport?.remoteExecution,
   });
-  if (target?.workspaceRealization?.mode === "in_place") {
+  if (target?.workspaceRealization?.mode === "in_place" && !(target.kind === "remote" && target.transport === "ssh")) {
     return unavailable("In-place workspace realization requires the Codex CLI engine; ACP archive staging is not supported.");
   }
   const filesystemScope = parseLocalProcessFilesystemScope(input.config.filesystemScope);
@@ -429,8 +430,9 @@ async function findCommandOnPath(binName: string): Promise<string | null> {
   const pathValue = process.env.PATH ?? "";
   for (const segment of pathValue.split(path.delimiter)) {
     if (!segment) continue;
-    const candidate = path.join(segment, binName);
-    if (await pathExists(candidate)) return candidate;
+    for (const candidate of commandPathCandidates(segment, binName, { includeBareName: true })) {
+      if (await pathExists(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -509,9 +511,6 @@ async function codexAcpUnavailableReason(
   });
   const managedSsh = target?.kind === "remote" && target.transport === "ssh"
     && target.spec.useHostAuth === false && Boolean(input.config.managedAiConnection);
-  if (managedSsh && target.workspaceRealization?.mode === "in_place") {
-    return "In-place SSH workspace realization requires the Codex CLI engine; ACP archive staging is not supported.";
-  }
   if (target?.kind === "remote" && !sandboxTargetHasProcessSessionBridge(target) && !managedSsh) {
     if (target.transport === "sandbox") {
       return "Codex ACP requires a bidirectional remote process target; this sandbox exposes only one-shot command execution.";
