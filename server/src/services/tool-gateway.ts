@@ -652,6 +652,7 @@ type ConnectedToolErrorDetails = { toolCode?: string; retryable?: true; papercli
 
 type RemoteHttpExecutionResult = {
   result: unknown;
+  sourceTemplateKey?: string | null;
   errorDetails?: ConnectedToolErrorDetails;
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
@@ -1119,6 +1120,26 @@ function sessionTtlMs(value: number | undefined) {
   return Math.max(
     1_000,
     Math.min(MAX_SESSION_TTL_MS, Math.floor(value ?? DEFAULT_SESSION_TTL_MS)),
+  );
+}
+
+function isNotionFileUploadTool(
+  tool: {
+    name?: string | null;
+    upstreamToolName?: string | null;
+  },
+  sourceTemplateKey?: string | null,
+): boolean {
+  if (sourceTemplateKey !== "notion") return false;
+  const candidate = (tool.upstreamToolName ?? tool.name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[:._]+/g, "-");
+  return (
+    candidate === "notion-create-file-upload" ||
+    candidate.endsWith("-notion-create-file-upload") ||
+    candidate === "notion-create-attachment" ||
+    candidate.endsWith("-notion-create-attachment")
   );
 }
 
@@ -7602,7 +7623,7 @@ export function createToolGatewayService(
     const meta = result && typeof result === "object" ? mcpResultMetaByResult.get(result) : undefined;
     if (!meta) return undefined;
     const validation = await validateToolContent({ value: meta, direction: "result", sensitiveMode: "redact", promptInjectionMode: "ignore" });
-    return asRecord(validation.value) ?? undefined;
+    return asRecord(validation.auditValue) ?? undefined;
   }
 
   function normalizeMcpToolResult(
@@ -9237,7 +9258,7 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -10423,6 +10444,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(args.session, args.tool, args.invocationId, { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) }),
+        preserveNotionUploadGrant: isNotionFileUploadTool(args.tool, connectedMcpExecution.sourceTemplateKey),
       });
       const providerResult = asRecord(resultValidation.value);
       if (providerResult?.error) {
@@ -10545,7 +10567,7 @@ export function createToolGatewayService(
         ...toolAuditMetadata(args.tool),
         durationMs: Date.now() - startedAt,
         argumentsSummary: args.argumentsSummary,
-        result: summarizeResult(resultValidation.value),
+        result: summarizeResult(resultValidation.auditValue),
         resultSummary: resultValidation.summary,
         promptInjection: resultValidation.detectorMetadata,
         headerSummary: connectedMcpExecution.headerSummary ?? undefined,
@@ -11311,6 +11333,7 @@ export function createToolGatewayService(
         direction: "result",
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
+        preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
@@ -13587,7 +13610,7 @@ export function createToolGatewayService(
             virtualToolName: "search_tools",
             durationMs: Date.now() - startedAt,
             argumentsSummary: argumentValidation.summary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
           },
@@ -14360,6 +14383,7 @@ export function createToolGatewayService(
           direction: "result",
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
+          preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
         });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
@@ -14453,7 +14477,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             argumentsSummary: effectiveArgumentsSummary,
-            result: summarizeResult(resultValidation.value),
+            result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
             headerSummary: connectedMcpExecution?.headerSummary ?? undefined,
@@ -14470,7 +14494,7 @@ export function createToolGatewayService(
             tool,
             invocationId,
             toolInput: argumentValidation.value,
-            result: resultValidation.value,
+            result: resultValidation.auditValue,
             resultMeta: await redactedMcpResultMeta(connectedMcpExecution.result),
           });
         }
@@ -14829,7 +14853,7 @@ export function createToolGatewayService(
             ...toolAuditMetadata(tool),
             durationMs: Date.now() - startedAt,
             result: summarizeResult(
-              (resultValidation.value as typeof result).result,
+              (resultValidation.auditValue as typeof result).result,
             ),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
