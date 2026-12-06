@@ -382,10 +382,13 @@ fn decode_rich_event(value: &Value) -> Result<AcpxEventPayload, LocalRunnerError
     }
     let mut payload = sanitize_display(payload);
     fit_redacted_display_to_length_bounds(event_type, &mut payload);
-    if !validator.is_valid(&payload) {
-        return Err(LocalRunnerError::invalid(
-            "ACPX rich event redaction exceeded its schema bounds",
-        ));
+    if !has_bounded_rich_display_shape(event_type, &payload) {
+        return Ok(AcpxEventPayload::Diagnostic {
+            code: "rich_activity_redaction_dropped".to_owned(),
+            message: format!(
+                "Dropped ACPX {event_type} display activity because the redacted payload failed its schema or size limit"
+            ),
+        });
     }
     Ok(AcpxEventPayload::RichActivity {
         event_type: event_type.to_owned(),
