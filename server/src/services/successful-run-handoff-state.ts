@@ -6,6 +6,11 @@ import { logActivity } from "./activity-log.js";
 
 export const SUCCESSFUL_RUN_HANDOFF_LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 export const SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
+export const SUCCESSFUL_RUN_HANDOFF_ACTIONS = [
+  "issue.successful_run_handoff_required",
+  "issue.successful_run_handoff_resolved",
+  "issue.successful_run_handoff_escalated",
+] as const;
 
 /**
  * Literal SQL status predicate matching the `agent_wakeup_requests` active-wake
@@ -15,6 +20,78 @@ export const SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES = ["queued", "deferred_is
  */
 export function activeWakeupRequestStatusCondition() {
   return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`;
+}
+
+/**
+ * Literal SQL status predicate for live runs (`status IN ('queued', 'running',
+ * 'scheduled_retry')`). Emitting literals lets PostgreSQL keep accurate
+ * selectivity and prove partial-index eligibility under generic prepared plans
+ * instead of falling back to historical `context_snapshot` run scans.
+ */
+export function activeHeartbeatRunStatusCondition() {
+  return sql`${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')`;
+}
+
+/**
+ * Literal SQL action predicate for successful-run handoff activity entries,
+ * enabling partial-index matching under both custom and generic prepared plans.
+ */
+export function successfulRunHandoffActionCondition() {
+  return sql`${activityLog.action} IN (
+    'issue.successful_run_handoff_required',
+    'issue.successful_run_handoff_resolved',
+    'issue.successful_run_handoff_escalated'
+  )`;
+}
+
+export type LatestSuccessfulRunHandoffActivityRow = {
+  entityId: string;
+  action: string;
+  agentId: string | null;
+  runId: string | null;
+  details: Record<string, unknown> | null;
+  createdAt: Date;
+};
+
+/**
+ * Fetches at most the single latest handoff activity row per issue using
+ * `DISTINCT ON (entity_id)` and literal `entity_type`/`action` predicates so
+ * historical handoff rows are dropped in PostgreSQL and partial-index scans
+ * remain eligible under generic prepared plans.
+ */
+export async function selectLatestSuccessfulRunHandoffActivityRows(
+  dbOrTx: Pick<Db, "select"> & Partial<Pick<Db, "selectDistinctOn">>,
+  companyId: string,
+  issueIds: readonly string[],
+): Promise<LatestSuccessfulRunHandoffActivityRow[]> {
+  const uniqueIssueIds = [...new Set(issueIds)];
+  if (uniqueIssueIds.length === 0) return [];
+  const fields = {
+    entityId: activityLog.entityId,
+    action: activityLog.action,
+    agentId: activityLog.agentId,
+    runId: activityLog.runId,
+    details: activityLog.details,
+    createdAt: activityLog.createdAt,
+  };
+  const query = typeof dbOrTx.selectDistinctOn === "function"
+    ? dbOrTx.selectDistinctOn([activityLog.entityId], fields)
+    : dbOrTx.select(fields);
+  return query
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        sql`${activityLog.entityType} = 'issue'`,
+        inArray(activityLog.entityId, uniqueIssueIds),
+        successfulRunHandoffActionCondition(),
+      ),
+    )
+    .orderBy(
+      activityLog.entityId,
+      desc(activityLog.createdAt),
+      desc(activityLog.id),
+    ) as Promise<LatestSuccessfulRunHandoffActivityRow[]>;
 }
 
 const heartbeatRunIssueId = sql<string>`coalesce(
@@ -45,14 +122,8 @@ export async function hydrateSuccessfulRunHandoffLiveness(
       .from(heartbeatRuns)
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
-        inArray(heartbeatRuns.status, [...SUCCESSFUL_RUN_HANDOFF_LIVE_RUN_STATUSES]),
-        or(
-          inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, unresolvedIssueIds),
-          and(
-            sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') IS NULL`,
-            inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`, unresolvedIssueIds),
-          ),
-        ),
+        activeHeartbeatRunStatusCondition(),
+        inArray(heartbeatRunIssueId, unresolvedIssueIds),
       )),
     dbOrTx
       .select({ issueId: wakeRequestIssueId })
@@ -117,13 +188,9 @@ export async function resolveRequiredSuccessfulRunHandoffOnValidPath(
     .from(activityLog)
     .where(and(
       eq(activityLog.companyId, input.companyId),
-      eq(activityLog.entityType, "issue"),
+      sql`${activityLog.entityType} = 'issue'`,
       eq(activityLog.entityId, input.issueId),
-      inArray(activityLog.action, [
-        "issue.successful_run_handoff_required",
-        "issue.successful_run_handoff_resolved",
-        "issue.successful_run_handoff_escalated",
-      ]),
+      successfulRunHandoffActionCondition(),
     ))
     .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
     .limit(1)
