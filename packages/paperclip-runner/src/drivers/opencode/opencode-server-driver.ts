@@ -109,6 +109,7 @@ import {
   type OpenCodeMcpBridge,
   type OpenCodeMcpBridgeOptions,
 } from "./mcp-bridge.js";
+import { isGeminiModel } from "./gemini-tool-schema.js";
 import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
@@ -2685,6 +2686,8 @@ async function startRuntime(input: {
   }
   const bridge = await startOpenCodeMcpBridge({
     tools: input.options.dynamicTools,
+    // Gemini rejects JSON Schema forms that OpenCode passes through unchanged.
+    ...(isGeminiModel(input.options.model) ? { toolSchemaDialect: "gemini" as const } : {}),
     handler: input.dispatch,
     onRejectedCall: input.onRejectedCall,
     onDiagnostic: input.options.onDiagnostic,

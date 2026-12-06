@@ -7,6 +7,7 @@ import { toolInputError } from "../tool-input-error.js";
 import { admitToolInput, TOOL_INPUT_COERCION_DIAGNOSTIC_SCHEMA } from "../tool-input-coercion.js";
 import { RepeatedToolInputRejectionGuard } from "../repeated-tool-input-rejection.js";
 import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
+import { geminiCompatibleToolInputSchema } from "./gemini-tool-schema.js";
 
 import {
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
@@ -43,6 +44,11 @@ export interface OpenCodeMcpBridgeOptions {
   maxBodyBytes?: number;
   secret?: string;
   onDiagnostic?: (message: string) => void;
+  /**
+   * "gemini" advertises Gemini-compatible copies of the tool schemas (see
+   * gemini-tool-schema.ts). Calls are still validated against the originals.
+   */
+  toolSchemaDialect?: "gemini";
 }
 
 export interface OpenCodeMcpBridge {
@@ -91,6 +97,9 @@ export async function startOpenCodeMcpBridge(
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
   const tools = normalizeTools(options.tools ?? []);
+  const advertisedTools = options.toolSchemaDialect === "gemini"
+    ? tools.map(tool => ({ ...tool, inputSchema: geminiCompatibleToolInputSchema(tool.inputSchema) }))
+    : tools;
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
@@ -167,7 +176,7 @@ export async function startOpenCodeMcpBridge(
       delivery,
       diagnoseToolDelivery,
       secret,
-      tools,
+      tools: advertisedTools,
       admittedTools,
       validators,
       rejections,

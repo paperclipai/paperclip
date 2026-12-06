@@ -140,6 +140,41 @@ describe("OpenCode MCP bridge", () => {
     });
   });
 
+  it("advertises Gemini-compatible schemas but validates calls against the original schema", async () => {
+    const inputSchema = {
+      type: "object", required: ["customAnswer"], additionalProperties: false,
+      properties: { customAnswer: { type: "object", required: ["enabled"], properties: { enabled: { const: true } } } },
+    };
+    const handler = vi.fn(async () => ({ ok: true }));
+    const bridge = await startOpenCodeMcpBridge({
+      tools: [{ name: "request_human_input", inputSchema }], handler, toolSchemaDialect: "gemini",
+    });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+      result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+    };
+    expect(listed.result.tools.find(tool => tool.name === "request_human_input")?.inputSchema).toMatchObject({
+      properties: { customAnswer: { properties: { enabled: { type: "boolean", description: "Must be true." } } } },
+    });
+    const call = (enabled: unknown, id: string) => rpc(bridge, {
+      id, method: "tools/call", params: { name: "request_human_input", arguments: { customAnswer: { enabled } } },
+    }).then(response => response.json()) as Promise<{ result: { isError?: boolean } }>;
+    expect((await call(false, "rejected")).result.isError).toBe(true);
+    expect(handler).not.toHaveBeenCalled();
+    expect((await call(true, "accepted")).result.isError).toBeFalsy();
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it("advertises schemas unchanged without a schema dialect", async () => {
+    const inputSchema = { type: "object", properties: { enabled: { const: true } } };
+    const bridge = await startOpenCodeMcpBridge({ tools: [{ name: "tool", inputSchema }], handler: async () => ({ ok: true }) });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+      result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+    };
+    expect(listed.result.tools.find(tool => tool.name === "tool")?.inputSchema).toEqual(inputSchema);
+  });
+
   it("delivers a complete large assigned-tool result and replays its receipt without repeating the action", async () => {
     const files = Array.from({ length: 27 }, (_, index) => ({
       filename: `src/public-fixture-${index}.ts`,
