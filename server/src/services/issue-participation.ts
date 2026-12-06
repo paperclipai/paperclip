@@ -156,6 +156,7 @@ export function userParticipationActivityCondition(companyId: string, userId: st
     AND ${activityLog.companyId} = ${companyId}
     AND ${activityLog.actorType} = 'user'
     AND ${activityLog.actorId} = ${userId}
+    AND ${activityLog.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')
     AND ${activityLog.action} IN (${sql.join(
       ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
       sql`, `,

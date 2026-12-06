@@ -38,7 +38,8 @@ import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTermin
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition, selectParticipationCandidates } from "./issue-participation-candidates.js";
-import { selectUpdatedCandidatePage } from "./issue-updated-candidates.js";
+import { selectPriorityCandidatePage, selectUpdatedCandidatePage } from "./issue-updated-candidates.js";
+import { selectSearchCandidatePage } from "./issue-search-candidates.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
   mapWithConcurrency,
@@ -9061,6 +9062,39 @@ export function issueService(db: Db) {
         !hasSearch &&
         !filters?.oneChildPerParent &&
         !filters?.issueIds;
+      const usePriorityCandidates =
+        !participationCandidates &&
+        filters?.sortField === undefined &&
+        limit !== undefined &&
+        offset + limit <= 5000 &&
+        !hasSearch &&
+        !filters?.oneChildPerParent &&
+        !filters?.issueIds;
+      const useSearchCandidates =
+        hasSearch &&
+        limit !== undefined &&
+        offset + limit <= 5000 &&
+        !filters?.oneChildPerParent &&
+        filters?.sortField !== "id" &&
+        filters?.sortField !== "created";
+      const hasNarrowUpdatedFilter = Boolean(
+        filters?.projectId ||
+        filters?.parentId ||
+        filters?.parentIds?.length ||
+        filters?.workspaceId ||
+        filters?.executionWorkspaceId ||
+        filters?.assigneeAgentId ||
+        filters?.assigneeUserId ||
+        filters?.labelId ||
+        filters?.originKind ||
+        filters?.originId ||
+        filters?.channelIds?.length ||
+        filters?.createdFromIssueId ||
+        filters?.descendantOf ||
+        filters?.touchedByUserId ||
+        filters?.unreadForUserId ||
+        filters?.participantAgentId,
+      );
       let pageIds: string[] | null = null;
       let precomputedLastActivity: Map<string, { latestCommentAt: Date | null; latestLogAt: Date | null }> | null = null;
       if (participationCandidates) {
@@ -9083,6 +9117,7 @@ export function issueService(db: Db) {
           baseConditions: conditions,
           limit,
           offset,
+          hasNarrowFilter: hasNarrowUpdatedFilter,
         }));
         pageIds = selected.map((row) => row.id);
         precomputedLastActivity = new Map(
@@ -9091,14 +9126,45 @@ export function issueService(db: Db) {
             { latestCommentAt: row.latestCommentAt, latestLogAt: row.latestLogAt },
           ]),
         );
+      } else if (usePriorityCandidates) {
+        const selected = await timePhase("candidates", () => selectPriorityCandidatePage(db, {
+          companyId,
+          baseConditions: conditions,
+          limit,
+          offset,
+          hasNarrowFilter: hasNarrowUpdatedFilter,
+        }));
+        pageIds = selected.map((row) => row.id);
+        precomputedLastActivity = new Map(
+          selected.map((row) => [
+            row.id,
+            { latestCommentAt: row.latestCommentAt, latestLogAt: row.latestLogAt },
+          ]),
+        );
+      } else if (useSearchCandidates) {
+        const selected = await timePhase("candidates", () => selectSearchCandidatePage(db, {
+          companyId,
+          taskSearch,
+          baseConditions: conditions,
+          priorityOrder,
+          sortField: filters?.sortField === "updated" ? "updated" : undefined,
+          sortDir: filters?.sortDir,
+          limit,
+          offset,
+        }));
+        pageIds = selected.ids;
+        precomputedLastActivity = selected.lastActivityByIssueId;
       }
       if (pageIds?.length === 0) return [];
       const issueSource = (filters?.oneChildPerParent
         ? db.selectDistinctOn([issues.parentId], selectedFields)
         : db.select(selectedFields)).from(issues);
-      const searchedSource = hasSearch
+      const searchedSource = hasSearch && !pageIds
         ? issueSource.innerJoin(sql`(
-            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
+            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
+              includeDisplayStatus: false,
+              scopeFilter: and(...conditions),
+            })}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
           ) task_search`, sql`task_search.id = ${issues.id}`)
         : issueSource;

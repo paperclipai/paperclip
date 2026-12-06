@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
-  activityLog, agents, chatConversations, chatEndpoints, companies, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
+  activityLog, agents, chatConversations, chatEndpoints, companies, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
@@ -303,5 +303,248 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(pagedSince.map((row) => row.id)).toEqual(fullSince.map((row) => row.id));
     expect(JSON.parse(JSON.stringify(pagedSince))).toEqual(JSON.parse(JSON.stringify(fullSince)));
     expect(pagedSince.map((row) => row.id)).toEqual([freshWithComment, waitingSlackPendingExec]);
+  });
+
+  it("orders priority-sorted pages and narrow project-filtered updated-desc pages identically to the unbounded scan", async () => {
+    const companyId = randomUUID();
+    const userId = `prio-${randomUUID()}`;
+    const otherUserId = `prio-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Priority candidates", issuePrefix: `P${companyId.slice(0, 6).toUpperCase()}` });
+    const [projectA, projectB] = await ctx.db.insert(projects).values([
+      { companyId, name: "Project A", status: "in_progress", visibility: "open" },
+      { companyId, name: "Project B", status: "in_progress", visibility: "open" },
+    ]).returning();
+
+    const add = async (title: string, values: Partial<typeof issues.$inferInsert> = {}) => {
+      const [row] = await ctx.db.insert(issues).values({
+        companyId, title, status: "todo", priority: "medium", projectId: projectA!.id,
+        createdByUserId: userId, createdAt: at(0), updatedAt: at(10), ...values,
+      }).returning();
+      return row!.id;
+    };
+
+    const critOldBoosted = await add("critical old boosted", { priority: "critical", updatedAt: at(1) });
+    const critFresh = await add("critical fresh", { priority: "critical", updatedAt: at(50) });
+    const highBoostedByLog = await add("high old boosted by log", { priority: "high", updatedAt: at(2) });
+    const highTied1 = await add("high tied 1", { priority: "high", updatedAt: at(40) });
+    const highTied2 = await add("high tied 2", { priority: "high", updatedAt: at(40) });
+    const medOldBoosted = await add("medium old boosted", { priority: "medium", updatedAt: at(3), projectId: projectB!.id });
+    const medPreEpoch = await add("medium pre-1970", { priority: "medium", updatedAt: new Date("1969-12-31T23:59:00Z") });
+    const lowFresh = await add("low fresh", { priority: "low", updatedAt: at(90) });
+    const privateOtherId = randomUUID();
+    await add("private critical", {
+      id: privateOtherId, priority: "critical", visibility: "private", privacyRootIssueId: privateOtherId,
+      createdByUserId: otherUserId, responsibleUserId: otherUserId, updatedAt: at(99),
+    });
+    for (let i = 0; i < 10; i++) {
+      await add(`med-bulk-${i}`, { priority: "medium", updatedAt: at(10 + i * 2), projectId: i % 2 === 0 ? projectA!.id : projectB!.id });
+    }
+    await ctx.db.insert(issueComments).values([
+      { companyId, issueId: critOldBoosted, authorUserId: userId, body: "urgent reply", createdAt: at(120) },
+      { companyId, issueId: medOldBoosted, authorUserId: userId, body: "project B bump", createdAt: at(130) },
+    ]);
+    await ctx.db.insert(activityLog).values({
+      companyId, entityType: "issue", entityId: highBoostedByLog, actorType: "user", actorId: userId,
+      action: "issue.updated", createdAt: at(110),
+    });
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board", source: "cloud_tenant", userId, authorizingUserId: userId, isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+
+    // Default priority sort (`sortField: undefined`): compare paged two-phase path against unbounded oracle.
+    const prioBase: IssueFilters = { readCondition, listProjection: "index", includeRoutineExecutions: true };
+    const fullPrio = await svc.list(companyId, prioBase);
+    expect(fullPrio.map((row) => row.id).slice(0, 3)).toEqual([critOldBoosted, critFresh, highBoostedByLog]);
+    expect(fullPrio.map((row) => row.id)).not.toContain(privateOtherId);
+    expect(fullPrio.map((row) => row.id)).toContain(medPreEpoch);
+    expect(fullPrio.map((row) => row.id).at(-1)).toBe(lowFresh);
+    expect([highTied1, highTied2].every((id) => fullPrio.some((row) => row.id === id))).toBe(true);
+
+    for (const [offset, limit] of [[0, 2], [0, 5], [1, 4], [3, 8], [0, 50]] as const) {
+      const paged = await svc.list(companyId, { ...prioBase, offset, limit });
+      const expected = fullPrio.slice(offset, offset + limit);
+      expect(paged.map((row) => row.id), `priority offset=${offset} limit=${limit}`).toEqual(expected.map((row) => row.id));
+      expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(expected)));
+    }
+
+    // Narrow project-filtered `updated desc` (exercises narrow inline probe path).
+    const projBase: IssueFilters = {
+      readCondition, projectId: projectB!.id, listProjection: "index", sortField: "updated", sortDir: "desc",
+    };
+    const fullProj = await svc.list(companyId, projBase);
+    expect(fullProj[0]!.id).toBe(medOldBoosted);
+    for (const [offset, limit] of [[0, 2], [1, 3], [0, 20]] as const) {
+      const paged = await svc.list(companyId, { ...projBase, offset, limit });
+      const expected = fullProj.slice(offset, offset + limit);
+      expect(paged.map((row) => row.id), `project offset=${offset} limit=${limit}`).toEqual(expected.map((row) => row.id));
+      expect(JSON.parse(JSON.stringify(paged))).toEqual(JSON.parse(JSON.stringify(expected)));
+    }
+  });
+
+  it("matches unbounded search results across title, description, comment/document, large tie-group cutoff, fuzzy fallback, and privacy boundaries", async () => {
+    const companyId = randomUUID();
+    const userId = `srch-${randomUUID()}`;
+    const otherUserId = `srch-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Search candidates", issuePrefix: "SRCH" });
+
+    const rowsToInsert: Array<typeof issues.$inferInsert> = [];
+    const routineIds: string[] = [];
+    // >200 identical-title done issues to exercise Tier 1 large boundary tie-group Top-K `t_cutoff`.
+    for (let i = 0; i < 215; i++) {
+      const id = randomUUID();
+      routineIds.push(id);
+      rowsToInsert.push({
+        id,
+        companyId,
+        identifier: `SRCH-${i + 1}`,
+        title: "Hourly Sentry triage and repair",
+        status: "done",
+        priority: "medium",
+        createdByUserId: userId,
+        createdAt: at(0),
+        updatedAt: at(10 + i),
+      });
+    }
+    const descMatchId = randomUUID();
+    const commentOnlyId = randomUUID();
+    const docOnlyId = randomUUID();
+    const fuzzyTargetId = randomUUID();
+    const privateMatchId = randomUUID();
+    rowsToInsert.push(
+      {
+        id: descMatchId,
+        companyId,
+        identifier: "SRCH-901",
+        title: "Follow-up sentry checklist",
+        description: "Covers hourly triage and repair verification steps",
+        status: "todo",
+        priority: "high",
+        createdByUserId: userId,
+        createdAt: at(0),
+        updatedAt: at(300),
+      },
+      {
+        id: commentOnlyId,
+        companyId,
+        identifier: "SRCH-902",
+        title: "Unrelated ops task",
+        description: "Nothing special here",
+        status: "todo",
+        priority: "medium",
+        createdByUserId: userId,
+        createdAt: at(0),
+        updatedAt: at(310),
+      },
+      {
+        id: docOnlyId,
+        companyId,
+        identifier: "SRCH-903",
+        title: "Runbook maintenance",
+        description: "Quarterly check",
+        status: "todo",
+        priority: "high",
+        createdByUserId: userId,
+        createdAt: at(0),
+        updatedAt: at(305),
+      },
+      {
+        id: fuzzyTargetId,
+        companyId,
+        identifier: "SRCH-904",
+        title: "Quantumflux telemetry bridge",
+        status: "in_progress",
+        priority: "high",
+        createdByUserId: userId,
+        createdAt: at(0),
+        updatedAt: at(320),
+      },
+      {
+        id: privateMatchId,
+        companyId,
+        identifier: "SRCH-905",
+        title: "Hourly Sentry triage and repair",
+        status: "done",
+        priority: "critical",
+        visibility: "private",
+        privacyRootIssueId: privateMatchId,
+        createdByUserId: otherUserId,
+        responsibleUserId: otherUserId,
+        createdAt: at(0),
+        updatedAt: at(999),
+      },
+    );
+    await ctx.db.insert(issues).values(rowsToInsert);
+
+    // Boost an older routine execution in `boundaryRest` past all newer ones via a fresh comment.
+    const boostedOldRoutineId = routineIds[0]!;
+    const logBoostedOldRoutineId = routineIds[1]!;
+    await ctx.db.insert(issueComments).values([
+      { companyId, issueId: boostedOldRoutineId, authorUserId: userId, body: "late repair verification", createdAt: at(950) },
+      { companyId, issueId: commentOnlyId, authorUserId: userId, body: "contains zebraflux and repair token", createdAt: at(350) },
+    ]);
+    await ctx.db.insert(activityLog).values({
+      companyId, entityType: "issue", entityId: logBoostedOldRoutineId, actorType: "user", actorId: userId,
+      action: "issue.updated", createdAt: at(940),
+    });
+    const [doc] = await ctx.db.insert(documents).values({
+      companyId, title: "Incident guide", latestBody: "zebraflux repair escalation procedure", format: "markdown",
+    }).returning();
+    await ctx.db.insert(issueDocuments).values({ companyId, issueId: docOnlyId, documentId: doc!.id, key: "plan" });
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board", source: "cloud_tenant", userId, authorizingUserId: userId, isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+
+    const assertSearchParity = async (label: string, filters: IssueFilters, limit: number, offset = 0) => {
+      const unbounded = await svc.list(companyId, { ...filters, limit: undefined, offset: undefined });
+      const bounded = await svc.list(companyId, { ...filters, limit, offset });
+      const expected = unbounded.slice(offset, offset + limit);
+      expect(bounded.map((row) => row.id), label).toEqual(expected.map((row) => row.id));
+      expect(JSON.parse(JSON.stringify(bounded)), label).toEqual(JSON.parse(JSON.stringify(expected)));
+      expect(bounded.map((row) => row.id), `${label} privacy`).not.toContain(privateMatchId);
+      return bounded;
+    };
+
+    // Tier 1 large boundary tie-group (`> 200` done rows) with comment & log boosts.
+    const topDone = await assertSearchParity(
+      "tier1-large-tie-group",
+      { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index" },
+      3,
+    );
+    expect(topDone.map((row) => row.id).slice(0, 2)).toEqual([boostedOldRoutineId, logBoostedOldRoutineId]);
+
+    // Tier 1 + Tier 2 mix with `status=todo` (description match).
+    const tier2 = await assertSearchParity(
+      "tier2-description",
+      { readCondition, q: "Hourly Sentry triage and repair", status: "todo", listProjection: "index" },
+      5,
+    );
+    expect(tier2.map((row) => row.id)).toEqual([descMatchId]);
+
+    // Tier 3 rare-token comment + document match (`probeRareTokenCandidateSuperset`).
+    const tier3Rare = await assertSearchParity(
+      "tier3-rare-token-comment-doc",
+      { readCondition, q: "zebraflux repair", listProjection: "index" },
+      10,
+    );
+    expect(tier3Rare.map((row) => row.id)).toEqual([docOnlyId, commentOnlyId]);
+
+    // Tier 3 fuzzy fallback when literal matches are empty.
+    const fuzzy = await assertSearchParity(
+      "tier3-fuzzy-fallback",
+      { readCondition, q: "Quantumflx telemetry", listProjection: "index" },
+      10,
+    );
+    expect(fuzzy.map((row) => row.id)).toEqual([fuzzyTargetId]);
+
+    // Identifier exact/prefix + sortField=updated (desc & asc) + empty quoted query.
+    await assertSearchParity("ident-prefix", { readCondition, q: "SRCH-90", listProjection: "index" }, 5);
+    await assertSearchParity("updated-desc-offset", { readCondition, q: "Hourly Sentry triage and repair", sortField: "updated", sortDir: "desc" }, 5, 2);
+    await assertSearchParity("updated-asc", { readCondition, q: "Hourly Sentry triage and repair", sortField: "updated", sortDir: "asc" }, 5);
+    const emptyQuoted = await assertSearchParity("empty-quoted", { readCondition, q: '""', listProjection: "index" }, 10);
+    expect(emptyQuoted).toEqual([]);
   });
 });
