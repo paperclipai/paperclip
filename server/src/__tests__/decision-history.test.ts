@@ -850,6 +850,19 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         { id: randomUUID(), companyId, actorType: "system", actorId: "heartbeat", action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 2_000) },
         { id: randomUUID(), companyId: decoyCompanyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 9_000) },
       ]);
+      await db.$client`
+        insert into activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+        select
+          gen_random_uuid(),
+          ${companyId},
+          'system',
+          'heartbeat',
+          case when g % 3 = 0 then 'heartbeat_run.started' else 'issue.updated' end,
+          case when g % 3 = 0 then 'heartbeat_run' else 'issue' end,
+          case when g % 2 = 0 then ${issueId}::text else ${altIssueId}::text end,
+          ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+        from generate_series(1, 1500) g
+      `;
       await db.$client`analyze heartbeat_runs, activity_log`;
 
       const latestActivity = await captureCalls(() =>
@@ -860,8 +873,16 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(byEntity.get(issueId)?.action).toBe("issue.successful_run_handoff_resolved");
       expect(byEntity.get(altIssueId)?.action).toBe("issue.successful_run_handoff_escalated");
       const activityQuery = latestActivity.queries.find((q) => q.query.includes('from "activity_log"'));
-      expect(activityQuery?.query).toContain("distinct on");
-      expect(activityQuery?.query).toContain("'issue.successful_run_handoff_required'");
+      expect(activityQuery).toBeDefined();
+      expect(activityQuery!.query).toContain("distinct on");
+      expect(activityQuery!.query).toContain("'issue.successful_run_handoff_required'");
+      const activityNodes = await explainGeneric(activityQuery!);
+      expect(
+        activityNodes.some((n) => n.index === "activity_log_company_issue_handoff_idx"),
+        `activityNodes: ${JSON.stringify(activityNodes)}`,
+      ).toBe(true);
+      expect(activityNodes.filter((n) => n.type === "Sort" || n.type === "Incremental Sort")).toEqual([]);
+      expect(activityNodes.some((n) => n.type === "Seq Scan" && n.relation === "activity_log")).toBe(false);
 
       const handoff = await captureCalls(() =>
         hydrateSuccessfulRunHandoffLiveness(
@@ -879,13 +900,11 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(handoffRunQuery).toBeDefined();
       const handoffRunNodes = await explainGeneric(handoffRunQuery!);
       expect(
-        handoffRunNodes.some(
-          (n) =>
-            n.index === "heartbeat_runs_company_status_process_started_idx" ||
-            n.index === "heartbeat_runs_company_status_last_output_idx",
-        ),
+        handoffRunNodes.some((n) => n.index === "heartbeat_runs_company_live_ctx_issue_idx"),
+        `handoffRunNodes: ${JSON.stringify(handoffRunNodes)}`,
       ).toBe(true);
       expect(handoffRunNodes.some((n) => n.index === "heartbeat_runs_company_ctx_issue_created_idx")).toBe(false);
+      expect(handoffRunNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
       const handoffWakeQuery = handoff.queries.find((q) => q.query.includes('from "agent_wakeup_requests"'));
       expect(handoffWakeQuery).toBeDefined();
       const handoffWakeNodes = await explainGeneric(handoffWakeQuery!);
