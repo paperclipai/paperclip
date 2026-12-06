@@ -35,7 +35,6 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
 import { statusCardService, updateDescription } from "../services/status-cards.js";
-import { STATUS_CARD_UPDATE_DESCRIPTION_BUDGET } from "../services/status-card-update-engine.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1579,11 +1578,13 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(payload.operation).toBe("update");
     expect(payload.generationIssueId).toBe(generation.id);
     expect(payload.changes).toBeUndefined();
-    const baseline = payload.fingerprint as Record<string, Record<string, unknown>>;
-    expect(Object.keys(baseline)).toHaveLength(120);
-    expect(Object.values(baseline).every((entry) => entry.title === undefined
-      && typeof entry.status === "string" && typeof entry.updatedAt === "string")).toBe(true);
+    expect(payload.fingerprint).toBeUndefined();
     expect(typeof payload.fingerprintHash).toBe("string");
+    const cardRow = await db.select().from(statusCards)
+      .where(eq(statusCards.id, created.body.id)).then((rows) => rows[0]!);
+    const baseline = cardRow.generatingFingerprint as Record<string, { title?: string }>;
+    expect(Object.keys(baseline)).toHaveLength(120);
+    expect(Object.values(baseline).every((entry) => typeof entry.title === "string")).toBe(true);
 
     expect(description.match(/more entries omitted/g)).toHaveLength(2);
     expect(description).toContain("20 more entries omitted");
@@ -1594,27 +1595,7 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(Buffer.byteLength(description)).toBeLessThan(100 * 1024);
   });
 
-  it("keeps display titles out of the payload baseline fingerprint", () => {
-    const issueId = randomUUID();
-    const description = updateDescription({
-      card: { id: randomUUID(), companyId: randomUUID(), interestPrompt: "Watch releases", queryVersion: 3 } as Parameters<typeof updateDescription>[0]["card"],
-      generationIssueId: randomUUID(),
-      fingerprint: {
-        [issueId]: {
-          status: "in_progress", updatedAt: "2026-12-06T00:00:00.000Z", latestHumanCommentAt: null,
-          identifier: "PAP-1", title: "A".repeat(240), assigneeAgentId: null, assigneeUserId: null,
-        },
-      },
-      changes: [], kind: "full", trigger: "manual", previousSummary: null, snapshot: [],
-    });
-    const payload = JSON.parse(description.match(/```json\n([\s\S]*?)\n```/)![1]!) as { fingerprint: Record<string, Record<string, unknown>> };
-    expect(payload.fingerprint[issueId]).toEqual({
-      status: "in_progress", updatedAt: "2026-12-06T00:00:00.000Z", latestHumanCommentAt: null,
-      identifier: "PAP-1", assigneeAgentId: null, assigneeUserId: null,
-    });
-  });
-
-  it("drops the baseline fingerprint when the description exceeds the byte budget", () => {
+  it("keeps the baseline fingerprint out of the task description entirely", () => {
     const fingerprint = Object.fromEntries(Array.from({ length: 2500 }, (_, index) => [randomUUID(), {
       status: "in_progress", updatedAt: "2026-12-06T00:00:00.000Z", latestHumanCommentAt: null,
       identifier: `PAP-${index}`, title: `Watched task ${index}`, assigneeAgentId: null, assigneeUserId: null,
@@ -1626,6 +1607,6 @@ describeEmbeddedPostgres("status card routes", () => {
     const payload = JSON.parse(description.match(/```json\n([\s\S]*?)\n```/)![1]!) as Record<string, unknown>;
     expect(payload.fingerprint).toBeUndefined();
     expect(typeof payload.fingerprintHash).toBe("string");
-    expect(Buffer.byteLength(description, "utf8")).toBeLessThanOrEqual(STATUS_CARD_UPDATE_DESCRIPTION_BUDGET);
+    expect(Buffer.byteLength(description, "utf8")).toBeLessThan(64 * 1024);
   });
 });

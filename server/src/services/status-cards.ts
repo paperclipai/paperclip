@@ -41,9 +41,7 @@ import {
   nextStatusCardEvaluationAt,
   nextStatusCardPolicyEligibility,
   STATUS_CARD_MAX_MENTIONED_ISSUES,
-  STATUS_CARD_UPDATE_DESCRIPTION_BUDGET,
   STATUS_CARD_UPDATE_LIST_LIMIT,
-  statusCardBaselineFingerprint,
   statusCardChangesHash,
   statusCardFingerprintHash,
   type StatusCardDeltaChange,
@@ -122,17 +120,12 @@ export function updateDescription(input: {
     statusCardId: input.card.id,
     companyId: input.card.companyId,
     generationIssueId: input.generationIssueId,
-    fingerprint: statusCardBaselineFingerprint(input.fingerprint),
     fingerprintHash: statusCardFingerprintHash(input.fingerprint),
     kind: input.kind,
     trigger: input.trigger,
     queryVersion: input.card.queryVersion,
   };
-  const render = () => `Update this Paperclip status card.\n\n${UNTRUSTED_PROMPT_RULE}\n\n${task}${promptBlock}\n\n${mechanical}\n\n## Previous summary\n\n${untrustedPromptBlock("previous-summary", input.previousSummary ?? null)}\n\n## Changed issues\n\n${untrustedPromptBlock("changed-issues", changedIssues)}${omittedNote(input.changes.length - changedIssues.length)}\n\n${input.kind === "full" ? `## Bounded snapshot\n\n${untrustedPromptBlock("bounded-snapshot", snapshot.map(({ id, identifier, title, status }) => ({ id, identifier, title, status })))}${omittedNote(input.snapshot.length - snapshot.length)}` : ""}\n\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
-  const description = render();
-  if (Buffer.byteLength(description, "utf8") <= STATUS_CARD_UPDATE_DESCRIPTION_BUDGET) return description;
-  delete (payload as { fingerprint?: unknown }).fingerprint;
-  return render();
+  return `Update this Paperclip status card.\n\n${UNTRUSTED_PROMPT_RULE}\n\n${task}${promptBlock}\n\n${mechanical}\n\n## Previous summary\n\n${untrustedPromptBlock("previous-summary", input.previousSummary ?? null)}\n\n## Changed issues\n\n${untrustedPromptBlock("changed-issues", changedIssues)}${omittedNote(input.changes.length - changedIssues.length)}\n\n${input.kind === "full" ? `## Bounded snapshot\n\n${untrustedPromptBlock("bounded-snapshot", snapshot.map(({ id, identifier, title, status }) => ({ id, identifier, title, status })))}${omittedNote(input.snapshot.length - snapshot.length)}` : ""}\n\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
 }
 
 /**
@@ -377,7 +370,7 @@ export function statusCardService(
     };
     const next = await mutate(card.companyId, tx => tx.update(statusCards).set({
       ...values,
-      ...(archiveChanged && input.archived ? { generatingIssueId: null, pendingChangeHash: null } : {}),
+      ...(archiveChanged && input.archived ? { generatingIssueId: null, generatingFingerprint: null, pendingChangeHash: null } : {}),
     }).where(eq(statusCards.id, card.id)).returning().then((rows) => rows[0]!));
     if (archiveChanged && input.archived && card.generatingIssueId) {
       const generationIssue = await db.select().from(issues).where(eq(issues.id, card.generatingIssueId)).then((rows) => rows[0] ?? null);
@@ -853,6 +846,7 @@ export function statusCardService(
       : isNull(statusCards.generatingIssueId);
     const [next] = await mutate(card.companyId, tx => tx.update(statusCards).set({
       generatingIssueId: generationIssue!.id,
+      generatingFingerprint: fingerprint,
       pendingChangeCount: changes.length,
       pendingChangeHash,
       lastChangeAt,
@@ -975,9 +969,10 @@ export function statusCardService(
       const trigger = payload?.operation === "update" && ["manual", "interval", "reactive", "restore"].includes(String(payload.trigger))
         ? payload.trigger as "manual" | "interval" | "reactive" | "restore"
         : "manual";
-      const payloadFingerprint = payload?.operation === "update" && payload.fingerprint && typeof payload.fingerprint === "object"
-        ? payload.fingerprint as StatusCardFingerprint
-        : null;
+      const payloadFingerprint = (current.generatingFingerprint as StatusCardFingerprint | null)
+        ?? (payload?.operation === "update" && payload.fingerprint && typeof payload.fingerprint === "object"
+          ? payload.fingerprint as StatusCardFingerprint
+          : null);
       const mentionedIssueIds = await resolveMentionedIssueIds(current.companyId, input.markdown);
       // Current watched membership: compiled-query matches plus the issues this
       // summary mentions.
@@ -994,10 +989,6 @@ export function statusCardService(
         // exception — the summary just covered them, so they join silently —
         // and mention-only entries whose reference dropped out leave the set.
         snapshot = { ...payloadFingerprint };
-        for (const [issueId, entry] of Object.entries(snapshot)) {
-          const currentEntry = watchedNow[issueId];
-          if (currentEntry?.title) entry.title = currentEntry.title;
-        }
         for (const droppedId of current.mentionedIssueIds ?? []) {
           if (!mentionedIssueIds.includes(droppedId) && !watchedNow[droppedId]) delete snapshot[droppedId];
         }
@@ -1050,6 +1041,7 @@ export function statusCardService(
         documentId: document!.id,
         state: "active",
         generatingIssueId: null,
+        generatingFingerprint: null,
         failureReason: null,
         lastUpdateRunKind: updateKind,
         lastGeneratedAt: now,
