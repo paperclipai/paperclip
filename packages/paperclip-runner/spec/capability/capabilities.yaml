@@ -2205,6 +2205,21 @@
       ]
     },
     {
+      "id": "skill:skills/paperclip/references/issue-documents.md:reply-to-or-resolve-a-document-annotation-thread:60",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/issue-documents.md:60",
+      "title": "Reply to or resolve a document annotation thread",
+      "expectedSemantics": "Skill guidance headed “Reply to or resolve a document annotation thread”.",
+      "primaryDisposition": "always_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/issue-documents.md:60"
+      ]
+    },
+    {
       "id": "skill:skills/paperclip/references/issue-workspaces.md:issue-workspace-runtime-controls:1",
       "sourceKind": "skill_heading",
       "sourceAnchor": "skills/paperclip/references/issue-workspaces.md:1",
