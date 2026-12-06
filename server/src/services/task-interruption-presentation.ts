@@ -879,13 +879,11 @@ export async function taskInterruptionPresentations(
     await observe(
       "restore_holds",
       async () => {
-        const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
-          await import("./execution-blocker.js");
-        const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
-          eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
-          executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate()));
-        for (const { issueId } of held) {
-          const blocker = await getExecutionBlocker(db, companyId, issueId);
+        const { listExecutionBlockersForIssues } = await import("./execution-blocker.js");
+        const blockers = await listExecutionBlockersForIssues(db, companyId, offered, {
+          restoreHoldsOnly: true,
+        });
+        for (const [issueId, blocker] of blockers) {
           const presentation = result.get(issueId);
           if (!presentation || !blocker || blocker.canRetry) continue;
           presentation.canRetry = false;
