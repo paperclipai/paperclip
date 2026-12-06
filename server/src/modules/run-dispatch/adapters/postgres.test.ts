@@ -1,3 +1,4 @@
+import { createPostgresWakeQueueAdapter } from "../../wake-queue/adapters/postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -5,6 +6,8 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
+  issueThreadInteractions,
   agents,
   approvals,
   budgetIncidents,
@@ -71,6 +74,9 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.update(heartbeatRuns).set({ wakeupRequestId: null });
+    await db.delete(agentWakeupRequests);
+    await db.delete(issueThreadInteractions);
     await db.delete(budgetIncidents);
     await db.delete(approvals);
     await db.delete(budgetPolicies);
@@ -1492,6 +1498,181 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
         paperclipWake: { privateTestMarker: "not-for-the-status-effect" },
       });
     });
+
+    async function seedRecipientQuestion() {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const ownerId = randomUUID();
+      await seedAgent({ id: ownerId, companyId, name: "TaskOwner" });
+      const issueId = randomUUID(), interactionId = randomUUID();
+      await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: ownerId });
+      await db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId,
+        kind: "ask_user_questions", status: "pending", addresseeAgentId: agentId,
+        createdByAgentId: ownerId, effectiveResolverPolicy: "not_creator", payload: { version: 1, questions: [] } });
+      const runId = await seedRun({ companyId, agentId, contextSnapshot: { issueId,
+        interactionId, interactionKind: "ask_user_questions", wakeReason: "interaction_pending",
+        source: "issue.interaction.created", sourceRunId: null, sourceCommentId: null } });
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, runId,
+        source: "automation", reason: "interaction_pending", status: "claimed",
+        requestedByActorType: "agent", requestedByActorId: ownerId,
+        idempotencyKey: `interaction-pending:${interactionId}`, payload: { issueId, interactionId } });
+      return { companyId, agentId, ownerId, issueId, interactionId, runId };
+    }
+
+    it.each(["current", "answered", "changed_recipient", "forged_actor", "unrecognized_reason"])(
+      "validates recipient authority after real deferred-wake promotion: %s", async change => {
+        const f = await seedRecipientQuestion();
+        const [original] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+        const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, f.runId));
+        await db.update(agentWakeupRequests).set({ runId: null, status: "deferred_issue_execution" })
+          .where(eq(agentWakeupRequests.id, wake.id));
+        await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+        const finishingId = await seedRun({ companyId: f.companyId, agentId: f.ownerId,
+          status: "running", contextSnapshot: { issueId: f.issueId } });
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, finishingId));
+        await db.update(issues).set({ executionRunId: finishingId, checkoutRunId: finishingId }).where(eq(issues.id, f.issueId));
+        const queue = createPostgresWakeQueueAdapter(db, {
+          resolveResponsibleUserId: async () => "responsible-user",
+          getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+          resolveSessionBeforeForWakeup: async () => null,
+        });
+        let promotedId = "";
+        await queue.withIssueExecutionLock({ companyId: f.companyId, runId: finishingId, now: new Date() }, async (locked, ports) => {
+          const claim = { companyId: f.companyId, wakeId: wake.id, now: new Date() };
+          expect(await ports.transaction.claimDeferredWakeForPromotion(claim)).toBe(true);
+          expect(await ports.transaction.claimDeferredWakeForPromotion(claim)).toBe(false);
+          const promoted = await ports.transaction.finalizePromotedWake({ ...claim,
+            deferredAgent: { id: f.agentId, companyId: f.companyId, name: "Recipient", invokable: true },
+            issue: locked.primaryIssue, finishingRun: locked.run,
+            contextSnapshot: original.contextSnapshot!, reason: "issue_execution_promoted", source: "automation",
+            triggerDetail: "system", payload: wake.payload ?? {}, responsibleUserId: "responsible-user", sessionBefore: null });
+          promotedId = promoted.id;
+          return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+        });
+        const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+        expect(receipt).toMatchObject({ reason: "issue_execution_promoted", runId: promotedId,
+          idempotencyKey: `interaction-pending:${f.interactionId}`, payload: wake.payload,
+          requestedByActorType: "agent", requestedByActorId: f.ownerId });
+        const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, promotedId));
+        expect(promoted.contextSnapshot).toMatchObject({ wakeReason: "interaction_pending", interactionId: f.interactionId });
+        if (change === "answered") await db.update(issueThreadInteractions).set({ status: "answered" }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "changed_recipient") await db.update(issueThreadInteractions).set({ addresseeAgentId: f.ownerId }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "forged_actor") await db.update(agentWakeupRequests).set({ requestedByActorId: f.agentId }).where(eq(agentWakeupRequests.id, wake.id));
+        if (change === "unrecognized_reason") await db.update(agentWakeupRequests).set({ reason: "untrusted_reason" }).where(eq(agentWakeupRequests.id, wake.id));
+        const dispatchAdapter = createPostgresRunDispatchAdapter(db);
+        const outcome = await dispatchAdapter.cancelStaleQueuedRun({ companyId: f.companyId, runId: promotedId,
+          expectedStatus: "queued", now: new Date() });
+        if (change === "current") {
+          expect(outcome).toEqual({ outcome: "not_stale" });
+          await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, promotedId));
+          const reservation = await reserveRunBudget(db, f.companyId, promotedId, null);
+          const dispatch = vi.fn(async () => "promoted recipient");
+          const input = { companyId: f.companyId, runId: promotedId, reservationId: reservation.id,
+            expectedStatus: "running" as const, enforceContinuationOwnership: false, now: new Date(), dispatch };
+          expect(await dispatchAdapter.dispatchResolvedInteractionIfCurrent(input)).toMatchObject({ dispatched: true });
+          expect(await dispatchAdapter.dispatchResolvedInteractionIfCurrent(input)).toMatchObject({ dispatched: false });
+          expect(dispatch).toHaveBeenCalledOnce();
+        } else expect(outcome).toMatchObject({ outcome: "cancelled", errorCode: "interaction_recipient_stale" });
+        const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        expect(issue).toMatchObject({ assigneeAgentId: f.ownerId, executionRunId: null, checkoutRunId: null });
+      });
+
+    it("admits the current addressed question twice without changing the task assignee or creating a run", async () => {
+      const f = await seedRecipientQuestion(), adapter = createPostgresRunDispatchAdapter(db);
+      for (let n = 0; n < 2; n++) expect(await adapter.cancelStaleQueuedRun({ ...f,
+        now: new Date(), expectedStatus: "queued" })).toEqual({ outcome: "not_stale" });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(issue.assigneeAgentId).toBe(f.ownerId);
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+      expect(runs).toHaveLength(1);
+      expect(runs[0].status).toBe("queued");
+    });
+
+    it.each(["current", "answered", "cancelled", "recipient", "access", "budget", "late_answer", "late_recipient", "late_access"])(
+      "rechecks the pending recipient at provider dispatch after queue claim: %s", async change => {
+        const f = await seedRecipientQuestion(), adapter = createPostgresRunDispatchAdapter(db);
+        expect(await adapter.cancelStaleQueuedRun({ ...f, now: new Date(), expectedStatus: "queued" })).toEqual({ outcome: "not_stale" });
+        await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId));
+        const budgets = budgetService(db);
+        await budgets.upsertPolicy(f.companyId, { scopeType: "company", scopeId: f.companyId,
+          metric: "billed_cents", windowKind: "lifetime", amount: 100, reservationCents: "60", notifyEnabled: false }, null);
+        const reservation = await reserveRunBudget(db, f.companyId, f.runId, null);
+        if (change === "answered" || change === "cancelled") await db.update(issueThreadInteractions).set({ status: change }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "recipient") await db.update(issueThreadInteractions).set({ addresseeAgentId: f.ownerId }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "access") {
+          vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+          await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.issueId }).where(eq(issues.id, f.issueId));
+        }
+        if (change === "budget") await budgets.upsertPolicy(f.companyId, { scopeType: "company", scopeId: f.companyId,
+          metric: "billed_cents", windowKind: "lifetime", amount: 50 }, null);
+        const dispatch = vi.fn(async () => "recipient turn");
+        const transaction = db.transaction.bind(db);
+        let phase = 0;
+        const race = change.startsWith("late_") ? vi.spyOn(db, "transaction").mockImplementation(async (callback, config) => {
+          const currentPhase = ++phase;
+          const value = await transaction(callback, config);
+          if (currentPhase === 1) {
+            if (change === "late_answer") await db.update(issueThreadInteractions).set({ status: "answered" }).where(eq(issueThreadInteractions.id, f.interactionId));
+            if (change === "late_recipient") await db.update(issueThreadInteractions).set({ addresseeAgentId: f.ownerId }).where(eq(issueThreadInteractions.id, f.interactionId));
+            if (change === "late_access") {
+              vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+              await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.issueId }).where(eq(issues.id, f.issueId));
+            }
+          }
+          return value;
+        }) : null;
+        try {
+          const input = { companyId: f.companyId, runId: f.runId, reservationId: reservation.id,
+            expectedStatus: "running" as const, enforceContinuationOwnership: false, now: new Date(), dispatch };
+          const outcome = await adapter.dispatchResolvedInteractionIfCurrent(input);
+          expect(outcome.dispatched).toBe(change === "current");
+          expect(dispatch).toHaveBeenCalledTimes(change === "current" ? 1 : 0);
+          if (change === "current") {
+            expect(await adapter.dispatchResolvedInteractionIfCurrent(input)).toMatchObject({ dispatched: false });
+            expect(dispatch).toHaveBeenCalledOnce();
+          }
+          const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+          expect(issue.assigneeAgentId).toBe(f.ownerId);
+        } finally { race?.mockRestore(); vi.unstubAllEnvs(); }
+      });
+
+    it.each(["answered", "accepted", "rejected", "cancelled", "expired", "superseded"])(
+      "cancels a recipient whose question is %s", async status => {
+        const f = await seedRecipientQuestion();
+        await db.update(issueThreadInteractions).set({ status }).where(eq(issueThreadInteractions.id, f.interactionId));
+        expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ ...f, now: new Date(), expectedStatus: "queued" }))
+          .toMatchObject({ outcome: "cancelled", errorCode: "interaction_recipient_stale" });
+      });
+
+    it.each(["recipient", "company", "issue", "missing", "human_only", "creator", "source", "receipt", "paused", "terminated", "pending_approval", "hold", "access"])(
+      "rejects stale or forged recipient authority: %s", async change => {
+        const f = await seedRecipientQuestion();
+        if (change === "recipient") await db.update(issueThreadInteractions).set({ addresseeAgentId: f.ownerId }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "company") {
+          const other = await seedCompanyAndAgent();
+          await db.update(issueThreadInteractions).set({ companyId: other.companyId }).where(eq(issueThreadInteractions.id, f.interactionId));
+        }
+        if (change === "issue") {
+          const otherId = randomUUID();
+          await seedIssue({ companyId: f.companyId, issueId: otherId, status: "in_progress" });
+          await db.update(issueThreadInteractions).set({ issueId: otherId }).where(eq(issueThreadInteractions.id, f.interactionId));
+        }
+        if (change === "missing") await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "human_only") await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "creator") await db.update(issueThreadInteractions).set({ createdByAgentId: f.agentId }).where(eq(issueThreadInteractions.id, f.interactionId));
+        if (change === "source") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId,
+          interactionId: f.interactionId, interactionKind: "ask_user_questions", wakeReason: "interaction_pending", source: "caller.payload" } }).where(eq(heartbeatRuns.id, f.runId));
+        if (change === "receipt") await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.runId, f.runId));
+        if (change === "paused" || change === "terminated" || change === "pending_approval") await db.update(agents).set({ status: change }).where(eq(agents.id, f.agentId));
+        if (change === "hold") await db.update(agents).set({ lifecycleHolds: ["manual"] }).where(eq(agents.id, f.agentId));
+        if (change === "access") {
+          vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+          await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.issueId }).where(eq(issues.id, f.issueId));
+        }
+        try {
+          expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ ...f, now: new Date(), expectedStatus: "queued" }))
+            .toMatchObject({ outcome: "cancelled", errorCode: "interaction_recipient_stale" });
+        } finally { vi.unstubAllEnvs(); }
+      });
 
     it("maps a reassigned issue into a stale queued-run decision", async () => {
       const { companyId, agentId } = await seedCompanyAndAgent();
