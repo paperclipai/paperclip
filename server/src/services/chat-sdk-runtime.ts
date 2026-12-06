@@ -916,6 +916,7 @@ function assertDiscordAdapterCompatibility(adapter: Adapter, chat: Chat): void {
 interface TeamsApiClientInternals {
   _apiClientSettings?: unknown;
   constructor: Function;
+  fromServiceUrl?: (options: { serviceUrl: string }) => TeamsApiClientInternals;
   http: unknown;
   serviceUrl: string;
 }
@@ -1193,16 +1194,21 @@ export function scopeMicrosoftTeamsEgress(
       serviceUrlValue,
       trustedConfiguredApiUrl,
     );
-    const ApiClient = defaultApi.constructor as new (
-      serviceUrl: string,
-      http: unknown,
-      settings?: unknown,
-    ) => TeamsApiClientInternals;
-    const scopedApi = new ApiClient(
-      serviceUrl,
-      defaultApi.http,
-      defaultApi._apiClientSettings,
-    );
+    let scopedApi: TeamsApiClientInternals;
+    if (typeof defaultApi.fromServiceUrl === "function") {
+      scopedApi = defaultApi.fromServiceUrl({ serviceUrl });
+    } else {
+      const ApiClient = defaultApi.constructor as new (
+        serviceUrl: string,
+        http: unknown,
+        settings?: unknown,
+      ) => TeamsApiClientInternals;
+      scopedApi = new ApiClient(
+        serviceUrl,
+        defaultApi.http,
+        defaultApi._apiClientSettings,
+      );
+    }
     return await apiScope.run(scopedApi, operation);
   };
   const withThreadServiceUrl = async <T>(

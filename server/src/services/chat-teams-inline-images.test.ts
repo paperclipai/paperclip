@@ -365,9 +365,14 @@ function persistence(): ChatSdkStatePersistence {
 describe("Teams inline images through pinned runtime/App HTTP", () => {
   const runtimes: ChatSdkEndpointRuntime[] = [];
   afterEach(async () => {
-    await Promise.all(runtimes.splice(0).map((runtime) => runtime.shutdown()));
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
+    try {
+      await Promise.all(
+        runtimes.splice(0).map((runtime) => runtime.shutdown()),
+      );
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
   });
   async function harness() {
     const network = vi.fn(async () => {
@@ -395,18 +400,14 @@ describe("Teams inline images through pinned runtime/App HTTP", () => {
     await runtime.initialize();
     const app = (
       runtime.getProviderAdapter() as unknown as {
-        app: {
-          api: { serviceUrl: string };
-          activitySender: {
-            client: {
-              post(url: string, data: unknown): Promise<{ data: unknown }>;
-            };
-          };
-        };
+        app: { api: { serviceUrl: string; http: object } };
       }
     ).app;
+    const http = Object.getPrototypeOf(app.api.http) as {
+      post(url: string, data: unknown): Promise<{ data: unknown }>;
+    };
     const post = vi
-      .spyOn(app.activitySender.client, "post")
+      .spyOn(http, "post")
       .mockResolvedValue({ data: { id: "image-receipt-1" } });
     return { runtime, app, post, network };
   }
