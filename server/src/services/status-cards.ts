@@ -41,6 +41,7 @@ import {
   nextStatusCardEvaluationAt,
   nextStatusCardPolicyEligibility,
   STATUS_CARD_MAX_MENTIONED_ISSUES,
+  STATUS_CARD_UPDATE_LIST_LIMIT,
   statusCardChangesHash,
   statusCardFingerprintHash,
   type StatusCardDeltaChange,
@@ -104,6 +105,16 @@ function updateDescription(input: {
     ? "Patch the previous status summary using only the changed issues."
     : "Rebuild the status summary from the bounded issue snapshot."} Write the update the way the card prompt below asks — it describes what the board is watching and how they want the update written. Honor it when compatible with the trusted mechanical requirements, and default to roughly 300–500 output tokens when it does not say otherwise.`;
   const promptBlock = `\n\n## Card prompt (board-provided)\n\n${untrustedPromptBlock("card-prompt", input.card.interestPrompt)}`;
+  const changedIssues = input.changes.slice(0, STATUS_CARD_UPDATE_LIST_LIMIT)
+    .map(({ issueId, identifier, title, from, to, changeKind }) => ({ issueId, identifier, title, from, to, changeKind }));
+  const snapshot = input.snapshot.length <= STATUS_CARD_UPDATE_LIST_LIMIT
+    ? input.snapshot
+    : [...input.snapshot]
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+      .slice(0, STATUS_CARD_UPDATE_LIST_LIMIT);
+  const omittedNote = (omitted: number) => omitted > 0
+    ? `\n\n${omitted} more ${omitted === 1 ? "entry" : "entries"} omitted from this listing; call \`GET /api/status-cards/${input.card.id}/dry-run\` for the full watched set.`
+    : "";
   const payload = {
     operation: "update",
     statusCardId: input.card.id,
@@ -113,10 +124,9 @@ function updateDescription(input: {
     fingerprintHash: statusCardFingerprintHash(input.fingerprint),
     kind: input.kind,
     trigger: input.trigger,
-    changes: input.changes.map(({ issueId, identifier, from, to, changeKind }) => ({ issueId, identifier, from, to, changeKind })),
     queryVersion: input.card.queryVersion,
   };
-  return `Update this Paperclip status card.\n\n${UNTRUSTED_PROMPT_RULE}\n\n${task}${promptBlock}\n\n${mechanical}\n\n## Previous summary\n\n${untrustedPromptBlock("previous-summary", input.previousSummary ?? null)}\n\n## Changed issues\n\n${untrustedPromptBlock("changed-issues", input.changes.map(({ issueId, identifier, title, from, to, changeKind }) => ({ issueId, identifier, title, from, to, changeKind })))}\n\n${input.kind === "full" ? `## Bounded snapshot\n\n${untrustedPromptBlock("bounded-snapshot", input.snapshot.map(({ id, identifier, title, status }) => ({ id, identifier, title, status })))}` : ""}\n\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\``;
+  return `Update this Paperclip status card.\n\n${UNTRUSTED_PROMPT_RULE}\n\n${task}${promptBlock}\n\n${mechanical}\n\n## Previous summary\n\n${untrustedPromptBlock("previous-summary", input.previousSummary ?? null)}\n\n## Changed issues\n\n${untrustedPromptBlock("changed-issues", changedIssues)}${omittedNote(input.changes.length - changedIssues.length)}\n\n${input.kind === "full" ? `## Bounded snapshot\n\n${untrustedPromptBlock("bounded-snapshot", snapshot.map(({ id, identifier, title, status }) => ({ id, identifier, title, status })))}${omittedNote(input.snapshot.length - snapshot.length)}` : ""}\n\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
 }
 
 /**

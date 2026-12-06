@@ -1526,4 +1526,67 @@ describeEmbeddedPostgres("status card routes", () => {
       expect.objectContaining({ kind: "compile", queryVersion: 2 }),
     ]));
   });
+
+  it("bounds the generation task description when the watched set is large", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const service = statusCardService(db);
+
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Every open task" });
+    expect(created.status).toBe(201);
+
+    const watched = await db.insert(issues).values(
+      Array.from({ length: 120 }, (_, index) => ({
+        companyId: company.id,
+        title: `Watched task ${index}`,
+        status: "todo" as const,
+        priority: "medium" as const,
+      })),
+    ).returning();
+    expect(watched).toHaveLength(120);
+
+    const pagedQuery = (offset: number) => ({
+      scope: "issues",
+      status: ["todo"],
+      sort: "updated",
+      limit: 50,
+      offset,
+    });
+    await db.update(statusCards).set({
+      queries: [pagedQuery(0), pagedQuery(50), pagedQuery(100)] as typeof created.body.queries,
+      state: "active",
+      queryVersion: 1,
+      generatingIssueId: null,
+    }).where(eq(statusCards.id, created.body.id));
+
+    const refresh = await service.requestRefresh(created.body.id, {
+      full: true,
+      actor: { agentId: null, userId: "board-user" },
+    });
+    expect(refresh).toMatchObject({ kind: "full", enqueued: true });
+    const generation = await db.select().from(issues)
+      .where(eq(issues.id, refresh.generatingIssue!.id)).then((rows) => rows[0]!);
+    const description = generation.description!;
+
+    const payloadMatch = description.match(/```json\n([\s\S]*?)\n```/);
+    expect(payloadMatch).not.toBeNull();
+    const payload = JSON.parse(payloadMatch![1]!) as Record<string, unknown>;
+    expect(payload.operation).toBe("update");
+    expect(payload.generationIssueId).toBe(generation.id);
+    expect(payload.changes).toBeUndefined();
+    expect(Object.keys(payload.fingerprint as Record<string, unknown>)).toHaveLength(120);
+    expect(typeof payload.fingerprintHash).toBe("string");
+
+    expect(description.match(/more entries omitted/g)).toHaveLength(2);
+    expect(description).toContain("20 more entries omitted");
+    const untrustedBlock = (name: string) => description
+      .split(`<untrusted-data name="${name}">`)[1]?.split("</untrusted-data>")[0] ?? "";
+    expect(untrustedBlock("bounded-snapshot").match(/"identifier"/g)!.length).toBeLessThanOrEqual(100);
+    expect(untrustedBlock("changed-issues").match(/"issueId"/g)!.length).toBeLessThanOrEqual(100);
+    expect(Buffer.byteLength(description)).toBeLessThan(100 * 1024);
+  });
 });
