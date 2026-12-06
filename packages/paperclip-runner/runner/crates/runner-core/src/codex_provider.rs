@@ -221,6 +221,8 @@ struct ProviderCompletionContract {
     criterion_ids: Vec<String>,
 }
 
+pub(crate) struct PreparedRunAttachment(Option<ProviderCompletionContract>);
+
 /// Whether a warm run attachment may keep the live provider process.
 ///
 /// The completion contract is run-scoped and changes with each follow-up.
@@ -1546,12 +1548,12 @@ impl CodexProvider {
         self.durable_tool_call_replays = true;
     }
 
-    pub(crate) fn attach_run_in_place(
+    pub(crate) fn prepare_run_attachment(
         &mut self,
         authorized_tools: impl IntoIterator<Item = AuthorizedTool>,
         completion_contract: Option<(&str, &[String])>,
         accounting: &mut Vec<(String, Value)>,
-    ) -> Result<bool, LocalRunnerError> {
+    ) -> Result<Option<PreparedRunAttachment>, LocalRunnerError> {
         let authorized_tools = authorized_tools.into_iter().collect::<Vec<_>>();
         let completion_contract =
             completion_contract.map(|(revision, criterion_ids)| ProviderCompletionContract {
@@ -1564,16 +1566,11 @@ impl CodexProvider {
             self.completion_contract.as_ref(),
             completion_contract.as_ref(),
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         let (tail, result) = self.drain_completed_turn_tail_for_warm_attachment();
         accounting.extend(tail);
         result?;
-        if !accounting.is_empty() {
-            return Err(LocalRunnerError::invalid(
-                "Codex warm run attachment requires pending accounting reconciliation",
-            ));
-        }
         let blockers = self.warm_run_attachment_blockers()?;
         if !blockers.is_empty() {
             return Err(LocalRunnerError::invalid(
@@ -1583,6 +1580,10 @@ impl CodexProvider {
                 ),
             ));
         }
+        Ok(Some(PreparedRunAttachment(completion_contract)))
+    }
+
+    pub(crate) fn finish_run_attachment(&mut self, attachment: PreparedRunAttachment) {
         // The provider process and its thread remain authoritative. Exact
         // settled-turn identities stay in memory so delayed output from an
         // earlier run cannot be accepted as the next turn. A changed semantic
@@ -1592,8 +1593,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.expected_shutdown = false;
-        self.completion_contract = completion_contract;
-        Ok(true)
+        self.completion_contract = attachment.0;
     }
 
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
@@ -1624,25 +1624,26 @@ impl CodexProvider {
             let mut quiet_since: Option<std::time::Instant> = None;
             let mut drained = 0usize;
             loop {
-                if std::time::Instant::now() >= deadline {
+                let now = std::time::Instant::now();
+                if now >= deadline {
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
                     ));
                 }
-                match self.poll()? {
+                let mut consumed_frame = false;
+                let event = self.poll_with_control(true, &mut consumed_frame)?;
+                if consumed_frame {
+                    drained = drained.saturating_add(1);
+                    if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                        return Err(LocalRunnerError::invalid(
+                            "Codex warm run attachment tail exceeded its bounded frame limit",
+                        ));
+                    }
+                }
+                match event {
                     Some(CodexProviderEvent::Notification { method, params }) => {
-                        quiet_since = None;
-                        drained = drained.saturating_add(1);
-                        if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
-                            return Err(LocalRunnerError::invalid(
-                                "Codex warm run attachment tail exceeded its bounded frame limit",
-                            ));
-                        }
                         let names_other_turn = notification_turn_id(&params)
                             .is_some_and(|turn_id| turn_id != completed_turn_id);
-                        // A notification about the settled turn is history. Only
-                        // a new turn means something is live; a provider request
-                        // or process exit has its own fail-closed arm below.
                         if names_other_turn || method == "turn/started" {
                             return Err(LocalRunnerError::invalid(format!(
                                 "Codex warm run attachment observed unsafe post-terminal provider method {}",
@@ -1657,8 +1658,10 @@ impl CodexProvider {
                                 | "thread/goal/cleared"
                         ) {
                             accounting.push((method, params));
+                            quiet_since.get_or_insert(now);
                             continue;
                         }
+                        quiet_since = None;
                         if let Some(frame_id) = self.take_provider_trace_frame_id() {
                             self.record_provider_trace_interpretation(
                             frame_id,
@@ -1704,6 +1707,7 @@ impl CodexProvider {
                             "Codex exited while quiescing for warm run attachment",
                         ));
                     }
+                    None if consumed_frame => quiet_since = None,
                     None => {
                         let now = std::time::Instant::now();
                         let quiet_start = quiet_since.get_or_insert(now);
@@ -2830,13 +2834,13 @@ impl CodexProvider {
     }
 
     pub fn poll(&mut self) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
-        self.poll_with_control(true)
+        self.poll_with_control(true, &mut false)
     }
 
     pub(crate) fn poll_disconnected(
         &mut self,
     ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
-        self.poll_with_control(false)
+        self.poll_with_control(false, &mut false)
     }
 
     fn disconnected_message_is_passive(&self, message: &Value) -> bool {
@@ -2875,6 +2879,7 @@ impl CodexProvider {
     fn poll_with_control(
         &mut self,
         allow_control: bool,
+        consumed_frame: &mut bool,
     ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
         if !allow_control
             && (self.quarantined
@@ -2988,6 +2993,7 @@ impl CodexProvider {
             })?;
             (message, trace_frame_id)
         };
+        *consumed_frame = true;
         if !allow_control && !self.disconnected_message_is_passive(&message) {
             let bytes = json_size(&message, "buffered Codex provider message")?;
             self.pending_message_bytes =
@@ -5734,7 +5740,7 @@ done
                 let tools = provider.authorized_tools.clone();
                 let contract = provider.completion_contract.clone();
                 let result = provider
-                    .attach_run_in_place(
+                    .prepare_run_attachment(
                         tools,
                         contract.as_ref().map(|contract| {
                             (
