@@ -56,6 +56,7 @@ export function createPiJsonlParser() {
     else missingCost = true;
   }
   let currentToolCall: { toolCallId: string; toolName: string; args: unknown } | null = null;
+  let retryErrorCheckpoint: number | null = null;
 
   return (stdout: string) => {
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -104,12 +105,20 @@ export function createPiJsonlParser() {
         continue;
       }
 
+      if (eventType === "auto_retry_start") {
+        retryErrorCheckpoint = result.errors.length;
+        continue;
+      }
+
       if (eventType === "auto_retry_end") {
         const succeeded = event.success === true;
-        if (!succeeded) {
+        if (succeeded) {
+          if (retryErrorCheckpoint !== null) result.errors.length = retryErrorCheckpoint;
+        } else {
           const finalError = asString(event.finalError, "").trim();
           result.errors.push(finalError || "Pi exhausted automatic retries without producing a response.");
         }
+        retryErrorCheckpoint = null;
         continue;
       }
 
