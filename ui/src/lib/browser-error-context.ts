@@ -29,7 +29,6 @@ export function readBrowserErrorState() {
     ready_state?: "loading" | "interactive" | "complete";
     visibility_state?: "visible" | "hidden";
     translation_marker?: boolean;
-    /** The page has a `<font>` element; React never renders one, translators do. */
     translation_wrapper?: boolean;
     automation?: boolean;
   } = {};

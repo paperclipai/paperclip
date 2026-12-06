@@ -7,8 +7,6 @@ import { startTranslationDomGuard } from "./translation-dom-guard";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-// Chrome marks `<html>` while it translates; Microsoft Edge's translator adds
-// the same kind of `<font>` wrappers without that marker.
 function translateTextNode(textNode: Text, translated: string, { marker = true } = {}) {
   if (marker) document.documentElement.classList.add("translated-ltr");
   const font = document.createElement("font");
@@ -61,7 +59,6 @@ function Toggle({ show }: { show: boolean }) {
   return <p>{show ? <i>new</i> : null}{"Running"}</p>;
 }
 
-/** An issue mention: its status glyph mounts before the identifier text. */
 function IssueMention({ loaded }: { loaded: boolean }) {
   return <a href="/issues/PAP-1">{loaded ? <svg aria-hidden /> : null}{"PAP-1"}</a>;
 }

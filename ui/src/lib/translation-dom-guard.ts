@@ -17,12 +17,6 @@ function isTranslationWrapper(node: Node | null | undefined): node is Element {
   return !!node && node.nodeType === Node.ELEMENT_NODE && (node as Element).localName === "font";
 }
 
-/**
- * True when `child` is inside `parent` with a translation `<font>` wrapper
- * between them. React never renders `<font>`, so the wrapper is evidence that
- * a page translator moved the node even when it did not mark `<html>` (for
- * example, Microsoft Edge's translator).
- */
 function wrappedByTranslation(parent: Node, child: Node): boolean {
   let wrapped = false;
   for (let current = child.parentNode; current; current = current.parentNode) {
@@ -86,10 +80,6 @@ export function startTranslationDomGuard(): () => void {
     return replacement && replacement.parentNode === parent ? replacement : null;
   };
 
-  // A mismatched call would throw. The guard handles it when the page carries
-  // the translation marker, or when the DOM itself shows that a translator
-  // moved the node: an observed `<font>` replacement or wrapper. Translators
-  // that do not mark `<html>` leave that evidence without the marker.
   proto.removeChild = function removeChild<T extends Node>(this: Node, child: T): T {
     if (child && child.parentNode !== this) {
       if (child.parentNode === null) {
