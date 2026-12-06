@@ -3109,6 +3109,46 @@
       "reviewedAt": "2026-12-04",
       "liveProof": "not-run",
       "evidenceLimit": "Public MCP and OAuth metadata and local non-registering preflight verified. mcp:publish and mcp:spend are intentionally withheld from default OAuth scopes so external publishing and ad spend stay opt-in. No live Okara account token, tool discovery, or governed write run was completed in this change."
+    },
+    {
+      "app": "basicdeploy",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "email",
+        "profile",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "18 MCP actions on the signed-in account. Reads: list_containers, get_container, get_logs, get_account, whoami, get_kafka, get_docs. Writes: create_container, set_always_on, wake_container, sleep_container, share_container (emails the recipient), create_topic, deploy_app (local archive path only; not usable remotely). Destructive: exec_command (arbitrary shell inside a container), delete_container (removes the container with its database and storage), purge_topic, delete_topic. Scopes do not narrow actions; access equals the BasicDeploy account.",
+      "evidence": [
+        "https://mcp.basicdeploy.com/.well-known/oauth-protected-resource/mcp",
+        "https://auth.basicdeploy.com/realms/basicdeploy/.well-known/openid-configuration",
+        "https://basicdeploy.com/docs#mcp",
+        "https://basicdeploy.com/llms.txt"
+      ],
+      "reviewedAt": "2026-12-05",
+      "liveProof": "Self-hosted Paperclip 2026.1202.0, 2026-12-05, dedicated Free test account: DCR registration, Keycloak sign-in, 18-tool catalog (7 read, 7 write, 4 destructive), whoami, an agent run that created a container, ran a shell command, served a page on the public URL and deleted the container, Ask-first approval on delete_container (held, board-approved, executed once), revoke (fails closed) and reconnect (same connection, whoami OK). No access token, refresh token or client secret found in connection, audit, activity, catalog, invocation, approval or comment data or server logs.",
+      "evidenceLimit": "Not run: cancel and resume mid-flow, forced refresh-token rotation, denied-execution cases. On the generic MCP path the gallery finish step reset an operator Ask-first policy on reconnect; this definition's Ask-first defaults cover that path."
+    },
+    {
+      "app": "basicdeploy",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Same 18 MCP actions as the OAuth method. BasicDeploy API keys are not scoped; a key has the full access of the account that created it, including exec_command, share_container and delete_container.",
+      "evidence": [
+        "https://basicdeploy.com/docs#keys",
+        "https://basicdeploy.com/llms.txt"
+      ],
+      "reviewedAt": "2026-12-05",
+      "liveProof": "Self-hosted Paperclip 2026.1202.0, 2026-12-05: key saved in the vault (plaintext absent from config, audit, activity, catalog and logs), 18 tools, whoami, the same create/exec/public URL/delete agent run, and revocation: after the key was deleted in BasicDeploy the next tool call failed with an authentication error.",
+      "evidenceLimit": "An invalid or revoked key is rejected per tool call (isError, upstream HTTP 401), not with a transport-level 401 on /mcp, so the connection still shows ready until a tool runs. Not run: reconnect with a new key, denied-execution cases.",
+      "keyPermissions": "Create a key at basicdeploy.com/api-keys. Keys are not scoped and act with the full access of the account that created it. Use a dedicated account for agent work and revoke the key in BasicDeploy when it is no longer needed. Paperclip cannot narrow a key's permissions."
     }
   ]
 }

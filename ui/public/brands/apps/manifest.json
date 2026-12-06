@@ -57,6 +57,12 @@
       "darkAsset": "/brands/apps/aws-dark.svg"
     },
     {
+      "slug": "basicdeploy",
+      "provider": "BasicDeploy",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/basicdeploy.svg"
+    },
+    {
       "slug": "bedrock",
       "provider": "Amazon Bedrock",
       "catalogVisible": true,

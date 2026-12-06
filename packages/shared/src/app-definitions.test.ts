@@ -28,6 +28,7 @@ import {
   SELF_SERVE_MCP_CANDIDATES,
   SELF_SERVE_MCP_RESEARCH,
 } from "./self-serve-mcp-research.js";
+import { reviewedToolRisk } from "./plugin-apps.js";
 import { aiConnectionRouterAppDefinition } from "./ai-connection-router.js";
 import { aiConnectionCatalogSlug, aiProviderSetupPreset } from "./ai-provider-routing.js";
 import { appDefinitionSchema, appDefinitionsSchema } from "./validators/app-definition.js";
@@ -843,6 +844,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "enterpret" ||
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
+          app.slug === "basicdeploy" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -953,7 +955,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1807,5 +1809,55 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
     });
+  });
+});
+
+describe("BasicDeploy first-class remote MCP connector", () => {
+  it("registers DCR browser sign-in through protected-resource metadata and a Bearer API key, both S4", () => {
+    const basicdeploy = getConnectableAppDefinition("basicdeploy");
+    expect(basicdeploy).toBeDefined();
+    expect(basicdeploy!.name).toBe("BasicDeploy");
+    expect(basicdeploy!.branding).toEqual({ logoUrl: "/brands/apps/basicdeploy.svg" });
+    expect(getAppDefinitionForUrl("https://mcp.basicdeploy.com/mcp")?.slug).toBe("basicdeploy");
+    expect(basicdeploy!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+
+    expect(basicdeploy!.methods.find((method) => method.key === "mcp-oauth")).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: {
+        serverUrl: "https://mcp.basicdeploy.com/mcp",
+        discoveryUrl: "https://mcp.basicdeploy.com/.well-known/oauth-protected-resource/mcp",
+      },
+      riskTier: "S4",
+    });
+
+    const apiKey = basicdeploy!.methods.find((method) => method.key === "mcp-api-key");
+    expect(apiKey).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+      riskTier: "S4",
+    });
+    expect(apiKey!.credentialFields?.every((field) => field.secret === true)).toBe(true);
+    expect(basicdeploy!.agentInstructions?.text.length).toBeLessThanOrEqual(2000);
+  });
+
+  it("reviews all 18 tools, fails unlisted tools closed to write, and starts write and destructive actions on Ask first", () => {
+    const basicdeploy = getConnectableAppDefinition("basicdeploy")!;
+    const review = basicdeploy.reviewedTools!;
+    expect(review.quarantineNewEntries).toBe(true);
+    expect([review.read?.length, review.write?.length, review.destructive?.length]).toEqual([7, 7, 4]);
+    expect(reviewedToolRisk(review, { name: "list_containers" })).toBe("read");
+    expect(reviewedToolRisk(review, { name: "create_container" })).toBe("write");
+    expect(reviewedToolRisk(review, { name: "exec_command" })).toBe("destructive");
+    expect(reviewedToolRisk(review, { name: "delete_container" })).toBe("destructive");
+    expect(reviewedToolRisk(review, { name: "some_future_tool" })).toBe("write");
+    for (const methodKey of ["mcp-oauth", "mcp-api-key"]) {
+      expect(recommendedDefaultsForApp(basicdeploy, methodKey)).toEqual({
+        access: "all_agents",
+        askFirstRiskLevels: ["write", "destructive"],
+      });
+    }
   });
 });

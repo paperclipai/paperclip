@@ -29,6 +29,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "linkedin",
   "okara",
   "spreadjam",
+  "basicdeploy",
   "google-sheets",
   "context7",
   "shopify",
@@ -313,9 +314,12 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
   // workspace role (including publishing, credit-spending, billing allocation,
   // and delete actions), and Okara's mcp:write scope allows mutations across
-  // all accessible projects. Start write and destructive actions on Ask first
-  // on new connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara") {
+  // all accessible projects. BasicDeploy sign-ins and API keys carry the full
+  // account (shell execution in public containers, email sharing, deletion of
+  // containers with their database and storage). Start write and destructive
+  // actions on Ask first on new connections while keeping read actions
+  // immediately usable.
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "basicdeploy") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
