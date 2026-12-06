@@ -41,7 +41,7 @@ import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
-import { captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
@@ -264,6 +264,8 @@ type Binding = {
   /** Server-owned suppression for baseline evals; true never overrides operator opt-in. */
   connectorAssignments?: Pick<ConnectorAssignment, "tools">[];
   assignedMcpTools?: Awaited<ReturnType<typeof createAssignedMcpTools>>;
+  /** Server-derived from the pinned provider, never obtained from tool input. */
+  assignedToolResultPresentation?: "claude";
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
@@ -818,7 +820,7 @@ export class PaperclipRunnerToolAuthority {
       } catch (error) {
         throw formatAssignedToolGatewayError(error);
       }
-      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"));
+      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation);
     }
     if (isConnectorTool(call.tool)) {
       if (!(this.binding.connectorAssignments ?? []).some((assignment) => assignment.tools.some((tool) => tool.name === call.tool))) throw forbidden("Connector tool is not available to this run");
@@ -1677,16 +1679,18 @@ export class PaperclipRunnerToolAuthority {
     // This dedicated read grants only a saved result from this task. It remains
     // available without generic call_api and uses the same authenticated asset
     // route, range/UTF-8 decoding, and responsible-user checks as API reads.
+    const maxBytes = this.binding.assignedToolResultPresentation === "claude"
+      ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
     const { operationId, ...response } = await executeRunnerApi({
       operationId: "GET /api/assets/{assetId}/content",
       pathParams: { assetId: input.artifactId },
       responseText: { offsetBytes: input.offsetBytes },
     }, { ...this.binding, workMode: context.issue.workMode }, {
-      apiUrl, token, beforeDispatch: authorize, responseTextPageBytes: RUNNER_TOOL_RESULT_MAX_BYTES,
+      apiUrl, token, beforeDispatch: authorize, responseTextPageBytes: maxBytes,
       readFile: async () => { throw new Error("Saved result reads cannot upload files"); },
       saveResponse: async () => { throw new Error("Saved result reads cannot create assets"); },
     });
-    return fitRunnerToolResultPage({ ...response, apiOperationId: operationId });
+    return fitRunnerToolResultPage({ ...response, apiOperationId: operationId }, maxBytes);
   }
 
   #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool", caseId?: string): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
