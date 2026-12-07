@@ -22,6 +22,7 @@ import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePref
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
+import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
 import {
@@ -4924,6 +4925,24 @@ registry.registerPath({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/issues/pull-request-work-products",
+  tags: ["issues"],
+  summary: "List registered pull request work products for multiple issues",
+  description: "Pass one to 100 comma-separated issue UUIDs in issueIds. Returns { workProductsByIssueId }, keyed by readable issue UUID, with an empty array for readable issues without a registered pull request. Omits missing and unreadable issues. Returns saved work products without refreshing GitHub.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: pullRequestWorkProductsQuerySchema,
+  },
+  responses: {
+    200: r.ok(z.object({ workProductsByIssueId: z.record(z.string(), z.array(z.looseObject({}))) })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
   },
 });
 
