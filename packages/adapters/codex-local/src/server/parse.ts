@@ -23,6 +23,7 @@ const MONTH_NAMES = [
 // path as the model wording.
 const CODEX_USAGE_LIMIT_SUBSCRIPTION_RE =
   /you(?:'|’)ve hit your usage limit\.[^\n]*?\btry again at\s+([^.!\n]+)(?:[.!]|\n|$)/i;
+const MAX_DATED_RETRY_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 const CODEX_PROVIDER_QUOTA_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit|model (?:is )?at capacity|at capacity for this model|capacity limit)/i;
 const CODEX_REFRESH_TOKEN_REUSED_RE =
@@ -338,7 +339,7 @@ export function extractCodexRetryNotBefore(input: {
 }, now = new Date()): Date | null {
   const haystack = buildCodexErrorHaystack(input);
   const datedMatch = haystack.match(CODEX_USAGE_LIMIT_DATED_RE);
-  if (datedMatch) return parseLocalDateTime(datedMatch);
+  if (datedMatch) return parseLocalDateTime(datedMatch, now);
 
   const usageLimitMatch =
     haystack.match(CODEX_USAGE_LIMIT_RE) ??
@@ -347,7 +348,7 @@ export function extractCodexRetryNotBefore(input: {
   return parseLocalClockTime(usageLimitMatch[1] ?? "", now);
 }
 
-function parseLocalDateTime(match: RegExpMatchArray): Date | null {
+function parseLocalDateTime(match: RegExpMatchArray, now: Date): Date | null {
   const monthText = (match[1] ?? "").toLowerCase();
   const month = MONTH_NAMES.findIndex((name) =>
     monthText === name || monthText === name.slice(0, 3) || (name === "september" && monthText === "sept"),
@@ -366,6 +367,8 @@ function parseLocalDateTime(match: RegExpMatchArray): Date | null {
     retryAt.getHours() !== hour24 ||
     retryAt.getMinutes() !== minute
   ) return null;
+  const aheadMs = retryAt.getTime() - now.getTime();
+  if (aheadMs <= 0 || aheadMs > MAX_DATED_RETRY_WINDOW_MS) return null;
   return retryAt;
 }
 
