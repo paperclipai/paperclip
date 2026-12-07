@@ -6726,7 +6726,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    this.#carriedCommandCount = core.store.state.commands.length;
+    this.#carriedCommandCount = Math.max(
+      core.store.state.compactedThroughControllerSeq ?? 0,
+      core.store.state.commands.at(-1)?.controllerSeq ?? 0,
+    );
     // Externally launched runners own their state directory (for example in a
     // Daytona sandbox). Do not create an empty controller-side placeholder:
     // prior-run authority checks must be able to distinguish absent remote
@@ -7312,7 +7315,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before reattaching the live runner`);
       }
     }
-    this.#carriedCommandCount = core.store.state.commands.length;
+    this.#carriedCommandCount = Math.max(
+      core.store.state.compactedThroughControllerSeq ?? 0,
+      core.store.state.commands.at(-1)?.controllerSeq ?? 0,
+    );
     // Reusing resources still requires current environment authorization. The
     // optional hook avoids re-preparation after controller storage is lost.
     // Existing consumers retain the preparation callback's authorization path.

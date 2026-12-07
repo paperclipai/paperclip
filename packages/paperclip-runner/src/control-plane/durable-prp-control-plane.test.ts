@@ -202,6 +202,337 @@ it("checkpoints a retired session whose work filled the command journal", async 
   }
 });
 
+function writePreviousReleaseUncompactedState(
+  stateDirectory: string,
+  commands: Array<{ type: string; commandId: string; payload?: Record<string, unknown>; status?: "completed" | "failed" | "indeterminate" }>,
+  options?: { committedEvents?: Array<Record<string, unknown>>; ackedSourceSeq?: number },
+): void {
+  const now = new Date().toISOString();
+  const builtCommands = commands.map((entry, index) => {
+    const controllerSeq = index + 1;
+    const status = entry.status ?? "completed";
+    return {
+      schema: "paperclip.prp.command.v1",
+      commandId: entry.commandId,
+      controllerSeq,
+      type: entry.type,
+      issuedAt: now,
+      payload: entry.payload ?? {},
+      status,
+      result: {
+        commandId: entry.commandId,
+        commandType: entry.type,
+        controllerSeq,
+        status,
+        result: { ok: status === "completed" },
+      },
+    };
+  });
+  const commandDeliveryCounts = Object.fromEntries(
+    builtCommands.map(command => [command.commandId, 1]),
+  );
+  // Previous-release v2 control-plane-state.json shape (no compactedThroughControllerSeq field).
+  const state = {
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    identity,
+    tickets: {},
+    leases: {},
+    commands: builtCommands,
+    committedEvents: options?.committedEvents ?? [],
+    ackedSourceSeq: options?.ackedSourceSeq ?? 0,
+    connectionCount: 1,
+    commandDeliveryCounts,
+    replayDeliveries: 0,
+    duplicateCommandResults: 0,
+    freshBootstraps: 1,
+    malformedFrames: 0,
+    lastLeaseId: null,
+    lastLeaseExpiresAt: null,
+  };
+  const filePath = resolve(stateDirectory, "control-plane-state.json");
+  chmodSync(stateDirectory, 0o700);
+  writeFileSync(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+it("upgrades previous-release uncompacted state past 500 commands, preserves cleanup anchors, and reconnects an active Runner across mid-run restart", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-"));
+  const checkpointRoot = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-ckpt-"));
+  const restoredRoot = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-restored-"));
+  const initialCommands = [
+    { type: "run.prepare", commandId: "cmd_prepare", payload: { completionContractId: "contract-1" } },
+    { type: "session.open", commandId: "cmd_open" },
+    { type: "turn.start", commandId: "cmd_turn_1", payload: { text: "initial turn" } },
+    ...Array.from({ length: 497 }, (_, index) => ({
+      type: "semantic_tool.result",
+      commandId: `cmd_tool_${index + 1}`,
+      payload: { callId: `call-${index + 1}`, result: { ok: true }, isError: false },
+    })),
+  ];
+  writePreviousReleaseUncompactedState(root, initialCommands);
+  writePreviousReleaseUncompactedState(checkpointRoot, initialCommands);
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const ckptCore = new DurablePrpControlPlane({ stateDirectory: checkpointRoot, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  let fromCheckpoint: DurablePrpControlPlane | undefined;
+  let client: AuthenticatedClient | null = null;
+  let reconnected: AuthenticatedClient | null = null;
+  const checkpoints: DurablePrpCheckpoint[] = [];
+  try {
+    ckptCore.setCheckpointPersistence(async value => { checkpoints.push(value); });
+    await ckptCore.flushCheckpoint();
+    expect(core.store.state.commands).toHaveLength(500);
+
+    // Connect an active Runner on the upgraded controller before crossing the 500-command boundary.
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const leaseToken = client.leaseToken!;
+    expect(leaseToken).toBeTruthy();
+
+    // Queuing more work must compact the oldest evictable settled commands instead of throwing command_journal_full.
+    const next1 = core.queueCommand("semantic_tool.result", { callId: "call-498", result: { ok: true }, isError: false }, "cmd_tool_498");
+    const next2 = core.queueCommand("session.snapshot", {}, "cmd_snapshot_502");
+    expect(next1.controllerSeq).toBe(501);
+    expect(next2.controllerSeq).toBe(502);
+    expect(core.store.state.commands).toHaveLength(500);
+    // Both run.prepare (retained cleanup evidence) and latest completed turn.start anchors must stay in the journal.
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_prepare")).toBe(true);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_turn_1")).toBe(true);
+    // Oldest non-anchor settled commands (session.open at seq 2 and cmd_tool_1 at seq 4) were compacted.
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_open")).toBe(false);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_tool_1")).toBe(false);
+    expect(core.store.state.commandDeliveryCounts["cmd_open"]).toBeUndefined();
+    expect(core.store.state.commandDeliveryCounts["cmd_tool_1"]).toBeUndefined();
+
+    // Mid-run restart while compacted-journal commands 501 and 502 are pending: reconnect the active Runner using its lease.
+    client.socket.destroy();
+    client = null;
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.store.state.commands).toHaveLength(500);
+    await reopened.start();
+    reconnected = (await authenticate(reopened, leaseToken))!;
+    expect(reconnected.welcome.payload).toMatchObject({
+      pendingCommands: [
+        expect.objectContaining({ commandId: "cmd_tool_498", controllerSeq: 501 }),
+        expect.objectContaining({ commandId: "cmd_snapshot_502", controllerSeq: 502 }),
+      ],
+    });
+    const next3 = reopened.queueCommand("session.snapshot", {}, "cmd_snapshot_503");
+    expect(next3.controllerSeq).toBe(503);
+    expect(reopened.store.state.commands).toHaveLength(500);
+
+    // Checkpoint round-trip: evicted commands appear in removedRecords and restored checkpoint opens cleanly.
+    ckptCore.queueCommand("semantic_tool.result", { callId: "call-498", result: { ok: true }, isError: false }, "cmd_tool_498");
+    ckptCore.queueCommand("session.snapshot", {}, "cmd_snapshot_502");
+    await ckptCore.flushCheckpoint();
+    const latest = checkpoints.at(-1)!;
+    expect(latest.removedRecords).toEqual(expect.arrayContaining(["command:2", "command:4"]));
+    const decoded = decodeDurablePrpCheckpoint(latest.records);
+    expect([...decoded.records.keys()].filter(key => key.startsWith("command:"))).toHaveLength(500);
+
+    decoded.restoreSessionDirectory(restoredRoot);
+    fromCheckpoint = new DurablePrpControlPlane({
+      stateDirectory: resolve(restoredRoot, "control-plane"),
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    expect(fromCheckpoint.store.state.commands).toHaveLength(500);
+    expect(fromCheckpoint.store.state.commands.at(-1)?.controllerSeq).toBe(502);
+    expect(fromCheckpoint.store.state.commands.some(command => command.commandId === "cmd_prepare")).toBe(true);
+  } finally {
+    reconnected?.socket.destroy();
+    client?.socket.destroy();
+    await fromCheckpoint?.stop();
+    await reopened?.stop();
+    await ckptCore.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(checkpointRoot, { recursive: true, force: true });
+    rmSync(restoredRoot, { recursive: true, force: true });
+  }
+});
+
+it("evicts paired settled semantic_tool.input events, does not repeat compacted inputs during recovery, and keeps unsettled ones", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-semantic-pair-"));
+  const unsettledCallId = "call-unsettled-1";
+  const settledCallId = "call-paired-1";
+  const settledCommandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${settledCallId}`).digest("hex").slice(0, 32)}`;
+  const correlation = {
+    runId: identity.runId,
+    normalizedSessionId: identity.normalizedSessionId,
+    turnId: identity.turnId,
+    itemId: identity.itemId,
+  };
+  const input = { query: "test" };
+  const inputDigest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const unsettledEventId = `${identity.runnerInstanceId}:${identity.runId}:1`;
+  const settledEventId = `${identity.runnerInstanceId}:${identity.runId}:2`;
+  const makeInputEvent = (sourceSeq: number, sourceEventId: string, callId: string) => ({
+    sourceSeq,
+    sourceEventId,
+    eventType: "semantic_tool.input",
+    priority: 0,
+    envelope: {
+      payload: {
+        runId: identity.runId,
+        normalizedSessionId: identity.normalizedSessionId,
+        sourceEventId,
+        eventType: "semantic_tool.input",
+        itemId: identity.itemId,
+        payload: {
+          semantic_tool: {
+            callId,
+            operationId: "search_api",
+            input,
+            correlation,
+          },
+        },
+      },
+    },
+    deliveryCount: 1,
+    logicalEffectCount: 1,
+  });
+  writePreviousReleaseUncompactedState(
+    root,
+    [
+      {
+        type: "semantic_tool.result",
+        commandId: settledCommandId,
+        payload: {
+          callId: settledCallId,
+          operationId: "search_api",
+          sourceEventId: settledEventId,
+          sourceEventType: "semantic_tool.input",
+          correlation,
+          inputDigest,
+          result: { ok: true },
+          isError: false,
+        },
+      },
+      {
+        type: "semantic_tool.result",
+        commandId: "cmd_failed_tool",
+        status: "failed",
+        payload: { callId: "call-failed", result: { ok: false }, isError: true },
+      },
+      ...Array.from({ length: 498 }, (_, index) => ({
+        type: "semantic_tool.result",
+        commandId: `cmd_fill_${index + 1}`,
+        payload: { callId: `call-fill-${index + 1}`, result: { ok: true }, isError: false },
+      })),
+    ],
+    {
+      // Place the unsettled input BEFORE the settled input so recovering the unsettled input
+      // queues seq 501 and compacts the later settled input during the same recovery pass.
+      committedEvents: [
+        makeInputEvent(1, unsettledEventId, unsettledCallId),
+        makeInputEvent(2, settledEventId, settledCallId),
+      ],
+      ackedSourceSeq: 2,
+    },
+  );
+  const recoveredCallIds: string[] = [];
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root,
+    identity,
+    expectedRunnerVersion,
+    expectedRunnerDigest,
+    recoverSemanticToolInput: async (call) => {
+      recoveredCallIds.push(call.callId);
+      return { result: { ok: true }, isError: false };
+    },
+  });
+  try {
+    await core.recoverPendingSemanticInputs();
+    expect(recoveredCallIds).toEqual([unsettledCallId]);
+    // Compacting seq 1 evicted both settledCommandId and its paired settledEventId.
+    expect(core.store.state.commands.some(command => command.commandId === settledCommandId)).toBe(false);
+    expect(core.store.state.committedEvents.some(event => event.sourceEventId === settledEventId)).toBe(false);
+    // The failed semantic_tool.result must NOT be evicted even when another command is queued.
+    const next2 = core.queueCommand("session.snapshot", {}, "cmd_after_failed");
+    expect(next2.controllerSeq).toBe(502);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_failed_tool")).toBe(true);
+    expect(core.semanticToolResultsSettled()).toBe(false);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("resets command compaction state when rotating run identity", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-rotate-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let client: AuthenticatedClient | null = null;
+  try {
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const compacted = core.queueCommand("session.snapshot", {}, "cmd_snap_501", true);
+    expect(compacted.controllerSeq).toBe(501);
+    expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_snap_501", controllerSeq: 501 } });
+    sendSecure(client, {
+      protocol: "paperclip.runner",
+      version: 1,
+      kind: "command_result",
+      payload: {
+        commandId: "cmd_snap_501",
+        commandType: "session.snapshot",
+        controllerSeq: 501,
+        status: "completed",
+        result: { ok: true },
+      },
+    });
+    await vi.waitFor(() => expect(core.commandOutcome("cmd_snap_501")?.status).toBe("completed"));
+
+    core.rotateRunIdentity({ ...identity, runId: "run_rotated_after_compaction" });
+    const fresh = core.queueCommand("session.snapshot", {}, "cmd_fresh_1");
+    expect(fresh.controllerSeq).toBe(1);
+    expect(core.store.state.commands).toHaveLength(1);
+  } finally {
+    client?.socket.destroy();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("renumbers remaining pending commands monotonically when withdrawing terminal commands after compaction", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-withdraw-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    // Queue a terminal command followed by a pending non-terminal command past the 500 limit.
+    const suspend = core.queueCommand("runner.suspend", {}, "cmd_suspend_501");
+    const followUp = core.queueCommand("session.snapshot", {}, "cmd_snap_502");
+    expect(suspend.controllerSeq).toBe(501);
+    expect(followUp.controllerSeq).toBe(502);
+    expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+    expect(core.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+    expect(core.store.state.commands.at(-1)?.controllerSeq).toBe(501);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("keeps already-dispatching target work independent of predecessor completion", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-target-dispatch-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
