@@ -40,6 +40,16 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
     if (options.assertOwned && run.controllerBootId !== null
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt.getTime() <= Date.now())) return null;
     if (hasRequiredWorkspaceRecovery(run.resultJson)) return run;
+    // A terminal preparation that never changed its files has nothing to keep:
+    // hand the workspace on at its saved version instead of creating a restore hold.
+    if (!options.assertOwned) {
+      const { releaseUnchangedRemoteWorkspaceWriterById } = await import("../remote-workspaces.js");
+      if (await releaseUnchangedRemoteWorkspaceWriterById(tx, {
+        companyId: lease.companyId,
+        workspaceId: current.reference.workspaceId,
+        runId: run.id,
+      })) return null;
+    }
     return await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run,
       { workspaceRestoreFailure: "restore_failed" }, current.lease);
   });

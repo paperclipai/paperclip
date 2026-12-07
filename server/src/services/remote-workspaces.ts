@@ -795,7 +795,7 @@ async function settleSaveInvocation(input: { db: Db; workspace: Workspace; runId
  */
 export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
   workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
-  callerOwnsWriter?: boolean; wakeWaiters?: boolean;
+  callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; wakeWaiters?: boolean;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -805,7 +805,9 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
     eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId))).for("update", { skipLocked: true });
   if (!writer) return null;
   const proof = await proveRemoteWorkspaceUnchanged(tx as unknown as Db, { workspace, authority,
-    callerOwnsWriter: input.callerOwnsWriter, isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
+    callerOwnsWriter: input.callerOwnsWriter,
+    allowWithRequiredWorkspaceRecovery: input.allowWithRequiredWorkspaceRecovery,
+    isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
   if (!proof.proven) {
     logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");
     return null;
@@ -863,7 +865,7 @@ export async function saveRemoteWorkspace(input: {
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
       const released = replayed ? { authority: current } : current.writerRunId === input.runId
-        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true }) : null;
+        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true }) : null;
       if (released?.authority.snapshotId) {
         const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
