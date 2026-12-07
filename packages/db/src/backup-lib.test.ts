@@ -529,7 +529,7 @@ describe("runDatabaseBackup", () => {
       // while the backup waits on a_fixture, so the next query would run on a
       // new backend that the watchdog has never seen.
       process.env.PGMAX_LIFETIME = "1";
-      const releaseFirst = setTimeout(() => {
+      const releaseFirst = setTimeout(() => { // test-budget:allow-sleep: postgres.js max_lifetime is whole seconds on its own real timer; the lock must outlast the 1s lifetime
         void firstLock`ROLLBACK`.catch(() => {});
       }, 2_000);
       try {
