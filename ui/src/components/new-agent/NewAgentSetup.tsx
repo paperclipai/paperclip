@@ -510,6 +510,7 @@ function Setup({
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
+    planType: string | null | undefined = codexUsage.data?.planType,
   ): Record<string, unknown> {
     const values = {
       ...defaultCreateValues,
@@ -519,7 +520,7 @@ function Setup({
       model:
         model
         || (brandType === "codex_local"
-          ? resolveCodexLocalDefaultModelForPlan(codexUsage.data?.planType)
+          ? resolveCodexLocalDefaultModelForPlan(planType)
           : ""),
       thinkingEffort: effort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
@@ -605,7 +606,7 @@ function Setup({
     }
     return config;
   }
-  function preparedConfig(nextConnection = connection, setupRunner?: AgentRunner) {
+  function preparedConfig(nextConnection = connection, setupRunner?: AgentRunner, planType?: string | null) {
     if (nativeCursorCloud && !model.trim()) throw new Error("Enter the exact Cursor Cloud model ID.");
     if (isKimi && !model.trim()) throw new Error("Enter the exact Kimi model ID.");
     if (isKimi && !apiKey.trim() && !selectedBinding) throw new Error("Enter KIMI_API_KEY or select an organization secret.");
@@ -641,7 +642,7 @@ function Setup({
     }
     if (usingKimiApi && !kimiModel.trim())
       throw new Error("Enter the Kimi API model name.");
-    return buildConfig(nextConnection, selectedBinding, setupRunner);
+    return buildConfig(nextConnection, selectedBinding, setupRunner, planType ?? codexUsage.data?.planType);
   }
   function pendingCredentials(nextConnection = connection) {
     if (aiBinding || nextConnection?.aiConnection) return {};
@@ -712,12 +713,57 @@ function Setup({
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
   }, [savedAgent.data, companyId, connectionAdapter, brandType]);
 
+  async function resolveCodexPlanType(
+    nextConnection = connection,
+  ): Promise<string | null | undefined> {
+    if (!companyId || brandType !== "codex_local" || model) return undefined;
+    const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
+    if (!binding) return codexUsage.data?.planType;
+    let connectionId: string | null = null;
+    let grantId: string | undefined = undefined;
+    if (binding.mode === "responsible_user") {
+      try {
+        const accounts = await cache.ensureQueryData({
+          queryKey: ["ai-connections", companyId],
+          queryFn: () => aiConnectionsApi.list(companyId),
+          staleTime: 60_000,
+        });
+        const matched = accounts.connections.find(
+          (c) =>
+            c.provider === binding.provider
+            && c.isDefault
+            && c.ownerUserId === accounts.currentUserId
+            && c.ownership === "personal",
+        );
+        connectionId = matched?.id ?? null;
+        grantId = matched?.grantId ?? undefined;
+      } catch {
+        return codexUsage.data?.planType;
+      }
+    } else {
+      connectionId = binding.connectionId ?? null;
+      grantId = binding.grantId ?? undefined;
+    }
+    if (!connectionId) return undefined;
+    try {
+      const usage = await cache.ensureQueryData({
+        queryKey: ["ai-connection-usage", companyId, connectionId, grantId ?? null],
+        queryFn: () => aiConnectionsApi.probeUsage(companyId, connectionId, grantId),
+        staleTime: 60_000,
+      });
+      return usage?.planType;
+    } catch {
+      return codexUsage.data?.planType;
+    }
+  }
+
   async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
     if (pendingAntigravity) return;
     if (!created || completed) return;
     const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
     const { aiConnection: _previousBinding, ...runtimeConfig } = created.runtimeConfig;
-    const config = testedConfig ?? buildConfig(nextConnection);
+    const codexPlanType = testedConfig ? undefined : await resolveCodexPlanType(nextConnection);
+    const config = testedConfig ?? buildConfig(nextConnection, selectedBinding, undefined, codexPlanType);
     const staged: Array<{ remove: () => Promise<unknown> }> = [];
     let submitted = false;
     const rememberCredentials = () => {
@@ -798,7 +844,9 @@ function Setup({
         qualificationTransition.current = { run, companyId, environmentId, runner: qualified.runner };
         cache.setQueryData(queryKeys.adapters.availability(companyId, environmentId), qualified.adapters);
       }
-      const config = preparedConfig(nextConnection, qualified?.runner);
+      const codexPlanType = await resolveCodexPlanType(nextConnection);
+      if (run !== generation.current || setupEnvironmentRef.current !== setupEnvironment) return null;
+      const config = preparedConfig(nextConnection, qualified?.runner, codexPlanType);
       // A saved setup draft would otherwise supply its old managed binding to
       // the probe when this request intentionally uses harness authentication.
       if (created?.runtimeConfig.aiConnection && !runtimeAiBinding && !nextConnection?.aiConnection) {
