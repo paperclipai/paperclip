@@ -1086,6 +1086,9 @@ function commandEvictionPlan(
   const scanLimit = firstPending < 0 ? state.commands.length : firstPending;
   if (scanLimit < needed) return null;
 
+  const latestRunPrepare = state.commands.findLast(
+    (command) => command.type === "run.prepare",
+  );
   const latestRunAttach = state.commands.findLast(
     (command) => command.type === "run.attach",
   );
@@ -1093,6 +1096,7 @@ function commandEvictionPlan(
     (command) => command.type === "turn.start" && command.status === "completed",
   );
   const protectedCommandIds = new Set<string>();
+  if (latestRunPrepare) protectedCommandIds.add(latestRunPrepare.commandId);
   if (latestRunAttach) protectedCommandIds.add(latestRunAttach.commandId);
   if (latestCompletedTurnStart) {
     protectedCommandIds.add(latestCompletedTurnStart.commandId);
@@ -2657,6 +2661,7 @@ export class DurablePrpControlPlane {
     const identity = this.#identity;
     for (const saved of [...this.#store.state.committedEvents]) {
       if (this.#retainsSourceInputs() || this.#identity !== identity || this.#semanticCallbacksRetired) return;
+      if (!this.#store.state.committedEvents.some((event) => event.sourceEventId === saved.sourceEventId)) continue;
       if (!unsettledSemanticInput(saved, this.#store.state)) continue;
       const event = saved.envelope.payload as PrpEvent;
       const semantic = (event.payload as Record<string, unknown>).semantic_tool as Record<string, unknown>;
