@@ -832,13 +832,12 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
           and cm.status = 'active'
       ) then ${companies.budgetOwnerUserId} else null end`,
       soleWritableCompanyUserId: sql<string | null>`(
-        select case when count(*) = 1 then min(cm.principal_id) filter (
-          where cm.membership_role is distinct from 'viewer'
-        ) else null end
+        select case when count(*) = 1 then min(cm.principal_id) end
         from ${companyMemberships} cm
         where cm.company_id = ${companyId}
           and cm.principal_type = 'user'
           and cm.status = 'active'
+          and cm.membership_role is distinct from 'viewer'
       )`,
     })
     .from(companies)

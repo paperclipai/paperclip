@@ -252,10 +252,14 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
       .toEqual({ kind: "pool", userId: null, reason: "none" });
     expect((await attentionService(db).summary(companyId, { userId: SCOTT })).deskBadgeCount).toBe(0);
 
-    await db.update(companyMemberships).set({ status: "inactive" })
-      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, SCOTT)));
     await db.update(companyMemberships).set({ membershipRole: "viewer" })
       .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, DOTTA)));
+    expect(audienceOf((await list(companyId, SCOTT, "mine")).items, approvalId)).toEqual(ownerAudience);
+    expect((await attentionService(db).summary(companyId, { userId: SCOTT })).deskBadgeCount).toBe(1);
+    expect(await resolveAttentionCardAudience(db, companyId, source)).toMatchObject({ audience: ownerAudience });
+
+    await db.update(companyMemberships).set({ status: "inactive" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, SCOTT)));
     expect(audienceOf((await list(companyId, DOTTA, "unassigned")).items, approvalId))
       .toEqual({ kind: "pool", userId: null, reason: "none" });
   });
