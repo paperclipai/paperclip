@@ -10,9 +10,9 @@ import {
   hasConfirmedClearInputSuggestionInteractions,
   inputSuggestionGeneration,
   readConfirmedSuggestionData,
-  type InputSuggestion,
   type InputSuggestionReads,
 } from "./input-suggestion-source";
+import { dismissTouchSuggestion, isTouchSuggestionDismissed, touchSuggestionDismissalKey } from "./touch-suggestion-dismissal";
 
 const noop = () => {};
 const getUnavailable = () => null;
@@ -78,7 +78,13 @@ export function useReplySuggestion(
     if (generation === undefined) return null;
     const scope = { issueId: issue.id, companyId: issue.companyId, viewerId: viewer.userId, generation };
     const candidate = findInputSuggestion(scope, recent.comments, window.recentRuns, recent.hasMore);
-    return candidate ? { ...candidate, sourceId: JSON.stringify([scope, candidate.sourceId]) } : null;
+    if (!candidate) return null;
+    return {
+      text: candidate.text,
+      sourceId: JSON.stringify([scope, candidate.sourceId]),
+      sourceIdentity: candidate.sourceId,
+      dismissalKey: touchSuggestionDismissalKey(scope),
+    };
   }
 
   const snapshot = useSyncExternalStore(subscribe, () => {
@@ -86,10 +92,11 @@ export function useReplySuggestion(
     const candidate = readSuggestion();
     return candidate ? JSON.stringify(candidate) : null;
   }, getUnavailable);
-  const suggestion = snapshot ? JSON.parse(snapshot) as InputSuggestion : null;
+  const suggestion = snapshot ? JSON.parse(snapshot) as NonNullable<ReturnType<typeof readSuggestion>> : null;
   const visible = suggestion && !hasDraft() &&
     !(ignored?.sourceId === suggestion.sourceId && ignored.account.isCurrentAccount()) &&
-    !(touch && client && touchDismissed.get(client)?.get(suggestion.sourceId)?.isCurrentAccount()) ? suggestion : null;
+    !(touch && (isTouchSuggestionDismissed(suggestion.dismissalKey, suggestion.sourceIdentity) ||
+      client && touchDismissed.get(client)?.get(suggestion.sourceId)?.isCurrentAccount())) ? suggestion : null;
   return {
     suggestion: visible,
     refreshDraft,
@@ -114,7 +121,9 @@ export function useReplySuggestion(
       if (!account || !visible || (!touch && (!editor || editor.ownerDocument.activeElement !== editor)) ||
         composing.current || hasDraft()) return false;
       const confirmed = readSuggestion();
-      if (confirmed?.sourceId !== visible.sourceId || confirmed.text !== visible.text) return false;
+      if (confirmed?.sourceId !== visible.sourceId || confirmed.text !== visible.text ||
+          (touch && isTouchSuggestionDismissed(confirmed.dismissalKey, confirmed.sourceIdentity))) return false;
+      if (touch && action === "dismiss") dismissTouchSuggestion(confirmed.dismissalKey, confirmed.sourceIdentity);
       if (action === "fill") fill(confirmed.text);
       if (touch && client) {
         const dismissed = touchDismissed.get(client) ?? new Map<string, ReturnType<typeof bindAccount>>();
