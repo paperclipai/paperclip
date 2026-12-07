@@ -1710,8 +1710,6 @@ suite("fresh-continuation fallback", () => {
     });
     const prompt = renderPaperclipWakePrompt({ executionContinuation: continuation });
 
-    // Exercise the actual durable PRP command journal bound (~510 KiB plaintext)
-    // alongside typical non-recovery payload overhead (messages, actions, tools).
     const root = mkdtempSync(join(tmpdir(), "continuation-recovery-outcomes-prp-"));
     const core = new DurablePrpControlPlane({
       stateDirectory: root,
@@ -1737,7 +1735,6 @@ suite("fresh-continuation fallback", () => {
     expect(outcomes.length).toBeLessThanOrEqual(8);
     expect(outcomes.length).toBeGreaterThanOrEqual(2);
     expect(Buffer.byteLength(JSON.stringify(outcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
-    // Retains both the source-run reconciliation and the latest reconciliations in chronological order.
     const outcomeIds = outcomes.map((entry) => entry.recoveryActionId);
     expect(outcomeIds[0]).toBe(seededIds[sourceRowIndex]);
     expect(outcomeIds.at(-1)).toBe(seededIds[totalRows - 1]);
@@ -1745,7 +1742,6 @@ suite("fresh-continuation fallback", () => {
       seededIds[sourceRowIndex],
       ...seededIds.slice(totalRows - (outcomes.length - 1)),
     ]);
-    // Stored recovery rows remain untouched in PostgreSQL.
     const stored = await db.select({ id: issueRecoveryActions.id })
       .from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, f.issueId)));
@@ -1803,7 +1799,6 @@ suite("fresh-continuation fallback", () => {
     expect(bounded.recoveryOutcomes![0]!.recoveryActionId).toBe(ids[4]);
     expect(Buffer.byteLength(JSON.stringify(bounded.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
 
-    // Even a single legacy/corrupted >32 KiB decision is compacted instead of exceeding the budget.
     const hugeId = randomUUID();
     const hugeAt = new Date(baseTimeMs + 10 * 60_000);
     await db.insert(issueRecoveryActions).values({

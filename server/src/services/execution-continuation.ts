@@ -86,7 +86,7 @@ function selectBoundedRecoveryOutcomes(
   }
 
   const selected = new Map<number, RecoveryOutcomeEntry>();
-  let totalBytes = 2; // "[]"
+  let totalBytes = 2;
   for (const index of [...priorityIndices, ...otherIndices]) {
     if (selected.size >= MAX_CONTINUATION_RECOVERY_OUTCOMES) break;
     let candidate = entries[index]!;
