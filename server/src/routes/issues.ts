@@ -19,6 +19,7 @@ import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspac
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
+import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
@@ -6058,6 +6059,26 @@ export function issueRoutes(
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
+  async function readAuthorizedIssueIds(req: Request, companyId: string, requestedIssueIds: string[]) {
+    if (requestedIssueIds.length === 0) return [];
+    const candidates = await db
+      .select({
+        id: issueRows.id,
+        companyId: issueRows.companyId,
+        projectId: issueRows.projectId,
+        parentId: issueRows.parentId,
+        assigneeAgentId: issueRows.assigneeAgentId,
+        assigneeUserId: issueRows.assigneeUserId,
+        status: issueRows.status,
+      })
+      .from(issueRows)
+      .where(and(
+        eq(issueRows.companyId, companyId),
+        inArray(issueRows.id, requestedIssueIds),
+      ));
+    return (await filterIssuesForActor(req, candidates)).map((issue) => issue.id);
+  }
+
   async function actorCanReadCompanyScope(req: Request, companyId: string) {
     const decision = await access.decide({
       actor: req.actor,
@@ -11498,6 +11519,25 @@ export function issueRoutes(
     res.json(workProducts);
   });
 
+  router.get("/companies/:companyId/issues/pull-request-work-products", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (isTaskBridgeKeyActor(req)) {
+      res.status(403).json({ error: "Task bridge keys cannot use company-wide issue list APIs" });
+      return;
+    }
+    const query = pullRequestWorkProductsQuerySchema.safeParse(req.query);
+    if (!query.success) {
+      res.status(400).json({ error: pullRequestWorkProductsQueryError });
+      return;
+    }
+    const issueIds = [...new Set(query.data.issueIds.toLowerCase().split(","))];
+    const readableIds = await readAuthorizedIssueIds(req, companyId, issueIds);
+    const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, readableIds);
+    res.set("Cache-Control", "private, no-store");
+    res.json({ workProductsByIssueId: Object.fromEntries(workProducts) });
+  });
+
   router.get("/issues/:id/external-objects", async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(
@@ -11533,29 +11573,7 @@ export function issueRoutes(
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       const requestedIssueIds = [...new Set(req.body.issueIds as string[])];
-      const candidateIssues =
-        requestedIssueIds.length > 0
-          ? await db
-              .select({
-                id: issueRows.id,
-                companyId: issueRows.companyId,
-                projectId: issueRows.projectId,
-                parentId: issueRows.parentId,
-                assigneeAgentId: issueRows.assigneeAgentId,
-                assigneeUserId: issueRows.assigneeUserId,
-                status: issueRows.status,
-              })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.companyId, companyId),
-                  inArray(issueRows.id, requestedIssueIds),
-                ),
-              )
-          : [];
-      const readableIssueIds = (
-        await filterIssuesForActor(req, candidateIssues)
-      ).map((issue) => issue.id);
+      const readableIssueIds = await readAuthorizedIssueIds(req, companyId, requestedIssueIds);
       const summaries = await externalObjectsSvc.getIssueSummaries(
         companyId,
         readableIssueIds,

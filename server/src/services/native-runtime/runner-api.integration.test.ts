@@ -4,6 +4,7 @@ import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, cases, caseAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
+import { issueWorkProducts } from "@paperclipai/db";
 import { initializeRunIdentity } from "../run-identity.js";
 import { beforeAll, afterAll, beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import * as nativeSetupReadiness from "./setup-readiness.js";
@@ -54,6 +55,30 @@ describe("runner API against real HTTP routes", () => {
       if (oldSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
       else process.env.PAPERCLIP_AGENT_JWT_SECRET = oldSecret;
     }
+  });
+
+  it("discovers and reads registered PR work products through the admitted Runner API", async () => {
+    const fixture = await server.fixture();
+    const url = "https://github.com/example/repo/pull/1";
+    await server.db.insert(issueWorkProducts).values({
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      type: "pull_request",
+      provider: "github",
+      title: "Registered pull request",
+      url,
+      status: "active",
+    });
+    const operationId = "GET /api/companies/{companyId}/issues/pull-request-work-products";
+    expect(await fixture.authority.execute({
+      tool: "search_api", callId: "discover-pr-products", arguments: { query: operationId },
+    })).toMatchObject({ results: [{ operationId }] });
+    expect(await fixture.authority.execute({
+      tool: "call_api", callId: "read-pr-products",
+      arguments: { operationId, query: { issueIds: `${fixture.issueId},${randomUUID()}` } },
+    })).toMatchObject({
+      ok: true, status: 200, data: { workProductsByIssueId: { [fixture.issueId]: [{ url }] } },
+    });
   });
 
   it.each(["http_response", "runner_response"])("counts committed effects independently after losing the %s", async boundary => {
