@@ -12,6 +12,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -423,6 +424,8 @@ function TaskSidePanelForScope({
   const documentTab = activeTab?.payload.kind === "issue-document" && !activeTab.payload.revisionId &&
     !activeTab.payload.documentIssueId && !parseDocumentAnnotationHash(location.hash)?.threadId &&
     !parseDocumentAnnotationHash(location.hash)?.commentId ? activeTab.payload : null;
+  const pickerScope = useId();
+  const mobileTabPicker = mobile && documentTab ? { scope: pickerScope, documentKey: documentTab.documentKey } : undefined;
   const editIntent = documentTab && documentDeepLink?.documentKey === documentTab.documentKey &&
     activeDocumentRequest === documentDeepLink.requestId ? documentDeepLink.editIntent : undefined;
   const intentTab = useRef<{ tabId: string; intent: TaskDocumentEditIntent } | null>(null);
@@ -816,6 +819,7 @@ function TaskSidePanelForScope({
   );
   const tabStrip = mobile ? (
     <SidePanelMobileTabs
+      documentPickerScope={mobileTabPicker?.scope}
       tabs={visualTabs}
       activeTabId={controller.activeTabId}
       onActiveTabChange={selectTab}
@@ -971,7 +975,7 @@ function TaskSidePanelForScope({
     <ArtifactDropzone enabled={canUploadArtifacts} target={paneHeaderSlot?.closest<HTMLElement>("[data-presentation]")} onUpload={artifactUploads.upload}>
     <div className="flex h-full min-h-0 flex-col">
       {hasSharedEditor && documentEditor ? (
-        <TaskGeneralDocuments issue={issue} documentEditor={documentEditor} renderSurfaces={(surfaces) =>
+        <TaskGeneralDocuments issue={issue} documentEditor={{ ...documentEditor, mobileTabPicker }} renderSurfaces={(surfaces) =>
           authoringSlot ? createPortal(activeKind === "artifacts" ? surfaces.list() : documentTab ? (
             <TaskDocumentEditorEntry intent={editIntent} companyId={issue.companyId} issueId={issue.id}
               documentKey={documentTab.documentKey} surfaces={surfaces}

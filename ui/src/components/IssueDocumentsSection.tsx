@@ -344,6 +344,7 @@ function AccountIssueDocumentsSection({
   forceEditDocumentKey,
   externalReferences,
   renderSurfaces,
+  mobileTabPicker,
 }: {
   issue?: Issue;
   subject?: DocumentSubjectConfig;
@@ -374,6 +375,7 @@ function AccountIssueDocumentsSection({
   /** Force a doc into edit mode on mount (Storybook-only). */
   forceEditDocumentKey?: string | null;
   renderSurfaces?: (surfaces: IssueDocumentEditorSurfaces) => ReactNode;
+  mobileTabPicker?: { scope: string; documentKey: string };
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
   const queryClient = useQueryClient();
@@ -913,6 +915,9 @@ function AccountIssueDocumentsSection({
 
   const handleDraftBlur = async (event: React.FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    if (draft && !draft.isNew && mobileTabPicker?.documentKey === draft.key &&
+      event.relatedTarget instanceof Element &&
+      event.relatedTarget.closest("[data-document-tab-picker]")?.getAttribute("data-document-tab-picker") === mobileTabPicker.scope) return;
     if (autosaveDebounceRef.current) {
       clearTimeout(autosaveDebounceRef.current);
     }

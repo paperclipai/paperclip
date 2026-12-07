@@ -52,7 +52,7 @@ import { artifactUrl } from "@/lib/artifact-card-data";
 
 export type TaskDocumentEditorOptions = Pick<ComponentProps<typeof IssueDocumentsSection>,
   "mentions" | "imageUploadHandler" | "externalReferences" | "feedbackVotes" | "feedbackDataSharingPreference"
-  | "feedbackTermsUrl" | "onVote" | "agentMap" | "userProfileMap">;
+  | "feedbackTermsUrl" | "onVote" | "agentMap" | "userProfileMap" | "mobileTabPicker">;
 
 /** Shared authoring and signed-in permissions for task and conversation hosts. */
 export function TaskGeneralDocuments({ issue, documentEditor, renderSurfaces }: {

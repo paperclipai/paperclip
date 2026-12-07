@@ -184,16 +184,23 @@ it("projects one document editor without replacing its draft", async () => {
   const report = createIssueDocument({ key: "report", title: "Report", body: "Original report" });
   const later = createIssueDocument({ id: "document-2", key: "follow-up", title: "Follow-up" });
   api.listDocuments.mockResolvedValue([report, later]);
-  api.upsertDocument.mockClear();
+  api.upsertDocument.mockReset().mockResolvedValue(report);
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
+  const picker = document.createElement("div");
+  picker.dataset.documentTabPicker = "current-panel";
+  const trigger = picker.appendChild(document.createElement("button"));
+  const option = picker.appendChild(document.createElement("button"));
+  const otherPicker = document.createElement("button");
+  otherPicker.dataset.documentTabPicker = "other-panel";
+  document.body.append(picker, otherPicker);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const issue = createIssue();
   let surfaces!: import("./IssueDocumentsSection").IssueDocumentEditorSurfaces;
   const render = (key?: string, task = issue) => act(async () => root.render(
     <QueryClientProvider client={client}>
-      <IssueDocumentsSection issue={task} canDeleteDocuments={false} generalDocumentsOnly renderSurfaces={(next) => {
+      <IssueDocumentsSection issue={task} canDeleteDocuments={false} generalDocumentsOnly mobileTabPicker={key ? { scope: "current-panel", documentKey: key } : undefined} renderSurfaces={(next) => {
         surfaces = next;
         return key ? next.document(key) : next.list();
       }} />
@@ -202,7 +209,7 @@ it("projects one document editor without replacing its draft", async () => {
   try {
     await render();
     await vi.waitFor(() => expect(container.querySelector("#document-report")).not.toBeNull());
-    expect(surfaces.beginPanelEdit({ ...report, latestRevisionId: "different" })).toBe(false);
+    expect(surfaces.beginPanelEdit({ ...report, latestRevisionId: "older", latestRevisionNumber: report.latestRevisionNumber - 1 })).toBe(false);
     expect(surfaces.beginPanelEdit({ ...report, lockedAt: new Date() })).toBe(false);
     expect(surfaces.beginPanelEdit({ ...report, companyId: "different" })).toBe(false);
     await act(async () => {
@@ -221,6 +228,19 @@ it("projects one document editor without replacing its draft", async () => {
     expect(container.querySelector("#document-follow-up")).toBeNull();
     expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Local report draft");
     expect(api.upsertDocument).not.toHaveBeenCalled();
+    const projectedEditor = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')!;
+    await act(async () => {
+      projectedEditor.focus();
+      trigger.focus();
+      option.focus();
+    });
+    expect(api.upsertDocument).not.toHaveBeenCalled();
+    expect(projectedEditor.value).toBe("Local report draft");
+    await act(async () => {
+      projectedEditor.focus();
+      otherPicker.focus();
+    });
+    expect(api.upsertDocument).toHaveBeenCalledOnce();
     const nextIssue = { ...issue, id: "issue-2" };
     const nextReport = { ...report, id: "next-document", issueId: nextIssue.id };
     api.listDocuments.mockResolvedValue([nextReport]);
@@ -233,6 +253,8 @@ it("projects one document editor without replacing its draft", async () => {
     await act(async () => root.unmount());
     client.clear();
     container.remove();
+    picker.remove();
+    otherPicker.remove();
     window.localStorage.clear();
     vi.unstubAllGlobals();
   }
