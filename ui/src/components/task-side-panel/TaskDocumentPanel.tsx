@@ -49,13 +49,14 @@ export interface TaskDocumentEditIntent {
   dismiss: () => void;
 }
 
-export function TaskDocumentEditorEntry({ intent, companyId, issueId, documentKey, surfaces, reader }: {
+export function TaskDocumentEditorEntry({ intent, companyId, issueId, documentKey, surfaces, reader, onLocated }: {
   intent?: TaskDocumentEditIntent;
   companyId: string;
   reader: ReactNode;
   issueId: string;
   documentKey: string;
   surfaces: IssueDocumentEditorSurfaces;
+  onLocated?: () => void;
 }) {
   const editor = useRef(surfaces);
   editor.current = surfaces;
@@ -79,8 +80,24 @@ export function TaskDocumentEditorEntry({ intent, companyId, issueId, documentKe
   const editing = surfaces.editingKey === documentKey;
   const mounted = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (editing) mounted.current?.querySelector<HTMLElement>('[contenteditable="true"]')?.focus();
-  }, [editing]);
+    const host = mounted.current;
+    if (!editing || !host) return;
+    const focusEditor = () => {
+      if (!host.isConnected || host.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      const input = host.querySelector<HTMLElement>('[contenteditable="true"]');
+      if (!input) return false;
+      input.focus();
+      if (document.activeElement !== input) return false;
+      onLocated?.();
+      return true;
+    };
+    if (focusEditor() || !onLocated) return;
+    const observer = new MutationObserver(() => {
+      if (focusEditor()) observer.disconnect();
+    });
+    observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ["contenteditable"] });
+    return () => observer.disconnect();
+  }, [editing, onLocated]);
   return editing ? <div ref={mounted}>{surfaces.document(documentKey)}</div> : reader;
 }
 

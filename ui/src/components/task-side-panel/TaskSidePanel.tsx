@@ -433,6 +433,11 @@ function TaskSidePanelForScope({
     if (intentTab.current && intentTab.current.tabId !== controller.activeTabId) intentTab.current.intent.dismiss();
     intentTab.current = controller.activeTabId && editIntent ? { tabId: controller.activeTabId, intent: editIntent } : null;
   }, [controller.activeTabId, editIntent]);
+  const [locateRequest, setLocateRequest] = useState<{ tabId: string; documentId: string } | null>(null);
+  useLayoutEffect(() => {
+    if (locateRequest && controller.activeTabId !== locateRequest.tabId) setLocateRequest(null);
+  }, [controller.activeTabId, locateRequest]);
+  const clearLocateRequest = useCallback(() => setLocateRequest(null), []);
   const [authoringMounted, setAuthoringMounted] = useState(false);
   if (!authoringMounted && documentEditor && (activeKind === "artifacts" || editIntent)) setAuthoringMounted(true);
   const [authoringSlot, setAuthoringSlot] = useState<HTMLDivElement | null>(null);
@@ -975,14 +980,26 @@ function TaskSidePanelForScope({
     <ArtifactDropzone enabled={canUploadArtifacts} target={paneHeaderSlot?.closest<HTMLElement>("[data-presentation]")} onUpload={artifactUploads.upload}>
     <div className="flex h-full min-h-0 flex-col">
       {hasSharedEditor && documentEditor ? (
-        <TaskGeneralDocuments issue={issue} documentEditor={{ ...documentEditor, mobileTabPicker }} renderSurfaces={(surfaces) =>
-          authoringSlot ? createPortal(activeKind === "artifacts" ? surfaces.list() : documentTab ? (
+        <TaskGeneralDocuments issue={issue} documentEditor={{ ...documentEditor, mobileTabPicker }} renderSurfaces={(surfaces) => {
+          if (!authoringSlot) return null;
+          const editingDocument = surfaces.panelEditingDocument;
+          const editingTab = editingDocument && controller.tabs.find(tab =>
+            tab.payload.kind === "issue-document" && !tab.payload.revisionId && !tab.payload.documentIssueId &&
+            tab.payload.documentKey === editingDocument.key);
+          const locateEditor = editingTab && editingDocument ? () => {
+            setLocateRequest({ tabId: editingTab.id, documentId: editingDocument.id });
+            selectTab(editingTab.id);
+          } : undefined;
+          const shouldLocate = locateRequest && locateRequest.tabId === controller.activeTabId &&
+            locateRequest.documentId === editingDocument?.id;
+          return createPortal(activeKind === "artifacts" ? surfaces.list(locateEditor) : documentTab ? (
             <TaskDocumentEditorEntry intent={editIntent} companyId={issue.companyId} issueId={issue.id}
               documentKey={documentTab.documentKey} surfaces={surfaces}
+              onLocated={shouldLocate ? clearLocateRequest : undefined}
               reader={<TaskDocumentPanel companyId={issue.companyId} issueId={issue.id} documentKey={documentTab.documentKey}
                 initialDocument={documentByKey.get(documentTab.documentKey)} />} />
-          ) : null, authoringSlot) : null
-        } />
+          ) : null, authoringSlot);
+        }} />
       ) : null}
       <span className="sr-only" role="status" aria-live="polite">{artifactUploads.announcement}</span>
       {paneHeaderSlot ? createPortal(header, paneHeaderSlot) : (

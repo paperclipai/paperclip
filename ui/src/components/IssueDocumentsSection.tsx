@@ -317,7 +317,8 @@ function makeIssueDocumentSubject(issue: Issue): DocumentSubjectConfig {
 }
 
 export interface IssueDocumentEditorSurfaces {
-  list: () => ReactNode;
+  list: (locatePanelEditor?: () => void) => ReactNode;
+  panelEditingDocument: IssueDocument | undefined;
   document: (key: string) => ReactNode;
   editingKey: string | null;
   loaded: boolean;
@@ -600,7 +601,9 @@ function AccountIssueDocumentsSection({
     setError(null);
   };
 
+  const [panelEditingDocumentId, setPanelEditingDocumentId] = useState<string | null>(null);
   const beginEdit = (key: string, freshDocument?: IssueDocument) => {
+    setPanelEditingDocumentId(freshDocument?.id ?? null);
     const doc = freshDocument ?? sortedDocuments.find((entry) => entry.key === key);
     if (!doc) return;
     const storedDraft = loadStoredDocumentDraft(draftScope, key);
@@ -1140,7 +1143,7 @@ function AccountIssueDocumentsSection({
     });
   }, []);
 
-  const render = (key?: string) => (
+  const render = (key?: string, locatePanelEditor?: () => void) => (
     <div className="space-y-3">
       {key ? null : isEmpty && !draft?.isNew ? (
         <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
@@ -1245,8 +1248,10 @@ function AccountIssueDocumentsSection({
       <div className="space-y-3">
         {(key ? sortedDocuments.filter((doc) => doc.key === key) : sortedDocuments).map((doc) => {
           const isLocked = Boolean(doc.lockedAt);
-          const activeDraft = !isLocked && draft?.key === doc.key && !draft.isNew ? draft : null;
-          const activeConflict = !isLocked && documentConflict?.key === doc.key ? documentConflict : null;
+          const editingInPanel = Boolean(locatePanelEditor && panelEditingDocumentId === doc.id &&
+            !isLocked && draft?.key === doc.key && !draft.isNew);
+          const activeDraft = !editingInPanel && !isLocked && draft?.key === doc.key && !draft.isNew ? draft : null;
+          const activeConflict = !editingInPanel && !isLocked && documentConflict?.key === doc.key ? documentConflict : null;
           const isFolded = foldedDocumentKeys.includes(doc.key);
           const rawRevisionHistory = getDocumentRevisions(doc.key);
           const revisionState = deriveDocumentRevisionState(doc, rawRevisionHistory);
@@ -1365,7 +1370,7 @@ function AccountIssueDocumentsSection({
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        {!isHistoricalPreview && !isLocked ? (
+                        {!editingInPanel && !isHistoricalPreview && !isLocked ? (
                           <DropdownMenuItem onClick={() => beginEdit(doc.key)}>
                             <FilePenLine className="h-3.5 w-3.5" />
                             Edit document
@@ -1400,6 +1405,9 @@ function AccountIssueDocumentsSection({
                 }
               />
 
+              {editingInPanel && (
+                <Button type="button" size="sm" variant="outline" onClick={locatePanelEditor}>Locate editor</Button>
+              )}
               {!isFolded ? (
                 <div
                   className="mt-3 space-y-3"
@@ -1674,7 +1682,10 @@ function AccountIssueDocumentsSection({
   );
   if (!renderSurfaces) return render();
   return renderSurfaces({
-    list: render,
+    list: (locatePanelEditor) => render(undefined, locatePanelEditor),
+    panelEditingDocument: draft && !draft.isNew
+      ? sortedDocuments.find(doc => !doc.lockedAt && doc.id === panelEditingDocumentId && doc.key === draft.key)
+      : undefined,
     document: render,
     editingKey: draft && !draft.isNew ? draft.key : null,
     loaded: documents !== undefined,
@@ -1685,7 +1696,11 @@ function AccountIssueDocumentsSection({
           candidate.lockedAt || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(candidate.key)) return false;
       if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber)) return false;
       const occupied = draftRef.current;
-      if (occupied) return !occupied.isNew && occupied.key === candidate.key;
+      if (occupied) {
+        if (occupied.isNew || occupied.key !== candidate.key) return false;
+        setPanelEditingDocumentId(candidate.id);
+        return true;
+      }
       syncDocumentCaches(candidate);
       beginEdit(candidate.key, candidate);
       return true;

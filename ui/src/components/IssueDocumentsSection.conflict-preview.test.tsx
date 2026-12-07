@@ -7,7 +7,8 @@ import type { Issue, IssueDocument } from "@paperclipai/shared";
 import { expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
-import { IssueDocumentsSection } from "./IssueDocumentsSection";
+import { IssueDocumentsSection, type IssueDocumentEditorSurfaces } from "./IssueDocumentsSection";
+import { TaskDocumentEditorEntry } from "./task-side-panel/TaskDocumentPanel";
 
 const api = vi.hoisted(() => ({
   listDocuments: vi.fn(),
@@ -197,12 +198,13 @@ it("projects one document editor without replacing its draft", async () => {
   document.body.append(picker, otherPicker);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const issue = createIssue();
-  let surfaces!: import("./IssueDocumentsSection").IssueDocumentEditorSurfaces;
-  const render = (key?: string, task = issue) => act(async () => root.render(
+  let surfaces!: IssueDocumentEditorSurfaces;
+  const locate = vi.fn();
+  const render = (key?: string, task = issue, showLocate?: () => void) => act(async () => root.render(
     <QueryClientProvider client={client}>
       <IssueDocumentsSection issue={task} canDeleteDocuments={false} generalDocumentsOnly mobileTabPicker={key ? { scope: "current-panel", documentKey: key } : undefined} renderSurfaces={(next) => {
         surfaces = next;
-        return key ? next.document(key) : next.list();
+        return key ? next.document(key) : next.list(showLocate);
       }} />
     </QueryClientProvider>,
   ));
@@ -224,6 +226,13 @@ it("projects one document editor without replacing its draft", async () => {
     });
     expect(surfaces.beginPanelEdit(later)).toBe(false);
     expect(surfaces.beginPanelEdit(report)).toBe(true);
+    await render(undefined, issue, locate);
+    expect(surfaces.panelEditingDocument?.id).toBe(report.id);
+    expect(container.querySelector('textarea[aria-label="Document body"]')).toBeNull();
+    const locateButton = [...container.querySelectorAll("button")].find(button => button.textContent === "Locate editor");
+    expect(locateButton).toBeDefined();
+    await act(async () => locateButton!.click());
+    expect(locate).toHaveBeenCalledOnce();
     await render("report");
     expect(container.querySelector("#document-follow-up")).toBeNull();
     expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Local report draft");
@@ -256,6 +265,44 @@ it("projects one document editor without replacing its draft", async () => {
     picker.remove();
     otherPicker.remove();
     window.localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("focuses a located editor when its editable element is ready and stops on leaving the tab", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const other = document.body.appendChild(document.createElement("button"));
+  const root = createRoot(container);
+  const onLocated = vi.fn();
+  const render = (editing: boolean, ready: boolean) => act(async () => {
+    const surfaces: IssueDocumentEditorSurfaces = {
+      list: () => null,
+      panelEditingDocument: undefined,
+      document: () => <div>{ready && <div contentEditable suppressContentEditableWarning />}</div>,
+      editingKey: editing ? "report" : null,
+      loaded: true,
+      beginPanelEdit: () => false,
+    };
+    root.render(<TaskDocumentEditorEntry companyId="company-1" issueId="issue-1" documentKey="report"
+      surfaces={surfaces} reader={null} onLocated={onLocated} />);
+  });
+  try {
+    await render(true, false);
+    other.focus();
+    expect(onLocated).not.toHaveBeenCalled();
+    await render(true, true);
+    expect(document.activeElement).toBe(container.querySelector('[contenteditable="true"]'));
+    expect(onLocated).toHaveBeenCalledOnce();
+    await render(false, false);
+    other.focus();
+    await render(false, true);
+    expect(document.activeElement).toBe(other);
+    expect(onLocated).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    other.remove();
     vi.unstubAllGlobals();
   }
 });
