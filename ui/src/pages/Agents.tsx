@@ -1,5 +1,6 @@
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
+import { AgentProviderLimitBadge } from "@/components/agents/AgentProviderLimit";
 import { AgentRosterFilters, useAgentRosterFilters } from "@/components/agents/AgentRosterFilters";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { AgentChatPin, useAgentChatPins } from "@/components/AgentChatPin";
@@ -440,6 +441,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
           liveCount={liveRunByAgent.get(agent.id)!.liveCount}
         />
       )}
+      <AgentProviderLimitBadge agent={agent} />
       <AgentStatusBadge status={agent.status} />
     </div>
   );
@@ -620,6 +622,7 @@ function OrgTreeNode({
                 />
               </div>
             )}
+            <AgentProviderLimitBadge agent={agent} />
             <span className="w-20 flex justify-end">
               <AgentStatusBadge status={node.status} />
             </span>

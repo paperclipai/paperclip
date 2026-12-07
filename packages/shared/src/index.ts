@@ -1014,6 +1014,7 @@ export type {
   ManagedSettingMetadata,
   BackupRetentionPolicy,
   Agent,
+  AgentProviderLimit,
   AgentAccessState,
   AgentChainOfCommandEntry,
   AgentDetail,

@@ -1,4 +1,5 @@
 import { createUuid } from "@/lib/uuid";
+import { TaskAgentProviderLimitNotice } from "@/components/agents/AgentProviderLimit";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
@@ -8319,6 +8320,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {taskChatShellEnabled && !streamlinedTaskDetailEnabled
         ? subTasksTree
         : null}
+
+      <TaskAgentProviderLimitNotice
+        agent={issue.assigneeAgentId ? agentMap.get(issue.assigneeAgentId) : null}
+        taskStatus={issue.status}
+      />
 
       <IssueMonitorBanner
         key={issue.id}
