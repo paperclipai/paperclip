@@ -1,3 +1,4 @@
+import type { DailyCapWakeupSkip } from "../services/heartbeat/timer-policy.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -1767,8 +1768,21 @@ export function agentRoutes(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     payload: Record<string, unknown> | null | undefined,
     skipReason?: string | null,
+    dailyCap?: DailyCapWakeupSkip,
   ) {
     const issueId = typeof payload?.issueId === "string" && payload.issueId.trim() ? payload.issueId : null;
+    if (dailyCap) {
+      const kind = dailyCap.reason === "heartbeat.daily_run_limit" ? "run" : "cost";
+      return {
+        status: "skipped" as const,
+        ...dailyCap,
+        message: `Agent reached its daily ${kind} limit. Usage resets at 00:00 UTC. This wake will need to be requested again.`,
+        issueId,
+        executionRunId: null,
+        executionAgentId: null,
+        executionAgentName: null,
+      };
+    }
     if (!issueId) {
       if (skipReason === "heartbeat.task_required" && !supportsUnscopedHeartbeat(agent)) {
         return {
@@ -6422,6 +6436,7 @@ export function agentRoutes(
       agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
       payload: Record<string, unknown> | null,
       skipReason: string | null,
+      dailyCap?: DailyCapWakeupSkip,
     ) => unknown | Promise<unknown>;
   };
   const handleWakeupRoute = async (
@@ -6618,11 +6633,13 @@ export function agentRoutes(
       );
     }
     let wakeSkipReason: string | null = null;
+    let wakeDailyCap: DailyCapWakeupSkip | undefined;
     const run = await heartbeat.wakeup(id, {
       failedRunId: req.body.failedRunId ?? null,
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
-      onSkip: (skipReason) => {
+      onSkip: (skipReason, dailyCap) => {
         wakeSkipReason = skipReason;
+        wakeDailyCap = dailyCap;
       },
       source: opts.source,
       triggerDetail: req.body.triggerDetail ?? "manual",
@@ -6657,7 +6674,7 @@ export function agentRoutes(
     });
 
     if (!run) {
-      res.status(202).json(await opts.skippedResponse(agent, wakePayload, wakeSkipReason));
+      res.status(202).json(await opts.skippedResponse(agent, wakePayload, wakeSkipReason, wakeDailyCap));
       return;
     }
 
@@ -6697,7 +6714,7 @@ export function agentRoutes(
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
     await handleWakeupRoute(req, res, {
       source: req.body.source,
-      skippedResponse: (agent, payload, skipReason) => buildSkippedWakeupResponse(agent, payload, skipReason),
+      skippedResponse: buildSkippedWakeupResponse,
     });
   });
 

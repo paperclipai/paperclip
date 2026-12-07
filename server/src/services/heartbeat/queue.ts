@@ -12,7 +12,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
-import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { createHeartbeatTimerPolicy, type DailyCapWakeupSkip } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -3571,6 +3571,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return run;
     };
 
+    let dailyCapSkip: DailyCapWakeupSkip | undefined;
     if (issueId) {
       const agentNameKey = normalizeAgentNameKey(agent.name);
 
@@ -5199,6 +5200,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     "Per-agent heartbeat daily cap reached before adapter invocation.",
                   observed: dailyCapBlock.observed,
                   limit: dailyCapBlock.limit,
+                  resetsAt: dailyCapBlock.resetsAt,
+                  automaticRetry: dailyCapBlock.automaticRetry,
                 },
               },
               status: "skipped",
@@ -5217,6 +5220,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 })
                 .where(eq(agents.id, agentId));
             }
+            if (source !== "timer") {
+              await logActivity(tx as unknown as Db, {
+                companyId: issue.companyId,
+                actorType: "system",
+                actorId: "system",
+                agentId,
+                action: "heartbeat.daily_cap_wake_skipped",
+                entityType: "issue",
+                entityId: issue.id,
+                details: dailyCapBlock,
+              }, issueActivityPublications);
+            }
+            dailyCapSkip = dailyCapBlock;
             return { kind: "skipped" as const };
           }
 
@@ -5300,6 +5316,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         {
           saved: () => admission?.saved(),
           publishIssueActivity() {
+            if (dailyCapSkip) opts.onSkip?.(dailyCapSkip.reason, dailyCapSkip);
             for (const publication of issueActivityPublications) publishActivity(publication);
           },
           executeIssueActions: () => executeIssuePostCommitActions(db, issuePostCommitActions),
@@ -5420,6 +5437,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
     const queuedRunId = randomUUID();
+    const wakeActivityPublications: ActivityPublication[] = [];
     const queueOutcome = await db.transaction(async (tx) => {
       await notifyRunDispatch(tx, { companyId: agent.companyId, issueId: readNonEmptyString(enrichedContextSnapshot.issueId),
         runId: readNonEmptyString(enrichedContextSnapshot.issueId) ? undefined : queuedRunId });
@@ -5450,6 +5468,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 "Per-agent heartbeat daily cap reached before adapter invocation.",
               observed: dailyCapBlock.observed,
               limit: dailyCapBlock.limit,
+              resetsAt: dailyCapBlock.resetsAt,
+              automaticRetry: dailyCapBlock.automaticRetry,
             },
           },
           status: "skipped",
@@ -5467,8 +5487,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               updatedAt: now,
             })
             .where(eq(agents.id, agentId));
+        } else {
+          await logActivity(tx as unknown as Db, {
+            companyId: agent.companyId,
+            actorType: "system",
+            actorId: "system",
+            agentId,
+            action: "heartbeat.daily_cap_wake_skipped",
+            entityType: "agent",
+            entityId: agentId,
+            details: dailyCapBlock,
+          }, wakeActivityPublications);
         }
-        return { kind: "skipped" as const };
+        return { kind: "skipped" as const, dailyCap: dailyCapBlock };
       }
 
       const wakeupRequest = await tx
@@ -5527,7 +5558,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return { kind: "queued" as const, run: newRun };
     });
 
-    if (queueOutcome.kind === "skipped") return null;
+    if (queueOutcome.kind === "skipped") {
+      const { dailyCap } = queueOutcome;
+      opts.onSkip?.(dailyCap.reason, dailyCap);
+      for (const publication of wakeActivityPublications) publishActivity(publication);
+      return null;
+    }
     admission?.saved();
     const newRun = queueOutcome.run;
 

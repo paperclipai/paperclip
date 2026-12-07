@@ -83,6 +83,15 @@ describe("activity formatting", () => {
     expect(formatIssueActivityAction("issue.monitor_recovery_issue_created")).toBe("created a monitor recovery issue");
   });
 
+  it("explains when daily cap usage resets and how to retry the task wake", () => {
+    const action = "heartbeat.daily_cap_wake_skipped";
+    expect(formatActivityVerb(action)).toBe("skipped a wake at the daily limit on");
+    expect(formatIssueActivityAction(action, { reason: "heartbeat.daily_run_limit" })).toBe(
+      "Skipped the agent wake at its daily run limit. Usage resets at 00:00 UTC. This wake will need to be requested again.",
+    );
+    expect(formatActivityOutcome(action, { reason: "heartbeat.daily_cost_limit" })).toContain("daily cost limit");
+  });
+
   it("labels each queued-comment queue mutation", () => {
     expect(formatActivityVerb("issue.queued_comment_edited")).toBe("edited a queued comment on");
     expect(formatActivityVerb("issue.queued_comments_reordered")).toBe("reordered queued comments on");

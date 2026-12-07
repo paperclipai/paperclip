@@ -1141,6 +1141,31 @@ describe("agent live run routes", () => {
     });
   });
 
+  it("returns the committed daily cap details from the modern wake endpoint", async () => {
+    const cap = {
+      reason: "heartbeat.daily_run_limit",
+      observed: 2,
+      limit: 2,
+      resetsAt: "2026-12-08T00:00:00.000Z",
+      automaticRetry: false,
+    };
+    mockHeartbeatService.wakeup.mockImplementationOnce(async (_id: string, opts?: {
+      onSkip?: (reason: string, detail: typeof cap) => void;
+    }) => {
+      opts?.onSkip?.(cap.reason, cap);
+      return null;
+    });
+    const res = await requestApp(await createApp(), url => request(url)
+      .post(`/api/agents/${routeAgentId}/wakeup`)
+      .send({ source: "on_demand", triggerDetail: "manual" }));
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(res.body).toMatchObject({
+      status: "skipped",
+      ...cap,
+      message: expect.stringContaining("This wake will need to be requested again."),
+    });
+  });
+
   describe("exact native model-rejected review retry", () => {
     const reviewContext = {
       nativeReviewInteractionId: "55555555-5555-4555-8555-555555555555",

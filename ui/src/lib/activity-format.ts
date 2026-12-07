@@ -91,6 +91,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "agent.budget_updated": "updated budget for",
   "agent.runtime_session_reset": "reset session for",
   "heartbeat.invoked": "invoked heartbeat for",
+  "heartbeat.daily_cap_wake_skipped": "skipped a wake at the daily limit on",
   "heartbeat.cancelled": "cancelled heartbeat for",
   "heartbeat.output_stale_source_resolved": "system-folded stale run on",
   "heartbeat.output_stale_recovery_recursion_refused": "refused recovery-on-recovery for",
@@ -262,6 +263,7 @@ export function formatActivityEntityLabel(entityType: string, details?: Record<s
 }
 
 export function formatActivityOutcome(action: string, details?: Record<string, unknown> | null): string | null {
+  if (action === "heartbeat.daily_cap_wake_skipped") return formatIssueActivityAction(action, details);
   if (action === "tool_application.archived" && details?.reason === "last_connection_removed") {
     return "Its last connection was removed.";
   }
@@ -580,6 +582,11 @@ export function formatIssueActivityAction(
     forIssueDetail: true,
   });
   if (structuredChange) return structuredChange;
+
+  if (action === "heartbeat.daily_cap_wake_skipped") {
+    const kind = details?.reason === "heartbeat.daily_cost_limit" ? "cost" : "run";
+    return `Skipped the agent wake at its daily ${kind} limit. Usage resets at 00:00 UTC. This wake will need to be requested again.`;
+  }
 
   if (action === "issue.accepted_plan_decomposition_updated") {
     const detail = formatAcceptedPlanDecompositionDetail(details);
