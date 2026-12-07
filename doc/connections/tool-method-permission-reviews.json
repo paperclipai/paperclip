@@ -499,7 +499,7 @@
       "auth": "none",
       "policy": "endpoint",
       "requestedScopes": [],
-      "capability": "read",
+      "capability": "write",
       "supportedActions": "Plan an audit, scan one public URL for AI-search readiness and get fixes for failed fundamentals, list rule categories, read sample rules, and get a hook snippet. export_report creates a private shareable report link on aeogeo.site for the scanned URLs; it changes nothing in the user's own systems. The server's tools/list marks five tools read-only and export_report as non-read-only, non-destructive, open-world.",
       "evidence": [
         "https://aeogeo.site/docs/mcp",
@@ -516,7 +516,7 @@
       "policy": "provider-default",
       "providerDefaultReason": "aeogeo's OAuth server defines no scopes to request: the sign-in identifies the buyer's checkout email and the plan decides which tools are available.",
       "requestedScopes": [],
-      "capability": "read",
+      "capability": "write",
       "supportedActions": "Everything in the free method plus plan tools: scan_site, get_site_scan, fetch_rules, search_rules, get_insights, get_changelog, lint_html, lint_text, audit_schema and set_retention_webhook, with full-detail reports. Tools read public pages and the aeogeo rulebook; set_retention_webhook sets where aeogeo posts a notice for the user's own account and export_report creates private report links. The connection acts as the signed-in aeogeo user.",
       "evidence": [
         "https://aeogeo.site/docs/mcp"
