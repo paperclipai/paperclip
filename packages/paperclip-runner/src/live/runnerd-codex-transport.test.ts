@@ -3979,6 +3979,36 @@ it("binds a durable semantic result to the active provider turn", () => {
   });
 });
 
+it("strips runnerFallback from rehydrated results and marks them with the process-local fallback symbol", () => {
+  const notification = rehydrateRunnerdResultNotification(
+    {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      runnerFallback: true,
+    },
+    "opened-thread-1",
+    "provider-turn-1",
+    "item-fallback-1",
+  );
+  expect(notification).toMatchObject({
+    threadId: "opened-thread-1",
+    turnId: "provider-turn-1",
+    itemId: "item-fallback-1",
+    result: {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+    },
+  });
+  expect("runnerFallback" in (notification.result as Record<string, unknown>)).toBe(false);
+  expect(
+    Object.getOwnPropertySymbols(notification).some(
+      (sym) =>
+        sym.description === "paperclip.runnerd.synthesized-fallback"
+        && (notification as Record<PropertyKey, unknown>)[sym] === true,
+    ),
+  ).toBe(true);
+});
+
 it.each(["summary", "detail"])("preserves canonical reasoning %s deltas without publishing assistant text", (channel) => {
   // Exact shape emitted by the Rust ACPX projector, with synthetic private text.
   const payload = { provider: "acpx", itemId: "reason-1", kind: "reasoning", channel,
