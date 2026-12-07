@@ -2232,7 +2232,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       {},
     );
 
-    const run = await svc.runRoutine(emptyVariableRoutine.id, { source: "schedule" });
+    const run = await svc.runRoutine(emptyVariableRoutine.id, { source: "manual" });
 
     const storedIssue = await db
       .select({ title: issues.title, description: issues.description })
