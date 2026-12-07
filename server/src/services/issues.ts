@@ -306,6 +306,7 @@ import {
   type IssueReviewAttentionInput,
   type ListReviewAttentionOptions,
 } from "./issue-review-attention.js";
+import { secretSafeTaskTitle } from "./task-title-secrets.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -10428,6 +10429,10 @@ export function issueService(db: Db) {
       const titleNeedsGeneration = !explicitTitle;
       // A prompt prefix is not a task identity: distinct requests can share it.
       const deduplicateByTitle = allowDuplicate === false && !titleNeedsGeneration;
+      resolvedTitle = await secretSafeTaskTitle(dbOrTx as Db, {
+        companyId, title: resolvedTitle, issueId: requestedParentId,
+        runIds: [actorRunId, issueData.originRunId],
+      });
       issueData.title = resolvedTitle;
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
@@ -11632,6 +11637,12 @@ export function issueService(db: Db) {
       }
       // An explicit edit claims the title, even if it keeps the same text.
       if (issueData.title !== undefined) issueData.titleNeedsGeneration = false;
+      if (typeof issueData.title === "string" && issueData.title !== existing.title) {
+        issueData.title = await secretSafeTaskTitle(dbOrTx as Db, {
+          companyId: existing.companyId, title: issueData.title, issueId: existing.id,
+          runIds: [actorRunId],
+        });
+      }
       if (
         issueData.assigneeAgentId !== undefined &&
         issueData.assigneeAgentId !== existing.assigneeAgentId

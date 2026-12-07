@@ -1284,7 +1284,7 @@ function buildActivityToast(
       actorId === currentActor.agentId);
   if (isSelfActivity) return null;
 
-  const title = truncate((issue.title?.trim() || "Task").replace(/\s+/g, " "), 120);
+  const title = truncate((issue.title?.trim() || issue.ref).replace(/\s+/g, " "), 120);
   const actionLink = { label: "View task", href: issue.href };
   if (action === "issue.created") {
     return {
