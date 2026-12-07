@@ -6490,7 +6490,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       onRetryExternalObjects: externalObjectsState.isEnabled
         ? externalObjectsState.refetch
         : undefined,
-      onCheckMonitorNow: () => checkIssueMonitorNow.mutate(),
+      onCheckMonitorNow: () => checkIssueMonitorNow.mutate("monitor"),
       checkingMonitorNow: checkIssueMonitorNow.isPending,
       documentDeepLink:
         documentDeepLink?.issueId === panelIssue.id ? documentDeepLink : null,
@@ -9271,7 +9271,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         ? externalObjectsState.refetch
                         : undefined
                     }
-                    onCheckMonitorNow={() => checkIssueMonitorNow.mutate()}
+                    onCheckMonitorNow={() => checkIssueMonitorNow.mutate("monitor")}
                     checkingMonitorNow={checkIssueMonitorNow.isPending}
                     fileTabsEnabled={fileViewerEnabled}
                     streamlinedTabs={streamlinedTaskDetailEnabled}
@@ -9336,7 +9336,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                             ? externalObjectsState.refetch
                             : undefined
                         }
-                        onCheckMonitorNow={() => checkIssueMonitorNow.mutate()}
+                        onCheckMonitorNow={() => checkIssueMonitorNow.mutate("monitor")}
                         checkingMonitorNow={checkIssueMonitorNow.isPending}
                         documentDeepLink={
                           documentDeepLink?.issueId === issue.id

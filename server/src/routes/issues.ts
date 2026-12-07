@@ -15793,7 +15793,7 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-        Boolean(await readTaskClaudeCodeRetryBlock(db, existing));
+        Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
         !claudeCodeBlocksCommentWake &&

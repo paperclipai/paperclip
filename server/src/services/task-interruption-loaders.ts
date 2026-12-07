@@ -11,6 +11,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
@@ -174,7 +175,8 @@ export async function loadLatestInterruptionRuns(
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
         then ${heartbeatRuns.error}
         when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
-          and ${heartbeatRuns.error} like '% on the CLI lane;%' then ' on the CLI lane;'
+          and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
+          then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
         else null end`,
       errorCode: heartbeatRuns.errorCode,
       livenessState: heartbeatRuns.livenessState,

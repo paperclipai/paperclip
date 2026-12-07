@@ -29,6 +29,8 @@ import {
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
+  projects,
+  routines,
   workspaceOperations,
   issues,
 } from "@paperclipai/db";
@@ -45,6 +47,7 @@ import { issueRecoveryActionService } from "../services/issue-recovery-actions.j
 import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
 import { caseHandoffService } from "../services/case-handoffs.js";
+import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
@@ -208,6 +211,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(environments);
     await db.delete(issueInboxArchives);
     await db.delete(issues);
+    await db.delete(routines);
+    await db.delete(projects);
     await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companies);
@@ -1159,6 +1164,38 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       bundle.mockResolvedValue("2.1.284");
       await db.update(agents).set({ adapterConfig: { model: "claude-sonnet-5-5" } }).where(eq(agents.id, coderId));
       expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+
+      bundle.mockResolvedValue("2.1.257");
+      const env = { CLAUDE_CODE_EXECUTABLE: { type: "plain", value: "/usr/local/bin/claude" } };
+      const [project] = await db.insert(projects).values({ companyId, name: "Claude repair", env }).returning();
+      await db.update(issues).set({ projectId: project!.id }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+
+      await db.update(projects).set({ env: {} }).where(eq(projects.id, project!.id));
+      const { id: environmentId } = await environmentService(db).ensureLocalEnvironment(companyId);
+      await db.update(environments).set({ envVars: env }).where(eq(environments.id, environmentId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+
+      await db.update(environments).set({ envVars: {} }).where(eq(environments.id, environmentId));
+      const [routine] = await db.insert(routines).values({ companyId, title: "Claude repair", assigneeAgentId: coderId, env }).returning();
+      await db.update(issues).set({ originKind: "routine_execution", originId: routine!.id }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      await db.update(routines).set({ env: {} }).where(eq(routines.id, routine!.id));
+
+      // Exercise the real wake queue while keeping the only execution slot occupied.
+      await db.update(issues).set({ responsibleUserId: "local-board" }).where(eq(issues.id, sourceIssueId));
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, coderId));
+      await seedHeartbeatRun({ companyId, agentId: coderId, runId: randomUUID() });
+      const repaired = await request(app).patch(`/api/issues/${sourceIssueId}`)
+        .send({ comment: "Use the CLI installation", resume: true, assigneeAdapterOverrides: { adapterConfig: { engine: "cli" } } })
+        .expect(200);
+      expect(repaired.body.status).toBe("todo");
+      await vi.waitFor(async () => {
+        const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, coderId));
+        expect(wakes).toContainEqual(expect.objectContaining({
+          payload: expect.objectContaining({ issueId: sourceIssueId }),
+        }));
+      });
     } finally {
       bundle.mockRestore();
     }
