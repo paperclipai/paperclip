@@ -201,63 +201,81 @@ function Setup({
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
   const activeBinding = runtimeAiBinding ?? connection?.aiConnection;
-  const rawBinding = activeBinding as Record<string, unknown> | null | undefined;
-  const rawConnection = connection as Record<string, unknown> | null | undefined;
+  const bindingRecord =
+    activeBinding && typeof activeBinding === "object"
+      ? (activeBinding as {
+          connectionId?: unknown;
+          grantId?: unknown;
+          selectedAccountId?: unknown;
+          accountId?: unknown;
+          selectedGrantId?: unknown;
+          provider?: unknown;
+          mode?: unknown;
+        })
+      : undefined;
+  const connectionRecord =
+    connection && typeof connection === "object"
+      ? (connection as { connectionId?: unknown; id?: unknown })
+      : undefined;
+  const nonEmptyString = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+
   const codexConnectionId =
-    (activeBinding && "connectionId" in activeBinding && typeof activeBinding.connectionId === "string" && activeBinding.connectionId
-      ? activeBinding.connectionId
-      : null)
-    ?? (typeof rawBinding?.selectedAccountId === "string" && rawBinding.selectedAccountId
-      ? rawBinding.selectedAccountId
-      : null)
-    ?? (typeof rawBinding?.accountId === "string" && rawBinding.accountId
-      ? rawBinding.accountId
-      : null)
-    ?? (typeof rawConnection?.connectionId === "string" && rawConnection.connectionId
-      ? rawConnection.connectionId
-      : typeof rawConnection?.id === "string" && rawConnection.id
-        ? rawConnection.id
-        : null);
+    nonEmptyString(bindingRecord?.connectionId)
+    ?? nonEmptyString(bindingRecord?.selectedAccountId)
+    ?? nonEmptyString(bindingRecord?.accountId)
+    ?? nonEmptyString(connectionRecord?.connectionId)
+    ?? nonEmptyString(connectionRecord?.id)
+    ?? null;
+
   const codexGrantId =
-    activeBinding && "grantId" in activeBinding && typeof activeBinding.grantId === "string" && activeBinding.grantId
-      ? activeBinding.grantId
-      : typeof rawBinding?.selectedGrantId === "string" && rawBinding.selectedGrantId
-        ? rawBinding.selectedGrantId
-        : undefined;
+    nonEmptyString(bindingRecord?.grantId)
+    ?? nonEmptyString(bindingRecord?.selectedGrantId);
+
+  const shouldLookupResponsibleAccount = Boolean(
+    companyId
+    && brandType === "codex_local"
+    && activeBinding?.mode === "responsible_user"
+    && !codexConnectionId,
+  );
+
   const responsibleUserAccounts = useQuery({
     queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: Boolean(
-      companyId
-      && brandType === "codex_local"
-      && activeBinding?.mode === "responsible_user"
-      && !codexConnectionId,
-    ),
+    queryFn: () => {
+      if (!companyId) {
+        return Promise.reject(new Error("Missing companyId for AI connections lookup"));
+      }
+      return aiConnectionsApi.list(companyId);
+    },
+    enabled: shouldLookupResponsibleAccount,
     staleTime: 60_000,
   });
+
+  const bindingProvider = nonEmptyString(bindingRecord?.provider);
   const matchedResponsibleConnection =
-    activeBinding?.mode === "responsible_user"
+    activeBinding?.mode === "responsible_user" && bindingProvider
       ? responsibleUserAccounts.data?.connections.find(
           (c) =>
-            c.provider === activeBinding.provider
-            && c.isDefault
+            c.provider === bindingProvider
+            && Boolean(c.isDefault)
             && c.ownerUserId === responsibleUserAccounts.data?.currentUserId
             && c.ownership === "personal",
         )
       : undefined;
+
   const resolvedCodexConnectionId =
-    codexConnectionId
-    ?? (typeof matchedResponsibleConnection?.id === "string" && matchedResponsibleConnection.id
-      ? matchedResponsibleConnection.id
-      : null);
+    codexConnectionId ?? nonEmptyString(matchedResponsibleConnection?.id) ?? null;
   const resolvedCodexGrantId =
-    codexGrantId
-    ?? (typeof matchedResponsibleConnection?.grantId === "string" && matchedResponsibleConnection.grantId
-      ? matchedResponsibleConnection.grantId
-      : undefined);
+    codexGrantId ?? nonEmptyString(matchedResponsibleConnection?.grantId);
+
   const codexUsage = useQuery({
     queryKey: ["ai-connection-usage", companyId, resolvedCodexConnectionId, resolvedCodexGrantId ?? null],
-    queryFn: () => aiConnectionsApi.probeUsage(companyId!, resolvedCodexConnectionId!, resolvedCodexGrantId),
+    queryFn: () => {
+      if (!companyId || !resolvedCodexConnectionId) {
+        return Promise.reject(new Error("Missing companyId or connectionId for Codex usage probe"));
+      }
+      return aiConnectionsApi.probeUsage(companyId, resolvedCodexConnectionId, resolvedCodexGrantId);
+    },
     enabled: Boolean(companyId && brandType === "codex_local" && resolvedCodexConnectionId),
     staleTime: 60_000,
   });
