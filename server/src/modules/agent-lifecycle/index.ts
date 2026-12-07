@@ -235,3 +235,4 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
 }
 
 export { lifecycleFailureCode } from "./application/failure.js";
+export { detachDeletedSecretFromAgentEnvironment } from "./adapters/configuration.js";

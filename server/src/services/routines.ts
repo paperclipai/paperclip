@@ -2561,7 +2561,7 @@ export function routineService(
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
       const nextEnv = patch.env === undefined
-        ? existing.env
+        ? undefined
         : patch.env === null
           ? null
           : await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, patch.env, {
@@ -2674,7 +2674,7 @@ export function routineService(
           activityGatePolicy: patch.activityGatePolicy ?? locked.activityGatePolicy,
           activityGateScope: patch.activityGateScope ?? locked.activityGateScope,
           variables: nextVariables,
-          env: nextEnv,
+          env: nextEnv === undefined ? locked.env : nextEnv,
           responsibleUserId: patch.responsibleUserId ?? locked.responsibleUserId ?? responsibleUserId,
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,

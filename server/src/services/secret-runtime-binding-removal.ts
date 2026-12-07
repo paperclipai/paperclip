@@ -1,6 +1,7 @@
 import { and, eq, sql, type SQLWrapper } from "drizzle-orm";
-import { agents, companySecretBindings, environments, projects, routines, type Db } from "@paperclipai/db";
+import { companySecretBindings, environments, projects, routines, type Db } from "@paperclipai/db";
 import { ENV_VAR_NAME_RE, isUuidLike } from "@paperclipai/shared";
+import { detachDeletedSecretFromAgentEnvironment } from "../modules/agent-lifecycle/index.js";
 import { reviseRoutineAfterSecretRemoval } from "./routine-revision-writes.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -29,11 +30,9 @@ export async function removeSecretRuntimeBindings(tx: DbTransaction, companyId: 
     const updatedAt = new Date();
 
     if (targetType === "agent") {
-      const result = await tx.update(agents)
-        .set({ adapterConfig: sql`${agents.adapterConfig} #- array['env', ${envKey}::text]`, updatedAt })
-        .where(and(eq(agents.companyId, companyId), eq(agents.id, targetId), matches(sql`(${agents.adapterConfig} -> 'env')`)))
-        .returning({ id: agents.id });
-      if (result.length) removed.push(binding);
+      if (await detachDeletedSecretFromAgentEnvironment(tx, companyId, targetId, envKey, secretId)) {
+        removed.push(binding);
+      }
     } else if (targetType === "project") {
       const result = await tx.update(projects)
         .set({ env: sql`${projects.env} - ${envKey}::text`, updatedAt })

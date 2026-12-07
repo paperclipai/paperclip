@@ -17,7 +17,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { eq, and } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -302,6 +302,48 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
       executionRunConfig: { env: {} }, projectEnv: null, secretsSvc: secrets,
     });
     expect(runtime.resolvedConfig.env).toEqual({ DOOMED: "synthetic-replacement" });
+  });
+
+  it("keeps a secret detached when deletion commits during a routine status update", async () => {
+    const { companyId, executorAgentId } = await seed();
+    const secrets = secretService(db);
+    const routines = routineService(db, { heartbeat: { wakeup: async () => null } });
+    const secret = await secrets.create(companyId, {
+      name: "Routine status update credential",
+      provider: "local_encrypted",
+      value: ROUTINE_VALUE,
+    });
+    const retained = { type: "plain", value: "kept" } as const;
+    const routine = await routines.create(companyId, {
+      title: "Routine with a secret",
+      assigneeAgentId: executorAgentId,
+      priority: "medium",
+      status: "active",
+      concurrencyPolicy: "coalesce_if_active",
+      catchUpPolicy: "skip_missed",
+      env: {
+        DOOMED: { type: "secret_ref", secretId: secret.id, version: "latest" },
+        RETAINED: retained,
+      },
+      variables: [],
+    }, {});
+
+    // Commit the deletion after the status update reads the routine and before it locks the row.
+    const transaction = db.transaction.bind(db);
+    const beforeUpdateLock = vi.spyOn(db, "transaction").mockImplementationOnce(async (callback, config) => {
+      await secrets.remove(secret.id);
+      return transaction(callback, config);
+    });
+    try {
+      const paused = await routines.update(routine.id, { status: "paused" }, {});
+      expect(paused?.status).toBe("paused");
+      expect(paused?.env).toEqual({ RETAINED: retained });
+      const [revision] = await db.select().from(routineRevisions)
+        .where(eq(routineRevisions.id, paused!.latestRevisionId!));
+      expect(revision.snapshot.routine.env).toEqual({ RETAINED: retained });
+    } finally {
+      beforeUpdateLock.mockRestore();
+    }
   });
 
   it("restoring an older revision re-syncs company_secret_bindings to the snapshot env", async () => {

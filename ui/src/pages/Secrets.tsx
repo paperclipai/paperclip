@@ -3533,20 +3533,19 @@ export function Secrets() {
               Permanently delete <strong>{deleteConfirm?.name}</strong>? New runs start without the deleted credential.
             </DialogDescription>
           </DialogHeader>
-          {deleteUsageQuery.isError ? (
+          {deleteUsageQuery.data && <SecretDeleteUsage bindings={deleteUsageQuery.data.bindings} />}
+          {deleteUsageQuery.error ? (
             <QueryErrorState error={deleteUsageQuery.error} action="check where this secret is used"
               onRetry={() => void deleteUsageQuery.refetch()} retrying={deleteUsageQuery.isFetching} />
           ) : deleteUsageQuery.isFetching || deleteUsageQuery.isPending ? (
             <p role="status" className="text-sm text-muted-foreground">Checking where this secret is used…</p>
-          ) : (
-            <SecretDeleteUsage bindings={deleteUsageQuery.data.bindings} />
-          )}
+          ) : null}
           <DialogFooter>
             <Button variant="ghost" className="sm:mr-auto" onClick={() => setDeleteConfirm(null)}>Cancel</Button>
             <Button
               variant="destructive"
               onClick={() => deleteConfirm && deleteMutation.mutate(deleteConfirm.id)}
-              disabled={deleteMutation.isPending || deleteUsageQuery.isFetching || !deleteUsageQuery.isSuccess}
+              disabled={deleteMutation.isPending || deleteUsageQuery.fetchStatus !== "idle" || !deleteUsageQuery.isSuccess}
             >
               {deleteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
               Delete secret

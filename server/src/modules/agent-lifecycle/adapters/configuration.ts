@@ -2,12 +2,31 @@ import { isDeepStrictEqual } from "node:util";
 import { conflict } from "../../../errors.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
+
+export async function detachDeletedSecretFromAgentEnvironment(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  companyId: string,
+  agentId: string,
+  envKey: string,
+  secretId: string,
+) {
+  const ref = JSON.stringify({ type: "secret_ref", secretId });
+  const [updated] = await tx.update(agents)
+    .set({ adapterConfig: sql`${agents.adapterConfig} #- array['env', ${envKey}::text]`, updatedAt: new Date() })
+    .where(and(
+      eq(agents.companyId, companyId),
+      eq(agents.id, agentId),
+      sql`(${agents.adapterConfig} -> 'env' -> ${envKey}::text) @> ${ref}::jsonb`,
+    ))
+    .returning({ id: agents.id });
+  return Boolean(updated);
+}
 
 export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions, publications: ActivityPublication[] = []) {
   if (!("nestedIndex" in tx)) throw new AgentLifecycleConflict("Configuration integration requires a database transaction");
