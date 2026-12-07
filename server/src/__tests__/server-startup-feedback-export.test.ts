@@ -170,6 +170,22 @@ const {
   }));
   const heartbeatServiceMock = {
     drainActiveRunExecutions: vi.fn(async () => undefined),
+    drainRunningRunsForShutdown: vi.fn(async (
+      _signal: "SIGINT" | "SIGTERM",
+      _now?: Date,
+      _runIds?: readonly string[] | null,
+    ) => ({ interrupted: 0, interruptedRunIds: [], retryRunIds: [], restartSuspendedRunIds: [] })),
+    drainLocallyOwnedRunsForShutdown: vi.fn(async (
+      _signal: "SIGINT" | "SIGTERM",
+      _now?: Date,
+      _runIds?: readonly string[] | null,
+    ) => ({ interrupted: 0, interruptedRunIds: [], retryRunIds: [], restartSuspendedRunIds: [] })),
+    handOffNativeRunsForShutdown: vi.fn(async (_signal: "SIGINT" | "SIGTERM") => [] as string[]),
+    prepareHotRestartShutdown: vi.fn(async (
+      _signal: "SIGINT" | "SIGTERM",
+      _now?: Date,
+      _abort?: AbortSignal,
+    ) => ({ skipDrain: false })),
     reconcileCostAccounting: vi.fn(async () => ({ scanned: 0, accounted: 0 })),
     resolveSchedulingSuppression: resolveHeartbeatSchedulingSuppressionMock,
     recoverNativeRunsAfterRestart: vi.fn(async () => ({
