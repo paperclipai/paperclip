@@ -1203,6 +1203,8 @@ describe("qualified ACPX runtime sidecar", () => {
               (error) => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "outcomes"), "timed-out:" + error.message + "\\n"),
             );
           timedOutController.abort();
+          this.options.semanticTools.handler({ callId: "timed-out", tool: "connections_search", arguments: { query: "dup" }, signal: new AbortController().signal })
+            .catch((error) => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "outcomes"), "timed-out-dup:" + error.message + "\\n"));
           const unresolvedAbortedController = new AbortController();
           this.options.semanticTools.handler({ callId: "aborted-before-end", tool: "search_skills", arguments: {}, signal: unresolvedAbortedController.signal })
             .catch((error) => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "outcomes"), "aborted-before-end:" + error.message + "\\n"));
@@ -1238,29 +1240,25 @@ describe("qualified ACPX runtime sidecar", () => {
       expect(await request(4, "turn.start", { turnId: "active-turn", message: "Run tools." })).toMatchObject({ ok: true });
       await sidecar.next((frame) => frame.eventType === "runtime.tool_called" && (frame.payload as Record<string, unknown>).callId === "follow-up");
 
-      // Wrong turnId must still fail closed with ACPX_TOOL_CALL_STALE.
       expect(await request(5, "tool.resolve", { turnId: "other-turn", callId: "timed-out", result: { ok: true } }))
         .toMatchObject({ ok: false, error: { code: "ACPX_TOOL_CALL_STALE" } });
 
-      // Late tool.resolve for the provider-aborted ordinary tool on the active turn succeeds once.
       expect(await request(6, "tool.resolve", { turnId: "active-turn", callId: "timed-out", result: { connections: [] } }))
         .toMatchObject({ ok: true, result: { resolved: true } });
 
-      // A duplicate tool.resolve for the same aborted callId still fails with ACPX_TOOL_CALL_STALE.
       expect(await request(7, "tool.resolve", { turnId: "active-turn", callId: "timed-out", result: { connections: [] } }))
         .toMatchObject({ ok: false, error: { code: "ACPX_TOOL_CALL_STALE" } });
 
-      // The healthy follow-up tool in the same turn still resolves and completes the turn cleanly.
       expect(await request(8, "tool.resolve", { turnId: "active-turn", callId: "follow-up", result: { docs: 2 } }))
         .toMatchObject({ ok: true, result: { resolved: true } });
       await sidecar.next((frame) => frame.eventType === "runtime.turn_terminal" && (frame.payload as Record<string, unknown>).status === "completed");
 
-      // After turn end, any remaining aborted tool call from that turn is evicted and rejected as stale.
       expect(await request(9, "tool.resolve", { turnId: "active-turn", callId: "aborted-before-end", result: { skills: [] } }))
         .toMatchObject({ ok: false, error: { code: "ACPX_TOOL_CALL_STALE" } });
 
       const outcomes = readFileSync(join(root, "outcomes"), "utf8");
       expect(outcomes).toContain("timed-out:ACPX tool call was cancelled");
+      expect(outcomes).toContain("timed-out-dup:ACPX tool call is duplicated");
       expect(outcomes).toContain('follow-up:{"docs":2}');
     } finally { await sidecar.close(); rmSync(root, { recursive: true, force: true }); }
   }, 15000);
