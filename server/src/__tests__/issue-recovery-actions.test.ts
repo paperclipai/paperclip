@@ -31,6 +31,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   projects,
+  projectWorkspaces,
   routines,
   workspaceOperations,
   issues,
@@ -1184,6 +1185,30 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       await db.update(issues).set({ originKind: "routine_execution", originId: routine!.id }).where(eq(issues.id, sourceIssueId));
       expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
       await db.update(routines).set({ env: {} }).where(eq(routines.id, routine!.id));
+
+      const [remote] = await db.insert(environments).values({ name: "Claude repair host", driver: "ssh", envVars: env }).returning();
+      await db.update(issues).set({ executionWorkspaceSettings: { environmentId: remote!.id } })
+        .where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: false });
+      const executionPolicy = { authorizationPolicy: {
+        trustPreset: "low_trust_review",
+        trustBoundary: { mode: "low_trust_review", companyId, issueIds: [sourceIssueId] },
+      } };
+      const [sourceProject] = await db.insert(projects).values({
+        companyId, name: "Review source", executionWorkspacePolicy: executionPolicy,
+      }).returning();
+      const [sourceWorkspace] = await db.insert(projectWorkspaces).values({
+        companyId, projectId: sourceProject!.id, name: "Review workspace", cwd: "/review",
+      }).returning();
+      await db.update(issues).set({ projectWorkspaceId: sourceWorkspace!.id }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      // The failed run retains that policy even if the source is cleared.
+      await db.update(heartbeatRuns).set({ contextSnapshot: {
+        issueId: sourceIssueId, executionPolicy,
+      } }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      await db.update(issues).set({ executionWorkspaceSettings: null }).where(eq(issues.id, sourceIssueId));
 
       // Exercise the real wake queue while keeping the only execution slot occupied.
       await db.update(issues).set({ responsibleUserId: "local-board" }).where(eq(issues.id, sourceIssueId));

@@ -440,8 +440,9 @@ export function mapClaudeAcpAuthErrorCode(
 }
 
 /** A custom bridge or executable brings its own Claude Code. */
-export async function localClaudeAcpVersionMismatch(
+async function localClaudeAcpVersionMismatch(
   config: Record<string, unknown>,
+  readBundledVersion: () => Promise<string | null> = readBundledClaudeCodeVersion,
 ): Promise<{ model: string; minimumCliVersion: string; bundledCliVersion: string } | null> {
   const model = asString(config.model, "");
   const minimumCliVersion = minimumClaudeCliVersionForModel(model);
@@ -452,9 +453,16 @@ export async function localClaudeAcpVersionMismatch(
   ) {
     return null;
   }
-  const bundledCliVersion = await readBundledClaudeCodeVersion();
+  const bundledCliVersion = await readBundledVersion();
   if (!bundledCliVersion || claudeCliVersionAtLeast(bundledCliVersion, minimumCliVersion)) return null;
   return { model, minimumCliVersion, bundledCliVersion };
+}
+
+/** Share one lazy SDK version read across an eligibility check for several tasks. */
+export function createLocalClaudeAcpVersionCheck() {
+  let version: Promise<string | null> | undefined;
+  return (config: Record<string, unknown>) =>
+    localClaudeAcpVersionMismatch(config, () => version ??= readBundledClaudeCodeVersion());
 }
 
 async function bundledClaudeCodeVersionFailure(

@@ -179,6 +179,8 @@ export async function loadLatestInterruptionRuns(
           then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
         else null end`,
       errorCode: heartbeatRuns.errorCode,
+      claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+        then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
       // The model this run asked the provider for; configuration, not provider text.

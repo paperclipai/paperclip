@@ -1,13 +1,15 @@
-import { agents, environments, issues, projects, type Db } from "@paperclipai/db";
+import { agents, environments, executionWorkspaces, issues, projects, projectWorkspaces, type Db } from "@paperclipai/db";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
 import { envBindingSchema } from "@paperclipai/shared";
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { parseObject } from "../adapters/utils.js";
-import { mergeExecutionEnv, readRoutineExecutionEnvironment } from "./execution-environment-bindings.js";
+import { mergeExecutionEnv, readRoutineExecutionEnvironments } from "./execution-environment-bindings.js";
 import {
   buildExecutionWorkspaceAdapterConfig,
   parseIssueAssigneeAdapterOverrides,
   parseIssueExecutionWorkspaceSettings,
+  resolveExecutionWorkspaceEnvironmentId,
 } from "./execution-workspace-policy.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
@@ -77,52 +79,73 @@ function readClaudePreflightEnv(model: unknown, bindings: Record<string, unknown
 // Recheck the same ACP constraint so a new binary, model or engine releases the hold.
 export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidates: readonly {
   issueId: string;
-  run: (VersionRun & { agentId: string | null }) | undefined;
+  run: (VersionRun & { agentId: string | null; claudeExecutionPolicy: unknown }) | undefined;
   pendingOverrides?: unknown;
 }[]): Promise<Map<string, string>> {
   const blocked = new Map<string, string>();
   const failed = new Map(candidates.flatMap(({ issueId, run, pendingOverrides }) =>
     isClaudeCodeVersionFailure(run) && !usedClaudeCli(run)
-      ? [[issueId, { agentId: run.agentId, pendingOverrides }] as const] : []));
+      ? [[issueId, { run, pendingOverrides }] as const] : []));
   if (!failed.size) return blocked;
+  const sourceProject = alias(projects, "claude_workspace_source_project");
   const rows = await db.select({
     issueId: issues.id, agentId: agents.id, adapterConfig: agents.adapterConfig, overrides: issues.assigneeAdapterOverrides,
     defaultEnvironmentId: agents.defaultEnvironmentId, permissions: agents.permissions, runtimeConfig: agents.runtimeConfig,
     originKind: issues.originKind, originId: issues.originId, originRunId: issues.originRunId,
     executionPolicy: issues.executionPolicy, workspaceSettings: issues.executionWorkspaceSettings,
     projectEnv: projects.env, projectPolicy: projects.executionWorkspacePolicy,
+    sourceProjectPolicy: sourceProject.executionWorkspacePolicy,
   }).from(issues).innerJoin(agents, and(eq(agents.companyId, issues.companyId), eq(agents.id, issues.assigneeAgentId)))
     .leftJoin(projects, and(eq(projects.companyId, issues.companyId), eq(projects.id, issues.projectId)))
+    .leftJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .leftJoin(projectWorkspaces, and(eq(projectWorkspaces.companyId, issues.companyId), eq(projectWorkspaces.id, issues.projectWorkspaceId)))
+    .leftJoin(sourceProject, and(eq(sourceProject.companyId, issues.companyId), sql`${sourceProject.id} = case
+      when ${executionWorkspaces.id} is not null then ${executionWorkspaces.projectId}
+      when ${issues.workspaceSelection}->'selection'->>'kind' = 'task_directory' then null
+      else ${projectWorkspaces.projectId} end`, sql`${sourceProject.id} is distinct from ${issues.projectId}`))
     .where(and(eq(issues.companyId, companyId), eq(agents.adapterType, "claude_local"), inArray(issues.id, [...failed.keys()])));
-  if (!rows.length) return blocked;
+  const active = rows.flatMap(row => {
+    const failure = failed.get(row.issueId);
+    return failure && row.agentId === failure.run.agentId ? [{ row, failure }] : [];
+  });
+  if (!active.length) return blocked;
   const { instanceSettingsService } = await import("./instance-settings.js");
   const settings = await instanceSettingsService(db).get();
   // Dispatch owns remote configuration and never uses the host's ACP bundle
   // when local execution is forbidden.
   if (settings.general.executionMode === "kubernetes" || settings.experimental.enableManagedSandboxOnly) return blocked;
-  const environmentIdFor = (row: typeof rows[number]) => {
+  const candidatesWithConfig = active.map(({ row, failure }) => {
     const trust = resolveCoreTrustPreset({
       companyId,
       agent: { companyId, permissions: row.permissions },
       project: { companyId, executionWorkspacePolicy: row.projectPolicy },
+      workspaceSourceProject: { companyId, executionWorkspacePolicy: row.sourceProjectPolicy },
       issue: { companyId, executionPolicy: row.executionPolicy },
+      run: { companyId, executionPolicy: failure.run.claudeExecutionPolicy },
     });
-    const issueEnvironmentId = trust.kind === "low_trust_review"
-      ? parseIssueExecutionWorkspaceSettings(row.workspaceSettings, { includeEnvironmentId: true })?.environmentId : null;
-    return issueEnvironmentId ?? row.defaultEnvironmentId ?? settings.defaultEnvironmentId;
-  };
-  const selectedEnvironmentIds = new Map(rows.map(row => [row.issueId, environmentIdFor(row)]));
-  const environmentIds = [...new Set([...selectedEnvironmentIds.values()].flatMap(id => id ? [id] : []))];
+    return { row, failure, issueEnvironmentId: trust.kind === "low_trust_review"
+      ? parseIssueExecutionWorkspaceSettings(row.workspaceSettings, { includeEnvironmentId: true })?.environmentId : null };
+  });
+  const environmentIds = [...new Set([settings.defaultEnvironmentId, ...candidatesWithConfig
+    .flatMap(({ row, issueEnvironmentId }) => [row.defaultEnvironmentId, issueEnvironmentId])]
+    .filter((id): id is string => Boolean(id)))];
   const environmentRows = await db.select({ id: environments.id, driver: environments.driver, env: environments.envVars })
     .from(environments).where(or(eq(environments.driver, "local"),
       environmentIds.length ? inArray(environments.id, environmentIds) : undefined));
   const byId = new Map(environmentRows.map(env => [env.id, env]));
   const localEnvironment = environmentRows.find(env => env.driver === "local");
-  const { buildClaudeAcpConfig, localClaudeAcpVersionMismatch, resolveClaudeExecutionEngine } =
+  const { buildClaudeAcpConfig, createLocalClaudeAcpVersionCheck, resolveClaudeExecutionEngine } =
     await import("@paperclipai/adapter-claude-local/server");
-  await Promise.all(rows.map(async row => {
-    const failure = failed.get(row.issueId);
-    if (!failure || row.agentId !== failure.agentId) return;
+  const localCandidates = candidatesWithConfig.flatMap(({ row, failure, issueEnvironmentId }) => {
+    const { environmentId } = resolveExecutionWorkspaceEnvironmentId({
+      lowTrustIssueEnvironmentId: issueEnvironmentId,
+      agentDefaultEnvironmentId: row.defaultEnvironmentId,
+      instanceDefaultEnvironmentId: settings.defaultEnvironmentId,
+      // A read can precede the first dispatch, which provisions the local row.
+      localDefaultEnvironmentId: localEnvironment?.id ?? "",
+    });
+    const environment = byId.get(environmentId);
+    if (environmentId && environment?.driver !== "local") return [];
     const config = buildExecutionWorkspaceAdapterConfig({
       agentConfig: parseObject(row.adapterConfig),
       adapterConfigOverrides: parseIssueAssigneeAdapterOverrides(
@@ -130,22 +153,22 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
       )?.adapterConfig,
       projectPolicy: null, issueSettings: null, mode: "agent_default", legacyUseProjectWorkspace: null,
     });
-    if (resolveClaudeExecutionEngine(config).engine !== "acp") return;
-    const environmentId = selectedEnvironmentIds.get(row.issueId);
-    const environment = environmentId ? byId.get(environmentId) : localEnvironment;
-    if (environmentId && environment?.driver !== "local") return;
-    const routine = await readRoutineExecutionEnvironment(db, companyId, row);
+    return resolveClaudeExecutionEngine(config).engine === "acp" ? [{ row, config, environment }] : [];
+  });
+  const routines = await readRoutineExecutionEnvironments(db, companyId, localCandidates.map(({ row }) => row));
+  const checkVersion = createLocalClaudeAcpVersionCheck();
+  await Promise.all(localCandidates.map(async ({ row, config, environment }) => {
     const bindings = mergeExecutionEnv({
       environment: parseObject(environment?.env),
       agent: parseObject(config.env),
       project: parseObject(row.projectEnv),
-      routine: parseObject(routine.env),
+      routine: parseObject(routines.get(row)?.env),
     });
     const managedBindings = parseObject(row.runtimeConfig).aiConnection
       ? (await import("./ai-connection-runtime.js")).stripAiAuthBindings(bindings) : bindings;
     const env = readClaudePreflightEnv(config.model, managedBindings);
     if (!env) return;
-    const mismatch = await localClaudeAcpVersionMismatch(buildClaudeAcpConfig({ ...config, env }, process.env));
+    const mismatch = await checkVersion(buildClaudeAcpConfig({ ...config, env }, process.env));
     if (mismatch) blocked.set(row.issueId, bundledClaudeCodeMessage(mismatch.bundledCliVersion, mismatch.minimumCliVersion));
   }));
   return blocked;

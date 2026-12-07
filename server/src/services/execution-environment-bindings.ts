@@ -1,6 +1,6 @@
 import { routineRevisions, routineRuns, routines, type Db } from "@paperclipai/db";
 import type { RoutineRevisionSnapshotV1 } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
 export function mergeExecutionEnv<T>(scopes: {
   environment: Record<string, T>;
@@ -11,83 +11,72 @@ export function mergeExecutionEnv<T>(scopes: {
   return { ...scopes.environment, ...scopes.agent, ...scopes.project, ...scopes.routine };
 }
 
+type RoutineExecutionOrigin = { originKind: string | null; originId: string | null; originRunId: string | null };
+type RoutineExecutionEnvironment = {
+  routineId: string | null;
+  env: RoutineRevisionSnapshotV1["routine"]["env"] | null;
+  responsibleUserId: string | null;
+};
+
+export async function readRoutineExecutionEnvironments<T extends RoutineExecutionOrigin>(
+  db: Pick<Db, "select">,
+  companyId: string,
+  origins: readonly T[],
+) {
+  const result = new Map<T, RoutineExecutionEnvironment>();
+  const routineOrigins = origins.filter((origin): origin is T & { originId: string } =>
+    origin.originKind === "routine_execution" && Boolean(origin.originId));
+  if (!routineOrigins.length) return result;
+  const runIds = [...new Set(routineOrigins.flatMap(({ originRunId }) => originRunId ? [originRunId] : []))];
+  const rows = await db
+    .select({
+      routineId: routines.id,
+      env: routines.env,
+      responsibleUserId: routines.responsibleUserId,
+      runId: routineRuns.id,
+      runResponsibleUserId: routineRuns.responsibleUserId,
+      revisionResponsibleUserId: routineRevisions.responsibleUserId,
+      snapshot: routineRevisions.snapshot,
+    })
+    .from(routines)
+    .leftJoin(routineRuns, and(
+      eq(routineRuns.companyId, companyId),
+      eq(routineRuns.routineId, routines.id),
+      runIds.length ? inArray(routineRuns.id, runIds) : sql`false`,
+    ))
+    .leftJoin(routineRevisions, and(
+      eq(routineRevisions.companyId, companyId),
+      eq(routineRevisions.routineId, routines.id),
+      eq(routineRevisions.id, routineRuns.routineRevisionId),
+    ))
+    .where(and(eq(routines.companyId, companyId), inArray(routines.id, [...new Set(routineOrigins.map(origin => origin.originId))])));
+  const byRoutine = new Map(rows.map(row => [row.routineId, row]));
+  const byRun = new Map(rows.flatMap(row => row.runId ? [[row.runId, row] as const] : []));
+  for (const origin of routineOrigins) {
+    const routine = byRoutine.get(origin.originId);
+    const run = origin.originRunId ? byRun.get(origin.originRunId) : undefined;
+    const matchingRun = run?.routineId === origin.originId ? run : undefined;
+    const snapshot = matchingRun?.snapshot as RoutineRevisionSnapshotV1 | undefined;
+    result.set(origin, snapshot?.version === 1 ? {
+      routineId: origin.originId,
+      env: snapshot.routine.env ?? null,
+      responsibleUserId: matchingRun?.runResponsibleUserId ?? matchingRun?.revisionResponsibleUserId
+        ?? snapshot.routine.responsibleUserId ?? null,
+    } : {
+      routineId: origin.originId,
+      env: routine?.env ?? null,
+      responsibleUserId: matchingRun?.runResponsibleUserId ?? routine?.responsibleUserId ?? null,
+    });
+  }
+  return result;
+}
+
 export async function readRoutineExecutionEnvironment(
   db: Pick<Db, "select">,
   companyId: string,
-  issueContext: { originKind: string | null; originId: string | null; originRunId: string | null } | null,
+  issueContext: RoutineExecutionOrigin | null,
 ) {
-  if (
-    !issueContext ||
-    issueContext.originKind !== "routine_execution" ||
-    !issueContext.originId
-  ) {
-    return { routineId: null, env: null, responsibleUserId: null };
-  }
-
-  const routineRun = issueContext.originRunId
-    ? await db
-        .select({
-          routineRevisionId: routineRuns.routineRevisionId,
-          responsibleUserId: routineRuns.responsibleUserId,
-        })
-        .from(routineRuns)
-        .where(
-          and(
-            eq(routineRuns.id, issueContext.originRunId),
-            eq(routineRuns.companyId, companyId),
-            eq(routineRuns.routineId, issueContext.originId),
-          ),
-        )
-        .then((rows) => rows[0] ?? null)
-    : null;
-
-  if (routineRun?.routineRevisionId) {
-    const revision = await db
-      .select({
-        snapshot: routineRevisions.snapshot,
-        responsibleUserId: routineRevisions.responsibleUserId,
-      })
-      .from(routineRevisions)
-      .where(
-        and(
-          eq(routineRevisions.id, routineRun.routineRevisionId),
-          eq(routineRevisions.companyId, companyId),
-          eq(routineRevisions.routineId, issueContext.originId),
-        ),
-      )
-      .then((rows) => rows[0] ?? null);
-    const snapshot = revision?.snapshot as
-      RoutineRevisionSnapshotV1 | undefined;
-    if (snapshot?.version === 1) {
-      return {
-        routineId: issueContext.originId,
-        env: snapshot.routine.env ?? null,
-        responsibleUserId:
-          routineRun?.responsibleUserId ??
-          revision?.responsibleUserId ??
-          snapshot.routine.responsibleUserId ??
-          null,
-      };
-    }
-  }
-
-  const routine = await db
-    .select({
-      env: routines.env,
-      responsibleUserId: routines.responsibleUserId,
-    })
-    .from(routines)
-    .where(
-      and(
-        eq(routines.id, issueContext.originId),
-        eq(routines.companyId, companyId),
-      ),
-    )
-    .then((rows) => rows[0] ?? null);
-  return {
-    routineId: issueContext.originId,
-    env: routine?.env ?? null,
-    responsibleUserId:
-      routineRun?.responsibleUserId ?? routine?.responsibleUserId ?? null,
-  };
+  const origin = issueContext
+    ? (await readRoutineExecutionEnvironments(db, companyId, [issueContext])).get(issueContext) : undefined;
+  return origin ?? { routineId: null, env: null, responsibleUserId: null };
 }
