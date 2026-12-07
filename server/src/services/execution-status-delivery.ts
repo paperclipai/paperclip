@@ -1,6 +1,7 @@
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "./live-events.js";
 import { logger } from "../middleware/logger.js";
 
@@ -19,6 +20,12 @@ export async function deliverExecutionStatuses(
       agentId: heartbeatRuns.agentId,
       issueId: issues.id,
       status: heartbeatRuns.status,
+      invocationSource: heartbeatRuns.invocationSource,
+      triggerDetail: heartbeatRuns.triggerDetail,
+      error: heartbeatRuns.error,
+      errorCode: heartbeatRuns.errorCode,
+      resultJson: heartbeatRuns.resultJson,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
       startedAt: heartbeatRuns.startedAt,
       finishedAt: heartbeatRuns.finishedAt,
       executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
@@ -43,14 +50,8 @@ export async function deliverExecutionStatuses(
         companyId: run.companyId,
         type: "heartbeat.run.status",
         payload: {
-          // This retryable broadcast only invalidates caches. Provider output,
-          // errors, and tool results stay behind the run API's access/redaction policy.
-          runId: run.id,
-          agentId: run.agentId,
+          ...buildHeartbeatRunStatusLiveEventPayload(run),
           issueId: run.issueId,
-          status: run.status,
-          startedAt: run.startedAt?.toISOString() ?? null,
-          finishedAt: run.finishedAt?.toISOString() ?? null,
           deliveryId: run.executionStatusDeliveryId,
         },
       });
