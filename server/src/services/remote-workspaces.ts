@@ -10,6 +10,7 @@ import path from "node:path";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
+import { retireFullReusableSandbox } from "./full-reusable-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -26,13 +27,13 @@ import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
-import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
+import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
-  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, type RemoteWorkspaceRestoreStep,
+  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
 } from "./remote-workspace-transport.js";
 import {
@@ -98,12 +99,16 @@ export function supportsSshRemoteWorkspace(adapterType: string, environmentDrive
   return environmentDriver === "ssh" && adapterSupportsRemoteManagedEnvironments(adapterType);
 }
 
+export function supportsRemoteWorkspaceExecution(adapterType: string, environmentDriver: string | null | undefined) {
+  return adapterType === "paperclip_runner" && environmentDriver === "sandbox"
+    || supportsSshRemoteWorkspace(adapterType, environmentDriver);
+}
+
 export function shouldUseRemoteWorkspaces(input: {
   adapterType: string; environmentDriver: string | null; experimentalEnabled: boolean; existingWorkspace?: { metadata?: Record<string, unknown> | null } | null;
 }) {
   const enrolled = readRemoteWorkspaceAuthority(input.existingWorkspace?.metadata) !== null;
-  const supported = input.adapterType === "paperclip_runner" && input.environmentDriver === "sandbox"
-    || supportsSshRemoteWorkspace(input.adapterType, input.environmentDriver);
+  const supported = supportsRemoteWorkspaceExecution(input.adapterType, input.environmentDriver);
   if (enrolled && !supported) {
     throw conflict("This workspace requires a supported remote execution environment.", { code: "remote_workspace_execution_required" });
   }
@@ -194,6 +199,12 @@ async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId
   return issueId;
 }
 
+// An archived workspace, or one whose cleanup failed, is retired. A run never
+// writes to it again; the task continues in a new workspace instead.
+export function isRetiredExecutionWorkspaceStatus(status: string | null | undefined) {
+  return status === "archived" || status === "cleanup_failed";
+}
+
 export class RemoteWorkspaceWriterActiveError extends HttpError {
   constructor(
     readonly workspaceId: string,
@@ -225,6 +236,13 @@ export async function reserveRemoteWorkspace(input: {
     if (input.fresh && (issue.executionWorkspaceId !== input.fresh.previousWorkspaceId
       || issue.workspaceBindingRevision !== input.fresh.expectedBindingRevision)) throw conflict("The task workspace selection changed.");
     let selected = input.fresh ? input.fresh.attemptId : input.existingWorkspaceId ?? issue.executionWorkspaceId;
+    // Without a workspace chosen by the caller, a task still bound to a retired
+    // workspace gets a new one. The retired row and its snapshot stay unchanged.
+    if (!input.fresh && !input.existingWorkspaceId && selected) {
+      const [bound] = await tx.select({ status: executionWorkspaces.status }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, selected))).for("update");
+      if (bound && isRetiredExecutionWorkspaceStatus(bound.status)) selected = null;
+    }
     let selectedSharedSource = false;
     if (!selected && input.mode === "shared_workspace" && input.projectWorkspaceId) {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`remote-shared-workspace:${input.companyId}:${input.projectWorkspaceId}`}, 0))`);
@@ -242,7 +260,7 @@ export async function reserveRemoteWorkspace(input: {
     let authority = readRemoteWorkspaceAuthority(existing?.metadata);
     if (existing && !authority) throw conflict("Import this existing workspace before enabling remote storage.", { code: "remote_workspace_migration_required" });
     if (existing && authority) {
-      if (["archived", "cleanup_failed"].includes(existing.status)) throw conflict("Workspace ownership changed.");
+      if (isRetiredExecutionWorkspaceStatus(existing.status)) throw conflict("Workspace ownership changed.", { code: "remote_workspace_retired" });
       if (existing.sourceIssueId !== input.issueId) {
         const actor = { type: "agent", source: "agent_jwt", companyId: input.companyId,
           agentId: input.agentId, runId: input.runId,
@@ -269,8 +287,12 @@ export async function reserveRemoteWorkspace(input: {
       }
       // An ended writer that provably changed nothing hands the workspace on
       // at its saved version, so this run is admitted instead of waiting.
+      // Likewise, a dirty epoch whose ended writer was already superseded by a
+      // finished successor is abandoned cleanly so the next run restores the
+      // last committed snapshot into a new root.
       if (authority.dirty && authority.writerRunId && authority.writerRunId !== input.runId) {
-        const released = await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace: existing, authority, wakeWaiters: false });
+        const released = await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace: existing, authority, wakeWaiters: false })
+          ?? await releaseSupersededRemoteWorkspaceWriter(tx, { workspace: existing, authority, callerRunId: input.runId, wakeWaiters: false });
         if (released) ({ workspace: existing, authority } = released);
       }
       const hold = await readRemoteWorkspaceWriterHold(tx as unknown as Db, { companyId: input.companyId, authority, runId: input.runId });
@@ -448,7 +470,10 @@ export async function prepareRemoteWorkspace(input: {
   await input.assertOwned?.();
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
-  if (initial.location && !sameAllocation && initial.dirty) throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.");
+  if (initial.location && !sameAllocation && initial.dirty) {
+    throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
+      { code: "remote_workspace_prior_allocation_unsaved" });
+  }
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
@@ -493,8 +518,11 @@ export async function prepareRemoteWorkspace(input: {
         // saved version; a failed restore never publishes over existing files.
         // A sandbox refusal that names its reason (an occupied folder, a changed
         // owner, a rejected archive) repeats on retry, so it goes to the board.
+        // A full disk on a reused sandbox leaves reuse, so the retry gets a new sandbox.
         let retryable = false;
-        const refused = error instanceof Error && / (?:reason|archive)=[a-z_]+/.test(error.message)
+        const movedOffFullSandbox = step === "sandbox_restore" && isRemoteWorkspaceRestoreDiskFull(error)
+          && await retireFullReusableSandbox(input.db, input.lease, input.runId);
+        const refused = error instanceof Error && / (?:reason|archive)=[a-z_]+/.test(error.message) && !movedOffFullSandbox
           && !(step === "sandbox_restore" && /; remote_workspace_restore_failed: stage=restore_lock reason=restore_lock_busy$/.test(error.message));
         if (step !== "snapshot_lookup" && !refused) {
           const [latest] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)

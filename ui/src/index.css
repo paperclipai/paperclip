@@ -442,6 +442,7 @@
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
   --motion-marker-enter: var(--motion-duration-base);
+  --motion-welcome-character-interval: 28ms;
   --motion-bubble-enter: var(--motion-duration-fast);
   --motion-cot-line-stagger: 40ms;
   --motion-cot-collapse: var(--motion-duration-base);
@@ -476,10 +477,12 @@
   --motion-ease-scroll-pill-in: cubic-bezier(0.23, 1, 0.32, 1);
   --motion-ease-scroll-pill-out: cubic-bezier(0.7, 0, 0.84, 0);
   --motion-pane-glide: 320ms;           /* properties-pane maximize/restore glide */
+  --plan-pane-attention-duration: 520ms;
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
   --motion-pane-width-reset: 200ms;
-  --motion-ease-pane-width-reset: ease-in-out;
+  --motion-ease-in-out: ease-in-out;
+  --motion-ease-pane-width-reset: var(--motion-ease-in-out);
   --motion-side-panel-tab: var(--motion-duration-fast);
 
   /* Portable side-panel geometry and hierarchy. These stay centralized so
@@ -541,12 +544,10 @@
   --artifact-row-hover: #eeeeee;
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
-  --artifact-row-ink: #fafafa; /* the type label and glyph on the row's document icon */
-  --artifact-row-icon-label-size: 11px;
-  --artifact-row-icon-label-leading: 15px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
+  --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
   --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
@@ -611,9 +612,12 @@
   --tc-composer-bottom: var(--sz-calc-8);
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
-  --tc-composer-visible-nav-offset: calc(4rem + var(--spacing) * 1.5 + var(--sz-safe-bottom));
+  --mobile-nav-height: 4rem;
+  --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
+  --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
+  --mobile-nav-overlay-max-h: calc(100dvh - var(--mobile-nav-overlay-bottom) - var(--spacing) * 4);
 
   /* Dashboard Board (experimental Responsibilities). Every card is this one
      height whatever it says, sized to a full card: padding 1.5rem, title
@@ -974,6 +978,10 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
+.paperclip-app-shell {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+}
+
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
 html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
 html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
@@ -1046,6 +1054,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
   padding-bottom: 0;
+}
+
+/* Reading away from the latest message tucks the composer away with
+   the auto-hiding bottom nav so the thread takes the full height; heading back
+   toward the latest message brings both back. The shell clips the dock as it
+   slides below the main column. Typing (keyboard open) never collapses it. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    visibility 0s;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
+  padding-bottom: 0;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1328,6 +1367,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   :root {
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
+    --motion-welcome-character-interval: 0ms;
     --motion-duration-base: 0ms;
     --motion-duration-slow: 0ms;
     --motion-duration-deliberate: 0ms;
@@ -1349,6 +1389,15 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   }
 }
 
+/* Reserve two instruction lines, their gap, the control row, and the card padding. */
+.connect-account-dialog [data-login-card] {
+  min-height: calc(2 * var(--text-xs) * var(--text-xs--line-height) + 13 * var(--spacing) + var(--sz-44px));
+}
+
+.connect-account-dialog [data-login-card].flex-col {
+  justify-content: space-between;
+}
+
 /* ────────────────────────────────────────────────────────────────────────
    Chat-style task thread animation utilities (default view; classic legacy
    view sits behind enableClassicTaskInterface).
@@ -1359,6 +1408,17 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    them live by writing the tokens on :root. Keep timing here, in tokens — the
    components only add class names.
    ──────────────────────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  .connect-account-dialog .onboarding-subscription-reveal {
+    animation: none;
+  }
+
+  .connect-account-dialog[data-state="open"],
+  .onboarding-subscription-reveal {
+    animation: tc-fade-rise var(--onboarding-motion-card-enter) ease-out;
+  }
+}
+
 @keyframes tc-fade-rise {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
@@ -1381,6 +1441,16 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
   55%, 100% { opacity: 0; }
+}
+@keyframes tc-onboarding-arrive {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.tc-onboarding-welcome {
+  animation: tc-onboarding-arrive var(--motion-duration-deliberate) var(--motion-ease-standard) var(--motion-duration-base) both;
+}
+.tc-onboarding-choices {
+  animation: tc-onboarding-arrive var(--motion-duration-slow) var(--motion-ease-standard) var(--motion-duration-fast) both;
 }
 .tc-enter-bubble { animation: tc-fade-rise var(--motion-bubble-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
@@ -1487,6 +1557,22 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 /* Properties-pane maximize/restore glide (left animates between docked and
    sidebar-flush while the pane is position:fixed). */
 .tc-pane-glide { transition: left var(--motion-pane-glide) var(--motion-ease-standard); }
+[data-plan-pane-attention]:focus {
+  outline: var(--sz-2px) solid transparent;
+  outline-offset: calc(-1 * var(--sz-2px));
+  animation: plan-pane-attention var(--plan-pane-attention-duration) var(--motion-ease-standard) both;
+}
+@keyframes plan-pane-attention {
+  from { outline-color: var(--plan-pane-attention-start, transparent); }
+  25% { outline-color: var(--ring); }
+  to { outline-color: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-plan-pane-attention]:focus {
+    --plan-pane-attention-start: var(--ring);
+    animation-timing-function: steps(1, end);
+  }
+}
 .properties-panel-docked {
   transition: width var(--motion-pane-reveal) var(--motion-ease-pane-reveal),
     opacity var(--motion-pane-reveal) var(--motion-ease-pane-reveal);
@@ -1551,6 +1637,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .tc-onboarding-welcome,
+  .tc-onboarding-choices,
   .tc-enter-bubble,
   .tc-enter-marker,
   .tc-enter-tool,
@@ -2280,18 +2368,46 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   padding-left: 1.6em;
 }
 
+.paperclip-mdxeditor-content li > ul,
+.paperclip-mdxeditor-content li > ol {
+  margin: 0.25em 0;
+}
+
 .paperclip-mdxeditor-content ul {
   list-style: disc;
+}
+
+.paperclip-mdxeditor-content ul ul {
+  list-style-type: circle;
+}
+
+.paperclip-mdxeditor-content ul ul ul {
+  list-style-type: square;
 }
 
 .paperclip-mdxeditor-content ol {
   list-style: decimal;
 }
 
+.paperclip-mdxeditor-content ol ol {
+  list-style-type: lower-alpha;
+}
+
+.paperclip-mdxeditor-content ol ol ol {
+  list-style-type: lower-roman;
+}
+
 .paperclip-mdxeditor-content li {
   display: list-item;
   margin: 0.3em 0;
   line-height: inherit;
+}
+
+.paperclip-mdxeditor-content li[class*="_nestedListItem_"],
+.paperclip-mdxeditor-content li:has(> ul:only-child),
+.paperclip-mdxeditor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
 }
 
 .paperclip-mdxeditor-content li::marker {
@@ -4832,13 +4948,21 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   color: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
 }
 .design-sidebar .design-sidebar-item { min-height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); color: var(--design-sidebar-item-foreground); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); }
-.design-sidebar-pin-target > .design-sidebar-item { padding-inline-end: calc(var(--spacing) * 10); }
-.design-sidebar .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); }
+.design-sidebar-project-toggle { width: calc(100% - var(--design-sidebar-item-inset) * 2); }
 .design-sidebar .design-sidebar-item:is(:hover, [aria-current="page"]) { background: var(--design-sidebar-item-highlight); color: var(--design-sidebar-item-active-foreground); }
-.design-sidebar-pin-target > button { opacity: 0; pointer-events: none; }
+.design-sidebar-pin-target > [aria-pressed] { opacity: 0; pointer-events: none; }
 .design-sidebar-pin-target:is(:hover, :has(> [aria-current="page"], > :focus-visible)) {
-  > .design-sidebar-item { background: var(--design-sidebar-item-highlight); color: var(--design-sidebar-item-active-foreground); }
-  > button { opacity: 1; pointer-events: auto; }
+  > .design-sidebar-item { padding-inline-end: calc(var(--spacing) * 10); background: var(--design-sidebar-item-highlight); color: var(--design-sidebar-item-active-foreground); }
+  > [aria-pressed] { opacity: 1; pointer-events: auto; }
+}
+.design-sidebar-pinned-row > button:not(.design-sidebar-item) { pointer-events: none; }
+.design-sidebar-pinned-row:is(:hover, :focus-within) {
+  > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); background: var(--design-sidebar-item-highlight); }
+  > button:not(.design-sidebar-item) { opacity: 1; pointer-events: auto; }
+}
+@media (pointer: coarse) {
+  .design-sidebar-pinned-row > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); }
+  .design-sidebar-pinned-row > button:not(.design-sidebar-item) { pointer-events: auto; }
 }
 .design-sidebar-new-task { display: flex; justify-content: flex-start; width: calc(100% - var(--design-sidebar-item-inset) * 2); height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); gap: calc(var(--spacing) * 2.5); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); font-weight: var(--font-weight-medium); color: var(--design-sidebar-item-foreground); }
 .design-sidebar-new-task svg { width: var(--design-page-icon-size); height: var(--design-page-icon-size); }
@@ -4897,6 +5021,9 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .design-view-toggle .design-toolbar-button:last-child { border-start-end-radius: var(--design-page-control-radius); border-end-end-radius: var(--design-page-control-radius); }
 .design-view-toggle .design-toolbar-button:focus-visible { position: relative; z-index: var(--z-1); }
 .design-toolbar-actions { display: flex; align-items: center; gap: var(--design-page-action-gap); margin-inline-start: auto; }
+@media (width < 48rem) {
+  .design-toolbar-actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+}
 .design-page-toolbar .design-new-task { margin-inline-start: var(--design-page-toolbar-gap); background: var(--foreground); color: var(--background); font-weight: var(--font-weight-semibold); }
 .design-page-toolbar .design-new-task:hover { background: color-mix(in oklab, var(--foreground) 90%, var(--task-list-surface)); color: var(--background); }
 .design-task-results { margin-block-end: calc(-1 * var(--design-page-toolbar-gap)); font-size: var(--design-page-type-size); line-height: var(--design-page-type-leading); color: var(--muted-foreground); }
@@ -5260,7 +5387,7 @@ html:not(.dark) .coordinator-sidebar {
 .coordinator-workspace [cmdk-list] { flex: none; }
 /* PAP-775 (Paper "A · Compact cards"): a 20px card with a type label, the ask,
    an inset context panel and a footer of 32px actions. */
-.coordinator-decision-card { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
+.coordinator-decision-card { min-inline-size: 0; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
 .coordinator-decision-card > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .coordinator-decision-card [data-testid="interaction-status-badge"], .coordinator-decision-card [data-testid="interaction-addressee-badge"] { display: none; }
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
@@ -5270,11 +5397,47 @@ html:not(.dark) .coordinator-sidebar {
 /* The Needs You toolbar fits one row: the search takes what the filters leave. */
 [data-canonical-toolbar="inbox"] { justify-content: space-between; }
 [data-canonical-toolbar="inbox"] .design-toolbar-actions { margin-inline-start: 0; }
-.coordinator-needs-you > :not([role="toolbar"]) { max-width: var(--container-4xl); margin-inline: auto; }
+@media (width < 48rem) {
+  [data-canonical-toolbar="inbox"] [data-toolbar-search] { width: 100%; }
+}
+.coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); margin-inline: auto; }
+[data-coordinator-decision-history] > :not([data-decision-history]),
+[data-coordinator-decision-history] > [data-decision-history] > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); }
 .coordinator-needs-you [data-toolbar-search] input { flex: 1; width: auto; }
+.inbox-run-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+  font-size: var(--task-row-title-size);
+  line-height: var(--task-row-title-leading);
+}
+.inbox-run-table :is(th, td) {
+  height: var(--task-row-height-comfortable);
+  padding-inline: var(--task-row-gap);
+  border-bottom: var(--task-row-rule-width) solid var(--task-row-rule-color);
+  white-space: nowrap;
+}
+.inbox-run-table :is(th, td):first-child { padding-inline-start: var(--task-row-padding-inline); }
+.inbox-run-table :is(th, td):last-child { text-align: end; padding-inline-end: var(--task-row-padding-inline); }
+.inbox-run-table th { color: var(--muted-foreground); font-weight: var(--font-weight-medium); text-align: start; }
+.inbox-run-table tbody tr:is(:hover, :focus-within) { background: var(--task-row-surface-hover); }
 .coordinator-decision-card [data-needs-you-panel] :is(p, label) { font-size: var(--text-compact); line-height: calc(var(--spacing) * 5); }
 .coordinator-decision-card [data-needs-you-panel] :is(p, label, span).text-xs { font-size: var(--text-xs); line-height: calc(var(--spacing) * 4.5); }
-.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) { height: calc(var(--spacing) * 8); padding-inline: calc(var(--spacing) * 2.5); font-size: var(--text-compact); }
+[data-decision-actions] [data-wrap-label],
+.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) {
+  max-inline-size: 100%;
+  height: auto;
+  white-space: normal;
+}
+[data-decision-actions] [data-wrap-label] {
+  min-height: calc(var(--spacing) * 9);
+  padding-block: var(--spacing);
+}
+.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) {
+  min-height: calc(var(--spacing) * 8);
+  padding-inline: calc(var(--spacing) * 2.5);
+  font-size: var(--text-compact);
+}
 /* The footer owns its top spacing; nested stacks and empty live regions must
    not add margins around it. Match the card's bottom and right inset. */
 .coordinator-decision-card [data-decision-footer] { margin-block: 0; padding-block-start: calc(var(--spacing) * 5); row-gap: calc(var(--spacing) * 5); }
@@ -5442,7 +5605,31 @@ html:not(.dark) .coordinator-sidebar {
 }
 
 /* Large collection empty states share the artifact fan, with 20px rhythm. */
-.empty-state-artwork > p { margin-block: 0; }
+.empty-state[data-placement="upper"] {
+  /* Center the group in the upper 70%, allowing its contents to fit on short screens. */
+  grid-template-rows: minmax(max-content, 70%) 1fr;
+}
+.empty-state-logo {
+  display: block;
+  inline-size: var(--sz-200px);
+  block-size: var(--sz-200px);
+  background: var(--muted);
+  mask: url("/favicon.svg") center / contain no-repeat;
+}
+/* Let a page-level empty state take the space left by its own toolbar and labels. */
+#main-content:has(> .empty-state, > .empty-state-page, > :only-child > .empty-state),
+#main-content > :is(.empty-state-page, :only-child:has(> .empty-state)) {
+  display: flex;
+  flex-direction: column;
+}
+#main-content > :is(.empty-state-page, :only-child:has(> .empty-state)) { flex: 1; }
+.paperclip-app-shell[data-mobile="true"] .app-content-column:has(#main-content > .empty-state, #main-content > .empty-state-page, #main-content > :only-child > .empty-state) {
+  min-height: calc(100dvh - var(--sz-safe-top));
+}
+.paperclip-app-shell[data-mobile="true"] .app-content-row:has(#main-content > .empty-state, #main-content > .empty-state-page, #main-content > :only-child > .empty-state) {
+  display: flex;
+  flex: 1;
+}
 .empty-state-graphic { display: flex; align-items: flex-end; justify-content: center; max-width: 100%; }
 [data-canonical-toolbar] input:not([type="checkbox"], [type="radio"]) {
   height: var(--collection-toolbar-height);
@@ -5487,6 +5674,11 @@ html:not(.dark) .coordinator-sidebar {
   visibility: visible;
   transform: translate(-50%, 0);
   transition: opacity var(--selection-bar-enter) var(--selection-bar-ease-out), transform var(--selection-bar-enter) var(--selection-bar-ease-out), visibility 0s;
+}
+@media (width < 48rem) {
+  .agent-selection-bar {
+    --selection-bar-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3);
+  }
 }
 .agent-identity-chip { background: var(--agent-identity-chip-bg); color: var(--foreground); }
 /* Raised modules use the Skills chip surface to keep agent chips distinct from their tile. */
@@ -5552,11 +5744,24 @@ span.paperclip-patch-line { display: block; }
 }
 .agent-config-save-bar[data-visible="true"] { transform: translateY(0); visibility: visible; transition-timing-function: var(--motion-ease-out-expo); }
 .agent-file-copy-notice { transition: opacity var(--motion-duration-fast); }
+.agent-settings-with-save-bar { padding-bottom: calc(var(--agent-save-bar-clearance) + var(--spacing) * 4); }
+@media (width < 48rem) {
+  .agent-config-save-bar {
+    bottom: var(--tc-composer-bottom);
+    z-index: var(--z-20);
+    padding: calc(var(--spacing) * 3) calc(var(--spacing) * 4);
+    transition: transform var(--agent-save-bar-motion) var(--motion-ease-standard), visibility var(--agent-save-bar-motion), bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+  }
+  .agent-config-save-bar:not([data-visible="true"]) {
+    transform: translateY(calc(100% + var(--tc-composer-bottom)));
+  }
+  .agent-settings-with-save-bar {
+    padding-bottom: calc(var(--agent-save-bar-clearance) + var(--tc-composer-visible-nav-offset));
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .agent-config-save-bar, .agent-file-copy-notice { transition: none; }
 }
-
-.agent-settings-with-save-bar { padding-bottom: calc(var(--agent-save-bar-clearance) + var(--spacing) * 4); }
 
 /* Identity file chrome uses the same input surface and keeps filenames on one line. */
 :root {
@@ -5590,6 +5795,31 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+
+.agent-pause-status {
+  --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
+  width: calc(var(--pause-label-width, 0px) + var(--spacing) * 4);
+}
+.agent-pause-status[data-visible="false"] {
+  width: calc(var(--spacing) * 6);
+  opacity: 0;
+}
+.agent-pause-label { opacity: 0; }
+.agent-pause-label[data-active="true"] { opacity: 1; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-pause-status {
+    transition: width var(--pause-travel-duration) var(--motion-ease-in-out),
+      opacity var(--pause-travel-duration) linear;
+  }
+  .agent-pause-label {
+    transition: opacity calc(var(--motion-duration-instant) / 2) linear;
+  }
+  .agent-pause-label[data-active="true"] {
+    transition-duration: var(--motion-duration-instant);
+    transition-delay: var(--motion-duration-fast);
+  }
+}
 
 /* Tighten the header’s surrounding vertical space by one spacing step per edge. */
 .agent-character-header {
@@ -5808,6 +6038,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 .org-task-mask-card { fill: var(--org-mask-card); }
 @media (width < 48rem) {
   .agents-org-toolbar { padding: calc(var(--spacing) * 4); }
+  .agents-org-controls-reveal:not([data-visible="true"]) { display: none; }
   .paperclip-app-shell:has(.agents-org-surface) { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
   .paperclip-app-shell:has(.agents-org-surface) :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
   .paperclip-app-shell:has(.agents-org-surface) .app-content-column { flex: 1; min-height: 0; }

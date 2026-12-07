@@ -1,4 +1,23 @@
 import { createAgentSetupProgressSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import {
+  agentIdentityPolicySchema,
+  BatchCreateIssuesSchema,
+  channelPostInputSchema,
+  createChannelInputSchema,
+  createCompanySchemaInputSchema,
+  KvLabelMutationSchema,
+  OneLineAskSchema,
+  OneLineConfirmSchema,
+  ResolveInteractionInputSchema,
+  SCHEMA_REF_REGEX,
+  SchedulePostSchema,
+  TaskClaimRequestSchema,
+  TaskCompleteSchema,
+  TaskFailSchema,
+  TaskReleaseSchema,
+  TaskRenewSchema,
+  writableKvLabelsRecordSchema,
+} from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
@@ -11,7 +30,7 @@ import {
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
 import { Router } from "express";
-import { subscriptionPriceSchema, mergeSubscriptionsSchema } from "@paperclipai/shared";
+import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import {
@@ -175,6 +194,8 @@ import {
   adjustCostSchema,
   // Sidebar
   upsertSidebarOrderPreferenceSchema,
+  recordRecentTaskSchema,
+  importRecentTasksSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
@@ -292,10 +313,12 @@ import {
   workspaceFileResourceQuerySchema,
   // Tool access
   connectToolAppSchema,
+  probeGenericMcpSchema,
   createMachineSignInSchema,
   testMachineSignInSchema,
   rotateMachineSignInSchema,
   configureRailwaySshSchema,
+  replaceDedicatedAccountAgentsSchema,
   createToolApplicationSchema,
   updateToolApplicationSchema,
   createToolConnectionSchema,
@@ -1506,6 +1529,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
   "GET /api/companies/{companyId}/attention/history",
+  "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
@@ -1516,7 +1540,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   // Cancelling a question is board-only (routes/issues.ts rejects agent actors). Withdraw is not listed here: its
   // route admits the card's creator agent and the task's assignee, so agents withdraw their own pending card there.
   "POST /api/issues/{id}/interactions/{interactionId}/cancel",
-  "POST /api/issues/{id}/retry",
   "GET /api/companies/{companyId}/prompt-injection-prevention",
   "PUT /api/companies/{companyId}/prompt-injection-prevention",
   "GET /api/companies/{companyId}/prompt-injection-prevention/models",
@@ -1548,6 +1571,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "DELETE /api/issues/{id}/documents/{key}",
   "GET /api/companies/{companyId}/decisions",
   "GET /api/cloud/stacks",
+  "GET /api/companies/{companyId}/cloud-inference/status",
+  "POST /api/companies/{companyId}/cloud-inference/migrate",
+  "POST /api/companies/{companyId}/cloud-inference/telemetry",
+  "POST /api/onboarding/telemetry",
   "GET /api/companies",
   "POST /api/companies",
   "GET /api/companies/stats",
@@ -1613,6 +1640,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/issues/{id}/interactions/{interactionId}/reject",
   "POST /api/issues/{id}/interactions/{interactionId}/respond",
   "POST /api/issues/{id}/interactions/{interactionId}/skip",
+  "POST /api/issues/{id}/stalled-review-decision",
   "POST /api/companies/{companyId}/tools/examples/{id}/smoke",
   "POST /api/agents/me/connections/{connectionId}/token",
   "GET /api/tools/oauth/callback",
@@ -1653,6 +1681,9 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/issues/{id}/tree-holds",
   "GET /api/issues/{id}/tree-holds/{holdId}",
   "POST /api/issues/{id}/tree-holds/{holdId}/release",
+  // Headless identity enrollment and policy configuration are board-only.
+  "POST /api/companies/{companyId}/agents/connect",
+  "PATCH /api/companies/{companyId}/agent-identity-policy",
 ]);
 
 const INSTANCE_ADMIN_OPERATIONS = new Set([
@@ -2148,6 +2179,125 @@ registry.registerPath({
   },
 });
 
+const cloudTrialInferenceStatusSchema = z.object({
+  enabled: z.boolean(),
+  provider: z.literal("openrouter"),
+  status: z.enum(CLOUD_TRIAL_INFERENCE_STATUSES),
+  reason: z.string().optional(),
+  limitUsdCents: z.number().int(),
+  spentUsdCents: z.number().int(),
+  remainingUsdCents: z.number().int(),
+  defaultModel: z.string(),
+  canMigrate: z.boolean(),
+  trialAgentIds: z.array(z.string().uuid()),
+  trialAgents: z.array(
+    z.object({
+      id: z.string().uuid(),
+      name: z.string(),
+      role: z.string(),
+      title: z.string().nullable(),
+    }),
+  ),
+  blockedRun: z
+    .object({
+      runId: z.string().uuid(),
+      agentId: z.string().uuid(),
+      issueId: z.string().uuid().nullable(),
+      failedAt: z.string(),
+    })
+    .nullable(),
+});
+
+const migrateCloudTrialAgentsResultSchema = z.object({
+  migratedCount: z.number().int(),
+  agents: z.array(
+    z.object({
+      agentId: z.string().uuid(),
+      name: z.string(),
+      adapterType: z.string(),
+      runnerProvider: z.string().optional(),
+      acpxAgent: z.string().optional(),
+      model: z.string(),
+    }),
+  ),
+  resumedRunIds: z.array(z.string().uuid()),
+  resumedIssueId: z.string().uuid().nullable(),
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/cloud-inference/status",
+  tags: ["cloud"],
+  summary: "Get Cloud starter inference status for a company",
+  description:
+    "Requires an authenticated board session with access to companyId. Returns starter-inference state, trial-bound agents, and whether the caller can migrate them (canMigrate).",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    query: z.object({
+      refresh: z.enum(["1", "true"]).optional(),
+    }),
+  },
+  responses: {
+    200: r.ok(cloudTrialInferenceStatusSchema),
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/cloud-inference/migrate",
+  tags: ["cloud"],
+  summary: "Migrate Cloud starter trial agents onto a connected model provider",
+  description:
+    "Requires a non-viewer board user with agent_config:update (or setup-draft creator authority) for every target trial agent, plus ownership or connections:configure authority for the selected AI connection.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(migrateCloudTrialAgentsSchema),
+  },
+  responses: {
+    200: r.ok(migrateCloudTrialAgentsResultSchema),
+    400: r.badRequest,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/cloud-inference/telemetry",
+  tags: ["cloud"],
+  summary: "Record Cloud starter inference onboarding exposure or prompt telemetry",
+  description:
+    "Requires an authenticated board session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(cloudTrialTelemetryEventSchema),
+  },
+  responses: {
+    204: { description: "Recorded" },
+    400: r.badRequest,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/onboarding/telemetry",
+  tags: ["cloud"],
+  summary: "Record server-side onboarding funnel telemetry",
+  description:
+    "Requires an authenticated board session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+  request: {
+    body: jsonBody(onboardingTelemetryEventSchema),
+  },
+  responses: {
+    204: { description: "Accepted" },
+    400: r.badRequest,
+    403: r.forbidden,
+    429: { description: "Rate limit exceeded" },
+  },
+});
+
 registry.registerPath({
   method: "get",
   path: "/api/companies",
@@ -2485,7 +2635,7 @@ registry.registerPath({
   summary: "Create a chat endpoint",
   description:
     "Creates one provider bot endpoint bound permanently to one Paperclip agent. Provider setup and verification happen in later calls. "
-    + "Chat providers need Chat connectors, and GitHub needs GitHub review bots, turned on by an instance admin in Experimental settings at /<prefix>/company/settings/instance/experimental. "
+    + "Experimental chat providers need Chat connectors turned on by an instance admin in Experimental settings at /<prefix>/company/settings/instance/experimental; AgentMail and GitHub are always available. "
     + "While that setting is off, connections_search shows the provider as unavailable and this call is refused; agents cannot change it. Link that page as [Experimental settings](/<prefix>/company/settings/instance/experimental) and reply.",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
@@ -2530,11 +2680,11 @@ const githubConfigurationResponseSchema = z.object({
 });
 const githubPersonResponseSchema = z.object({ githubUserId: z.string(), login: z.string() });
 const githubWizardInputSchema = z.object({ name: z.string().trim().min(1).max(34), ownerType: z.enum(["personal", "organization"]), ownerLogin: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/).optional() }).strict();
-const githubWizardCheckSchema = z.object({ key: z.string(), label: z.string(), ok: z.boolean(), detail: z.string() });
+const githubWizardCheckSchema = z.object({ key: z.string(), label: z.string(), ok: z.boolean(), detail: z.string(), code: z.string().optional() });
 const githubWizardResponseSchema = z.object({
   endpointId: z.string().uuid(), state: z.enum(["create", "install", "identity", "verify", "connected", "recovery", "enrollment"]),
   registration: z.object({ registrationUrl: z.string().url(), manifest: z.record(z.string(), z.unknown()), expiresAt: z.string() }).optional(),
-  installationUrl: z.string().url().optional(), identity: githubPersonResponseSchema.extend({ avatarUrl: z.string().nullable() }).optional(),
+  installationUrl: z.string().url().optional(), managementUrl: z.string().url().optional(), identity: githubPersonResponseSchema.extend({ avatarUrl: z.string().nullable() }).optional(),
   identityLinked: z.boolean().optional(), identityMethod: z.enum(["dedicated_app", "existing_connection"]).optional(),
   verification: z.object({ ready: z.boolean(), checks: z.array(githubWizardCheckSchema) }).optional(),
   runtimeChecks: z.array(githubWizardCheckSchema).optional(), message: z.string().optional(),
@@ -2572,7 +2722,7 @@ const githubBotOperations: Array<{
   {
     method: "post", suffix: "verify", summary: "Verify GitHub bot and assigned-agent capabilities",
     description: "Separately checks signed delivery, App identity, current repository permissions, effective tool access, and runtime support. Requires connection-management access.",
-    response: z.object({ ready: z.boolean(), checks: z.array(z.object({ key: z.string(), label: z.string(), ok: z.boolean(), detail: z.string() })) }),
+    response: z.object({ ready: z.boolean(), connectionReady: z.boolean().optional(), managementUrl: z.string().url().optional(), checks: z.array(githubWizardCheckSchema) }),
   },
   {
     method: "put", suffix: "progress", summary: "Save GitHub setup progress",
@@ -4480,10 +4630,10 @@ registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   tags: ["issues"],
-  summary: "Start the visible onboarding chat's live welcome",
-  description: "Call after the chat is visible. Requires an existing conversation owned by the caller. Returns started=true when a welcome is queued or already pending, or false when the conversation no longer needs a welcome. Retries failed or timed-out attempts and preserves normal agent admission gates.",
+  summary: "Save the onboarding chat welcome and starting choices",
+  description: "Call after the model is connected and the first agent is runnable. Requires a conversation owned by the caller. Returns started=true when the platform saves the welcome and question card. For a welcome dispatched before this change, returns started=false and the existing run ID if available.",
   request: { params: z.object({ companyId: z.string(), agentRef: z.string() }) },
-  responses: { 200: r.ok(z.object({ started: z.boolean() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  responses: { 200: r.ok(z.object({ started: z.boolean(), runId: z.string().nullable() })), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -4525,6 +4675,8 @@ registry.registerPath({
       sortField: z.enum(["updated", "created", "id"]).optional(),
       sortDir: z.enum(["asc", "desc"]).optional(),
       afterId: z.string().uuid().optional().describe("Cursor paging: return rows after this task UUID; requires sortField=id, sortDir=asc and no offset. Use X-Paperclip-Next-After-Id (call_api: pagination.nextAfterId)."),
+      channel: z.string().max(140).optional().describe("Filter by channel UUID, exact path ('build/auth' or '#build/auth'), or subtree prefix ('build/' or 'build/*'). Inaccessible private channels are excluded."),
+      kvLabel: z.union([z.string().max(256), z.array(z.string().max(256)).max(16)]).optional().describe("Filter by key-value label expression ('key', 'key=value', or 'key=v1|v2'). Repeat to combine with AND."),
     }).passthrough(),
   },
   responses: {
@@ -6640,8 +6792,8 @@ registry.registerPath({
       includeDismissed: z.enum(["true", "false"]).optional(),
       archived: z.enum(["true", "false"]).optional(),
       all: z.enum(["true", "false"]).optional(),
-      view: z.enum(["mine", "unassigned", "company", "archived", "all"]).optional()
-        .describe("Audience slice (PAP-749). `all` (default) keeps the full feed; `viewCounts` and the For you badge `deskBadgeCount` ignore it. `mine` also returns `receipts`: what a different person did with your cards in the last 7 days. `archived` returns only the open cards you archived or snoozed for yourself, whatever their audience; `viewCounts.archived` counts them and is never in the badge. `viewCounts.all` counts the Everyone tab (every person's open cards, board members only) and is never in the badge."),
+      view: z.enum(["mine", "unassigned", "company", "archived", "all", "waiting"]).optional()
+        .describe("Audience slice (PAP-749). `waiting` lists snoozed requests and automatic retries visible to the caller. `all` (default) keeps the full feed; `viewCounts` and the For you badge `deskBadgeCount` ignore it. `mine` also returns `receipts`: what a different person did with your cards in the last 7 days. `archived` returns only the open cards you archived or snoozed for yourself, whatever their audience; `viewCounts.archived` counts them and is never in the badge. `viewCounts.all` counts the Everyone tab (every person's open cards, board members only) and is never in the badge."),
       activitySince: z.string().datetime().optional(),
       activityUntil: z.string().datetime().optional(),
       queue: z.string().min(1).optional(),
@@ -6654,6 +6806,8 @@ registry.registerPath({
 });
 
 const attentionSummaryResponseSchema = z.object({
+  waitingCount: z.number().int().nonnegative().optional(),
+  nextSnoozeAt: z.string().datetime().optional(),
   companyId: z.string().uuid(),
   generatedAt: z.string().datetime(),
   totalCount: z.number().int().nonnegative(),
@@ -6746,6 +6900,29 @@ registry.registerPath({
 });
 
 // ─── Decisions ──────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/attention/run-history",
+  tags: ["inbox"],
+  summary: "List recent failures in inbox run history",
+  description: "Requires a board user. Returns up to 100 recent failed runs on tasks visible to the caller, newest first. For the next page, pass the last row’s recordedAt and runId as at and id together. Limited to 60 requests per minute per board user and company.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ at: z.string().datetime().optional(), id: z.string().uuid().optional() }).strict(),
+  },
+  responses: {
+    200: r.ok(z.array(z.object({
+      runId: z.string().uuid(), agentId: z.string().uuid(), agentName: z.string(),
+      taskId: z.string().uuid(), taskTitle: z.string(), identifier: z.string().nullable(),
+      recordedAt: z.string().datetime(), reason: z.string(), outcome: z.string(),
+    }))),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    429: r.tooManyRequests,
+  },
+});
 
 registry.registerPath({
   method: "get",
@@ -7365,6 +7542,48 @@ registry.registerPath({
     body: jsonBody(upsertSidebarOrderPreferenceSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/recent-tasks/me",
+  tags: ["sidebar"],
+  summary: "List your sidebar Recents for a company, newest first",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/recent-tasks/me",
+  tags: ["sidebar"],
+  summary: "Record a task in your sidebar Recents",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(recordRecentTaskSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/recent-tasks/me/import",
+  tags: ["sidebar"],
+  summary: "Import Recents that a browser kept locally",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(importRecentTasksSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/recent-tasks/me/{issueId}",
+  tags: ["sidebar"],
+  summary: "Remove a task from your sidebar Recents",
+  request: { params: z.object({ companyId: z.string(), issueId: z.string() }) },
+  responses: { 204: r.noContent, 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 const primaryAgentPreferenceResponse = z.object({
@@ -8136,6 +8355,7 @@ registry.registerPath({
     query: z.object({
       agentId: z.string().optional(),
       limit: z.coerce.number().int().min(1).max(1000).default(200),
+      offset: z.coerce.number().int().min(0).optional(),
       summary: z.enum(["true", "false", "1", "0"]).optional(),
       latestFailuresOnly: z.enum(["true", "false"]).optional().describe("Return failures only when the agent's latest run within the bounded result failed or timed out. Applied before read redaction."),
     }),
@@ -11685,6 +11905,32 @@ registerCurrentRoute({
   body: updateDocumentAnnotationThreadSchema,
 });
 
+registerCurrentRoute({
+  method: "put",
+  path: "/api/issues/{id}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+  tags: ["issues"],
+  summary: "Add a reaction on a document annotation comment",
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/issues/{id}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+  tags: ["issues"],
+  summary: "Remove a reaction on a document annotation comment",
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
 for (const route of [
   [
     "get",
@@ -11742,6 +11988,32 @@ registerCurrentRoute({
 });
 
 registerCurrentRoute({
+  method: "put",
+  path: "/api/routines/{id}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+  tags: ["routines"],
+  summary: "Add a reaction on a routine description annotation comment",
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/routines/{id}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}",
+  tags: ["routines"],
+  summary: "Remove a reaction on a routine description annotation comment",
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registerCurrentRoute({
   method: "get",
   path: "/api/issues/{id}/diagnostics/blockers",
   tags: ["issues"],
@@ -11775,7 +12047,7 @@ registerCurrentRoute({
   tags: ["issues"],
   summary: "Request one durable task retry from current input and preserved results",
   body: taskRetrySchema,
-  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
 });
 
 registerCurrentRoute({
@@ -12416,6 +12688,23 @@ registerCurrentRoute({
   "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:configure",
   method: "post",
+  path: "/api/companies/{companyId}/tools/apps/probe-mcp",
+  tags: ["tool-access"],
+  summary: "Probe a custom remote MCP endpoint for authentication and server metadata",
+  body: probeGenericMcpSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
   path: "/api/companies/{companyId}/tools/apps/{connectionId}/finish",
   tags: ["tool-access"],
   summary: "Finish a gallery app connection and profile setup",
@@ -12710,6 +12999,25 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/grants/{grantId}/members",
   tags: ["tool-access"],
   summary: "Replace the member audience of a tool connection grant",
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "put",
+  path: "/api/tool-connections/{connectionId}/grants/{grantId}/shared-agents",
+  tags: ["tool-access"],
+  summary: "Replace the agents that share a dedicated account",
+  body: replaceDedicatedAccountAgentsSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
 });
 
 registerCurrentRoute({
@@ -13731,7 +14039,7 @@ const dotInvitationResponseSchema = z.object({
   approvalId: z.string().uuid().nullable(),
   binding: z.object({
     id: z.string().uuid(), status: z.string(), connected: z.boolean(),
-    subscriptionVerified: z.boolean(), hasPendingChallenge: z.boolean(),
+    subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),
   }).nullable(),
 });
@@ -14270,3 +14578,323 @@ for (const [method, path, summary] of [
     404: r.notFound, 409: r.conflict, 422: r.unprocessable,
   },
 });
+
+const headlessOpenApiChannelPostSchema = channelPostInputSchema
+  .extend({
+    status: z.enum(["backlog", "todo"]).optional(),
+    for: z.string().min(1).optional(),
+    assigneeAgentId: z.string().uuid().nullable().optional(),
+    resultSchema: z
+      .string()
+      .refine((v) => SCHEMA_REF_REGEX.test(v.trim()), {
+        message: "resultSchema must match <name>@<positive-integer>",
+      })
+      .optional(),
+    kvLabels: writableKvLabelsRecordSchema.optional(),
+  })
+  .passthrough();
+
+const headlessOpenApiEventQueryFields = {
+  channel: z.string().optional().describe("Channel path or subtree prefix"),
+  issueId: z.string().optional().describe("Issue UUID or identifier"),
+  event: z.union([z.string(), z.array(z.string())]).optional().describe("Comma-separated or repeated BoardEventType values"),
+  label: z.union([z.string(), z.array(z.string())]).optional().describe("Label filter expression(s)"),
+  mentions: z.string().optional().describe("Filter events mentioning @agent or profile"),
+  schema: z.string().optional().describe("Filter events carrying blocks for <name>@<version>"),
+  after: z.string().optional().describe("Event cursor evt_<seq>"),
+};
+
+for (const route of [
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/channels",
+    summary: "List accessible channels in a company",
+    status: 200,
+    query: z.object({
+      prefix: z.string().optional().describe("Optional channel path prefix such as 'security/'"),
+    }),
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/channels",
+    summary: "Create or update a channel",
+    status: 201,
+    body: createChannelInputSchema,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/channels/posts",
+    summary: "Create a channel post or queued task",
+    status: 201,
+    body: headlessOpenApiChannelPostSchema,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/channels/threads",
+    summary: "List threads and posts in a channel or subtree",
+    status: 200,
+    query: z.object({
+      channel: z.string().optional().describe("Channel path or subtree prefix (defaults to 'general')"),
+      status: z.union([z.string(), z.array(z.string())]).optional(),
+      label: z.union([z.string(), z.array(z.string())]).optional(),
+      after: z.string().optional().describe("Event cursor evt_<seq>"),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+  },
+  {
+    method: "patch",
+    path: "/api/issues/{id}/kv-labels",
+    summary: "Atomically update key-value labels with CAS preconditions",
+    status: 200,
+    body: KvLabelMutationSchema,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/schemas",
+    summary: "List company JSON schemas",
+    status: 200,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/schemas/{ref}",
+    summary: "Get a versioned company JSON schema",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/schemas",
+    summary: "Create an immutable versioned JSON schema",
+    status: 201,
+    body: createCompanySchemaInputSchema,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/issues/batch",
+    summary: "Create a topological DAG batch of tasks",
+    status: 201,
+    body: BatchCreateIssuesSchema,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/tasks/claim",
+    summary: "Atomically claim a ready task from a queue",
+    status: 200,
+    body: TaskClaimRequestSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/claim/renew",
+    summary: "Renew an active fenced task claim lease",
+    status: 200,
+    body: TaskRenewSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/claim/release",
+    summary: "Release an active fenced task claim lease",
+    status: 200,
+    body: TaskReleaseSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/claim/complete",
+    summary: "Complete a claimed task with optional structured result",
+    status: 200,
+    body: TaskCompleteSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/claim/fail",
+    summary: "Fail or requeue a claimed task",
+    status: 200,
+    body: TaskFailSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/ask",
+    summary: "Post a question interaction and release claim",
+    status: 200,
+    body: OneLineAskSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/confirm",
+    summary: "Post a confirmation interaction and release claim",
+    status: 200,
+    body: OneLineConfirmSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/approve",
+    summary: "Approve or answer a pending interaction",
+    status: 200,
+    body: ResolveInteractionInputSchema,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/reject",
+    summary: "Reject a pending interaction",
+    status: 200,
+    body: ResolveInteractionInputSchema,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/schedules",
+    summary: "Schedule a delayed or recurring board post",
+    status: 201,
+    body: SchedulePostSchema,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/schedules",
+    summary: "List scheduled board posts",
+    status: 200,
+    query: z.object({
+      target: z.string().optional().describe("Filter schedules by target channel path or issue identifier/UUID"),
+    }),
+  },
+  {
+    method: "delete",
+    path: "/api/companies/{companyId}/schedules/{id}",
+    summary: "Cancel a scheduled board post",
+    status: 200,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/events/wait",
+    summary: "Wait for the next matching board event",
+    status: 200,
+    query: z.object({
+      ...headlessOpenApiEventQueryFields,
+      timeoutMs: z.number().int().nonnegative().optional().describe("Long-poll wait duration in milliseconds"),
+      timeout: z.string().optional().describe("Duration string such as '5s' or '30s'"),
+    }),
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/events/stream",
+    summary: "Stream matching board events over SSE",
+    status: 200,
+    query: z.object(headlessOpenApiEventQueryFields),
+  },
+  {
+    method: "get",
+    path: "/api/companies/resolve-default",
+    summary: "Resolve or bootstrap the default company",
+    status: 200,
+    query: z.object({
+      company: z.string().optional().describe("Optional company ID, issue prefix, or name"),
+    }),
+  },
+  {
+    method: "get",
+    path: "/api/whoami",
+    summary: "Inspect current authenticated board or agent identity",
+    status: 200,
+    query: z.object({
+      companyId: z.string().optional(),
+      company: z.string().optional(),
+    }),
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/agents/connect",
+    summary: "Create or mint an API key for a headless agent",
+    status: 201,
+    body: z.object({
+      name: z.string().trim().min(1).max(120),
+      role: z.string().trim().min(1).max(60).optional(),
+      ttlSec: z.number().int().positive().optional(),
+    }),
+  },
+  {
+    method: "patch",
+    path: "/api/companies/{companyId}/agent-identity-policy",
+    summary: "Update company agent identity policy",
+    status: 200,
+    body: z.object({
+      agentIdentityPolicy: agentIdentityPolicySchema,
+    }),
+  },
+  {
+    method: "patch",
+    path: "/api/companies/{companyId}/channels",
+    summary: "Update channel settings, archive state, queueConfig, or managedPool",
+    status: 200,
+  },
+  {
+    method: "get",
+    path: "/api/companies/{companyId}/channels/members",
+    summary: "List explicit access members on a channel",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/companies/{companyId}/channels/members",
+    summary: "Grant an agent or user access to a private channel",
+    status: 201,
+  },
+  {
+    method: "delete",
+    path: "/api/companies/{companyId}/channels/members",
+    summary: "Revoke an agent or user's access to a private channel",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/assign",
+    summary: "Push-assign an existing task or post to a registered agent or unassign it",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/handoff",
+    summary: "Atomically move channel, update labels/assignee/status, and release an active lease",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/cancel",
+    summary: "Cancel a task and release any active lease",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/reopen",
+    summary: "Reopen a completed, cancelled, or blocked task back to todo or backlog",
+    status: 200,
+  },
+  {
+    method: "get",
+    path: "/api/issues/{id}/dependencies",
+    summary: "List visible blockers and dependents for a task",
+    status: 200,
+  },
+  {
+    method: "post",
+    path: "/api/issues/{id}/dependencies",
+    summary: "Add or remove task dependencies with cycle checks and optional lease release",
+    status: 200,
+  },
+] as const) {
+  registerCurrentRoute({
+    method: route.method,
+    path: route.path,
+    tags: ["headless"],
+    summary: route.summary,
+    ...("query" in route ? { query: route.query } : {}),
+    ...("body" in route ? { body: route.body } : {}),
+    responses: {
+      [route.status]: r.ok(),
+      ...(route.path === "/api/companies/{companyId}/tasks/claim" || route.path === "/api/companies/{companyId}/events/wait"
+        ? { 204: { description: "No matching work or event before timeout" } }
+        : {}),
+      400: r.badRequest,
+      401: r.unauthorized,
+      403: r.forbidden,
+      404: r.notFound,
+      409: r.conflict,
+      422: r.unprocessable,
+    },
+  });
+}

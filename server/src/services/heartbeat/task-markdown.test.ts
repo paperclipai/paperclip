@@ -26,15 +26,16 @@ describe("heartbeat task markdown rendering", () => {
     }
   });
 
-  it("carries signup context and proposal boundaries into every onboarding chat turn, greeting only on arrival", () => {
+  it("carries signup context and proposal boundaries into every onboarding chat turn, including legacy greeting runs", () => {
     const input = { issue: { ...issue, conversationAgentId: "agent", description: '{"initialIdea":"Launch a newsletter"}' },
       nativeRunner: true, coordinatorWorkspace: true, onboardingChat: true };
     const greeting = buildPaperclipTaskMarkdown({ ...input, onboardingGreeting: true });
     expect(greeting).toContain("Welcome turn:");
-    expect(greeting).toContain("so it streams to the user");
+    expect(greeting).toContain("Return only the conversational welcome");
     for (const includeDescription of [true, false]) {
       const followup = buildPaperclipTaskMarkdown({ ...input, includeDescription });
       expect(followup).toContain("Launch a newsletter");
+      expect(followup).toContain("use the task description submitted with the starting-point card");
       expect(followup).toContain("concrete goal and clear exit criteria");
       expect(followup).toContain("begin a structured interview only when they request");
       expect(followup).toContain('interactionKind: "suggest_tasks"');
@@ -171,6 +172,51 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, casesEnabled: true }))
       .not.toContain("Cases:");
   });
+  it("does not present another agent's issue as the addressee's assignment", () => {
+    const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };
+    const owner = buildPaperclipTaskMarkdown({ issue });
+    expect(owner?.endsWith("Use this task context as the current assignment.")).toBe(true);
+
+    const addressee = buildPaperclipTaskMarkdown({ issue, addressedInteraction: { id: "card-1" } });
+    expect(addressee).not.toContain("Use this task context as the current assignment.");
+    expect(addressee?.endsWith(
+      'This task belongs to another agent. Use this context only to answer the question card "card-1" addressed to you; it is not your assignment.',
+    )).toBe(true);
+  });
+
+  it.each([
+    { name: "planning mode with a provisional title", issue: { workMode: "planning", titleNeedsGeneration: true } },
+    { name: "an accepted plan", issue: { workMode: "planning" }, extra: {
+      interaction: { kind: "request_confirmation", status: "accepted" },
+      acceptedPlan: { documentId: "doc-1", revisionId: "rev-1", revisionNumber: 2 } } },
+    { name: "a rejected plan", issue: { workMode: "planning" }, extra: { planReview: { status: "rejected", reason: "Too broad." } } },
+    { name: "ask mode", issue: { workMode: "ask" } },
+    { name: "skill test mode", issue: { workMode: "skill_test" } },
+    { name: "a chat conversation", issue: { conversationAgentId: "agent-owner" } },
+    { name: "a native runner with a required review", issue: { executionPolicy: { qualityReview: { required: true } } },
+      extra: { nativeRunner: true, coordinatorWorkspace: true } },
+  ])("gives an addressee no owner-work directives for $name", ({ issue: overrides, extra }) => {
+    const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it.", ...overrides };
+    const taskPlan = { documentId: "doc-1", revisionId: "rev-1", revisionNumber: 2, body: "1. Build. 2. Test." };
+    const owner = buildPaperclipTaskMarkdown({ issue, taskPlan, ...extra });
+    const addressee = buildPaperclipTaskMarkdown({ issue, taskPlan, ...extra, addressedInteraction: { id: "card-1" } })!;
+
+    const ownerWork = [
+      "Task question guidance:", "Task clarification directive:", "Requested quality review:", "Task title directive:",
+      "Chat mode directive:", "Ask mode directive:", "Planning mode directive:", "Skill test mode directive:",
+      "Accepted plan directive:", "Rejected plan review directive:", "- Approved plan:", "Use this plan as assignment context",
+    ];
+    for (const directive of ownerWork) expect(addressee, directive).not.toContain(directive);
+    expect(ownerWork.some((directive) => owner?.includes(directive))).toBe(true);
+    expect(addressee).toContain("Addressed question directive:");
+    expect(addressee).toContain('answer the question card "card-1"');
+    expect(addressee).toContain('- Issue: "PAP-18"');
+    if (!overrides.conversationAgentId) {
+      expect(addressee).toContain("Ship it.");
+      expect(addressee).toContain("Reference only: this plan belongs to the task owner.");
+    }
+  });
+
   it("points a standing chat at the responsibility tools, or says the feature is off", () => {
     const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
     const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, responsibilitiesEnabled: true })!;
@@ -187,6 +233,7 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, responsibilitiesEnabled: true }))
       .not.toContain("Areas and responsibilities");
   });
+
   it("returns null without a task or a nonempty wake comment", () => {
     expect(buildPaperclipTaskMarkdown({ issue: null })).toBeNull();
     expect(buildPaperclipTaskMarkdown({
@@ -242,6 +289,20 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("[ancestor context truncated after 6 entries]");
   });
 
+  it("points the follow-up directive at the wake comment when the wake payload carries its text", () => {
+    const input = {
+      issue: { id: "issue-48", identifier: "PAP-48", title: "Two small files", workMode: "standard", description: "Two small files are needed." },
+      wakeComment: { id: "comment-latest", body: "append three to w1.txt" },
+    };
+    const assignment = buildPaperclipTaskMarkdown({ ...input, includeWakeComments: false })!;
+    expect(assignment).toContain('Follow-up directive:');
+    expect(assignment).toContain('Latest wake comment: "comment-latest", shown in the wake payload.');
+    expect(assignment).not.toMatch(/Latest wake comment:\n\n/);
+    expect(assignment).not.toContain("append three to w1.txt");
+    const legacy = buildPaperclipTaskMarkdown(input)!;
+    expect(legacy).toContain("Latest wake comment:\n```text\nappend three to w1.txt\n```");
+  });
+
   it.each([true, false])("retains attachment-only wakes with hidden comment bodies (native=%s)", (nativeRunner) => {
     const contentPath = "/api/attachments/attachment-1/content";
     const markdown = buildPaperclipTaskMarkdown({
@@ -261,6 +322,8 @@ describe("heartbeat task markdown rendering", () => {
       }],
     });
 
+    expect(markdown).toContain('Latest wake comment: "comment-file" has attachments only; see the attachment directive.');
+    expect(markdown).not.toContain("shown in the wake payload");
     expect(markdown).toContain('Attachments on wake comment "comment-file":');
     expect(markdown).toContain('"filename":"evidence.txt"');
     expect(markdown).toContain("Attachment directive:");

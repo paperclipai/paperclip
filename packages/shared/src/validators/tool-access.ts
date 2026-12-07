@@ -75,6 +75,11 @@ export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
 });
 export type CreateConnectionGrantDelegation = z.infer<typeof createConnectionGrantDelegationSchema>;
+export const DEDICATED_ACCOUNT_SHARE_LIMIT = 1000;
+export const replaceDedicatedAccountAgentsSchema = z.object({
+  agentIds: z.array(z.string().guid()).max(DEDICATED_ACCOUNT_SHARE_LIMIT),
+}).strict();
+export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);
 export const toolConnectionStatusSchema = z.enum(["draft", "active", "disabled", "archived"]);
 export const toolConnectionInstallTargetTypeSchema = z.enum(["company", "agent"]);
@@ -245,6 +250,7 @@ export const connectionGrantSchema = z.object({
       repositorySelection: z.enum(["all", "selected", "mixed", "none"]),
       installationIds: z.array(z.string().regex(/^[1-9][0-9]{0,30}$/)).max(100),
       installationOwnerLogins: z.array(z.string().trim().min(1).max(100)).max(100),
+      suspendedInstallationOwnerLogins: z.array(z.string().trim().min(1).max(100)).max(100).optional(),
       installationUrl: z.string().url().max(2000).optional(),
       managementUrl: z.string().url().max(2000).optional(),
       appSlug: z.string().regex(/^[a-z0-9-]{1,100}$/).optional(),
@@ -522,13 +528,6 @@ export const connectToolAppSchema = z.object({
   if (value.resumeConnectionId && value.reconnectConnectionId) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["reconnectConnectionId"], message: "Choose resume or reconnect, not both" });
   }
-  if (value.resumeConnectionId && !value.galleryKey) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["resumeConnectionId"],
-      message: "Only gallery app setup can resume a draft connection",
-    });
-  }
   const source = value.credentialSource ?? "paperclip_vault";
   if (source === "vercel_connect") {
     if (!value.vercelConnect) {
@@ -549,6 +548,11 @@ export const connectToolAppSchema = z.object({
 );
 
 export type ConnectToolApp = z.infer<typeof connectToolAppSchema>;
+
+export const probeGenericMcpSchema = z.object({
+  link: z.string().trim().url().max(2000),
+});
+export type ProbeGenericMcp = z.infer<typeof probeGenericMcpSchema>;
 
 export const reconnectToolAppSchema = z.object({
   credentialValues: z.record(z.string().trim().min(1).max(200), z.string().min(1)),

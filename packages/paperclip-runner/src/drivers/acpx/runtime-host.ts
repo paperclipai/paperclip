@@ -15,15 +15,18 @@ import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
 import { stageManagedGrokCredential } from "./grok-credentials.js";
+import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credential-file.js";
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
+import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
-import { antigravityRouteChangeRefusal, antigravitySwarmLaunchEnvironment, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
+import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
+import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
 import type {
   AcpRuntimeOptions,
@@ -45,6 +48,7 @@ import {
 } from "../runner-tool-bridge.js";
 import {
   acquireAcpxProviderLifetimeLease,
+  readManagedCredential,
   stageManagedCodexCredential,
   type AcpxProviderLifetimeLease,
 } from "./codex-credentials.js";
@@ -207,6 +211,10 @@ export interface AcpxRuntimePortOpenOptions {
   profile: QualifiedAcpxProfile;
   cwd: string;
   stateDirectory: string;
+  /** The Antigravity CLI's private `--gemini-dir` for this run (swarm route only). */
+  antigravityStateDirectory?: string;
+  /** Swarm route only: the Google channel and the connection account's digest (antigravitySwarmBinding). */
+  antigravitySwarm?: { channel: AntigravitySwarmChannel; accountDigest: string | null };
   providerSessionKey: string;
   permissionMode: NativeAcpxPermissionMode;
   readOnly?: boolean;
@@ -286,6 +294,7 @@ export interface OpenAcpxRuntimeHostOptions {
   /** Never persisted as session options or recovery identity. */
   clientCapabilities?: Record<string, unknown>;
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   normalizedSessionId: string;
   workingDirectory: string;
   agent: QualifiedAcpxAgent;
@@ -299,7 +308,7 @@ export interface OpenAcpxRuntimeHostOptions {
   systemInstructions?: string;
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
-  managedCodexCredentialSourcePath?: string;
+  managedCredentialSourcePath?: string;
   expectedIdentity?: AcpxExpectedSessionIdentity;
   /** Revalidate a pinned recovery workspace through provider admission. */
   assertWorkspaceHeld?: () => void;
@@ -353,6 +362,7 @@ export class AcpxRuntimeHost {
   readonly #claudeSkillNames: readonly string[];
   readonly #assertAgentFilesHeld: (() => void) | undefined;
   readonly #candidateAdmission: AcpxCandidateStartupAdmission | undefined;
+  readonly #shapeTurnEvents: ((events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>) | undefined;
   #activeTurn: AcpxRuntimeTurn | null = null;
   #activeTurnInterruption: AcpxRuntimeTurn["cancel"] | null = null;
   #closingStarted = false;
@@ -370,6 +380,8 @@ export class AcpxRuntimeHost {
     claudeSkillNames: readonly string[];
     assertAgentFilesHeld?: () => void;
     candidateAdmission?: AcpxCandidateStartupAdmission;
+    /** Provider-owned projection of a turn's events before they leave the host. */
+    shapeTurnEvents?: (events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>;
   }) {
     this.#runtime = input.runtime;
     this.#binding = input.binding;
@@ -381,6 +393,7 @@ export class AcpxRuntimeHost {
     this.#claudeSkillNames = [...input.claudeSkillNames];
     this.#assertAgentFilesHeld = input.assertAgentFilesHeld;
     this.#candidateAdmission = input.candidateAdmission ? structuredClone(input.candidateAdmission) : undefined;
+    this.#shapeTurnEvents = input.shapeTurnEvents;
   }
 
   static async open(
@@ -390,6 +403,16 @@ export class AcpxRuntimeHost {
     options.signal?.throwIfAborted();
     if (options.agent === "pi" && typeof options.providerPolicy?.readOnly !== "boolean") {
       throw new Error("Pi admission requires an explicit task execution policy");
+    }
+    if (options.agent === "antigravity" && options.managedCredentialSourcePath) {
+      const file = options.managedCredentialSourcePath;
+      if (!isAbsolute(file) || options.environment?.GEMINI_API_KEY || options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET) {
+        throw new Error("Antigravity requires one absolute credential file or one inline credential");
+      }
+      const content = await readManagedCredential(file);
+      try {
+        options = { ...options, environment: { ...options.environment, PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: content.toString("utf8") } };
+      } finally { content.fill(0); }
     }
     const preconfigured = usesPreconfiguredHome(options.environment);
     const preparedHome = preparedHarnessHome(options.environment, options.agent);
@@ -417,6 +440,7 @@ export class AcpxRuntimeHost {
       () =>
         createAcpxRecoveryBinding({
           runtimeDirectory: options.runtimeDirectory,
+          ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
           normalizedSessionId: options.normalizedSessionId,
           workingDirectory: options.workingDirectory,
           profile,
@@ -441,11 +465,11 @@ export class AcpxRuntimeHost {
     }
     options.assertWorkspaceHeld?.();
     if (
-      options.agent !== "codex" &&
-      options.managedCodexCredentialSourcePath !== undefined
+      options.managedCredentialSourcePath !== undefined &&
+      !supportsAcpxCredentialFile(options.agent)
     ) {
       throw new Error(
-        "Managed Codex credentials require the Codex ACPX profile",
+        "Managed credential files require a supported ACPX profile",
       );
     }
 
@@ -454,19 +478,34 @@ export class AcpxRuntimeHost {
       const refusal = antigravitySwarmRouteRefusal({ environment: options.environment ?? {} });
       if (refusal) throw refusal;
     }
-    let swarmStateDirectory: string | null = null;
+    const swarmBinding = options.agent === "antigravity" ? antigravitySwarmBinding(options.environment ?? {}) : null;
+    const antigravitySkipPermissions = binding.permissionMode === "approve-all" && options.providerPolicy?.readOnly !== true;
+    let antigravityStateDirectory: string | null = null;
     const installation = await runAbortableAdmissionStage(
       options.signal,
       () =>
         dependencies.verifyInstallation
           ? dependencies.verifyInstallation(profile)
           : swarmRoute
-            // The trusted /swarm turn runs the pinned Antigravity CLI, not the registry server.
+            // The trusted /swarm turn runs the pinned Antigravity CLI with driver-owned flags.
             ? verifyAntigravitySwarmInstallation(() => {
-              if (swarmStateDirectory === null) throw new Error("Antigravity CLI state directory is not prepared");
-              return swarmStateDirectory;
-            })
-            : verifyAcpxProfileInstallation(profile, options.candidateAdmission),
+              if (antigravityStateDirectory === null) throw new Error("Antigravity CLI state directory is not prepared");
+              return antigravityStateDirectory;
+            }, { channel: swarmBinding!.channel, dangerouslySkipPermissions: antigravitySkipPermissions })
+            : options.agent === "antigravity"
+              ? verifyAcpxProfileInstallation(profile, options.candidateAdmission).then(pinned => Object.freeze({
+                ...pinned,
+                async openCommand(open?: { signal?: AbortSignal }) {
+                  if (antigravityStateDirectory === null) throw new Error("Antigravity CLI state directory is not prepared");
+                  const args = antigravitySwarmArguments(antigravityStateDirectory, swarmBinding?.channel, {
+                    dangerouslySkipPermissions: antigravitySkipPermissions,
+                  });
+                  const fresh = await verifyAntigravityInstallation(profile, options.candidateAdmission, args);
+                  if (fresh.commandDigest !== pinned.commandDigest) throw new Error("Antigravity CLI installation changed during admission");
+                  return fresh.openCommand(open);
+                },
+              }))
+              : verifyAcpxProfileInstallation(profile, options.candidateAdmission),
       dependencies.retainAdmissionCleanup,
     ).catch(error => { throw recordAcpxAdmissionFailure(error, "installation"); });
     if (!swarmRoute && installation.commandDigest !== profile.commandDigest) {
@@ -546,11 +585,15 @@ export class AcpxRuntimeHost {
             const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
               agentHomeDirectory: sandbox.agentHomeDirectory,
               environment: options.environment,
-              sourcePath: options.managedCodexCredentialSourcePath,
+              ...(options.managedCredentialSourcePath === undefined ? {} : {
+                sourcePath: options.managedCredentialSourcePath,
+                validateDocument: validateCodexAuthDocument,
+              }),
             });
             return retainAcpxCredentialRefresh({
               lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => admissionSucceeded && lease.mode !== "api_key",
+              retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+              keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
             });
           },
           resource: "credential",
@@ -558,7 +601,7 @@ export class AcpxRuntimeHost {
           reportFailure: (failure) =>
             dependencies.reportRetainedCleanupFailure(failure),
         });
-      } else if (options.agent === "antigravity" && !swarmRoute) {
+      } else if (options.agent === "antigravity") {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
           acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
@@ -569,7 +612,9 @@ export class AcpxRuntimeHost {
       } else if (options.agent === "grok") {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
-          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment, retainRefresh: () => admissionSucceeded }),
+          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
+            sourcePath: options.managedCredentialSourcePath,
+            retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
           resource: "credential", releaseLate: (lease) => lease.close(),
           reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
         });
@@ -608,10 +653,12 @@ export class AcpxRuntimeHost {
       if (options.agent !== "antigravity") assertAcpxProfileEnvironment(options.agent, sandbox.launchEnvironment);
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
-      if (swarmRoute) {
-        swarmStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        await mkdir(swarmStateDirectory, { recursive: true, mode: 0o700 });
-        launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
+      if (options.agent === "antigravity") {
+        antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        if (swarmRoute) {
+          launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
+        }
       }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
@@ -619,6 +666,7 @@ export class AcpxRuntimeHost {
       // requires verified provider shutdown in the native executor.
       const agentFiles = ["cursor", "copilot", "pi", "kimi"].includes(options.agent)
         ? bindAcpxAgentFiles(options.runtimeContext, [sandbox.root,
+          ...(sandbox.harnessStateRoot === undefined ? [] : [sandbox.harnessStateRoot]),
           ...(installation.agentServerPackageJsonPath === null ? [] : [dirname(installation.agentServerPackageJsonPath)]),
         ]) : null;
       if (agentFiles) {
@@ -692,8 +740,13 @@ export class AcpxRuntimeHost {
             signal: options.signal,
             acquire: () => startRunnerToolBridge({
               ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
               preserveToolNames: options.assignedMcpTransport === "prp",
               preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2 and packs MCP tool
+              // declarations smallest-first under a ~40 KB budget, dropping large
+              // schemas like `paperclip_finish` / `paperclip_block` unless compacted.
+              ...(options.agent === "antigravity" ? { schemaPatternDialect: "re2" as const, compactToolSchemas: true } : {}),
             }),
             resource: "tool_bridge",
             releaseLate: (lateToolBridge) => lateToolBridge.close(),
@@ -722,6 +775,8 @@ export class AcpxRuntimeHost {
             profile,
             cwd: binding.workspacePath,
             stateDirectory: sandbox.stateDirectory,
+            ...(antigravityStateDirectory === null ? {} : { antigravityStateDirectory }),
+            ...(swarmRoute && swarmBinding !== null ? { antigravitySwarm: swarmBinding } : {}),
             providerSessionKey: binding.profileSessionKey,
             restoringSession: options.expectedIdentity !== undefined,
             permissionMode: binding.permissionMode,
@@ -825,6 +880,9 @@ export class AcpxRuntimeHost {
         toolBridge,
         assertAgentFilesHeld: agentFiles?.assertHeld,
         candidateAdmission: options.candidateAdmission,
+        // Both Antigravity routes (registry server and swarm CLI) link the files they wrote by local path.
+        ...(options.agent === "antigravity"
+          ? { shapeTurnEvents: (events: AsyncIterable<AcpRuntimeEvent>) => antigravityLocalLinkEvents(events, [options.workingDirectory, binding.workspacePath]) } : {}),
         claudeSkillNames: options.agent === "claude"
           ? (options.runtimeContext?.skills.map((skill) => skill.runtimeName) ?? [])
           : [],
@@ -976,7 +1034,7 @@ export class AcpxRuntimeHost {
     const text = claudeNativeSkillPrompt(
       boundedTurnText(input.text), this.#claudeSkillNames,
     );
-    const turn = this.#runtime.startTurn({
+    const raw = this.#runtime.startTurn({
       text,
       requestId,
       ...(input.signal ? { signal: input.signal } : {}),
@@ -988,6 +1046,11 @@ export class AcpxRuntimeHost {
       ...(input.onTerminalSessionFailure ? { onTerminalSessionFailure: input.onTerminalSessionFailure } : {}),
       ...(input.dispatchJournal ? { dispatchJournal: input.dispatchJournal } : {}),
     });
+    const turn: AcpxRuntimeTurn = this.#shapeTurnEvents ? {
+      requestId: raw.requestId, promptStarted: raw.promptStarted, result: raw.result,
+      events: this.#shapeTurnEvents(raw.events),
+      cancel: input => raw.cancel(input), closeStream: input => raw.closeStream(input),
+    } : raw;
     this.#activeTurn = turn;
     const managed = withAcpxTurnCancellation(turn, reason => this.close({ reason }), ACPX_TURN_CANCELLATION_SHUTDOWN_BOUND_MS);
     this.#activeTurnInterruption = managed.cancel;
