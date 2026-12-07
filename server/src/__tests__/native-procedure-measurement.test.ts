@@ -123,7 +123,7 @@ describe("production native procedure instruction measurement", () => {
         tools.map(({ name, description, inputSchema }) => ({
           name,
           description,
-          inputSchema: advertisedRunnerToolInputSchema(name, inputSchema),
+          inputSchema: advertisedRunnerToolInputSchema(String(name), inputSchema as Record<string, unknown>),
         })),
       );
       mcpReceipt = { boundary: "authenticated loopback MCP tools/list; no OpenCode/provider process", serverAnnotationsForwarded: false, tools: measure(result.result.tools), count: result.result.tools.length };
