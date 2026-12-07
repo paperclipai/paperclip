@@ -51,6 +51,8 @@ import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
+import { listEditingPlugin } from "../lib/list-editing";
+import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
 import { normalizeMarkdown } from "../lib/normalize-markdown";
 import {
@@ -60,9 +62,10 @@ import {
 import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
-import { restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
+import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useEditorAutocomplete, type SlashCommandOption } from "../context/EditorAutocompleteContext";
 
 /* ---- Mention types ---- */
@@ -181,7 +184,7 @@ function prepareMarkdownForEditor(value: string): string {
   // HTML construct would throw and drop the whole component to raw source.
   // Escaping those brackets keeps ordinary prose — `<name>`, `</close>` — in the
   // rich editor. `toStoredMarkdown` reverses it on the way out.
-  return escapeUnsupportedAngleBrackets(withImages);
+  return preserveTrailingMarkdownSpaces(escapeUnsupportedAngleBrackets(withImages));
 }
 
 /**
@@ -211,7 +214,7 @@ function hasMeaningfulEditorContent(node: Node | null): boolean {
   }
 
   const element = node as HTMLElement;
-  if (["IMG", "HR", "TABLE", "VIDEO", "IFRAME"].includes(element.tagName)) {
+  if (["IMG", "HR", "TABLE", "VIDEO", "IFRAME", "LI"].includes(element.tagName)) {
     return true;
   }
 
@@ -591,16 +594,16 @@ function mentionMarkdown(option: MentionOption): string {
     // Insert a compact issue link (e.g. `[PAP-123](/issues/PAP-123)`). The chip
     // decorator recognizes this href as an `issue` mention and renders it as a
     // task chip; MarkdownBody linkifies the same href on display.
-    return `[${option.issueIdentifier}](${buildIssueReferenceHref(option.issueIdentifier)}) `;
+    return `[${option.issueIdentifier}](${buildIssueReferenceHref(option.issueIdentifier)})`;
   }
   if (option.kind === "project" && option.projectId) {
-    return `[@${option.name}](${buildProjectMentionHref(option.projectId, option.projectColor ?? null)}) `;
+    return `[@${option.name}](${buildProjectMentionHref(option.projectId, option.projectColor ?? null)})`;
   }
   if (option.kind === "user" && option.userId) {
-    return `[@${option.name}](${buildUserMentionHref(option.userId)}) `;
+    return `[@${option.name}](${buildUserMentionHref(option.userId)})`;
   }
   const agentId = option.agentId ?? option.id.replace(/^agent:/, "");
-  return `[@${option.name}](${buildAgentMentionHref(agentId, option.agentIcon ?? null)}) `;
+  return `[@${option.name}](${buildAgentMentionHref(agentId, option.agentIcon ?? null)})`;
 }
 
 function slashCommandLabel(option: SlashCommandOption): string {
@@ -610,20 +613,18 @@ function slashCommandLabel(option: SlashCommandOption): string {
 }
 
 function slashCommandMarkdown(option: SlashCommandOption): string {
-  // MDXEditor trims an ordinary trailing space when setMarkdown re-imports the
-  // command. Keep a non-breaking separator in the document so subsequent text
-  // is inserted as the command argument instead of being glued to the token.
-  if (option.kind === "action") return `/${option.command}\u00a0`;
+  if (option.kind === "action") return `/${option.command}`;
   if (option.kind === "routine") {
-    return `[${slashCommandLabel(option)}](${buildRoutineMentionHref(option.routineId)}) `;
+    return `[${slashCommandLabel(option)}](${buildRoutineMentionHref(option.routineId)})`;
   }
-  return `[/${option.slug}](${option.href}) `;
+  return `[/${option.slug}](${option.href})`;
 }
 
 function autocompleteMarkdown(option: AutocompleteOption): string {
-  return option.kind === "skill" || option.kind === "routine" || option.kind === "action"
+  const token = option.kind === "skill" || option.kind === "routine" || option.kind === "action"
     ? slashCommandMarkdown(option)
     : mentionMarkdown(option);
+  return `${token} `;
 }
 
 export function shouldAcceptAutocompleteKey(
@@ -707,17 +708,20 @@ export function placeCaretAfterMentionAnchor(target: HTMLAnchorElement): boolean
 
   const range = document.createRange();
   const nextSibling = target.nextSibling;
-  if (nextSibling?.nodeType === Node.TEXT_NODE) {
-    const text = nextSibling.textContent ?? "";
-    if (text.startsWith(" ")) {
-      range.setStart(nextSibling, 1);
+  const nextText = nextSibling instanceof HTMLElement && nextSibling.hasAttribute("data-lexical-text")
+    ? nextSibling.firstChild
+    : nextSibling;
+  if (nextText?.nodeType === Node.TEXT_NODE) {
+    const text = nextText.textContent ?? "";
+    if (text.startsWith(" ") || text.startsWith("\u00a0")) {
+      range.setStart(nextText, 1);
       range.collapse(true);
       selection.removeAllRanges();
       selection.addRange(range);
       return true;
     }
     if (text.length > 0) {
-      range.setStart(nextSibling, 0);
+      range.setStart(nextText, 0);
       range.collapse(true);
       selection.removeAllRanges();
       selection.addRange(range);
@@ -736,7 +740,9 @@ export function placeCaretAtEditableEnd(target: HTMLElement): boolean {
   const selection = window.getSelection();
   if (!selection) return false;
   const range = document.createRange();
-  range.selectNodeContents(target);
+  let end: Node = target;
+  while (end.lastChild) end = end.lastChild;
+  range.selectNodeContents(end.nodeType === Node.TEXT_NODE ? end : target);
   range.collapse(false);
   selection.removeAllRanges();
   selection.addRange(range);
@@ -745,11 +751,12 @@ export function placeCaretAtEditableEnd(target: HTMLElement): boolean {
 
 /** Replace the active autocomplete token in the markdown string with the selected token. */
 function applyMention(markdown: string, state: MentionState, option: AutocompleteOption): string {
+  const source = restoreTrailingMarkdownSpaces(markdown);
   const search = `${state.marker}${state.query}`;
   const replacement = autocompleteMarkdown(option);
-  const idx = markdown.lastIndexOf(search);
+  const idx = source.lastIndexOf(search);
   if (idx === -1) return markdown;
-  return markdown.slice(0, idx) + replacement + markdown.slice(idx + search.length);
+  return source.slice(0, idx) + replacement + source.slice(idx + search.length);
 }
 
 /* ---- Component ---- */
@@ -773,6 +780,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   readOnly = false,
 }: MarkdownEditorProps, forwardedRef) {
   const editorValue = useMemo(() => prepareMarkdownForEditor(value), [value]);
+  const submitKeyRef = useRef(submitKey);
+  submitKeyRef.current = submitKey;
   function isSubmitShortcut(event: KeyboardEvent<HTMLElement>): boolean {
     return !readOnly
       && event.key === "Enter"
@@ -1029,6 +1038,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
       linkDialogPlugin(),
       mentionDeletionPlugin(),
+      listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
       thematicBreakPlugin(),
       codeBlockPlugin({
@@ -1232,7 +1242,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       if (!state) return false;
       if (option.kind === "action" && option.disabled) return false;
       const current = latestValueRef.current;
-      const next = applyMention(current, state, option);
+      const next = preserveTrailingMarkdownSpaces(applyMention(current, state, option));
       if (next !== current) {
         latestValueRef.current = next;
         echoIgnoreMarkdownRef.current = next;
@@ -1411,7 +1421,36 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               event.preventDefault();
               event.stopPropagation();
               onSubmit();
+              return;
             }
+            if (readOnly) return;
+            const textarea = event.currentTarget;
+            const next = applyTextareaListKeyDown(
+              {
+                value,
+                selectionStart: textarea.selectionStart ?? value.length,
+                selectionEnd: textarea.selectionEnd ?? value.length,
+              },
+              {
+                key: event.key,
+                shiftKey: event.shiftKey,
+                metaKey: event.metaKey,
+                ctrlKey: event.ctrlKey,
+                altKey: event.altKey,
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.keyCode,
+              },
+              { submitKey },
+            );
+            if (!next) return;
+            event.preventDefault();
+            onChange(next.value);
+            requestAnimationFrame(() => {
+              if (fallbackTextareaRef.current) {
+                fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                autoSizeFallbackTextarea(fallbackTextareaRef.current);
+              }
+            });
           }}
           className={cn(
             "min-h-(--sz-12rem) w-full resize-none bg-transparent px-3 pb-3 pt-2 font-mono text-sm leading-6 outline-none",
@@ -1428,6 +1467,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       {...(canDropFile && !readOnly ? { [FILE_DROP_TARGET_ATTRIBUTE]: "" } : {})}
       className={cn(
         "relative paperclip-mdxeditor-scope",
+        // Customer content: masked in session replay, skipped by autocapture.
+        ANALYTICS_MASK_CLASS,
         bordered ? "rounded-md border border-border bg-transparent" : "bg-transparent",
         isDragOver && "ring-1 ring-primary/60 bg-accent/20",
         className,
@@ -1445,13 +1486,20 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       }}
       onKeyDownCapture={(e) => {
         if (readOnly || e.nativeEvent.isComposing || e.keyCode === 229) return;
-        if (e.key === "Enter" && (e.shiftKey || e.altKey)) return;
+        const targetInsideEditable =
+          e.target instanceof HTMLElement
+          && Boolean(e.target.closest('[contenteditable="true"]'));
+        if (e.key === "Enter" && (e.shiftKey || e.altKey)) {
+          if (targetInsideEditable) {
+            initialChildOnChangeRef.current = false;
+          }
+          return;
+        }
         if (
-          (e.key === "Backspace" || e.key === "Delete")
-          && e.target instanceof HTMLElement
-          && e.target.closest('[contenteditable="true"]')
+          (e.key === "Backspace" || e.key === "Delete" || e.key === "Tab")
+          && targetInsideEditable
         ) {
-          // Lexical handles deletion on keydown and may suppress DOM input.
+          // Lexical handles deletion/indentation on keydown and may suppress DOM input.
           initialChildOnChangeRef.current = false;
         }
         // An explicit Cmd/Ctrl+Enter sends even while autocomplete is open.
@@ -1496,7 +1544,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
               return;
             }
             if (
-              shouldAcceptAutocompleteKey(
+              !(e.key === "Tab" && e.shiftKey)
+              && shouldAcceptAutocompleteKey(
                 e.key,
                 mentionStateRef.current?.trigger ?? null,
                 skillEnterArmedRef.current,

@@ -1,3 +1,4 @@
+import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import type { Db } from "@paperclipai/db";
@@ -21,7 +22,7 @@ import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { nativeSha256 } from "./canonical.js";
 import { recordNativeAttentionAssessment } from "./work-assessments.js";
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
-import { findSatisfiedToolConnection } from "../satisfied-connection-intents.js";
+import { findSatisfiedConnection } from "../satisfied-connection-intents.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeAuthoritativeIssueStatus,
@@ -134,6 +135,7 @@ export async function applyNativeAttentionStatusDecision(input: {
         if (effect.cause === "native_workspace_sync_out_unsafe_archive") {
           await notifyUnsafeWorkspaceExportRecovery(tx, input);
         }
+        await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
         const [coordinator] = await tx.update(nativeRunFinalizations).set({
           phase: "terminal_failure",
           failureCode: effect.cause,
@@ -221,7 +223,7 @@ export async function materializeNativeInteractionResponses(input: {
       const [run] = await input.db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId)));
       const ready = issue.assigneeAgentId === input.agentId && run?.responsibleUserId === interaction.addresseeUserId
-        ? await findSatisfiedToolConnection(input.db, issue, { ...interaction, addresseeUserId: interaction.addresseeUserId ?? null, status: "pending" }, input.runId) : null;
+        ? await findSatisfiedConnection(input.db, issue, { ...interaction, addresseeUserId: interaction.addresseeUserId ?? null, status: "pending" }, input.runId) : null;
       if (!ready || ready.id !== interactionResult.connectionId) {
         throw new NativeInteractionBridgeError("native_interaction_unresolved", "The existing connection is no longer available");
       }

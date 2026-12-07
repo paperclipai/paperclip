@@ -3,6 +3,7 @@ import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } fro
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
+import { unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
 
 type NativeRemoteExecutionScope = {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson">;
@@ -13,6 +14,7 @@ export async function readNativeRemoteExecutionOwnershipForRuns(db: Db, inputs: 
   const key = (companyId: string, issueId: string, runId: string) => `${companyId}:${issueId}:${runId}`;
   const leases = inputs.length ? await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     issueId: environmentLeases.issueId, runId: environmentLeases.heartbeatRunId,
+    unlaunchedPortable: unlaunchedPortableTaskLease(),
     metadata: sql<Record<string, unknown>>`jsonb_build_object('runnerTaskStartup', ${environmentLeases.metadata}->'runnerTaskStartup')`,
   }).from(environmentLeases).where(and(
     or(...inputs.map(input => and(eq(environmentLeases.companyId, input.run.companyId),
@@ -53,18 +55,49 @@ export function nativeManualAdmissionHoldMatches(scope: { companyId: string; run
     policy?.state === "exhausted" && policy.sourceRunId === scope.runId);
 }
 
+export async function nativeManualAdmissionHeldRunIds(
+  db: Db,
+  companyId: string,
+  runIds: readonly string[],
+  issueId?: string,
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(runIds)];
+  const held = new Set<string>();
+  if (uniqueIds.length === 0) return held;
+  const candidates = await db.select(nativeManualAdmissionOwnerColumns).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId),
+    ))
+    .where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      inArray(heartbeatRuns.id, uniqueIds),
+      eq(heartbeatRuns.runtimeMode, "native"),
+      issueId ? eq(heartbeatRuns.nativeIssueId, issueId) : undefined,
+      eq(nativeRunFinalizations.phase, "terminal_failure"),
+      inArray(nativeRunFinalizations.failureCode, ["native_restart_recovery_blocked", "native_retry_cancelled"]),
+      isNull(nativeRunFinalizations.resultId),
+    ));
+  const matchedRunIds = [...new Set(
+    candidates
+      .filter((owner) => nativeManualAdmissionHoldMatches({ companyId, runId: owner.runId, issueId }, owner))
+      .map((owner) => owner.runId),
+  )];
+  if (matchedRunIds.length === 0) return held;
+  const stillHeld = await Promise.all(
+    matchedRunIds.map(async (runId) => (await remoteExecutionHasStopped(db, companyId, runId)) ? null : runId),
+  );
+  for (const runId of stillHeld) {
+    if (runId) held.add(runId);
+  }
+  return held;
+}
+
 export async function nativeManualAdmissionHoldsExecution(db: Db, scope: {
   companyId: string; runId: string; issueId?: string;
 }): Promise<boolean> {
-  const [hold] = await db.select(nativeManualAdmissionOwnerColumns).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
-      eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
-    .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId),
-      eq(heartbeatRuns.runtimeMode, "native"), scope.issueId ? eq(heartbeatRuns.nativeIssueId, scope.issueId) : undefined,
-      eq(nativeRunFinalizations.phase, "terminal_failure"), inArray(nativeRunFinalizations.failureCode, ["native_restart_recovery_blocked", "native_retry_cancelled"]),
-      isNull(nativeRunFinalizations.resultId),
-    )).limit(1);
-  return nativeManualAdmissionHoldMatches(scope, hold) && !await remoteExecutionHasStopped(db, scope.companyId, scope.runId);
+  return (await nativeManualAdmissionHeldRunIds(db, scope.companyId, [scope.runId], scope.issueId)).has(scope.runId);
 }
 
 export const NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE =
