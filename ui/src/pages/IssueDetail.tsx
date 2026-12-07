@@ -1615,6 +1615,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // adapters expose the same composer queue with an interrupt fallback.
   const runtimeSelectionKnown =
     liveRunsFetched && (!activeRunQueryEnabled || activeRunFetched);
+  const { isMobile } = useSidebar();
+  const classicTouchHistory = isMobile && classicTaskInterfaceEnabled && !conversationMode && Boolean(currentUserId);
   const queuedCommentQueueEnabled =
     !classicTaskInterfaceEnabled &&
     runtimeSelectionKnown &&
@@ -1626,8 +1628,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         await issuesApi.getQueuedComments(issueId),
         issueId,
       ),
-    enabled: queuedCommentQueueEnabled,
-    refetchInterval: (query) => queuedCommentQueueEnabled &&
+    enabled: queuedCommentQueueEnabled || classicTouchHistory,
+    refetchInterval: (query) => (queuedCommentQueueEnabled || classicTouchHistory) &&
       (liveRuntimeRun || query.state.data?.entries.length) ? 1000 : false,
   });
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
@@ -2775,6 +2777,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             issueBrief={issueBrief}
             comments={commentsForThread}
+            classicInputHistory={classicTouchHistory && currentUserId && authoritativeQueuedCommentQueue ? {
+              scope: { companyId, issueId, userId: currentUserId },
+              queuedIds: inputHistoryQueuedIds,
+              comments,
+              activity: resolvedActivity,
+              liveBoundary: inputHistoryLiveBoundary,
+            } : undefined}
             inputHistorySource={currentUserId && !conversationMode && !classicTaskInterfaceEnabled &&
               (!issueAssigneeAgentId || runtimeSelectionKnown) &&
               (!queuedCommentQueueEnabled || authoritativeQueuedCommentQueue)
