@@ -111,7 +111,7 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
-import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY } from "../drivers/codex/codex-driver-values.js";
+import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
 import { crashPoint } from "../crash-point.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
@@ -2448,12 +2448,26 @@ export function rehydrateRunnerdThreadTokenUsage(
   return Object.keys(total).length === 0 ? null : { total };
 }
 
+function stripRunnerFallbackMarker(result: Record<string, unknown>): {
+  isRunnerFallback: boolean;
+  canonicalResult: Record<string, unknown>;
+} {
+  const isRunnerFallback = result.runnerFallback === true;
+  const canonicalResult = isRunnerFallback
+    ? Object.fromEntries(
+        Object.entries(result).filter(([key]) => key !== "runnerFallback"),
+      )
+    : result;
+  return { isRunnerFallback, canonicalResult };
+}
+
 export function rehydrateRunnerdResultNotification(
   result: Record<string, unknown>,
   openedThreadId: string,
   activeTurnId: string,
   itemId: string,
 ): Record<string, unknown> {
+  const { isRunnerFallback, canonicalResult } = stripRunnerFallbackMarker(result);
   return {
     threadId: openedThreadId,
     // The durable controller turn belongs to the runner envelope, while a
@@ -2461,7 +2475,8 @@ export function rehydrateRunnerdResultNotification(
     // is observed during the latter and must be bound to that active turn.
     turnId: activeTurnId,
     itemId,
-    result,
+    result: canonicalResult,
+    ...(isRunnerFallback ? { [RUNNERD_SYNTHESIZED_FALLBACK]: true } : {}),
   };
 }
 
@@ -4691,7 +4706,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             // runner's authoritative result with the exact retained turn,
             // rather than launching work again just to obtain a disposition.
             const id = `runner-result-${event.sourceSeq}`;
-            semanticResultItem = { turnId: observedTurn, item: { id, type: "agentMessage", text: JSON.stringify(payload) } };
+            const { isRunnerFallback, canonicalResult } = stripRunnerFallbackMarker(payload);
+            semanticResultItem = {
+              turnId: observedTurn,
+              item: {
+                id,
+                type: "agentMessage",
+                text: JSON.stringify(canonicalResult),
+                ...(isRunnerFallback ? { [RUNNERD_SYNTHESIZED_FALLBACK]: true } : {}),
+              },
+            };
           }
           if (event.eventType !== "item.completed" || observedTurn !== params.turnId) continue;
           const item = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item);

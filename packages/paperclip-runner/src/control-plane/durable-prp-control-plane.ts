@@ -70,6 +70,8 @@ const maxCommands = 500;
 const retirementCommandTypes = new Set([
   "turn.stop", "runner.drain", "runner.suspend", "runner.shutdown", "session.close", "session.destroy", "run.cancel",
 ]);
+const terminalToolResultOperations = new Set(["paperclip_finish", "paperclip_block"]);
+const terminalToolResultReserve = 16;
 const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
@@ -3166,8 +3168,29 @@ export class DurablePrpControlPlane {
       result: null,
     };
     const journalLength = this.#store.state.commands.length;
-    if (journalLength >= maxJournalCommands || (journalLength >= maxCommands && !retirementCommandTypes.has(type)))
+    const isTerminalToolResult =
+      type === "semantic_tool.result"
+      && typeof payload.operationId === "string"
+      && terminalToolResultOperations.has(payload.operationId);
+    const terminalToolResultsInReserve =
+      isTerminalToolResult && journalLength >= maxCommands
+        ? this.#store.state.commands
+            .slice(maxCommands)
+            .filter(
+              (entry) =>
+                entry.type === "semantic_tool.result"
+                && typeof entry.payload.operationId === "string"
+                && terminalToolResultOperations.has(entry.payload.operationId),
+            ).length
+        : 0;
+    if (
+      journalLength >= maxJournalCommands
+      || (journalLength >= maxCommands
+        && !retirementCommandTypes.has(type)
+        && !(isTerminalToolResult && terminalToolResultsInReserve < terminalToolResultReserve))
+    ) {
       throw new CommandJournalLimitError("command_journal_full");
+    }
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
     this.#store.state.commands.push(command);
