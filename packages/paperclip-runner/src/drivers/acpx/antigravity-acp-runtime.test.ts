@@ -622,6 +622,64 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         params: expect.objectContaining({ sessionId: "sess-ordinary-1" }),
       }),
     ]);
+
+    // Verify AcpxRuntimeHost enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET when a large
+    // connector catalog (125+ tools) is attached, keeping lifecycle tools under budget.
+    const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../../catalog/semantic-action-catalog.js");
+    const { ANTIGRAVITY_MCP_TOOL_LIST_BUDGET } = await import("../runner-tool-bridge.js");
+    const largeRuntimeDirectory = join(root, "host-large-catalog-runtime");
+    await mkdir(largeRuntimeDirectory, { recursive: true });
+    const bulkConnectorTools = Array.from({ length: 45 }, (_, index) => ({
+      name: `slack_tool_${index}`,
+      description: `Slack workspace operation ${index} on a channel or thread with idempotency.`,
+      inputSchema: {
+        type: "object",
+        required: ["channel", "endpointId"],
+        properties: {
+          channel: { type: "string" }, text: { type: "string" }, threadTs: { type: "string" },
+          endpointId: { type: "string" }, idempotencyKey: { type: "string" }, limit: { type: "integer" },
+        },
+      },
+    }));
+    const fullCatalog = PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+      name: action.operationId,
+      description: action.description,
+      inputSchema: action.inputSchema as Record<string, unknown>,
+    }));
+    capturedBridge = null;
+    const largeCatalogHost = await AcpxRuntimeHost.open({
+      ...hostOptions,
+      runtimeDirectory: largeRuntimeDirectory,
+      normalizedSessionId: "antigravity-large-catalog-session",
+      assignedMcpTransport: "prp",
+      semanticTools: {
+        tools: [...bulkConnectorTools, ...fullCatalog],
+        handler: async () => ({ ok: true }),
+      },
+    }, dependencies);
+    try {
+      expect(capturedBridge).not.toBeNull();
+      const largeListResponse = await fetch(capturedBridge!.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${capturedBridge!.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const largeListed = ((await largeListResponse.json()) as { result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> } }).result.tools;
+      const estimatedBytes = largeListed.reduce(
+        (sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8") + ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes,
+        0,
+      );
+      expect(estimatedBytes).toBeLessThanOrEqual(ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.maxBytes);
+      const largeNames = new Set(largeListed.map(tool => tool.name));
+      expect(largeNames.has("paperclip_finish")).toBe(true);
+      expect(largeNames.has("paperclip_block")).toBe(true);
+      expect(largeNames.has("request_human_input")).toBe(true);
+    } finally {
+      await largeCatalogHost.close({ reason: "large catalog turn done" });
+    }
   });
 
   it("rejects non-empty provider mode passed directly to openAntigravityAcpRuntime", async () => {

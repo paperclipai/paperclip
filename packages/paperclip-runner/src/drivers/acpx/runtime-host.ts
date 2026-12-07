@@ -41,6 +41,7 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../runtime-context-materializer.js";
 import {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
   canonicalRunnerToolName,
   startRunnerToolBridge,
   type RunnerToolBridge,
@@ -743,10 +744,18 @@ export class AcpxRuntimeHost {
               ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
               preserveToolNames: options.assignedMcpTransport === "prp",
               preloadClaudeTaskTools: options.agent === "claude",
-              // The Antigravity CLI checks tool schemas with RE2 and packs MCP tool
-              // declarations smallest-first under a ~40 KB budget, dropping large
-              // schemas like `paperclip_finish` / `paperclip_block` unless compacted.
-              ...(options.agent === "antigravity" ? { schemaPatternDialect: "re2" as const, compactToolSchemas: true } : {}),
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap, silently dropping large tools like
+              // `paperclip_finish` / `paperclip_block` when connector-heavy catalogs
+              // overflow. Compact schemas and keep `tools/list` within safe budget.
+              ...(options.agent === "antigravity"
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+                  }
+                : {}),
             }),
             resource: "tool_bridge",
             releaseLate: (lateToolBridge) => lateToolBridge.close(),
