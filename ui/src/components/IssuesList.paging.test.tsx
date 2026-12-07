@@ -5,21 +5,32 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
+import { taskCollectionPreferencesStorageKey } from "@/lib/task-collection-preferences";
 import { IssuesList } from "./IssuesList";
 
 const api = vi.hoisted(() => ({ listCompact: vi.fn(), listLabels: vi.fn() }));
-const settings = vi.hoisted(() => ({ streamlined: false, navigate: vi.fn() }));
+const settings = vi.hoisted(() => ({ streamlined: false, showAgentCreated: false, navigate: vi.fn() }));
 vi.mock("@/api/issues", () => ({ issuesApi: api }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
 vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: () => {} }) }));
 vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: settings.streamlined }) }));
-vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
+vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => settings.showAgentCreated }));
 vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));
 vi.mock("@/hooks/useIssueRowDetails", () => ({ useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue }) }));
 vi.mock("@/lib/router", () => ({ useNavigate: () => settings.navigate, Link: ({ children }: { children: ReactNode }) => <a>{children}</a> }));
 vi.mock("./IssueRow", async importOriginal => ({ ...await importOriginal<typeof import("./IssueRow")>(),
   IssueRow: ({ issue }: { issue: Issue }) => <span data-task-row>{issue.title}</span>,
 }));
+// Stand-ins expose the two toolbar paths that save preferences: column reset
+// and the filter popover's "Clear filters" (which sends the default state).
+vi.mock("./IssueColumns", async importOriginal => ({ ...await importOriginal<typeof import("./IssueColumns")>(),
+  IssueColumnPicker: ({ onResetColumns }: { onResetColumns: () => void }) => <button onClick={onResetColumns}>Reset columns</button>,
+}));
+vi.mock("./IssueFiltersPopover", async () => {
+  const { defaultIssueFilterState } = await vi.importActual<typeof import("@/lib/issue-filters")>("@/lib/issue-filters");
+  return { IssueFiltersPopover: ({ onChange }: { onChange: (patch: object) => void }) =>
+    <button onClick={() => onChange(defaultIssueFilterState)}>Clear filters</button> };
+});
 vi.mock("./KanbanBoard", async importOriginal => ({ ...await importOriginal<typeof import("./KanbanBoard")>(),
   KanbanBoard: ({ issues }: { issues: Issue[] }) => <div data-board>{issues.map(issue => <span key={issue.id} data-task-row>{issue.title}</span>)}</div>,
 }));
@@ -37,6 +48,7 @@ const render = (issues: Issue[], initialSearch = "", searchWithinLoadedIssues = 
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  settings.showAgentCreated = false;
   listProps = {};
   localStorage.clear();
   const { createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>("../../storybook/fixtures/paperclipData");
@@ -111,6 +123,23 @@ it("shows a routine the user ran by hand when the caller scoped by creator", asy
   await render(createdByMe);
   expect(titles()).toEqual(expect.arrayContaining(["Task I wrote", "Routine I ran"]));
   expect(titles()).toHaveLength(2);
+});
+
+it.each([false, true])("keeps the forced Created by me toggle out of saved preferences (saved=%s)", async saved => {
+  settings.streamlined = true;
+  settings.showAgentCreated = saved;
+  localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "list", groupBy: "none", showAgentCreatedTasks: saved }));
+  listProps = { enableAgentCreatedVisibilityFilter: true, agentCreatedTasksAlwaysShown: true };
+  await render(tasks);
+  const savedToggle = () => JSON.parse(localStorage.getItem(
+    taskCollectionPreferencesStorageKey({ companyId: "company-1", collectionKey: "provided-pages" }),
+  ) ?? "{}").viewState?.showAgentCreatedTasks === true;
+  const click = (label: string) => act(async () =>
+    [...container.querySelectorAll("button")].find(button => button.textContent === label)!.click());
+  await click("Reset columns");
+  expect(savedToggle()).toBe(saved);
+  await click("Clear filters");
+  expect(savedToggle()).toBe(saved);
 });
 
 it.each([
