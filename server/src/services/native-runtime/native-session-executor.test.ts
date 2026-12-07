@@ -13483,6 +13483,132 @@ describe("native warm session supervision", () => {
       expect(f.close).toHaveBeenCalledOnce();
       expect(f.copy.collectStopped).toHaveBeenCalledOnce();
     });
+    it("waits for an in-flight idle timeout close when reserving a warm instruction directory", async () => {
+      const name = "managed-idle-close-wait";
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      const current = { ...execution, binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 50 } } } as NativeExecutionInputV1;
+      const close = vi.fn(async () => { closeStarted(); await closeGate; });
+      const session = { close };
+      const collectStopped = vi.fn(async () => undefined);
+      const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: name, remoteCwd: `/tmp/${name}`, sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: name } };
+      const copy = { runId: current.binding.runId, root: `/tmp/${name}/home`, collectStopped, checkpointWarm: vi.fn(async () => true), hasChanges: vi.fn(async () => false) };
+      state.execute.mockReset().mockImplementationOnce(async options => { await options.onSession?.(session); return result; });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.timeoutMs = 50;
+      warmSessionReleaseWait.closeTimeoutMs = 5_000;
+      try {
+        await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name, runnerExecutionTarget: target, instructionWorkingCopy: copy });
+        await closing;
+        const canReuse = vi.fn(async () => true);
+        const followUp = reserveWarmNativeInstructionDirectory({
+          companyId: current.binding.companyId, agentId: current.binding.agentId, previousRunId: current.binding.runId,
+          runId: `${name}-two`, target, canReuse,
+        });
+        // Exceeds timeoutMs (50ms) to prove an in-flight remote close uses closeTimeoutMs.
+        setTimeout(finishClose, 120);
+        await expect(followUp).resolves.toBeNull();
+        expect(canReuse).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalledOnce();
+        expect(collectStopped).toHaveBeenCalledOnce();
+      } finally {
+        finishClose();
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
+    it("fails busy when an in-flight idle close outlasts closeTimeoutMs", async () => {
+      const f = await start("managed-idle-close-timeout");
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      f.close.mockImplementationOnce(async () => { closeStarted(); await closeGate; });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.closeTimeoutMs = 80;
+      const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: f.target.environmentId, reason: "test slow sweep" });
+      try {
+        await closing;
+        await expect(f.reserve(async () => true)).rejects.toThrow("native_session_supervisor_busy");
+      } finally {
+        finishClose();
+        await sweep;
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
+    it("waits for an in-flight environment sweep close when reserving a warm instruction directory", async () => {
+      const f = await start("managed-sweep-close-wait");
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      f.close.mockImplementationOnce(async () => { closeStarted(); await closeGate; });
+      const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: f.target.environmentId, reason: "test sweep" });
+      await closing;
+      const canReuse = vi.fn(async () => true);
+      const followUp = f.reserve(canReuse);
+      setTimeout(finishClose, 50);
+      await expect(followUp).resolves.toBeNull();
+      await sweep;
+      expect(canReuse).not.toHaveBeenCalled();
+      expect(f.close).toHaveBeenCalledOnce();
+      expect(f.copy.collectStopped).toHaveBeenCalledOnce();
+    });
+    it("waits for a settling post-turn warm release and reuses the directory once settled", async () => {
+      const name = "managed-settling-release-wait";
+      let settling!: () => void, finishRelease!: () => void;
+      const reachedSettle = new Promise<void>(resolve => { settling = resolve; });
+      const releaseGate = new Promise<void>(resolve => { finishRelease = resolve; });
+      const current = { ...execution, binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } } as NativeExecutionInputV1;
+      const close = vi.fn(async () => undefined);
+      const session = { close };
+      const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: name, remoteCwd: `/tmp/${name}`, sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: name } };
+      const copy = { runId: current.binding.runId, root: `/tmp/${name}/home`, collectStopped: vi.fn(async () => undefined),
+        checkpointWarm: vi.fn(async () => { settling(); await releaseGate; return true; }), hasChanges: vi.fn(async () => false) };
+      state.execute.mockReset().mockImplementationOnce(async options => { await options.onSession?.(session); return result; });
+      try {
+        const previous = executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name, runnerExecutionTarget: target, instructionWorkingCopy: copy });
+        await reachedSettle;
+        const followUp = reserveWarmNativeInstructionDirectory({
+          companyId: current.binding.companyId, agentId: current.binding.agentId, previousRunId: current.binding.runId,
+          runId: `${name}-two`, target, canReuse: async () => true,
+        });
+        setTimeout(finishRelease, 50);
+        const reservation = await followUp;
+        expect(reservation?.reuseRunId).toBe(current.binding.runId);
+        await previous;
+        await reservation!.release();
+      } finally {
+        finishRelease();
+      }
+    });
+    it("rejects immediately when a warm instruction directory owner is actively executing a turn", async () => {
+      const f = await start("managed-active-turn-busy");
+      const reservation = await f.reserve(async () => true);
+      const secondCopy = { ...f.copy, runId: "managed-active-turn-busy-two", collectStopped: vi.fn(async () => undefined) };
+      reservation!.adopt(secondCopy.root, secondCopy.collectStopped);
+      let turnStarted!: () => void, finishTurn!: () => void;
+      const started = new Promise<void>(resolve => { turnStarted = resolve; });
+      const turnGate = new Promise<void>(resolve => { finishTurn = resolve; });
+      state.execute.mockImplementationOnce(async options => {
+        await options.onSession?.(f.session);
+        turnStarted();
+        await turnGate;
+        return result;
+      });
+      const activeRun = f.run({ ...f.current, binding: { ...f.current.binding, runId: secondCopy.runId } }, secondCopy);
+      try {
+        await started;
+        await expect(reserveWarmNativeInstructionDirectory({
+          companyId: f.current.binding.companyId, agentId: f.current.binding.agentId, previousRunId: secondCopy.runId,
+          runId: "managed-active-turn-busy-three", target: f.target, canReuse: async () => true,
+        })).rejects.toThrow("native_session_supervisor_busy");
+      } finally {
+        finishTurn();
+        await activeRun;
+        await reservation!.release();
+      }
+    });
   });
   it.each([
     { changed: false, closeFails: false },
