@@ -1,5 +1,6 @@
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Link } from "@/lib/router";
+import { DAILY_CAP_WAKE_GUIDANCE, formatActivityVerb } from "../lib/activity-format";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
 import { deriveProjectUrlKey, type ActivityEvent, type Agent } from "@paperclipai/shared";
@@ -102,6 +103,8 @@ function formatVerb(
       return "started a run on";
     case "heartbeat.cancelled":
       return "cancelled a run on";
+    case "heartbeat.daily_cap_wake_skipped":
+      return formatActivityVerb(action, details);
 
     case "project.created":
       return "created project";
@@ -425,6 +428,7 @@ export function FeedCard({
   const content = resolveContent(event, agentMap, entityNameMap, entityTitleMap);
   const verb = formatVerb(event.action, details, isPinned ? "pinned" : "chronological");
   const iconSpec = getIconSpec(event, details, isActive);
+  const wakeGuidance = event.action === "heartbeat.daily_cap_wake_skipped" ? DAILY_CAP_WAKE_GUIDANCE : null;
 
   const mutedTextBase = isMuted ? "text-muted-foreground/70" : "text-(--hex-959596)";
   const mutedTextHover = isMuted ? "" : "group-hover:text-white";
@@ -441,25 +445,32 @@ export function FeedCard({
     >
       <EntityIcon spec={iconSpec} />
       <ActorGlyph content={content} />
-      <span className="flex min-w-0 flex-1 items-baseline gap-1 truncate">
-        <span data-fc="actor" className={cn("font-medium", mutedTextBase, mutedTextHover)}>
-          {content.actorName}
-        </span>
-        <span data-fc="verb" className={mutedTextBase}>{verb}</span>
-        {content.identifier && (
-          <span
-            data-fc="id"
-            className={cn(content.identifierMono && "font-mono", mutedTextBase, mutedTextHover)}
-          >
-            {content.identifier}
+      <span className="min-w-0 flex-1">
+        <span className={cn("flex items-baseline gap-1", wakeGuidance ? "flex-wrap" : "truncate")}>
+          <span data-fc="actor" className={cn("font-medium", mutedTextBase, mutedTextHover)}>
+            {content.actorName}
           </span>
-        )}
-        {content.title && (
-          <span
-            data-fc="title"
-            className={cn("truncate", mutedTextBase, mutedTextHover)}
-          >
-            {content.title}
+          <span data-fc="verb" className={mutedTextBase}>{verb}</span>
+          {content.identifier && (
+            <span
+              data-fc="id"
+              className={cn(content.identifierMono && "font-mono", mutedTextBase, mutedTextHover)}
+            >
+              {content.identifier}
+            </span>
+          )}
+          {content.title && (
+            <span
+              data-fc="title"
+              className={cn("truncate", mutedTextBase, mutedTextHover)}
+            >
+              {content.title}
+            </span>
+          )}
+        </span>
+        {wakeGuidance && (
+          <span data-fc="detail" className="mt-1 block text-muted-foreground">
+            {wakeGuidance}
           </span>
         )}
       </span>

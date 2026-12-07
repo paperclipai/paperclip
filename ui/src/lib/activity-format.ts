@@ -91,7 +91,6 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "agent.budget_updated": "updated budget for",
   "agent.runtime_session_reset": "reset session for",
   "heartbeat.invoked": "invoked heartbeat for",
-  "heartbeat.daily_cap_wake_skipped": "skipped a wake at the daily limit on",
   "heartbeat.cancelled": "cancelled heartbeat for",
   "heartbeat.output_stale_source_resolved": "system-folded stale run on",
   "heartbeat.output_stale_recovery_recursion_refused": "refused recovery-on-recovery for",
@@ -240,6 +239,14 @@ const ENTITY_LABELS: Record<string, string> = {
 
 function readText(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export const DAILY_CAP_WAKE_GUIDANCE = "Usage resets at 00:00 UTC. This wake will need to be requested again.";
+
+function dailyCapWakeLimit(details: ActivityDetails): string {
+  if (details?.reason === "heartbeat.daily_run_limit") return "daily run limit";
+  if (details?.reason === "heartbeat.daily_cost_limit") return "daily cost limit";
+  return "daily limit";
 }
 
 function googleProviderAccessResult(details: ActivityDetails): string | null {
@@ -526,6 +533,7 @@ export function formatActivityVerb(
   details?: Record<string, unknown> | null,
   options: ActivityFormatOptions = {},
 ): string {
+  if (action === "heartbeat.daily_cap_wake_skipped") return `skipped a wake at the ${dailyCapWakeLimit(details)} on`;
   if (action.startsWith("tool_gateway.")) {
     const tool = formatToolLabel(details);
     const isTest = details?.source === "test";
@@ -584,8 +592,7 @@ export function formatIssueActivityAction(
   if (structuredChange) return structuredChange;
 
   if (action === "heartbeat.daily_cap_wake_skipped") {
-    const kind = details?.reason === "heartbeat.daily_cost_limit" ? "cost" : "run";
-    return `Skipped the agent wake at its daily ${kind} limit. Usage resets at 00:00 UTC. This wake will need to be requested again.`;
+    return `Skipped the agent wake at its ${dailyCapWakeLimit(details)}. ${DAILY_CAP_WAKE_GUIDANCE}`;
   }
 
   if (action === "issue.accepted_plan_decomposition_updated") {
