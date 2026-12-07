@@ -1,6 +1,7 @@
-import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gte, notInArray, or, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
+import { agentRunSlotHeldCondition } from "./heartbeat/run-slot-admission.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
@@ -27,7 +28,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
   after: PageCursor | null, limit: number) {
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
-    .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
+    .where(and(or(eq(heartbeatRuns.status, "scheduled_retry"), agentRunSlotHeldCondition(db)),
       companyId ? eq(heartbeatRuns.companyId, companyId) : undefined))
     .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).as("agent_live_runs");
   return db.select({

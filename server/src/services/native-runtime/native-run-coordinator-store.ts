@@ -1,5 +1,6 @@
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
+import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { isNativeResponseEvidence, notifyNativeResponsePresentation } from "../native-response-presentation-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
@@ -406,6 +407,7 @@ export class NativeRunCoordinatorStore {
 
       await notifyNativeResultCommit(tx, this.#binding);
       await notifyNativeWorkspaceFinalization(tx, this.#binding);
+      await notifyQueuedRunDispatch(tx, { companyId: this.#binding.companyId });
       const [inserted] = await tx
         .insert(nativeRunResults)
         .values({

@@ -15,6 +15,12 @@ import { currentWorkspaceWorker } from "../native-runtime/native-workspace-platf
 import { withNativeWorkspaceFinalizationOwnership } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { resumeNativeWorkspaceFinalization } from "../native-runtime/native-workspace-finalizer.js";
 import { projectCommittedRun } from "../native-runtime/native-run-projection.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { createHeartbeatQueue } from "./queue.js";
+import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
+import { agentQueueLinesForRuns } from "./queued-run-line.js";
+import { listUndispatchedQueuedRuns } from "../queued-run-dispatch-liveness.js";
+import { executionProjectionsForRuns } from "../execution-projection.js";
 
 describe("post-result upgrade readiness", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -78,6 +84,47 @@ describe("post-result upgrade readiness", () => {
     return { companyId, issueId, runId, agentId, contractId, resultId, workspaceId, environmentId, leaseId, remote, authority, controller,
       probe: () => readUpgradeReadiness(db, { activeRunIds: new Set([runId]), counters: () => ({ activeRuns: 1, pendingWakes: 0, draining: false }) }) };
   }
+
+  it.each(["admission", "queue", "line", "liveness", "projection"] as const)("frees the agent slot during accepted workspace finalization through %s", async reader => {
+    const f = await seed();
+    await db.update(agents).set({ status: "idle", lifecycleState: "ready",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
+    const [otherIssue] = await db.insert(issues).values({ companyId: f.companyId, title: "Other work", assigneeAgentId: f.agentId }).returning();
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "queued", issueId: otherIssue.id, contextSnapshot: { issueId: otherIssue.id } }).returning();
+    const [sameTask] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "queued", issueId: f.issueId, contextSnapshot: { issueId: f.issueId } }).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId } }).where(eq(heartbeatRuns.id, f.runId));
+    async function slotIsFree() {
+      if (reader === "admission") {
+        try { await assertAgentRunSlotFree(db, waiting); return true; }
+        catch (error) { if (error instanceof AgentRunSlotsFull) return false; throw error; }
+      }
+      if (reader === "queue") return await createHeartbeatQueue(db, createHeartbeatQueueTestDependencies(db)).countRunningRunsForAgent(f.agentId) === 0;
+      if (reader === "line") return (await agentQueueLinesForRuns(db, f.companyId, [waiting])).size === 0;
+      if (reader === "projection") return !(await executionProjectionsForRuns(db, f.companyId, [waiting.id])).get(waiting.id)?.agentQueue;
+      const runs = await listUndispatchedQueuedRuns(db, { companyId: f.companyId });
+      expect(runs.map(run => run.runId)).not.toContain(sameTask.id);
+      return runs.some(run => run.runId === waiting.id);
+    }
+    expect(await slotIsFree()).toBe(true);
+    await db.update(nativeRunFinalizations).set({ controllerBootId: "replacement", controllerGeneration: 2,
+      leaseOwner: "native-finalizer:replacement" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await slotIsFree()).toBe(true);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].status).toBe("running");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ executionRunId: f.runId, checkoutRunId: f.runId });
+    if (reader === "liveness") {
+      await db.update(heartbeatRuns).set({ status: "scheduled_retry" }).where(eq(heartbeatRuns.id, f.runId));
+      expect(await slotIsFree()).toBe(false);
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId));
+    }
+    await db.update(nativeRunFinalizations).set({ resultId: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await slotIsFree()).toBe(false);
+    await db.update(nativeRunFinalizations).set({ resultId: f.resultId, phase: "result_accepted" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await slotIsFree()).toBe(false);
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(await slotIsFree()).toBe(false);
+  });
 
   it("certifies accepted remote work without changing its lease, result or task admission", async () => {
     const f = await seed();
