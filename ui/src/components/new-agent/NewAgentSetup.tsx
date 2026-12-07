@@ -234,7 +234,6 @@ function Setup({
       && !codexConnectionId,
     ),
     staleTime: 60_000,
-    retry: false,
   });
   const matchedResponsibleConnection =
     activeBinding?.mode === "responsible_user"
@@ -261,7 +260,6 @@ function Setup({
     queryFn: () => aiConnectionsApi.probeUsage(companyId!, resolvedCodexConnectionId!, resolvedCodexGrantId),
     enabled: Boolean(companyId && brandType === "codex_local" && resolvedCodexConnectionId),
     staleTime: 60_000,
-    retry: false,
   });
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
