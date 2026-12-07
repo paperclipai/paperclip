@@ -104,7 +104,6 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
       { companyId: company!.id, agentId: agent!.id, issueId: otherTask!.id, status: "succeeded" },
       { companyId: otherCompany!.id, agentId: otherAgent!.id, issueId: foreignTask!.id, status: "succeeded" },
     ]).returning();
-    // The oldest run belongs to the task through activity only.
     await db.insert(activityLog).values({ companyId: company!.id, actorType: "agent", actorId: agent!.id,
       action: "issue.updated", entityType: "issue", entityId: task!.id, runId: history[0]!.id });
 
@@ -131,9 +130,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
     const full = await read(ids);
-    // The selected request also filters the main run query by the supplied IDs.
     expect(single).toHaveLength(full.length + 1);
-    // Every run enrichment that takes a list receives the same statement and bind count.
     for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
