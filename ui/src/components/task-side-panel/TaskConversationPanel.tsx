@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssueComment } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
@@ -87,15 +87,24 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     () => mergeWindowComments(recentComments, ...(earlier.data?.pages.map(page => page.comments) ?? [])),
     [recentComments, earlier.data],
   );
+  const windowTarget = commentId ? visibleComments.find(comment => comment.id === commentId) : undefined;
   const linkedComment = useQuery({
     queryKey: [...queryKeys.issues.comments(id), "comment", commentId],
     queryFn: ({ signal }) => issuesApi.getComment(id, commentId!, { signal }),
-    enabled: Boolean(commentId && comments.data && !visibleComments.some(comment => comment.id === commentId)),
+    enabled: Boolean(commentId && comments.data && !windowTarget),
+    retry: false,
   });
-  const history = useMemo(
-    () => linkedComment.data ? mergeWindowComments(visibleComments, [linkedComment.data]) : visibleComments,
-    [visibleComments, linkedComment.data],
-  );
+  const targetError = linkedComment.error;
+  const targetDeleted = !targetError && Boolean(windowTarget?.deletedAt || linkedComment.data?.deletedAt);
+  const targetReadPending = linkedComment.isFetching && !linkedComment.data;
+  const hideTarget = Boolean(targetError || targetDeleted || targetReadPending);
+  const retryTarget = Boolean(targetError && !isReadDenied(targetError) && describeError(targetError).retryable);
+  const history = useMemo(() => {
+    if (hideTarget) return visibleComments.filter(comment => comment.id !== commentId);
+    return linkedComment.data && !windowTarget
+      ? mergeWindowComments(visibleComments, [linkedComment.data])
+      : visibleComments;
+  }, [commentId, hideTarget, linkedComment.data, visibleComments, windowTarget]);
   const hasEarlier = earlier.data ? earlier.hasNextPage : comments.data?.hasMore;
   const historyError = earlier.error ? describeError(earlier.error, { action: "load earlier messages" }) : null;
   const interactions = useQuery({
@@ -191,9 +200,9 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
   const readError = readFailure ? describeError(readFailure, { action: "load task conversation" }) : null;
   const consumed = useRef<number | undefined>(undefined);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = container.current;
-    if (!root || !anchor || requestId === undefined || consumed.current === requestId) return;
+    if (!root || !anchor || requestId === undefined || consumed.current === requestId || (commentId && hideTarget)) return;
     const locate = () => {
       const element = root.querySelector<HTMLElement>(`#${CSS.escape(anchor)}`);
       if (!element) return false;
@@ -208,7 +217,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     });
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [accessDenied, anchor, requestId, comments.isPending, interactions.isPending]);
+  }, [accessDenied, anchor, commentId, hideTarget, requestId, comments.isPending, interactions.isPending]);
 
   useEffect(() => {
     setResponseId(target?.interactionId);
@@ -250,6 +259,18 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
             onClick={() => { for (const query of failedReads) void query.refetch(); }}>
             Retry
           </button>
+        </p>
+      )}
+      {!accessDenied && commentId && (targetError || targetDeleted) && (
+        <p role="alert" className="shrink-0 px-4 py-2 text-sm text-destructive">
+          {targetDeleted ? "Original comment was deleted." : "Original comment is unavailable."}{" "}
+          {retryTarget && (
+            <button className="underline disabled:opacity-50" type="button"
+              disabled={linkedComment.isFetching}
+              onClick={() => { void linkedComment.refetch(); }}>
+              Retry
+            </button>
+          )}
         </p>
       )}
       {!accessDenied && (

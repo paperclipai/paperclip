@@ -547,3 +547,42 @@ test("a side conversation preserves messages, drafts, and an open request when r
   await expect(side.getByRole("alert")).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`${mainPath}$`));
 });
+
+test("retries a linked comment without clearing the main task draft", async ({ page, request }) => {
+  const company = await read(await request.post("/api/companies", { data: { name: "Linked comment retry" } }));
+  const create = (title: string) => request.post(`/api/companies/${company.id}/issues`, { data: { title, description: "Fixture task description" } }).then(read);
+  const source = await create("Related task");
+  const main = await create("Main task");
+  const path = (issue: typeof main) => `/${company.issuePrefix}/issues/${issue.identifier}`;
+  const post = (issue: typeof main, body: string) => request.post(`/api/issues/${issue.id}/comments`, { data: { body } }).then(read);
+  const original = await post(source, "Original linked message.");
+  for (let index = 0; index < 10; index++) await post(source, `Recent message ${index}`);
+  await post(main, `[Open original](${path(source)}#comment-${original.id})`);
+
+  const marker = `#comment-${original.id}`;
+  const targetPath = `/api/issues/${source.id}/comments/${original.id}`;
+  const recent = await read(await request.get(`/api/issues/${source.id}/recent-comments`));
+  expect(recent.comments.map((comment: { id: string }) => comment.id)).not.toContain(original.id);
+  let allowRead = false;
+  let reads = 0;
+  await page.route(url => url.pathname === targetPath, route => {
+    reads++;
+    if (!allowRead) return route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } });
+    return route.continue();
+  });
+  await page.goto(path(main));
+  const draft = page.locator('[data-testid="task-chat-composer-input"] [contenteditable="true"]').first();
+  await draft.fill("Keep the main task draft.");
+  await page.locator(`a[href="${path(source)}${marker}"]`).first().click();
+  const side = page.getByRole("region", { name: `Conversation ${source.identifier}` });
+  await expect(side.getByRole("alert")).toContainText("Original comment is unavailable.");
+  expect(reads).toBeGreaterThan(0);
+  const beforeRetry = reads;
+  allowRead = true;
+  const response = page.waitForResponse(value => new URL(value.url()).pathname === targetPath && value.ok());
+  await side.getByRole("button", { name: "Retry", exact: true }).click();
+  await response;
+  await expect(side.locator(marker)).toBeInViewport();
+  await expect(draft).toContainText("Keep the main task draft.");
+  expect(reads - beforeRetry).toBe(1);
+});

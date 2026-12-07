@@ -43,9 +43,13 @@ export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout
               <X className="h-4 w-4" />
             </Button>
           </div>
-          <ScrollArea className="flex-1">
-            <div className="p-4">{panelContent}</div>
-          </ScrollArea>
+          {panelContentMode === "full-bleed" ? (
+            <div className="flex min-h-0 flex-1 flex-col">{panelContent}</div>
+          ) : (
+            <ScrollArea className="flex-1">
+              <div className="p-4">{panelContent}</div>
+            </ScrollArea>
+          )}
         </div>
       </aside>
     );
