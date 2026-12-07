@@ -34,6 +34,7 @@ import { hasNativeLocalProcessStop, PROCESS_START_REQUESTED, releaseSettledNativ
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { runBoundedShutdownStep } from "../../shutdown.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
+import { createHeartbeatAgentStatus } from "./agent-status.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -217,6 +218,31 @@ describePostgres("heartbeat recovery module ownership", () => {
     await db.insert(issues).values({ id: issueId, companyId, title: "Recover this run", status: "in_progress", assigneeAgentId: agentId });
     return (await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", runtimeMode: "legacy" }).returning())[0];
   }
+
+  it.each([0, 1])("settles stranded agents when probe processes appear after %s live-set reads", async cleanReads => {
+    const run = await seedRun();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), costAccountingPending: false }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ status: "running", updatedAt: new Date(0) }).where(eq(agents.id, run.agentId));
+    let reads = 0;
+    const reconciled = await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() =>
+      new Set(reads++ < cleanReads ? [] : ["ai-auth-check-1730000000000", "grok-envtest-1730000000000"]),
+    { companyId: run.companyId, agentId: run.agentId });
+    expect(reconciled).toEqual([run.agentId]);
+    expect((await db.select().from(agents).where(eq(agents.id, run.agentId)))[0].status).toBe("idle");
+  });
+
+  it("preserves live heartbeat protection alongside probe process ids", async () => {
+    const run = await seedRun();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), costAccountingPending: false }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ status: "running", updatedAt: new Date(0) }).where(eq(agents.id, run.agentId));
+    const live = new Set([run.id.toUpperCase(), "ai-auth-check-1730000000000"]);
+    const statuses = createHeartbeatAgentStatus(db);
+    const scope = { companyId: run.companyId, agentId: run.agentId };
+    expect(await statuses.reconcileStrandedAgentStatuses(() => live, scope)).toEqual([]);
+    expect((await db.select().from(agents).where(eq(agents.id, run.agentId)))[0].status).toBe("running");
+    live.delete(run.id.toUpperCase());
+    expect(await statuses.reconcileStrandedAgentStatuses(() => live, scope)).toEqual([run.agentId]);
+  });
 
   it.each(["unlaunched", "dispatched", "reassigned", "ambiguous"] as const)("claims the same expired portable preparation only with its original task lock (%s)", async state => {
     const run = await seedRun(), deps = callbacks(db);
