@@ -334,6 +334,191 @@ describe("Codex app-server Codex driver", () => {
     );
   });
 
+  it("ignores a runnerd-synthesized succeeded fallback paperclip/runResult after paperclip_finish was committed", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-result-runner-fallback-succeeded",
+      normalizedSessionId: "normalized-result-runner-fallback-succeeded",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Complete." } });
+    expect(
+      await transport.invoke({
+        id: "tool-result",
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "tool-result",
+          tool: "paperclip_finish",
+          arguments: result,
+        },
+      }),
+    ).toMatchObject({ success: true });
+    // Simulate runnerd synthesizing a terminal fallback when semantic_tool.result
+    // did not reach runnerd before turn/completed.
+    transport.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "item-run-result-runner-fallback-succeeded",
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "I submitted the pass result, but Paperclip did not confirm the task disposition.",
+        completionClaim: {
+          contractRevision: "1",
+          objectiveSatisfied: true,
+          criteria: [
+            {
+              criterionId: "objective",
+              status: "satisfied",
+              evidenceRefs: ["provider:codex:agent-message"],
+            },
+          ],
+          remainingWork: [],
+        },
+        evidence: [{ ref: "provider:codex:agent-message" }],
+        verification: [],
+        attentionRequests: [],
+        artifacts: [],
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(session.events());
+    expect(
+      events.filter((event) => event.eventType === "run.result.proposed"),
+    ).toHaveLength(1);
+    expect(events.some((event) => event.eventType === "session.failed")).toBe(
+      false,
+    );
+    expect(events.some((event) => event.eventType === "turn.completed")).toBe(
+      true,
+    );
+    expect(
+      events.find(
+        (event) =>
+          event.eventType === "harness.diagnostic" &&
+          (event.payload as Record<string, unknown>).code === "runner_fallback_result_ignored",
+      ),
+    ).toBeDefined();
+    expect((await session.snapshot()).semanticResult?.result).toEqual(result);
+  });
+
+  it("ignores a runnerd-synthesized stopped fallback paperclip/runResult after paperclip_finish was committed", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-result-runner-fallback-stopped",
+      normalizedSessionId: "normalized-result-runner-fallback-stopped",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Complete." } });
+    expect(
+      await transport.invoke({
+        id: "tool-result",
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "tool-result",
+          tool: "paperclip_finish",
+          arguments: result,
+        },
+      }),
+    ).toMatchObject({ success: true });
+    transport.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "item-run-result-runner-fallback-stopped",
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "needs_review",
+        summary: "The Codex run stopped before it completed.",
+        completionClaim: {
+          contractRevision: "1",
+          objectiveSatisfied: false,
+          criteria: [
+            {
+              criterionId: "objective",
+              status: "unknown",
+              evidenceRefs: [],
+            },
+          ],
+          remainingWork: [
+            {
+              description: "Review the stopped Codex run and continue the task.",
+              blocksCompletion: true,
+            },
+          ],
+        },
+        evidence: [],
+        verification: [],
+        attentionRequests: [
+          {
+            kind: "review",
+            summary: "Review the stopped Codex run before continuing.",
+            ownerClass: "human",
+          },
+        ],
+        artifacts: [],
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(session.events());
+    expect(events.some((event) => event.eventType === "session.failed")).toBe(
+      false,
+    );
+    expect((await session.snapshot()).semanticResult?.result).toEqual(result);
+  });
+
+  it("still fails closed on a non-fallback conflicting paperclip/runResult after paperclip_finish", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-result-non-fallback-conflict",
+      normalizedSessionId: "normalized-result-non-fallback-conflict",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Complete." } });
+    expect(
+      await transport.invoke({
+        id: "tool-result",
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "tool-result",
+          tool: "paperclip_finish",
+          arguments: result,
+        },
+      }),
+    ).toMatchObject({ success: true });
+    const changed = structuredClone(result);
+    changed.summary = "Different provider result.";
+    transport.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "other-result",
+      result: changed,
+    });
+
+    const events: PrpEvent[] = [];
+    for await (const event of session.events()) events.push(event);
+    expect(
+      events.find((event) => event.eventType === "session.failed")?.payload,
+    ).toMatchObject({
+      code: "conflicting_semantic_result",
+      recoverable: false,
+    });
+    expect((await session.snapshot()).semanticResult?.result).toEqual(result);
+  });
+
   it("advertises and dispatches run-authorized control-plane tools", async () => {
     const transport = new FakeCodexTransport();
     const handler = vi.fn(async (call) => ({

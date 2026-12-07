@@ -146,6 +146,41 @@ it("bounds the retirement reserve and leaves the journal unchanged when it is fu
   }
 });
 
+it("allows terminal completion semantic_tool.result commands in a bounded slice of the retirement reserve", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-terminal-tool-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    for (let index = 0; index < 500; index += 1) {
+      core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "call_api", result: { ok: true }, isError: false },
+        `command_tool_full_${index}`);
+    }
+    expect(() => core.queueCommand("semantic_tool.result", {
+      callId: "call-overflow", operationId: "call_api", result: { ok: true }, isError: false,
+    }, "command_tool_overflow")).toThrow("command_journal_full");
+    expect(core.queueCommand("semantic_tool.result", {
+      callId: "call-finish-1", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+    }, "command_finish_1").controllerSeq).toBe(501);
+    expect(core.queueCommand("semantic_tool.result", {
+      callId: "call-block-1", operationId: "paperclip_block", result: { accepted: true }, isError: false,
+    }, "command_block_1").controllerSeq).toBe(502);
+    for (let index = 2; index < 16; index += 1) {
+      core.queueCommand("semantic_tool.result", {
+        callId: `call-finish-${index}`, operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+      }, `command_finish_${index}`);
+    }
+    expect(() => core.queueCommand("semantic_tool.result", {
+      callId: "call-finish-overflow", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+    }, "command_finish_overflow")).toThrow("command_journal_full");
+    // Retirement commands still have room after the terminal tool reserve is exhausted.
+    expect(core.queueCommand("turn.stop", {}, "command_retire_stop").type).toBe("turn.stop");
+    expect(core.queueCommand("runner.suspend", {}, "command_retire_suspend").type).toBe("runner.suspend");
+    expect(core.queueCommand("session.close", {}, "command_retire_close").type).toBe("session.close");
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 it("checkpoints a retired session whose work filled the command journal", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-checkpoint-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });

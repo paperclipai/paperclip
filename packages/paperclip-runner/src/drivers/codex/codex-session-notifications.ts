@@ -5,7 +5,7 @@ import { paperclipWorkspaceFileReferencesFromText } from "../../live/workspace-f
 import { canonicalProviderEventsFromCodex, isCanonicalProviderEventType } from "../../provider-events.js";
 import { harnessRuntimeRequestOutcome } from "../../contracts/harness-driver.js";
 import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
-import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
+import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult, type PrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import type { CodexRpcNotification, CodexTraceInterpretation } from "./app-server-transport.js";
 import { redactCodexDiagnostic } from "./app-server-transport.js";
 import { boundedCodexPayload as boundedPayload, boundedCodexValue, isRetainableCodexPayload } from "./codex-boundaries.js";
@@ -39,6 +39,59 @@ import {
   record,
   text,
 } from "./codex-driver-values.js";
+
+const RUNNER_FALLBACK_AGENT_MESSAGE_REF = /^provider:[a-z0-9_-]+:agent-message$/;
+const RUNNER_FALLBACK_STOPPED_REVIEW_SUMMARY = /^Review the stopped .+ run before continuing\.$/;
+
+function isRunnerSynthesizedFallbackResult(result: PrpStructuredRunResult): boolean {
+  if (
+    result.artifacts.length > 0
+    || result.verification.length > 0
+    || result.blocker !== undefined
+    || result.continuation !== undefined
+  ) {
+    return false;
+  }
+  const criteria = result.completionClaim?.criteria ?? [];
+  const remainingWork = result.completionClaim?.remainingWork ?? [];
+  if (
+    result.evidence.length === 1
+    && result.attentionRequests.length === 0
+    && result.completionClaim?.objectiveSatisfied === true
+    && remainingWork.length === 0
+  ) {
+    const ref = result.evidence[0]?.ref;
+    return (
+      typeof ref === "string"
+      && RUNNER_FALLBACK_AGENT_MESSAGE_REF.test(ref)
+      && criteria.every(
+        (criterion) =>
+          criterion.status === "satisfied"
+          && criterion.evidenceRefs.length === 1
+          && criterion.evidenceRefs[0] === ref,
+      )
+    );
+  }
+  if (
+    result.evidence.length === 0
+    && result.completionClaim?.objectiveSatisfied === false
+    && result.attentionRequests.length === 1
+  ) {
+    const attention = result.attentionRequests[0];
+    return (
+      attention?.kind === "review"
+      && attention?.ownerClass === "human"
+      && typeof attention?.summary === "string"
+      && RUNNER_FALLBACK_STOPPED_REVIEW_SUMMARY.test(attention.summary)
+      && criteria.every(
+        (criterion) =>
+          criterion.status === "unknown"
+          && criterion.evidenceRefs.length === 0,
+      )
+    );
+  }
+  return false;
+}
 
 const DELTA_KINDS: Record<string, string> = {
   "item/agentMessage/delta": "agentMessage",
@@ -528,6 +581,30 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         ? []
         : differingJsonPaths(state.result, validation.result);
       if (admitResult(state, validation.result, itemId, turnId) === "conflict") {
+        if (
+          state.result !== null
+          && state.resultTurnId === turnId
+          && !isRunnerSynthesizedFallbackResult(state.result)
+          && isRunnerSynthesizedFallbackResult(validation.result)
+        ) {
+          // Runnerd synthesizes a terminal fallback run.result.proposed when a
+          // provider turn completes before semantic_tool.result reaches runnerd
+          // (for example, after command_journal_full or a disconnect race).
+          // Keep the already-committed authoritative result instead of failing
+          // closed with conflicting_semantic_result.
+          state.emit(
+            "harness.diagnostic",
+            {
+              code: "runner_fallback_result_ignored",
+              turnId,
+              itemId: itemId || null,
+              committedCallId: state.resultCallId,
+              differingFields,
+            },
+            { turnId, itemId: itemId || undefined },
+          );
+          return;
+        }
         state.failProtocol(
           "conflicting_semantic_result",
           `Provider supplied a different schema-valid semantic result after one was committed. Differing fields: ${differingFields.join(", ") || "unknown"}.`,
