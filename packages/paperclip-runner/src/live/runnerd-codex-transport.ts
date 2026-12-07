@@ -69,7 +69,7 @@ import type {
 } from "../contracts/durable-recovery.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
+import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
@@ -5906,11 +5906,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       runnerLifecycle: string | null;
       runnerIdentityMatches: boolean | null;
     } | null = null;
+    // A controller-side transport failure before startup finishes (for example
+    // command_journal_full while recovering held semantic tool inputs right
+    // after attach) leaves an authenticated Runner alive in lifecycle "ready".
+    // Suspend it cleanly when its connection is still open so the next recovery
+    // attempt sees a settled suspended state instead of a SIGKILLed "ready"
+    // Runner that fails process verification.
+    const preStartupConnectedFailure =
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
+      this.#core !== null &&
+      this.#core.activeRunnerConnectionCount() > 0;
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
       (adoptedRunner === undefined || this.#adoptedRunnerAuthenticated) &&
-      (this.#failure === null || this.#startupComplete)
+      (this.#failure === null || this.#startupComplete || preStartupConnectedFailure)
     ) {
       // A terminal provider frame can become visible one control loop before
       // its durable provider suffix is ACKed. Drain it before suspension so a
@@ -5920,13 +5932,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? Math.min(preparationDeadline, Date.now() + RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS) : preparationDeadline;
       if (!(await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe"))) {
         const stopStartedAt = Date.now();
+        const stopProvider = async () => {
+          try {
+            return await this.#stopProviderBeforeSuspend(preparationDeadline);
+          } catch (error) {
+            if (!preStartupConnectedFailure) throw error;
+            return false;
+          }
+        };
         if (this.options.recoveryPurpose === "stop_cleanup") {
-          cleanupProviderStopConfirmed = await this.#stopProviderBeforeSuspend(preparationDeadline);
+          cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
         // before turn.stop can retire that tool-call identity. This shares the
         // close preparation deadline; a stuck callback never stalls cleanup.
         while (
+          !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
           Date.now() < preparationDeadline
         ) {
@@ -5940,20 +5961,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // slow-but-idle runner is not held to a tighter deadline than a
         // runner that just stopped a turn.
         if (this.options.recoveryPurpose !== "stop_cleanup") {
-          await this.#stopProviderBeforeSuspend(preparationDeadline);
+          await stopProvider();
         }
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
-        providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
-          Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
-          cleanupProviderStopConfirmed,
-        );
+        if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
+          providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
+            Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
+            cleanupProviderStopConfirmed,
+          );
+        }
         timings.drainMs = Date.now() - drainStartedAt;
       }
       // Local durable roots are reused too. Process exit alone cannot prove
       // their authority is safe to rotate; require the same exact suspension
       // barrier even when there is no remote checkpoint callback.
-      suspensionRequired = true;
+      suspensionRequired = !preStartupConnectedFailure;
       // A runnerd lost while the session was open can never answer. A queued
       // suspend would stay pending in the saved control-plane state and reach
       // the next runnerd on this root as a stale terminal command.
@@ -5997,6 +6020,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           proofSettleMs: this.options.closeProofSettleMs ?? RUNNER_SUSPENSION_PROOF_SETTLE_MS,
           onProofRefutation: (observed) => { suspensionProofRefutation = observed; },
         });
+      } catch (error) {
+        if (!preStartupConnectedFailure) throw error;
+        this.#diagnostic(`runner suspension failed after pre-startup transport failure: ${String(error)}`);
       } finally {
         stopObservingExit();
         timings.suspendMs = Date.now() - suspendStartedAt;
@@ -6031,6 +6057,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       try {
         if (runnerRetained) {
           this.#evidence.runnerExited = false;
+        } else if (preStartupConnectedFailure && !runnerSuspended) {
+          // Suspension could not complete after a pre-startup transport failure;
+          // let releaseRunnerProcessOwnership retire the route and force-stop it.
         } else if (this.#handle) {
           const result = await waitForProcess(
             this.#handle,
