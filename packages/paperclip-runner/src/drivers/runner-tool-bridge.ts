@@ -23,6 +23,22 @@ import {
   PRP_COMPLETION_TOOL_DESCRIPTION,
   PRP_COMPLETION_TOOL_NAME,
 } from "../contracts/completion-result.js";
+import {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  TOOL_LIST_BUDGET_DIAGNOSTIC_SCHEMA,
+  antigravityBridgeToolListBudget,
+  applyToolListBudget,
+  estimateToolListBytes,
+  type RunnerToolListBudget,
+} from "./tool-list-budget.js";
+
+export {
+  ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  TOOL_LIST_BUDGET_DIAGNOSTIC_SCHEMA,
+  antigravityBridgeToolListBudget,
+  estimateToolListBytes,
+  type RunnerToolListBudget,
+};
 
 export const RUNNER_TOOL_SCOPE_TOKEN_HEADER = "x-paperclip-runner-scope-token";
 
@@ -76,6 +92,11 @@ export interface RunnerToolBridgeOptions {
    * including `paperclip_finish` and `paperclip_block`. Calls are still
    * validated against the original full schemas. */
   compactToolSchemas?: boolean;
+  /** Optional declaration byte budget for `tools/list`. When the served catalog
+   * would exceed this budget, reserved lifecycle and core coordination tools
+   * are kept first and overflow tools are omitted from `tools/list` while
+   * remaining admitted for `tools/call`. */
+  toolListBudget?: RunnerToolListBudget;
 }
 
 export interface RunnerToolBridge {
@@ -176,20 +197,25 @@ export async function startRunnerToolBridge(
     }
   }
   const admittedTools = [...visibleTools, ...privateTools];
-  const servedTools = visibleTools.map(tool => {
-    let inputSchema = tool.inputSchema;
-    let description = tool.description;
-    if (options.schemaPatternDialect === "re2") {
-      inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
-    }
-    if (options.compactToolSchemas === true) {
-      inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
-      description = compactToolDescription(description);
-    }
-    return inputSchema === tool.inputSchema && description === tool.description
-      ? tool
-      : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
-  });
+  const servedTools = applyToolListBudget(
+    visibleTools.map(tool => {
+      let inputSchema = tool.inputSchema;
+      let description = tool.description;
+      if (options.schemaPatternDialect === "re2") {
+        inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
+      }
+      if (options.compactToolSchemas === true) {
+        inputSchema = compactToolInputSchema(inputSchema) as Record<string, unknown>;
+        description = compactToolDescription(description);
+      }
+      return inputSchema === tool.inputSchema && description === tool.description
+        ? tool
+        : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
+    }),
+    options.toolListBudget,
+    canonicalRunnerToolName,
+    options.onDiagnostic,
+  );
   const calls = new Map<string, AdmittedCall>();
   const controllers = new Map<string, AbortController>();
   const context = {
