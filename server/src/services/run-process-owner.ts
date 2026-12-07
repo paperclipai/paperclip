@@ -46,6 +46,7 @@ async function proveChildEndedWithController(run: RunProcessIdentity, childStamp
     touchedAt: run.controllerLeaseExpiresAt?.toISOString() ?? null,
     stoppedGraceMs: CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS,
   }, probe);
+  if (controllerProof.reason === "controller_lease_grace") return { verdict: "unprovable", reason: "previous_server_exiting" };
   if (controllerProof.verdict !== "gone") return null;
   logger.info({ scope: childStamp.scope, processPid: childStamp.pid, controllerBootId: controllerStamp.bootId,
     reason: controllerProof.reason }, "agent process judged ended with its replaced container");
@@ -55,11 +56,11 @@ async function proveChildEndedWithController(run: RunProcessIdentity, childStamp
 /** Proves whether a run's adapter child is gone. Null when no process was
  * recorded. `unprovable` never releases the run: its operator action is Stop. */
 export async function proveRunProcessGone(run: RunProcessIdentity, scope: string,
-  probe?: ProcessProbe): Promise<OwnerProof | null> {
+  probe?: ProcessProbe, options: { sessionedLocalAgent?: boolean } = {}): Promise<OwnerProof | null> {
   const stamp = lostProcessOwnerStamp(run, scope);
   if (!stamp) return null;
   const proof = await proveOwnerGone(stamp, probe);
   if (proof.verdict !== "unprovable" || !CROSS_SPACE_REASONS.has(proof.reason)
-    || !agentProcessesEndWithContainer()) return proof;
+    || !options.sessionedLocalAgent || !agentProcessesEndWithContainer()) return proof;
   return (await proveChildEndedWithController(run, stamp, probe)) ?? proof;
 }

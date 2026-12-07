@@ -2805,7 +2805,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // by the orphan sweep (for example the `process` adapter) must never be
       // released while its child may still work.
       const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
-        ? await proveRunProcessGone(run, "legacy_run_process") : null;
+        ? await proveRunProcessGone(run, "legacy_run_process", undefined,
+          { sessionedLocalAgent: currentAdapterTracksLocalChild }) : null;
+      if (legacyProcessProof?.reason === "previous_server_exiting") {
+        scope.onDeferredDeadline?.(Date.now() + 30_000);
+        continue;
+      }
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
         const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;

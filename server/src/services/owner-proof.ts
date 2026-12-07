@@ -119,7 +119,8 @@ export type OwnerProofReason =
   | "pid_start_unreadable"
   | "pid_start_inconsistent"
   | "process_group_ambiguous"
-  | "fence_expired_without_provider_proof";
+  | "fence_expired_without_provider_proof"
+  | "previous_server_exiting";
 
 /** The state a remote owner is judged against, read by the caller from the
  * durable record that holds the fence. */
