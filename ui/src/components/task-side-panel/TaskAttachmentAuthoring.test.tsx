@@ -13,7 +13,10 @@ vi.mock("@/lib/account-scope", () => ({ bindAccount: () => ({ isCurrentAccount: 
 vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => ({ user: { id: "fixture-owner" } }) } }));
 vi.mock("@/api/access", () => ({ accessApi: { getCurrentBoardAccess: async () => ({ isInstanceAdmin: true }) } }));
 vi.mock("@/api/issues", () => ({ issuesApi: { getAttachmentDocument: calls.read, createAttachmentDocument: calls.save } }));
-vi.mock("@/components/MarkdownEditor", () => ({ MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div> }));
+vi.mock("@/components/MarkdownEditor", () => ({
+  MarkdownEditor: ({ value, onChange }: { value: string; onChange: (body: string) => void }) =>
+    <textarea aria-label="Attachment body" value={value} onChange={event => onChange(event.target.value)} />,
+}));
 vi.mock("./TaskAttachmentPanel", () => ({
   TaskAttachmentPanel: ({ authoring }: { authoring: { draft: ReactNode; open: (title: string, body: string) => void } }) =>
     authoring.draft ?? <button onClick={() => authoring.open("Fixture", "Submitted body")}>Continue editing</button>,
@@ -49,7 +52,7 @@ async function withDraft(run: (host: HTMLElement, click: (text: string) => Promi
   } finally { await act(async () => root.unmount()); host.remove(); client.clear(); }
 }
 
-afterEach(() => { localStorage.clear(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { localStorage.clear(); sessionStorage.clear(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 it("marks the saved comparison as replay work content", async () => {
   calls.save.mockRejectedValueOnce(new ApiError("Conflict", 409, null));
@@ -92,5 +95,36 @@ it("places return before save on opposite sides of the form footer", async () =>
     expect(footer).toBe(buttons[1]!.parentElement);
     expect(footer.classList).toContain("justify-between");
     expect(footer.classList).toContain("w-full");
+  });
+});
+
+async function typeAttachment(host: HTMLElement, value: string) {
+  await act(async () => {
+    const input = host.querySelector("textarea")!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("opens and persists a draft when randomUUID is unavailable", async () => {
+  vi.stubGlobal("crypto", { getRandomValues: (bytes: Uint8Array) => bytes.fill(12) });
+  await withDraft(async (host) => {
+    expect(host.querySelector("textarea")?.value).toBe("Submitted body");
+    await typeAttachment(host, "Edited on HTTP");
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toMatchObject({ body: "Edited on HTTP" });
+  });
+});
+
+it("reopens this tab's draft after returning to preview without replacing the other backup", async () => {
+  await withDraft(async (host, click) => {
+    await typeAttachment(host, "Tab A edit");
+    const other = { title: "Fixture", body: "Tab B edit", backupId: "tab-b-edit" };
+    localStorage.setItem(storageKey, JSON.stringify(other));
+    await click("Return to preview");
+    expect(host.querySelector("textarea")).toBeNull();
+    calls.read.mockRejectedValueOnce(new ApiError("Missing", 404, null));
+    await click("Continue editing");
+    expect(host.querySelector("textarea")?.value).toBe("Tab A edit");
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual(other);
   });
 });

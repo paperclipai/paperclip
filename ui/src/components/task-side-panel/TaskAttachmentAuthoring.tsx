@@ -12,9 +12,15 @@ import { bindAccount } from "@/lib/account-scope";
 import { clearDraft, loadStructuredDraft, saveStructuredDraft } from "@/lib/composer-draft";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
+import { createUuid } from "@/lib/uuid";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 
 type AttachmentDraft = { title: string; body: string; backupId?: string };
+
+function matchesBackup(stored: AttachmentDraft | null, submitted: AttachmentDraft) {
+  return stored !== null && stored.backupId === submitted.backupId &&
+    stored.title === submitted.title && stored.body === submitted.body;
+}
 
 interface Props {
   companyId: string;
@@ -33,7 +39,14 @@ export function TaskAttachmentAuthoring(props: Props) {
 
 function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, onOpenDocument }: Props & { owner: string }) {
   const queryClient = useQueryClient();
-  const storageKey = `paperclip:attachment-draft:v1:${JSON.stringify([owner, companyId, issueId, attachmentId])}`;
+  const scope = JSON.stringify([owner, companyId, issueId, attachmentId]);
+  const storageKey = `paperclip:attachment-draft:v1:${scope}`;
+  const tabKey = `paperclip:attachment-draft-tab:v1:${scope}`;
+  const retainedDraft = useRef<{ key: string; value: AttachmentDraft } | null>(null);
+  const rememberTabDraft = (value: AttachmentDraft) => {
+    retainedDraft.current = { key: tabKey, value };
+    saveStructuredDraft(tabKey, value);
+  };
   const key = `attachment-${attachmentId}`;
   const [draft, setDraft] = useState<AttachmentDraft | null>(null);
   const [comparison, setComparison] = useState<IssueDocument | null>(null);
@@ -103,19 +116,22 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
     const document = await readDocument();
     await verify();
     if (!isCurrent()) return;
-    const stored = loadStructuredDraft<AttachmentDraft | null>(storageKey, null);
+    const stored = (retainedDraft.current?.key === tabKey ? retainedDraft.current.value : null) ??
+      loadStructuredDraft<AttachmentDraft | null>(tabKey, null) ??
+      loadStructuredDraft<AttachmentDraft | null>(storageKey, null);
     if (document && !stored) {
       openDocumentRef.current(document);
       return;
     }
     setComparison(document);
-    setDraft(stored ?? { title, body, backupId: crypto.randomUUID() });
+    setDraft(stored ?? { title, body, backupId: createUuid() });
   });
 
   const save = () => run(async (isCurrent) => {
     if (!draft) return;
     if (!loadStructuredDraft<AttachmentDraft | null>(storageKey, null)) saveStructuredDraft(storageKey, draft);
     const submitted = draft;
+    rememberTabDraft(submitted);
     try {
       const document = await issuesApi.createAttachmentDocument(issueId, key, {
         format: "markdown",
@@ -127,9 +143,14 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
       await verify();
       if (!isCurrent()) return;
       if (!isSourceDocument(document) || document.latestRevisionNumber !== 1) throw new Error();
-      const stored = loadStructuredDraft<AttachmentDraft | null>(storageKey, null);
-      if (stored && stored.backupId === submitted.backupId && stored.title === submitted.title && stored.body === submitted.body) {
+      if (matchesBackup(loadStructuredDraft<AttachmentDraft | null>(storageKey, null), submitted)) {
         clearDraft(storageKey);
+      }
+      if (matchesBackup(loadStructuredDraft<AttachmentDraft | null>(tabKey, null), submitted)) {
+        clearDraft(tabKey);
+      }
+      if (retainedDraft.current?.key === tabKey && matchesBackup(retainedDraft.current.value, submitted)) {
+        retainedDraft.current = null;
       }
       openDocumentRef.current(document);
     } catch (failure) {
@@ -159,7 +180,8 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
     status: error ? <p role="status" className="px-3 py-2 text-sm text-destructive">{error}</p> : null,
     draft: draft ? <div className="space-y-2" aria-label="Attachment draft">
       <MarkdownEditor value={draft.body} readOnly={busy} onChange={(body) => {
-        const next = { ...draft, body, backupId: crypto.randomUUID() };
+        const next = { ...draft, body, backupId: createUuid() };
+        rememberTabDraft(next);
         saveStructuredDraft(storageKey, next);
         setDraft(next);
       }} placeholder="Markdown body" />
@@ -171,6 +193,7 @@ function AccountAttachmentAuthoring({ companyId, issueId, attachmentId, owner, o
       </details>}
       <div className="flex w-full items-center justify-between gap-2">
         <Button type="button" variant="outline" disabled={busy} onClick={() => {
+          rememberTabDraft(draft);
           if (!loadStructuredDraft<AttachmentDraft | null>(storageKey, null)) saveStructuredDraft(storageKey, draft);
           setError(null);
           setDraft(null);
