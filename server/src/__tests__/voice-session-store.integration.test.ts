@@ -22,7 +22,7 @@ import { documentService } from "../services/documents.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../services/connector-runtime.js";
 import { VOICE_RESULT_NOTIFICATION } from "@paperclipai/shared";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { applyPendingMigrations, chatActions, instanceUserRoles, principalPermissionGrants, environments, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, heartbeatRuns, toolCatalogEntries, toolProfileBindings, chatVoiceCallbacks, agentWakeupRequests, issueThreadInteractions, issueQuestionResponseDeliveries, issueComments, agents, chatConversations, chatDeliveries, chatEndpoints, chatPublications, chatVoiceReplies, chatVoiceSessions, chatVoiceToolCalls, companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, issues, toolApplications, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
 import { configureSpekoSessionTools } from "../services/voice/speko-tool-setup.js";
@@ -1844,6 +1844,38 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const history = await f.service.inbound.history(f.companyId, f.endpointId, f.input.caller);
     expect(history).toHaveLength(1); expect(history[0]).toMatchObject({id: call.id, state: "ended"});
     expect(JSON.stringify(history)).not.toContain("approvalCode"); expect(JSON.stringify(history)).not.toContain("toolToken");
+  });
+  it("waits for a concurrent membership lock instead of failing board incoming-call requests", async () => {
+    // The board polls the incoming-call list every two seconds.
+    // A NOWAIT share lock failed that poll with 55P03 whenever another
+    // transaction held the caller's membership row.
+    const f = await inboundFixture();
+    let release!: () => void, locked!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const held = new Promise<void>(resolve => { locked = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(eq(companyMemberships.companyId, f.companyId),
+        eq(companyMemberships.principalId, f.callerId))).for("no key update");
+      locked(); await released;
+    });
+    await held;
+    const requests = Promise.allSettled([
+      f.service.inbound.list(f.companyId, f.endpointId, f.input.caller),
+      f.service.inbound.decide(f.companyId, f.endpointId, f.call.id, f.input.caller, { approve: false, approvalCode: f.call.approvalCode }),
+    ]);
+    let settledUnderLock: unknown;
+    void requests.then(outcomes => { settledUnderLock = outcomes; });
+    try {
+      await vi.waitFor(async () => {
+        expect(settledUnderLock).toBeUndefined();
+        const [waiting] = await db.execute(sql`select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ count: number }>;
+        expect(waiting.count).toBe(2);
+      }, { timeout: 5000 });
+    } finally { release(); await holder; }
+    const [list, decision] = await requests;
+    expect(list).toMatchObject({ status: "fulfilled" });
+    expect(decision).toMatchObject({ status: "fulfilled", value: { id: f.call.id, state: "denied" } });
   });
   it("uses task-comment follow-ups for guest clarifications and rejects protected question waits", async () => {
     const f = await inboundFixture(true);
