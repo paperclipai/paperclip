@@ -14,6 +14,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
@@ -15791,8 +15792,11 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
+      const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
+        !claudeCodeBlocksCommentWake &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
           (!!commentBody &&
@@ -17769,6 +17773,7 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
+            !claudeCodeBlocksCommentWake &&
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
@@ -20584,8 +20589,10 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
+      const claudeCodeBlocksCommentWake = isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, issue));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
+        !claudeCodeBlocksCommentWake &&
         !(isBlocked && (await getExecutionBlocker(db, issue.companyId, issue.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
@@ -21276,6 +21283,7 @@ export function issueRoutes(
         if (
           assigneeId &&
           !goalCommentSteered &&
+          !claudeCodeBlocksCommentWake &&
           shouldWakeAssigneeForComment &&
           !(await agentWakeHeldByWorkspace(db, {
             actorType: actor.actorType,
