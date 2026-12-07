@@ -348,30 +348,37 @@ export interface DeskShelf {
  * replaced the "Decide now" / "Can wait" split:
  *
  *   • "Decide now" — items with an explicit decide-by deadline due today/past,
- *     ordered by deadline. Omitted entirely when nothing has a due deadline, so
- *     the desk never leads with a shelf built on unset metadata.
- *   • "New today"  — remaining items that surfaced today, newest arrival first.
- *   • "Earlier"    — remaining older arrivals, newest arrival first.
+ *     ordered by deadline, then by arrival in the selected direction. Omitted
+ *     entirely when nothing has a due deadline, so the desk never leads with a
+ *     shelf built on unset metadata.
+ *   • "New today"  — remaining items that surfaced today, ordered by arrival in
+ *     the selected direction.
+ *   • "Earlier"    — remaining older arrivals, ordered by arrival in the
+ *     selected direction.
  *
  * A decide-now item is only ever on the "Decide now" shelf, so the three shelves
  * are disjoint and their sizes sum to `items.length`.
  */
-export function buildDeskShelves(items: AttentionItem[], now: number): DeskShelf[] {
+export function buildDeskShelves(
+  items: AttentionItem[],
+  now: number,
+  sortOrder: AttentionSortOrder = "newest",
+): DeskShelf[] {
+  const sign = sortOrder === "oldest" ? -1 : 1;
+  const byArrival = (a: AttentionItem, b: AttentionItem) => {
+    const diff = attentionArrivalTimestamp(b) - attentionArrivalTimestamp(a);
+    if (diff !== 0) return sign * diff;
+    return a.rank - b.rank;
+  };
   const decideNow = items
     .filter((item) => attentionIsDecideNow(item, now))
     .sort((a, b) => {
       const [, aDeadline] = attentionDecideOrder(a, now);
       const [, bDeadline] = attentionDecideOrder(b, now);
       if (aDeadline !== bDeadline) return aDeadline - bDeadline;
-      return a.rank - b.rank;
+      return byArrival(a, b);
     });
-  const rest = items
-    .filter((item) => !attentionIsDecideNow(item, now))
-    .sort((a, b) => {
-      const diff = attentionArrivalTimestamp(b) - attentionArrivalTimestamp(a);
-      if (diff !== 0) return diff;
-      return a.rank - b.rank;
-    });
+  const rest = items.filter((item) => !attentionIsDecideNow(item, now)).sort(byArrival);
   const newToday = rest.filter((item) => attentionIsNewToday(item, now));
   const earlier = rest.filter((item) => !attentionIsNewToday(item, now));
 

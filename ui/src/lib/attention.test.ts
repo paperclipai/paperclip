@@ -186,6 +186,59 @@ describe("buildDeskShelves", () => {
   it("returns no shelves for an empty desk", () => {
     expect(buildDeskShelves([], NOW)).toEqual([]);
   });
+
+  describe("sort order", () => {
+    const idsByShelf = (shelves: ReturnType<typeof buildDeskShelves>) =>
+      Object.fromEntries(shelves.map((shelf) => [shelf.key, shelf.items.map((item) => item.id)]));
+
+    it("defaults to newest arrival first", () => {
+      const items = [
+        buildItem({ id: "older", createdAt: earlierIso }),
+        buildItem({ id: "newer", createdAt: "2026-07-02T09:00:00Z" }),
+      ];
+      expect(buildDeskShelves(items, NOW)).toEqual(buildDeskShelves(items, NOW, "newest"));
+      expect(idsByShelf(buildDeskShelves(items, NOW, "newest"))).toEqual({
+        "desk:earlier": ["newer", "older"],
+      });
+    });
+
+    it("orders ungrouped shelves by oldest arrival when selected", () => {
+      const items = [
+        buildItem({ id: "newer", createdAt: "2026-07-02T09:00:00Z" }),
+        buildItem({ id: "older", createdAt: earlierIso }),
+      ];
+      expect(idsByShelf(buildDeskShelves(items, NOW, "oldest"))).toEqual({
+        "desk:earlier": ["older", "newer"],
+      });
+    });
+
+    it("keeps Decide now deadline-first and applies the sort among equal deadlines", () => {
+      const items = [
+        buildItem({ id: "overdue", decideBy: "2026-07-01", createdAt: "2026-07-03T09:00:00Z" }),
+        buildItem({ id: "today-early", decideBy: "today", createdAt: earlierIso }),
+        buildItem({ id: "today-late", decideBy: "today", createdAt: "2026-07-02T09:00:00Z" }),
+      ];
+      expect(buildDeskShelves(items, NOW, "newest")[0]!.items.map((item) => item.id)).toEqual([
+        "overdue",
+        "today-late",
+        "today-early",
+      ]);
+      expect(buildDeskShelves(items, NOW, "oldest")[0]!.items.map((item) => item.id)).toEqual([
+        "overdue",
+        "today-early",
+        "today-late",
+      ]);
+    });
+
+    it("breaks arrival ties by rank in both directions", () => {
+      const items = [
+        buildItem({ id: "a", createdAt: earlierIso, rank: 2 }),
+        buildItem({ id: "b", createdAt: earlierIso, rank: 1 }),
+      ];
+      expect(buildDeskShelves(items, NOW, "newest")[0]!.items.map((item) => item.id)).toEqual(["b", "a"]);
+      expect(buildDeskShelves(items, NOW, "oldest")[0]!.items.map((item) => item.id)).toEqual(["b", "a"]);
+    });
+  });
 });
 
 describe("attentionIsNewToday", () => {
@@ -548,6 +601,20 @@ describe("groupAttentionItems", () => {
     );
     const [today] = groupAttentionItems(items, "date", { now });
     expect(today.items.map((i) => i.id)).toEqual(["t2", "t1"]);
+  });
+
+  it("keeps newest-first group order while oldest-first sorts inside each group", () => {
+    const alpha = { id: "proj-1", name: "Alpha", urlKey: "alpha", color: null, icon: null };
+    const beta = { id: "proj-2", name: "Beta", urlKey: "beta", color: null, icon: null };
+    const items = [
+      buildItem({ id: "alpha-old", activityAt: "2026-07-08T08:00:00Z", project: alpha }),
+      buildItem({ id: "alpha-new", activityAt: "2026-07-08T11:00:00Z", project: alpha }),
+      buildItem({ id: "beta-recent", activityAt: "2026-07-09T11:00:00Z", project: beta }),
+    ];
+    const groups = groupAttentionItems(sortAttentionItems(items, "oldest"), "project");
+    expect(groups.map((group) => group.key)).toEqual(["project:proj-2", "project:proj-1"]);
+    expect(groups[0]!.items.map((item) => item.id)).toEqual(["beta-recent"]);
+    expect(groups[1]!.items.map((item) => item.id)).toEqual(["alpha-old", "alpha-new"]);
   });
 
   it("returns no groups for an empty list", () => {
