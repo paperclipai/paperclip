@@ -168,10 +168,11 @@ test.describe("native chat adapter UI", () => {
     const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
     const mock = await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
     let available = false;
-    const recovery = Promise.withResolvers<void>();
+    let releaseRecovery!: () => void;
+    const recovery = new Promise<void>((resolve) => { releaseRecovery = resolve; });
     await page.route("**/chat-slack/setup-options", async route => {
       if (available) {
-        await recovery.promise;
+        await recovery;
         return route.fallback();
       }
       await route.fulfill({ json: { managedAvailable: false, defaultMethod: "automatic", workspaces: [] } });
@@ -184,7 +185,7 @@ test.describe("native chat adapter UI", () => {
     try {
       await retryButton.click();
     } finally {
-      recovery.resolve();
+      releaseRecovery();
     }
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     expect(mock.slackCreations).toBe(0);
