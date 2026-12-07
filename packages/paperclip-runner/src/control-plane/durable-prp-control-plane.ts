@@ -1048,6 +1048,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function semanticToolCommandId(runId: string, callId: string): string {
+  return `command_tool_${createHash("sha256").update(`${runId}\0${callId}`).digest("hex").slice(0, 32)}`;
+}
+
 function semanticInputCommandId(
   event: DurableRecoveryCommittedEvent,
   runId: string,
@@ -1065,7 +1069,7 @@ function semanticInputCommandId(
       : {};
   const semantic = isRecord(body.semantic_tool) ? body.semantic_tool : {};
   if (typeof semantic.callId !== "string") return null;
-  return `command_tool_${createHash("sha256").update(`${runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+  return semanticToolCommandId(runId, semantic.callId);
 }
 
 function commandEvictionPlan(
@@ -1195,7 +1199,7 @@ function unsettledSemanticInput(
       canonicalJson(correlation) !== canonicalJson(expectedCorrelation)
     )
       return true;
-    const commandId = `command_tool_${createHash("sha256").update(`${state.identity.runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+    const commandId = semanticToolCommandId(state.identity.runId, semantic.callId);
     const command = state.commands.find(
       (candidate) => candidate.commandId === commandId,
     );
@@ -2667,7 +2671,7 @@ export class DurablePrpControlPlane {
       const semantic = (event.payload as Record<string, unknown>).semantic_tool as Record<string, unknown>;
       if (!semantic || event.runId !== identity.runId || event.normalizedSessionId !== identity.normalizedSessionId) continue;
       if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string") continue;
-      const commandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+      const commandId = semanticToolCommandId(identity.runId, semantic.callId);
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
       this.#pendingSemanticCalls.add(commandId);
       try {

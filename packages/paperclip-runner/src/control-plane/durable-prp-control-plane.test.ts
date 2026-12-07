@@ -464,6 +464,36 @@ it("resets command compaction state when rotating run identity", async () => {
   }
 });
 
+it("renumbers remaining pending commands monotonically when withdrawing terminal commands after compaction", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-withdraw-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    // Queue a terminal command followed by a pending non-terminal command past the 500 limit.
+    const suspend = core.queueCommand("runner.suspend", {}, "cmd_suspend_501");
+    const followUp = core.queueCommand("session.snapshot", {}, "cmd_snap_502");
+    expect(suspend.controllerSeq).toBe(501);
+    expect(followUp.controllerSeq).toBe(502);
+    expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+    expect(core.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+    expect(core.store.state.commands.at(-1)?.controllerSeq).toBe(501);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("keeps already-dispatching target work independent of predecessor completion", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-target-dispatch-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
