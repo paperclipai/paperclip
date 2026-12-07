@@ -20,11 +20,15 @@ interface InlineEntitySelectorProps {
   noneAtTop?: boolean;
   /** Keep the no-selection action after the project choices. */
   noneAtEnd?: boolean;
+  /** Leave out the no-selection action, for a value that can be changed but not cleared. */
+  hideNone?: boolean;
   searchPlaceholder: string;
   emptyMessage: string;
   onChange: (id: string) => void;
   onConfirm?: () => void;
+  id?: string;
   className?: string;
+  contentClassName?: string;
   renderTriggerValue?: (option: InlineEntityOption | null) => ReactNode;
   renderOption?: (option: InlineEntityOption, isSelected: boolean) => ReactNode;
   recentOptionIds?: string[];
@@ -76,11 +80,14 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
       noneLabel,
       noneAtTop = false,
       noneAtEnd = false,
+      hideNone = false,
       searchPlaceholder,
       emptyMessage,
       onChange,
       onConfirm,
+      id,
       className,
+      contentClassName,
       renderTriggerValue,
       renderOption,
       recentOptionIds = EMPTY_RECENT_OPTION_IDS,
@@ -107,11 +114,12 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
     const isPointerDownRef = useRef(false);
 
     const allOptions = useMemo<InlineEntityOption[]>(() => {
+      if (hideNone) return orderItemsBySelectedAndRecent([...options], value, recentOptionIds);
       const baseOptions = [{ id: "", label: noneLabel, searchText: noneLabel }, ...options];
       const ordered = orderItemsBySelectedAndRecent(baseOptions, value, recentOptionIds);
       if (noneAtTop) return [baseOptions[0]!, ...ordered.filter((option) => option.id)];
       return noneAtEnd ? [...ordered.filter((option) => option.id), baseOptions[0]!] : ordered;
-    }, [noneAtEnd, noneAtTop, noneLabel, options, recentOptionIds, value]);
+    }, [hideNone, noneAtEnd, noneAtTop, noneLabel, options, recentOptionIds, value]);
 
     const filteredOptions = useMemo(() => {
       const term = query.trim().toLowerCase();
@@ -170,6 +178,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
         <PopoverTrigger asChild>
           <button
             ref={ref}
+            id={id}
             type="button"
             disabled={disabled}
             data-testid={triggerTestId}
@@ -197,7 +206,7 @@ export const InlineEntitySelector = forwardRef<HTMLButtonElement, InlineEntitySe
           align="start"
           side="bottom"
           collisionPadding={16}
-          className="w-(--sz-calc-6) p-1"
+          className={cn("w-(--sz-calc-6) p-1", contentClassName)}
           disablePortal={disablePortal && !mobileSelectorModal}
           style={{ ...mobileViewportStyle, ...contentStyle }}
           onOpenAutoFocus={(event) => {

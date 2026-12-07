@@ -20,6 +20,8 @@ export interface RunForIssue {
   errorCode?: string | null;
   /** Bounded model rejection or the fixed credential-sharing denial message. */
   error?: string | null;
+  /** Bounded code naming why a generic failure (such as `adapter_failed`) failed, e.g. `40001`. */
+  failureCause?: string | null;
   usageJson: Record<string, unknown> | null;
   resultJson: Record<string, unknown> | null;
   logBytes?: number | null;
@@ -28,12 +30,17 @@ export interface RunForIssue {
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: string | null;
   retryExhaustedReason?: string | null;
+  /** Who started a retry run: a named person who pressed Retry, or automatic recovery. */
+  retriedBy?: { kind: "person"; personName: string; summary: string } | { kind: "automatic"; summary: string } | null;
   livenessState?: RunLivenessState | null;
   livenessReason?: string | null;
   continuationAttempt?: number;
   lastUsefulActionAt?: string | null;
   nextAction?: string | null;
+  triggeringChatInputId?: string | null;
   wakeCommentIds?: string[] | null;
+  /** Queued messages this run's first provider turn took while it was starting. */
+  firstTurnCommentIds?: string[] | null;
   wakeCommentId?: string | null;
   contextCommentId?: string | null;
   contextIssueId?: string | null;
@@ -85,7 +92,8 @@ export const activityApi = {
     const batches: Promise<ActivityEvent[]>[] = [];
     for (let start = 0; start < commentIds.length; start += 100) {
       const params = new URLSearchParams({ view: "comment-inputs", commentIds: commentIds.slice(start, start + 100).join(",") });
-      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`));
+      // A steer can replace an in-flight batch. The new query must read the committed receipt.
+      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`, { fresh: true }));
     }
     return (await Promise.all(batches)).flat();
   },

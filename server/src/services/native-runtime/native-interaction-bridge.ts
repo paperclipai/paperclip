@@ -1,3 +1,4 @@
+import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import type { Db } from "@paperclipai/db";
@@ -21,7 +22,7 @@ import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { nativeSha256 } from "./canonical.js";
 import { recordNativeAttentionAssessment } from "./work-assessments.js";
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
-import { findSatisfiedToolConnection } from "../satisfied-connection-intents.js";
+import { findSatisfiedConnection } from "../satisfied-connection-intents.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeAuthoritativeIssueStatus,
@@ -42,6 +43,15 @@ function record(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown>
     : {};
 }
+
+const CLOSABLE_INTERACTION_KINDS: ReadonlySet<string> = new Set<NativeInteractionResponseEnvelope["kind"]>([
+  "connection_intent",
+  "suggest_tasks",
+  "ask_user_questions",
+  "request_confirmation",
+  "request_checkbox_confirmation",
+  "request_item_verdicts",
+]);
 
 export type NativeAttentionMaterializedTarget = {
   effectKind: string;
@@ -125,6 +135,7 @@ export async function applyNativeAttentionStatusDecision(input: {
         if (effect.cause === "native_workspace_sync_out_unsafe_archive") {
           await notifyUnsafeWorkspaceExportRecovery(tx, input);
         }
+        await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
         const [coordinator] = await tx.update(nativeRunFinalizations).set({
           phase: "terminal_failure",
           failureCode: effect.cause,
@@ -212,7 +223,7 @@ export async function materializeNativeInteractionResponses(input: {
       const [run] = await input.db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId)));
       const ready = issue.assigneeAgentId === input.agentId && run?.responsibleUserId === interaction.addresseeUserId
-        ? await findSatisfiedToolConnection(input.db, issue, { ...interaction, addresseeUserId: interaction.addresseeUserId ?? null, status: "pending" }, input.runId) : null;
+        ? await findSatisfiedConnection(input.db, issue, { ...interaction, addresseeUserId: interaction.addresseeUserId ?? null, status: "pending" }, input.runId) : null;
       if (!ready || ready.id !== interactionResult.connectionId) {
         throw new NativeInteractionBridgeError("native_interaction_unresolved", "The existing connection is no longer available");
       }
@@ -251,6 +262,24 @@ export async function materializeNativeInteractionResponses(input: {
         canonicalRequestId: typeof interactionResult.supersededByInteractionId === "string"
           ? interactionResult.supersededByInteractionId
           : undefined,
+      });
+      continue;
+    }
+    // Withdraw and cancel close a request without granting anything, yet
+    // they still wake the assignee to continue. Project the closed lifecycle
+    // as context; consumers act only on accepted, answered or pending items.
+    if (
+      interaction.status === "cancelled"
+      && interaction.result
+      && CLOSABLE_INTERACTION_KINDS.has(interaction.kind)
+    ) {
+      responses.push({
+        interactionId: interaction.id,
+        kind: interaction.kind as NativeInteractionResponseEnvelope["kind"],
+        response: {
+          status: interaction.status,
+          result: structuredClone(interaction.result) as unknown as Record<string, unknown>,
+        },
       });
       continue;
     }
