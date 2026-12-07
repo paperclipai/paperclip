@@ -1,6 +1,6 @@
 # Project source repositories
 
-The Create project dialog accepts a name and optional GitHub repository selections.
+The Create project dialog accepts a name and optional GitHub and GitLab repository selections.
 It uses the same `RepositoryEditor` as project Configuration. Description remains
 editable in Configuration. Status, goal links, and target dates remain supported by
 the API but are omitted from creation; Status and Goals are omitted from Configuration.
@@ -107,3 +107,55 @@ forty persisted repos, mobile scrolling, removal/save/reload, legacy URL editing
 and rejection without a partial project. Provider discovery is simulated in the
 picker rejection test. GitHub network and popup behavior use deterministic fixtures
 in integration/component tests; the suite does not authorize a real GitHub account.
+
+## GitLab.com repository catalog
+
+The self-hosted GitLab catalog is scoped to one Paperclip company and one GitLab
+group, including subgroups. An instance administrator can search it from the
+Create project dialog. The server rechecks the selected repository and clones
+each default branch into a separate local workspace before committing the project.
+GitHub selections use the existing GitHub workspace flow. Projects that include
+GitLab repositories are private. The first selected GitLab checkout is primary
+on creation. Adding repositories to an existing private local project keeps its
+current primary workspace.
+
+Set these variables in the Paperclip server environment:
+
+- `PAPERCLIP_GITLAB_COMPANY_ID` — the company UUID.
+- `PAPERCLIP_GITLAB_GROUP` — the GitLab.com group namespace.
+- `PAPERCLIP_GITLAB_TOKEN_FILE` — an absolute path to an owner-only file containing
+  a GitLab credential with `read_api` and `read_repository`.
+- `PAPERCLIP_GITLAB_CLONE_ROOT` — an absolute, operator-controlled directory for
+  new local working copies.
+
+The clone requires outbound access to GitLab.com. The temporary authentication
+helper is removed after cloning, and the origin is stored without credentials.
+Agents need their own GitLab authorization for subsequent network operations.
+
+### Connect GitLab with OAuth
+
+Register a GitLab.com OAuth application with **Confidential** turned off and
+the `read_api` and `read_repository` scopes. The registered redirect URI
+must match the Paperclip base URL followed by
+`/api/companies/gitlab-oauth/callback` exactly. Use HTTPS or an HTTP loopback
+URL through a local tunnel.
+
+Set `PAPERCLIP_GITLAB_OAUTH_CLIENT_ID` to the application's ID and
+`PAPERCLIP_GITLAB_OAUTH_REDIRECT_URI` to that full redirect URI on the
+Paperclip host. The company, group and clone root settings still apply.
+OAuth configuration takes precedence over the token file.
+
+In an authenticated Paperclip board session, open **Create project**, choose
+**Add GitLab repo**, then **Connect GitLab**. After approving access in GitLab,
+return to the Paperclip tab. OAuth grants are per Paperclip user and company,
+encrypted with the instance key, and kept under the configured clone root.
+Keep that directory private and available to the same Paperclip process across
+restarts. This local workspace integration uses a single Paperclip process for
+pending redirects and token refresh.
+
+The create-project API accepts up to ten `gitlabRepositoryIds` in one request,
+alongside the existing GitHub `repositoryIds`. The legacy singular GitLab field
+still works. Configuration can add GitLab repositories to an existing private
+local project. The repository update accepts `addGitlabRepositoryIds` alongside
+the GitHub selection; attached GitLab workspaces are retained. Paperclip saves
+the selection only after all new GitLab checkouts succeed.
