@@ -1139,6 +1139,8 @@ export async function reserveWarmNativeInstructionDirectory(input: {
  */
 export async function closeWarmNativeSessionsForEnvironment(input: {
   environmentId: string;
+  providerLeaseId?: string;
+  runId?: string;
   reason: string;
   forceStopUnsettled?: boolean;
   db?: Db;
@@ -1295,6 +1297,8 @@ export async function prepareIdleWarmNativeSessionsForSleep(input: {
 
 async function closeIdleWarmNativeSessions(input: {
   environmentId?: string;
+  providerLeaseId?: string;
+  runId?: string;
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
@@ -1369,6 +1373,15 @@ async function closeIdleWarmNativeSessions(input: {
   const agentQueues = new Map<string, [string, WarmNativeSession][]>();
   for (const [sessionId, entry] of [...warmNativeSessions]) {
     if (input.environmentId !== undefined && entry.environmentId !== input.environmentId) continue;
+    if (input.providerLeaseId !== undefined) {
+      const sameLease = entry.providerLeaseId === input.providerLeaseId
+        || entry.pluginTaskId === input.providerLeaseId;
+      const sameRunWithoutLease = input.runId !== undefined
+        && entry.providerLeaseId === undefined
+        && entry.pluginTaskId === undefined
+        && (entry.runId === input.runId || entry.preparingRunId === input.runId);
+      if (!sameLease && !sameRunWithoutLease) continue;
+    }
     const agentKey = `${entry.companyId}:${entry.agentId}`;
     const queue = agentQueues.get(agentKey);
     if (queue) queue.push([sessionId, entry]); else agentQueues.set(agentKey, [[sessionId, entry]]);
