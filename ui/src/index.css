@@ -544,9 +544,6 @@
   --artifact-row-hover: #eeeeee;
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
-  --artifact-row-ink: #fafafa; /* the type label and glyph on the row's document icon */
-  --artifact-row-icon-label-size: 11px;
-  --artifact-row-icon-label-leading: 15px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
