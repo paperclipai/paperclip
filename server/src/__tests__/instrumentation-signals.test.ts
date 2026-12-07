@@ -13,7 +13,8 @@ vi.mock('@opentelemetry/sdk-node', async () => {
   shutdown = sdk.shutdown;
   } };
 });
-vi.mock('@opentelemetry/auto-instrumentations-node', () => ({ getNodeAutoInstrumentations: () => [] }));
+const autoInstrumentations = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown>> }));
+vi.mock('@opentelemetry/auto-instrumentations-node', () => ({ getNodeAutoInstrumentations: (options: Record<string, unknown>) => { autoInstrumentations.options.push(options); return []; } }));
 vi.mock('@opentelemetry/resources', () => ({ resourceFromAttributes: (attributes: unknown) => attributes }));
 vi.mock('@opentelemetry/semantic-conventions', () => ({ ATTR_SERVICE_NAME: 'service.name', ATTR_SERVICE_VERSION: 'service.version' }));
 let capturedExporter: InMemorySpanExporter;
@@ -63,5 +64,18 @@ it('labels spans with the current public hostname after an identity change', asy
   } finally {
     await provider.shutdown();
   }
+  await instrumentation.shutdownInstrumentation();
+});
+
+it('turns off the router instrumentation and keeps Express route spans without middleware layer spans', async () => {
+  vi.stubEnv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://collector.invalid:4318');
+  vi.stubEnv('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/json');
+  vi.spyOn(process, 'once').mockReturnValue(process);
+  vi.resetModules();
+  const instrumentation = await import('../instrumentation.js');
+  await instrumentation.instrumentationReady;
+  const options = autoInstrumentations.options.at(-1);
+  expect(options).toMatchObject({ '@opentelemetry/instrumentation-router': { enabled: false } });
+  expect(options?.['@opentelemetry/instrumentation-express']).toEqual({ ignoreLayersType: ['middleware'] });
   await instrumentation.shutdownInstrumentation();
 });

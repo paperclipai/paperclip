@@ -531,6 +531,8 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
           "@opentelemetry/instrumentation-fs": { enabled: false },
           "@opentelemetry/instrumentation-dns": { enabled: false },
           "@opentelemetry/instrumentation-net": { enabled: false },
+          "@opentelemetry/instrumentation-router": { enabled: false },
+          "@opentelemetry/instrumentation-express": { ignoreLayersType: ["middleware" as never] },
         }),
       ],
     });
