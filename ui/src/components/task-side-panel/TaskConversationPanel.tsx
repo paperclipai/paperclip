@@ -16,6 +16,7 @@ import { resolveIssueActiveRun, shouldTrackIssueActiveRun } from "@/lib/issueAct
 import { liveRunRefetchInterval } from "@/lib/live-runs-cache";
 import { useCompany } from "@/context/CompanyContext";
 import { Link } from "@/lib/router";
+import { retryTransientOnly } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import type { TaskConversationTarget } from "@/lib/task-conversation-target";
 import { nativeConversationCandidateRunIds, nativeConversationContinuationStarted, nativeConversationIsWaiting } from "@/lib/task-conversation-continuation";
@@ -92,7 +93,7 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
     queryKey: [...queryKeys.issues.comments(id), "comment", commentId],
     queryFn: ({ signal }) => issuesApi.getComment(id, commentId!, { signal }),
     enabled: Boolean(commentId && comments.data && !windowTarget),
-    retry: false,
+    retry: retryTransientOnly(0),
   });
   const targetError = linkedComment.error;
   const targetDeleted = !targetError && Boolean(windowTarget?.deletedAt || linkedComment.data?.deletedAt);
