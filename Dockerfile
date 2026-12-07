@@ -319,8 +319,9 @@ COPY --exclude=docker/remote-runtimes . .
 COPY --from=runner-artifacts /runner-package/dist /app/packages/paperclip-runner/dist
 COPY --from=runner-artifacts /runner-package/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 ARG PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST=""
-RUN --mount=type=bind,from=runner-artifacts,source=/runner-image.json,target=/tmp/runner-image.json \
-  node scripts/check-runner-image-expectation.mjs /tmp/runner-image.json
+COPY --from=runner-artifacts /runner-image.json /tmp/runner-image.json
+RUN node scripts/check-runner-image-expectation.mjs /tmp/runner-image.json \
+  && rm -f /tmp/runner-image.json
 ENV PAPERCLIP_RUNNER_VENDOR_REQUIRE_CURRENT=1
 RUN node server/scripts/prepare-runner-vendor.mjs
 # Both the browser bundle and server stamp need the source commit. Declare it
@@ -356,8 +357,8 @@ FROM base AS runner-provider-pack
 # carries the source revision). Move the large files to their own tree so
 # production can copy them as a layer that stays identical between commits.
 # Normalized mtimes keep that layer's bytes identical when this stage reruns.
-RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
-  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
+COPY --from=runner-artifacts / /runner-artifacts
+RUN mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
   && if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
     cp -a /runner-artifacts/provider-pack/. /provider-pack/ \
       && cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/; \
@@ -410,9 +411,10 @@ COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runne
 COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
-RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
-  mkdir -p /opt/paperclip-runner/remote-runtimes \
+COPY docker/remote-runtimes /tmp/paperclip-remote-runtimes
+RUN mkdir -p /opt/paperclip-runner/remote-runtimes \
   && node scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
+  && rm -rf /tmp/paperclip-remote-runtimes \
   && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
   && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
 # Managed deployments can remap node's UID at startup. This immutable pack
