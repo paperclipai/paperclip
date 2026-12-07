@@ -25917,7 +25917,7 @@ describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
       await registered;
 
       // While the warm session is busy on warmProviderLeaseId, destroying an unrelated
-      // sandbox in the same shared environment must NOT see busy: 1.
+      // sandbox or an unleased run in the same shared environment must NOT see busy: 1.
       const unrelatedBusy = await closeWarmNativeSessionsForEnvironment({
         environmentId,
         providerLeaseId: otherProviderLeaseId,
@@ -25925,6 +25925,13 @@ describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
         reason: "unrelated per-turn lease destroyed",
       });
       expect(unrelatedBusy).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+
+      const unrelatedRunOnlyBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        runId: otherRunId,
+        reason: "unrelated unleased run destroyed",
+      });
+      expect(unrelatedRunOnlyBusy).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
 
       // Destroying the SAME sandbox must still observe busy: 1 and fail closed.
       const sameLeaseBusy = await closeWarmNativeSessionsForEnvironment({

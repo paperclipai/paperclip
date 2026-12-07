@@ -472,7 +472,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           for (const target of targets.values()) {
             const result = await closeWarmNativeSessionsForEnvironment({
               environmentId: target.environmentId,
-              ...(target.providerLeaseId ? { providerLeaseId: target.providerLeaseId, runId } : {}),
+              ...(target.providerLeaseId ? { providerLeaseId: target.providerLeaseId } : {}),
+              runId,
               reason,
             });
             aggregate.closed += result.closed;

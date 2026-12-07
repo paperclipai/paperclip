@@ -1052,6 +1052,52 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       heartbeatRunId: runId,
       providerResourceDisposition: "destroy",
     }));
+
+    // An active lease without a providerLeaseId still passes runId so it cannot widen
+    // to another agent's warm session in the same environment.
+    const unleasedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unleasedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      finishedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId: company.id,
+      environmentId,
+      heartbeatRunId: unleasedRunId,
+      provider: "local",
+      providerLeaseId: null,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { driver: "local" },
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: company.id,
+      runId: unleasedRunId,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "native.process_start_requested",
+      stream: "system",
+      level: "info",
+      message: "Runner launch requested",
+    });
+    closeSpy.mockClear();
+    await control.releaseEnvironmentLeasesForRun({
+      runId: unleasedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      status: "succeeded",
+      providerResourceDisposition: "destroy",
+    });
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      runId: unleasedRunId,
+      reason: "terminal heartbeat run destroyed its environment lease",
+    });
   });
 
   it("stops and retains a launched cancelled run's sandbox when no file retention is owed", async () => {
