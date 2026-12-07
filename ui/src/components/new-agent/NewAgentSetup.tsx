@@ -200,82 +200,37 @@ function Setup({
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
-  const activeBinding = runtimeAiBinding ?? connection?.aiConnection;
-  const bindingRecord =
-    activeBinding && typeof activeBinding === "object"
-      ? (activeBinding as {
-          connectionId?: unknown;
-          grantId?: unknown;
-          selectedAccountId?: unknown;
-          accountId?: unknown;
-          selectedGrantId?: unknown;
-          provider?: unknown;
-          mode?: unknown;
-        })
-      : undefined;
-  const connectionRecord =
-    connection && typeof connection === "object"
-      ? (connection as { connectionId?: unknown; id?: unknown })
-      : undefined;
-  const nonEmptyString = (value: unknown): string | undefined =>
-    typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-
-  const codexConnectionId =
-    nonEmptyString(bindingRecord?.connectionId)
-    ?? nonEmptyString(bindingRecord?.selectedAccountId)
-    ?? nonEmptyString(bindingRecord?.accountId)
-    ?? nonEmptyString(connectionRecord?.connectionId)
-    ?? nonEmptyString(connectionRecord?.id)
-    ?? null;
-
-  const codexGrantId =
-    nonEmptyString(bindingRecord?.grantId)
-    ?? nonEmptyString(bindingRecord?.selectedGrantId);
-
-  const shouldLookupResponsibleAccount = Boolean(
-    companyId
-    && brandType === "codex_local"
-    && activeBinding?.mode === "responsible_user"
-    && !codexConnectionId,
-  );
-
-  const responsibleUserAccounts = useQuery({
+  const codexResponsibleAccounts = useQuery({
     queryKey: ["ai-connections", companyId],
-    queryFn: () => {
-      if (!companyId) {
-        return Promise.reject(new Error("Missing companyId for AI connections lookup"));
-      }
-      return aiConnectionsApi.list(companyId);
-    },
-    enabled: shouldLookupResponsibleAccount,
+    queryFn: () => aiConnectionsApi.list(companyId!),
+    enabled: Boolean(
+      companyId
+      && brandType === "codex_local"
+      && aiBinding?.mode === "responsible_user",
+    ),
     staleTime: 60_000,
   });
-
-  const bindingProvider = nonEmptyString(bindingRecord?.provider);
-  const matchedResponsibleConnection =
-    activeBinding?.mode === "responsible_user" && bindingProvider
-      ? responsibleUserAccounts.data?.connections.find(
+  const resolvedCodexConnection =
+    aiBinding?.mode === "responsible_user"
+      ? codexResponsibleAccounts.data?.connections.find(
           (c) =>
-            c.provider === bindingProvider
-            && Boolean(c.isDefault)
-            && c.ownerUserId === responsibleUserAccounts.data?.currentUserId
+            c.provider === aiBinding.provider
+            && c.isDefault
+            && c.ownerUserId === codexResponsibleAccounts.data?.currentUserId
             && c.ownership === "personal",
         )
       : undefined;
-
   const resolvedCodexConnectionId =
-    codexConnectionId ?? nonEmptyString(matchedResponsibleConnection?.id) ?? null;
+    aiBinding?.mode === "responsible_user"
+      ? resolvedCodexConnection?.id ?? null
+      : aiBinding?.connectionId ?? null;
   const resolvedCodexGrantId =
-    codexGrantId ?? nonEmptyString(matchedResponsibleConnection?.grantId);
-
+    aiBinding?.mode === "responsible_user"
+      ? resolvedCodexConnection?.grantId ?? undefined
+      : aiBinding?.grantId ?? undefined;
   const codexUsage = useQuery({
     queryKey: ["ai-connection-usage", companyId, resolvedCodexConnectionId, resolvedCodexGrantId ?? null],
-    queryFn: () => {
-      if (!companyId || !resolvedCodexConnectionId) {
-        return Promise.reject(new Error("Missing companyId or connectionId for Codex usage probe"));
-      }
-      return aiConnectionsApi.probeUsage(companyId, resolvedCodexConnectionId, resolvedCodexGrantId);
-    },
+    queryFn: () => aiConnectionsApi.probeUsage(companyId!, resolvedCodexConnectionId!, resolvedCodexGrantId),
     enabled: Boolean(companyId && brandType === "codex_local" && resolvedCodexConnectionId),
     staleTime: 60_000,
   });
