@@ -23,14 +23,20 @@ export type LocalBrowserLoginState = {
 // python3. This bridge forwards only bytes; provider output is never logged.
 const PYTHON_PTY_BRIDGE = String.raw`
 import errno, os, pty, select, signal, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 pid, master = pty.fork()
 if pid == 0:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
 def stop(_signal, _frame):
-    try: os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError: pass
+    for kill in (os.killpg, os.kill):
+        try: kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    try: os.waitpid(pid, 0)
+    except ChildProcessError: pass
     sys.exit(1)
 signal.signal(signal.SIGTERM, stop)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 while True:
     readable, _, _ = select.select([master, 0], [], [])
     if 0 in readable:
@@ -60,12 +66,18 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
   if (process.platform === "win32") {
     return {
       outcome: "failure",
-      error: "Browser sign-in is not supported on a native Windows Paperclip server. Run Paperclip and the provider CLI inside WSL2 or on a Linux or macOS host, then start sign-in again.",
-      abort() {},
+      error: "Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.",
+      abort: () => {},
     };
   }
   const controller = new AbortController();
-  const state: LocalBrowserLoginState = { abort: () => controller.abort() };
+  let exited: Promise<void> | undefined;
+  const state: LocalBrowserLoginState = { abort: () => {
+    controller.abort();
+    const refused = new Promise<never>((_resolve, reject) => { child?.once("error", (error) => { if (child?.pid) reject(error); }); });
+    child?.kill("SIGTERM");
+    return exited && Promise.race([exited, refused]);
+  } };
   const args = provider === "anthropic" ? ["setup-token"] : ["login", "--device-auth"];
   let child: ChildProcessWithoutNullStreams | null = null;
   const driver = {
@@ -98,6 +110,8 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       };
       return new Promise((resolve, reject) => {
         child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+        const running = child;
+        exited = new Promise<void>((settled) => { running.once("close", () => settled()); });
         child.stdout.on("data", (bytes: Buffer) => onData(bytes.toString("utf8")));
         // Provider output may contain secrets. Never log or retain stderr.
         child.stderr.resume();

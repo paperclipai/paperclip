@@ -3033,6 +3033,33 @@ describe("TaskChatThread runtime transcript selection", () => {
   );
 
   it.each(["legacy", "native"] as const)(
+    "hides a superseded chat completion turn (%s)",
+    (runtimeMode) => {
+      renderThread({
+        comments: [],
+        onAdd: async () => {},
+        linkedRuns: [
+          {
+            runId: "superseded-completion-turn",
+            runtimeMode,
+            status: "cancelled",
+            errorCode: "chat_completion_superseded",
+            startedAt: "2026-09-07T18:00:00.500Z",
+            agentId: "agent-1",
+            agentName: "Runner",
+            adapterType: "paperclip_runner",
+            createdAt: "2026-09-07T18:00:00.000Z",
+            finishedAt: "2026-09-07T18:00:01.000Z",
+          },
+        ],
+      });
+      expect(container.textContent).not.toContain("retry this message");
+      expect(container.textContent).not.toContain("Run cancelled");
+      expect(container.textContent).not.toContain("Stopped");
+    },
+  );
+
+  it.each(["legacy", "native"] as const)(
     "keeps a cancellation visible when the %s run had already started",
     (runtimeMode) => {
       renderThread({
@@ -6699,4 +6726,288 @@ it("keeps each consecutive native runner turn's progress commentary on its own r
   expect(firstCommentEl?.textContent).not.toContain("I'll check the latest saved result for PAP-7268.");
   expect(secondCommentEl?.textContent).toContain("I'll check the latest saved result for PAP-7268.");
   expect(secondCommentEl?.textContent).not.toContain("I'll check the setup task's final notes.");
+});
+
+describe("fast-response causal ordering and queued-tray visibility", () => {
+  const ponytail = { id: "agent-ponytail", name: "Ponytail", urlKey: "ponytail", icon: null } as unknown as Agent;
+
+  it("keeps fast-response receipts directly after their source comment and ahead of the run turn even when the source comment anchors later at run start or drains after a previous turn", () => {
+    nativeTranscriptState.transcriptByRun.set("run-spell", [
+      assistantEntry("2026-12-05T18:58:25.000Z", "Checking the letters so far.", "progress"),
+    ]);
+
+    renderThread({
+      issueId: "bot-13",
+      agentMap: new Map([[ponytail.id, ponytail]]),
+      linkedRuns: [
+        {
+          runId: "run-spell",
+          runtimeMode: "native",
+          status: "succeeded",
+          agentId: ponytail.id,
+          agentName: "Ponytail",
+          adapterType: "paperclip_runner",
+          createdAt: "2026-12-05T18:58:11.000Z",
+          startedAt: "2026-12-05T18:58:18.000Z",
+          finishedAt: "2026-12-05T18:59:56.000Z",
+          execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
+        },
+      ],
+      comments: [
+        // User asked "what's that spell??" at 18:58:10, fast response landed at 18:58:10.5,
+        // run started 8s later at 18:58:18 (re-anchoring the user comment to 18:58:18).
+        {
+          id: "spell-fr",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          origin: "fast_response",
+          fastResponseRequestId: "fr-req-1",
+          fastResponseSourceCommentId: "spell",
+          body: "Got it—I'll check what the letters spell.",
+          presentation: null,
+          metadata: null,
+          createdAt: new Date("2026-12-05T18:58:10.500Z"),
+          updatedAt: new Date("2026-12-05T18:58:10.500Z"),
+        },
+        {
+          id: "spell",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "user",
+          authorAgentId: null,
+          authorUserId: "user-1",
+          body: "what's that spell??",
+          presentation: null,
+          metadata: null,
+          conversationAnchorAt: "2026-12-05T18:58:18.000Z",
+          conversationAnchorSequence: 0,
+          createdAt: new Date("2026-12-05T18:58:10.300Z"),
+          updatedAt: new Date("2026-12-05T18:58:10.300Z"),
+        },
+        // Historically persisted fast response for queued "make me a cheer" landed at 18:59:14,
+        // BEFORE Ponytail replied "AB." at 18:59:56 and BEFORE "make me a cheer" drained at 18:59:57.
+        {
+          id: "cheer-fr",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          origin: "fast_response",
+          fastResponseRequestId: "fr-req-2",
+          fastResponseSourceCommentId: "cheer",
+          body: "Got it—I'll put together a cheer.",
+          presentation: null,
+          metadata: null,
+          createdAt: new Date("2026-12-05T18:59:14.000Z"),
+          updatedAt: new Date("2026-12-05T18:59:14.000Z"),
+        },
+        {
+          id: "ab-reply",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          body: "AB.",
+          presentation: null,
+          metadata: null,
+          runId: "run-spell",
+          createdByRunId: "run-spell",
+          createdAt: new Date("2026-12-05T18:59:56.000Z"),
+          updatedAt: new Date("2026-12-05T18:59:56.000Z"),
+        },
+        {
+          id: "cheer",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "user",
+          authorAgentId: null,
+          authorUserId: "user-1",
+          body: "make me a cheer",
+          presentation: null,
+          metadata: null,
+          conversationAnchorAt: "2026-12-05T18:59:57.000Z",
+          conversationAnchorSequence: 0,
+          createdAt: new Date("2026-12-05T18:59:13.800Z"),
+          updatedAt: new Date("2026-12-05T18:59:13.800Z"),
+        },
+        {
+          id: "cheer-reply",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          body: "Give me an A! Give me a B! Go AB!",
+          presentation: null,
+          metadata: null,
+          runId: "run-cheer",
+          createdByRunId: "run-cheer",
+          createdAt: new Date("2026-12-05T19:00:18.000Z"),
+          updatedAt: new Date("2026-12-05T19:00:18.000Z"),
+        },
+      ],
+      onAdd: async () => {},
+    });
+
+    const renderedIds = Array.from(container.querySelectorAll('[id^="comment-"]')).map((el) => el.id);
+    expect(renderedIds).toEqual([
+      "comment-spell",
+      "comment-spell-fr",
+      "comment-ab-reply",
+      "comment-cheer",
+      "comment-cheer-fr",
+      "comment-cheer-reply",
+    ]);
+    const text = container.textContent ?? "";
+    expect(text.indexOf("what's that spell??")).toBeLessThan(
+      text.indexOf("Got it—I'll check what the letters spell."),
+    );
+    expect(text.indexOf("Got it—I'll check what the letters spell.")).toBeLessThan(
+      text.indexOf("Checking the letters so far."),
+    );
+  });
+
+  it("hides a fast response whose source comment is currently queued in the bottom tray or deleted, while keeping receipts whose older source comment is paged out and keeping initial-task receipts below the brief", () => {
+    const queuedComment = {
+      id: "queued-cheer",
+      companyId: "company-1",
+      issueId: "bot-13",
+      authorType: "user" as const,
+      authorAgentId: null,
+      authorUserId: "user-1",
+      body: "make me a cheer",
+      presentation: null,
+      metadata: null,
+      createdAt: new Date("2026-12-05T18:59:13.800Z"),
+      updatedAt: new Date("2026-12-05T18:59:13.800Z"),
+    };
+    const queuedCommentQueue: IssueQueuedCommentQueue = {
+      issueId: "bot-13",
+      queueId: "wake-1",
+      state: "deferred",
+      targetRunId: "run-active",
+      revision: "rev-1",
+      protocol: "paperclip_runner_v1",
+      steeringDisposition: "available",
+      entries: [
+        {
+          position: 0,
+          canEdit: true,
+          canDiscard: true,
+          comment: queuedComment,
+        },
+      ],
+    };
+
+    renderThread({
+      issueId: "bot-13",
+      issueBrief: {
+        description: "Provide the letter A",
+        author: "human",
+        authorName: "User",
+        createdAt: "2026-12-05T18:47:47.000Z",
+        onSave: () => {},
+      },
+      agentMap: new Map([[ponytail.id, ponytail]]),
+      queuedCommentQueue,
+      comments: [
+        {
+          id: "initial-fr",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          origin: "fast_response",
+          fastResponseRequestId: "fr-req-init",
+          fastResponseSourceCommentId: null,
+          body: "Got it—I'll provide the letter A.",
+          presentation: null,
+          metadata: null,
+          createdAt: new Date("2026-12-05T18:47:48.000Z"),
+          updatedAt: new Date("2026-12-05T18:47:48.000Z"),
+        },
+        {
+          id: "paged-out-source-fr",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          origin: "fast_response",
+          fastResponseRequestId: "fr-req-old",
+          fastResponseSourceCommentId: "not-in-page",
+          body: "Got it—I'll provide the letter B.",
+          presentation: null,
+          metadata: null,
+          createdAt: new Date("2026-12-05T18:54:08.000Z"),
+          updatedAt: new Date("2026-12-05T18:54:08.000Z"),
+        },
+        {
+          id: "deleted-source",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "user",
+          authorAgentId: null,
+          authorUserId: "user-1",
+          body: "",
+          presentation: null,
+          metadata: null,
+          deletedAt: new Date("2026-12-05T18:56:00.000Z"),
+          createdAt: new Date("2026-12-05T18:55:00.000Z"),
+          updatedAt: new Date("2026-12-05T18:56:00.000Z"),
+        },
+        {
+          id: "deleted-source-fr",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          origin: "fast_response",
+          fastResponseRequestId: "fr-req-del",
+          fastResponseSourceCommentId: "deleted-source",
+          body: "Got it—I'll handle the deleted request.",
+          presentation: null,
+          metadata: null,
+          createdAt: new Date("2026-12-05T18:55:01.000Z"),
+          updatedAt: new Date("2026-12-05T18:55:01.000Z"),
+        },
+        queuedComment,
+        {
+          id: "queued-cheer-fr",
+          companyId: "company-1",
+          issueId: "bot-13",
+          authorType: "agent",
+          authorAgentId: ponytail.id,
+          authorUserId: null,
+          origin: "fast_response",
+          fastResponseRequestId: "fr-req-queued",
+          fastResponseSourceCommentId: "queued-cheer",
+          body: "Sure thing, I'll write a cheer.",
+          presentation: null,
+          metadata: null,
+          createdAt: new Date("2026-12-05T18:59:14.000Z"),
+          updatedAt: new Date("2026-12-05T18:59:14.000Z"),
+        },
+      ],
+      onAdd: async () => {},
+    });
+
+    const renderedIds = Array.from(container.querySelectorAll('[id^="comment-"]')).map((el) => el.id);
+    expect(renderedIds).toEqual(["comment-initial-fr", "comment-paged-out-source-fr"]);
+    expect(container.querySelector("#comment-queued-cheer-fr")).toBeNull();
+    expect(container.querySelector("#comment-deleted-source-fr")).toBeNull();
+
+    const text = container.textContent ?? "";
+    expect(text.indexOf("Provide the letter A")).toBeGreaterThan(-1);
+    expect(text.indexOf("Got it—I'll provide the letter A.")).toBeGreaterThan(
+      text.indexOf("Provide the letter A"),
+    );
+  });
 });
