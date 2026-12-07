@@ -390,6 +390,21 @@ describe("kosa8 sandbox provider plugin", () => {
     expect(calls("POST", /\/exec$/).some((call) => (call.body?.env as string[] | undefined)?.[0]?.startsWith("PAPERCLIP_K8_CHUNK="))).toBe(true);
   });
 
+  it("removes uploaded inputs when the buffered fallback is rejected", async () => {
+    const lease = await acquire();
+    fake.override = (call) => {
+      if (call.body?.background) return json(501, { error: "not_available", message: "background commands are not available on this sandbox's host yet" });
+      if ((call.body?.cmd as string[] | undefined)?.[3] === "k8run") return json(502, { error: "host_failed", message: "fallback broke" });
+      return null;
+    };
+    await expect(execute(lease, { args: ["-c", "cat >/dev/null"], stdin: "y".repeat(200_000), timeoutMs: 120_000 })).rejects.toThrow(/fallback broke/);
+    fake.override = null;
+    const run = calls("POST", /\/exec$/).find((call) => (call.body?.cmd as string[] | undefined)?.[3] === "k8run")!;
+    const runDir = (run.body!.cmd as string[])[4]!;
+    const check = await execute(lease, { args: ["-c", 'test -e "$1" && echo left || echo gone', "check", runDir], timeoutMs: 20_000 });
+    expect(check.stdout).toBe("gone\n");
+  });
+
   it("retries a background start without timeout_s when the host cannot stop background commands", async () => {
     const lease = await acquire();
     fake.override = (call) =>

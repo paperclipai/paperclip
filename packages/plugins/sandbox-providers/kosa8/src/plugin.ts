@@ -677,9 +677,15 @@ async function runBuffered(
   try {
     answer = await bufferedExec(config, id, cmd, { env, timeoutS: Math.max(1, Math.ceil(timeoutMs / 1000)) });
   } catch (error) {
-    if (!isExecTimeout(error)) throw error;
-    await cleanupRun(config, id, dir);
-    return timedOutResult(error);
+    if (isExecTimeout(error)) {
+      await cleanupRun(config, id, dir);
+      return timedOutResult(error);
+    }
+    // kosa8 answered with an error, so no output is coming back: remove the staged inputs, which would
+    // otherwise survive sleep on a reused sandbox. A transport failure leaves the outcome unknown and the
+    // directory in place for a command that may still be running.
+    if (error instanceof Kosa8ApiError) await cleanupRun(config, id, dir);
+    throw error;
   } finally {
     tracked.delete(dir);
   }
