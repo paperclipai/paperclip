@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
-import { connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -165,6 +165,14 @@ export async function agentProviderLimitCooldown(db: Db, input: {
 }): Promise<AgentProviderLimitCooldown | null> {
   if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
   const now = input.now.getTime();
+  const [agent] = await db.select({ adapterType: agents.adapterType }).from(agents)
+    .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+  const [currentRun] = input.runId ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))) : [];
+  const dispatch = currentRun?.profile?.adapterDispatch;
+  const savedAdapter = dispatch && typeof dispatch === "object" && "adapterType" in dispatch ? dispatch.adapterType : null;
+  const adapterType = typeof savedAdapter === "string" ? savedAdapter : agent?.adapterType;
+  const recordedAdapter = sql<string | null>`${heartbeatRuns.runnerProfileJson} -> 'adapterDispatch' ->> 'adapterType'`;
   let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
   const rows = await db
     .select({
@@ -180,6 +188,8 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId),
+      // Legacy rows without a dispatch identity keep their existing behavior.
+      ...(adapterType ? [or(sql`${recordedAdapter} is null`, eq(recordedAdapter, adapterType))] : []),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       ...credentialEvidenceFilter(input.credential),
