@@ -130,3 +130,25 @@ describe("instanceSettingsService operator setting defaults", () => {
     expect(persistedGeneral.feedbackDataSharingPreference).toBe("not_allowed");
   });
 });
+
+describe("instanceSettingsService automatic default assignee", () => {
+  it("preserves automatic assignment for settings stored before the option existed", async () => {
+    const { db } = stubDb(settingsRow({ censorUsernameInLogs: true }));
+    const svc = instanceSettingsService(db, { runtimeEnv: {} });
+    expect(await svc.getGeneral()).toMatchObject({ automaticDefaultAssignee: true });
+  });
+
+  it("persists an explicit opt-out through unrelated general settings updates", async () => {
+    const { db, persistedSets } = stubDb(settingsRow({}));
+    const svc = instanceSettingsService(db, { runtimeEnv: {} });
+    const updated = await svc.updateGeneral({ automaticDefaultAssignee: false });
+    expect(updated.general.automaticDefaultAssignee).toBe(false);
+    expect(persistedSets[0]?.general).toMatchObject({ automaticDefaultAssignee: false });
+
+    const reread = stubDb(settingsRow(persistedSets[0]!.general as Record<string, unknown>));
+    const rereadSvc = instanceSettingsService(reread.db, { runtimeEnv: {} });
+    expect(await rereadSvc.getGeneral()).toMatchObject({ automaticDefaultAssignee: false });
+    const unrelated = await rereadSvc.updateGeneral({ censorUsernameInLogs: true });
+    expect(unrelated.general.automaticDefaultAssignee).toBe(false);
+  });
+});
