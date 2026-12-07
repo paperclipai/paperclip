@@ -248,6 +248,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     redactionValuesForRun: async (companyId: string, runId: string) => valuesForRuns(await db
       .select({ contextSnapshot: registrySnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))),
+    redactionValuesForIssue: (companyId: string, issueId: string) => valuesForIssue(companyId, issueId),
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
     prepareRedactorForRuns,

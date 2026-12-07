@@ -7,6 +7,7 @@ import { setIssueTitleSchema, type SetIssueTitle } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { persistActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { issueReferenceService } from "./issue-references.js";
+import { secretSafeTaskTitle } from "./task-title-secrets.js";
 
 type TitleActor = Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId">;
 type TitleResult = { id: string; title: string; titleNeedsGeneration: boolean; changed: boolean };
@@ -26,7 +27,7 @@ export async function setIssueTitle(
   actor: TitleActor,
   options?: { receiptOnly: true },
 ): Promise<TitleMutationResult | null> {
-  const { title, onlyIfProvisional, idempotencyKey } = setIssueTitleSchema.parse(input);
+  const { title: requestedTitle, onlyIfProvisional, idempotencyKey } = setIssueTitleSchema.parse(input);
   const predicate = and(eq(issues.id, issueId), eq(issues.companyId, companyId));
   const [issue] = await tx.select().from(issues).where(predicate).for("update");
   if (!issue) throw notFound("Task not found");
@@ -49,6 +50,7 @@ export async function setIssueTitle(
     }
     authorizedRun = run;
   }
+  const title = await secretSafeTaskTitle(tx, { companyId, issueId, title: requestedTitle, runIds: [actor.runId] });
   if (idempotencyKey && !authorizedRun) throw badRequest("Title retry keys require an authenticated agent run");
   const receipts = (authorizedRun?.resultJson?.taskTitleReceipts ?? {}) as Record<string, TitleReceipt>;
   const receiptKey = idempotencyKey ? `title:${idempotencyKey}` : null;
