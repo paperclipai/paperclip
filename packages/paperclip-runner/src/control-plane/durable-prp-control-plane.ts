@@ -220,6 +220,7 @@ interface StoredCoreState {
   tickets: Record<string, BootstrapTicketRecord>;
   leases: Record<string, ConnectionLeaseRecord>;
   commands: DurableRecoveryCoreCommand[];
+  compactedThroughControllerSeq?: number;
   committedEvents: DurableRecoveryCommittedEvent[];
   ackedSourceSeq: number;
   connectionCount: number;
@@ -656,6 +657,7 @@ function isUnclaimedBootstrapState(state: StoredCoreState, expected: DurableReco
       || canonicalJson(history.originIdentity) !== canonicalJson(expected)
       || history.credentialsIssued !== 0 || history.adopted !== false
       || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
+      || state.compactedThroughControllerSeq !== undefined
       || state.connectionCount !== 0 || state.ackedSourceSeq !== 0 || state.committedEvents.length !== 0
       || state.freshBootstraps !== 0 || Object.keys(state.tickets).length !== 0
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
@@ -689,6 +691,7 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || canonicalJson(history.originIdentity) !== canonicalJson(state.identity)
       || history.adopted !== false
       || state.warmTransition || state.completedWarmTransition || state.stagedRunAttachment
+      || state.compactedThroughControllerSeq !== undefined
       || state.connectionCount !== 0 || state.ackedSourceSeq !== 0 || state.committedEvents.length !== 0
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
@@ -1045,6 +1048,120 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function semanticInputCommandId(
+  event: DurableRecoveryCommittedEvent,
+  runId: string,
+): string | null {
+  if (
+    event.eventType !== "semantic_tool.input" &&
+    event.eventType !== "mcp_app.tool_input"
+  ) {
+    return null;
+  }
+  const envelope = event.envelope;
+  const body =
+    isRecord(envelope.payload) && isRecord(envelope.payload.payload)
+      ? envelope.payload.payload
+      : {};
+  const semantic = isRecord(body.semantic_tool) ? body.semantic_tool : {};
+  if (typeof semantic.callId !== "string") return null;
+  return `command_tool_${createHash("sha256").update(`${runId}\0${semantic.callId}`).digest("hex").slice(0, 32)}`;
+}
+
+function commandEvictionPlan(
+  state: StoredCoreState,
+  targetLength: number,
+): {
+  commandIndices: number[];
+  eventIndices: number[];
+  highestEvictedSeq: number;
+} | null {
+  const needed = state.commands.length - targetLength;
+  if (needed <= 0) {
+    return { commandIndices: [], eventIndices: [], highestEvictedSeq: 0 };
+  }
+  const firstPending = state.commands.findIndex(
+    (command) => command.status === "pending",
+  );
+  const scanLimit = firstPending < 0 ? state.commands.length : firstPending;
+  if (scanLimit < needed) return null;
+
+  const latestRunAttach = state.commands.findLast(
+    (command) => command.type === "run.attach",
+  );
+  const latestCompletedTurnStart = state.commands.findLast(
+    (command) => command.type === "turn.start" && command.status === "completed",
+  );
+  const protectedCommandIds = new Set<string>();
+  if (latestRunAttach) protectedCommandIds.add(latestRunAttach.commandId);
+  if (latestCompletedTurnStart) {
+    protectedCommandIds.add(latestCompletedTurnStart.commandId);
+  }
+  if (state.stagedRunAttachment?.commandId) {
+    protectedCommandIds.add(state.stagedRunAttachment.commandId);
+  }
+  if (state.warmTransition?.command.commandId) {
+    protectedCommandIds.add(state.warmTransition.command.commandId);
+  }
+
+  let pairedInputIndicesByCommandId: Map<string, number[]> | null = null;
+  const getPairedInputIndices = (commandId: string): number[] => {
+    if (pairedInputIndicesByCommandId === null) {
+      pairedInputIndicesByCommandId = new Map();
+      for (let eventIndex = 0; eventIndex < state.committedEvents.length; eventIndex += 1) {
+        const derivedId = semanticInputCommandId(
+          state.committedEvents[eventIndex]!,
+          state.identity.runId,
+        );
+        if (derivedId === null) continue;
+        const list = pairedInputIndicesByCommandId.get(derivedId);
+        if (list) list.push(eventIndex);
+        else pairedInputIndicesByCommandId.set(derivedId, [eventIndex]);
+      }
+    }
+    return pairedInputIndicesByCommandId.get(commandId) ?? [];
+  };
+
+  const commandIndices: number[] = [];
+  const eventIndexSet = new Set<number>();
+  let highestEvictedSeq = 0;
+
+  for (let index = 0; index < scanLimit && commandIndices.length < needed; index += 1) {
+    const command = state.commands[index]!;
+    if (
+      command.status === "pending" ||
+      isIndeterminateCommandResult(command) ||
+      retirementCommandTypes.has(command.type) ||
+      protectedCommandIds.has(command.commandId)
+    ) {
+      continue;
+    }
+    if (command.type === "semantic_tool.result") {
+      if (command.status !== "completed") continue;
+      const pairedEvents = getPairedInputIndices(command.commandId);
+      if (
+        pairedEvents.some((eventIndex) =>
+          unsettledSemanticInput(state.committedEvents[eventIndex]!, state),
+        )
+      ) {
+        continue;
+      }
+      for (const eventIndex of pairedEvents) eventIndexSet.add(eventIndex);
+    }
+    commandIndices.push(index);
+    if (command.controllerSeq > highestEvictedSeq) {
+      highestEvictedSeq = command.controllerSeq;
+    }
+  }
+
+  if (commandIndices.length < needed) return null;
+  return {
+    commandIndices,
+    eventIndices: [...eventIndexSet].sort((left, right) => right - left),
+    highestEvictedSeq,
+  };
+}
+
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
   state: Pick<StoredCoreState, "identity" | "commands">,
@@ -1206,6 +1323,7 @@ function isStoredCoreState(
   if (!isRecord(value)) return false;
   const commands = value.commands;
   const events = value.committedEvents;
+  const compactedThrough = value.compactedThroughControllerSeq;
   if (
     (value.schema !== coreStateSchema && value.schema !== legacyCoreStateSchema &&
       value.schema !== transitionCoreStateSchema && value.schema !== stagedCoreStateSchema) ||
@@ -1215,6 +1333,8 @@ function isStoredCoreState(
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
     commands.length > maxJournalCommands ||
+    (compactedThrough !== undefined &&
+      (!Number.isSafeInteger(compactedThrough) || (compactedThrough as number) <= 0)) ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -1299,7 +1419,15 @@ function isStoredCoreState(
         typeof command.commandId === "string" &&
         stableIdPattern.test(command.commandId) &&
         command.commandId.length <= 160 &&
-        command.controllerSeq === index + 1 &&
+        Number.isSafeInteger(command.controllerSeq) &&
+        (command.controllerSeq as number) > 0 &&
+        (compactedThrough === undefined
+          ? command.controllerSeq === index + 1
+          : (index === 0 ||
+              (command.controllerSeq as number) >
+                ((commands[index - 1] as Record<string, unknown>).controllerSeq as number)) &&
+            (command.status !== "pending" ||
+              (command.controllerSeq as number) > (compactedThrough as number))) &&
         typeof command.type === "string" &&
         commandTypes.has(command.type) &&
         typeof command.issuedAt === "string" &&
@@ -2803,6 +2931,7 @@ export class DurablePrpControlPlane {
           ? null
           : structuredClone(runAttachTemplate),
     });
+    delete this.#store.state.compactedThroughControllerSeq;
     this.#identity = structuredClone(identity);
     this.#store.save();
   }
@@ -2833,7 +2962,11 @@ export class DurablePrpControlPlane {
     if (kept.length === suffix.length) return [];
     const withdrawn = suffix.filter((command) => this.#isTerminalLifecycleCommand(command));
     for (const command of withdrawn) delete this.#store.state.commandDeliveryCounts[command.commandId];
-    kept.forEach((command, index) => { command.controllerSeq = firstPending + index + 1; });
+    const baseSeq = Math.max(
+      this.#store.state.compactedThroughControllerSeq ?? 0,
+      firstPending > 0 ? commands[firstPending - 1]!.controllerSeq : 0,
+    );
+    kept.forEach((command, index) => { command.controllerSeq = baseSeq + index + 1; });
     commands.splice(firstPending, suffix.length, ...kept);
     this.#store.save();
     return withdrawn.map((command) => command.type);
@@ -3143,7 +3276,11 @@ export class DurablePrpControlPlane {
         return existing;
       }
     }
-    const controllerSeq = this.#store.state.commands.length + 1;
+    const controllerSeq =
+      Math.max(
+        this.#store.state.compactedThroughControllerSeq ?? 0,
+        this.#store.state.commands.at(-1)?.controllerSeq ?? 0,
+      ) + 1;
     const sequenceId = `command_prp_${controllerSeq.toString().padStart(8, "0")}`;
     let generatedId = sequenceId;
     for (let reuse = 1; this.#store.state.commands.some((candidate) => candidate.commandId === generatedId); reuse += 1) {
@@ -3165,11 +3302,30 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    const journalLength = this.#store.state.commands.length;
-    if (journalLength >= maxJournalCommands || (journalLength >= maxCommands && !retirementCommandTypes.has(type)))
-      throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
+    const commandLimit = retirementCommandTypes.has(type)
+      ? maxJournalCommands
+      : maxCommands;
+    if (this.#store.state.commands.length >= commandLimit) {
+      const plan = commandEvictionPlan(this.#store.state, commandLimit - 1);
+      if (plan === null) {
+        throw new CommandJournalLimitError("command_journal_full");
+      }
+      for (let index = plan.commandIndices.length - 1; index >= 0; index -= 1) {
+        const [evicted] = this.#store.state.commands.splice(plan.commandIndices[index]!, 1);
+        if (evicted) delete this.#store.state.commandDeliveryCounts[evicted.commandId];
+      }
+      for (const eventIndex of plan.eventIndices) {
+        this.#store.state.committedEvents.splice(eventIndex, 1);
+      }
+      if (plan.highestEvictedSeq > 0) {
+        this.#store.state.compactedThroughControllerSeq = Math.max(
+          this.#store.state.compactedThroughControllerSeq ?? 0,
+          plan.highestEvictedSeq,
+        );
+      }
+    }
     this.#store.state.commands.push(command);
     if (staged && !retireStaged && type === "run.attach") {
       const { runAttachTemplate: _template, ...descriptor } = staged;
