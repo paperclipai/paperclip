@@ -206,7 +206,7 @@ function claudeWindowFromBucket(
   type: string,
   bucket: Obj,
   rateLimitType: string | null,
-  topLevel: Pick<Obj, "status" | "resetsAt">,
+  topLevel: Obj,
 ): ProviderRateLimitWindow | null {
   const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
   const useTopLevel = rateLimitType === type;
