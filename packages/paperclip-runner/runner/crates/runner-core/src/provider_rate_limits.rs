@@ -136,9 +136,9 @@ fn merge(previous: Option<&Value>, mut next: Value) -> Value {
             let incoming_reset = merged["resetsAt"].as_str();
             let prior_reset = prior["resetsAt"].as_str();
             let reset_advanced = incoming_reset.is_some_and(|incoming| {
-                prior_reset
-                    .and_then(iso_epoch)
-                    .map_or(true, |prior_at| iso_epoch(incoming).is_some_and(|next_at| next_at > prior_at))
+                prior_reset.and_then(iso_epoch).map_or(true, |prior_at| {
+                    iso_epoch(incoming).is_some_and(|next_at| next_at > prior_at)
+                })
             });
             if merged["usedPercent"].is_null() {
                 if !reset_advanced {
@@ -250,7 +250,21 @@ fn claude_status(value: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-fn claude_utilization_percent(utilization: Option<f64>, status: Option<&'static str>) -> Value {
+fn claude_legacy_utilization_percent(
+    utilization: Option<f64>,
+    status: Option<&'static str>,
+) -> Value {
+    match (status, utilization) {
+        (Some("rejected"), None) => json!(100.0),
+        (_, Some(value)) => percent(Some(value * 100.0)),
+        _ => Value::Null,
+    }
+}
+
+fn claude_bucket_utilization_percent(
+    utilization: Option<f64>,
+    status: Option<&'static str>,
+) -> Value {
     match (status, utilization) {
         (Some("rejected"), None) => json!(100.0),
         (_, Some(value)) => percent(Some(if value <= 1.0 { value * 100.0 } else { value })),
@@ -274,24 +288,42 @@ fn claude_window_labels(kind: &str) -> (String, String, Option<i64>) {
     }
 }
 
-fn claude_window_from_bucket(kind: &str, bucket: &Map<String, Value>) -> Value {
+fn claude_window_from_bucket(
+    kind: &str,
+    bucket: &Map<String, Value>,
+    rate_limit_type: Option<&str>,
+    top_status: Option<&Value>,
+    top_resets_at: Option<&Value>,
+) -> Value {
     let (label, short, minutes) = claude_window_labels(kind);
-    let status = claude_status(bucket.get("status"));
+    let use_top = rate_limit_type == Some(kind);
+    let status =
+        claude_status(
+            bucket
+                .get("status")
+                .or_else(|| if use_top { top_status } else { None }),
+        );
     let utilization = finite(bucket.get("utilization"));
-    let used_percent = claude_utilization_percent(utilization, status);
+    let used_percent = claude_bucket_utilization_percent(utilization, status);
+    let resets_at = bucket
+        .get("resetsAt")
+        .or_else(|| if use_top { top_resets_at } else { None });
     json!({
         "id": format!("claude.{kind}"),
         "label": label,
         "shortLabel": short,
         "windowMinutes": minutes,
         "usedPercent": used_percent,
-        "resetsAt": epoch_seconds_iso(bucket.get("resetsAt")),
+        "resetsAt": epoch_seconds_iso(resets_at),
         "status": status,
     })
 }
 
 pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Value> {
     let info = info.as_object()?;
+    let rate_limit_type = bounded(info.get("rateLimitType"), 64);
+    let top_status = info.get("status");
+    let top_resets_at = info.get("resetsAt");
     let mut windows: Vec<Value> = info
         .get("unifiedWindows")
         .and_then(Value::as_object)
@@ -299,9 +331,15 @@ pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Val
             unified
                 .iter()
                 .filter_map(|(kind, bucket)| {
-                    bucket
-                        .as_object()
-                        .map(|bucket| claude_window_from_bucket(kind, bucket))
+                    bucket.as_object().map(|bucket| {
+                        claude_window_from_bucket(
+                            kind,
+                            bucket,
+                            rate_limit_type.as_deref(),
+                            top_status,
+                            top_resets_at,
+                        )
+                    })
                 })
                 .collect()
         })
@@ -316,23 +354,24 @@ pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Val
             "label": label,
             "shortLabel": short,
             "windowMinutes": minutes,
-            "usedPercent": claude_utilization_percent(utilization, status),
+            "usedPercent": claude_legacy_utilization_percent(utilization, status),
             "resetsAt": epoch_seconds_iso(info.get("resetsAt")),
             "status": status,
         }));
-    } else if let Some(kind) = bounded(info.get("rateLimitType"), 64) {
+    } else if let Some(kind) = rate_limit_type {
         let id = format!("claude.{kind}");
         if !windows.iter().any(|window| window["id"] == id) {
             let (label, short, minutes) = claude_window_labels(&kind);
             let status = claude_status(info.get("status"));
             let utilization = finite(info.get("utilization"));
-            if utilization.is_some() || status == Some("rejected") || info.contains_key("resetsAt") {
+            if utilization.is_some() || status == Some("rejected") || info.contains_key("resetsAt")
+            {
                 windows.push(json!({
                     "id": id,
                     "label": label,
                     "shortLabel": short,
                     "windowMinutes": minutes,
-                    "usedPercent": claude_utilization_percent(utilization, status),
+                    "usedPercent": claude_legacy_utilization_percent(utilization, status),
                     "resetsAt": epoch_seconds_iso(info.get("resetsAt")),
                     "status": status,
                 }));
@@ -515,10 +554,7 @@ mod tests {
         .unwrap();
         assert!(second["windows"][0]["usedPercent"].is_null());
         assert_eq!(second["windows"][0]["windowMinutes"], 300);
-        assert_eq!(
-            second["windows"][0]["resetsAt"],
-            "2026-11-05T16:40:00Z"
-        );
+        assert_eq!(second["windows"][0]["resetsAt"], "2026-11-05T16:40:00Z");
     }
 
     #[test]
@@ -568,6 +604,53 @@ mod tests {
         assert_eq!(snapshot["windows"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["windows"][0]["usedPercent"], 56.0);
         assert_eq!(snapshot["windows"][1]["usedPercent"], 32.0);
+    }
+
+    #[test]
+    fn claude_snapshot_applies_top_level_status_to_matching_unified_window() {
+        let rejected = claude_rate_limit_snapshot(
+            &json!({
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "resetsAt": RESETS,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.9},
+                    "seven_day": {"utilization": 0.2, "status": "allowed"},
+                }
+            }),
+            T0,
+        )
+        .unwrap();
+        assert_eq!(rejected["windows"][0]["status"], "rejected");
+        assert_eq!(rejected["limitReached"]["windowId"], "claude.five_hour");
+
+        let prior = claude_rate_limit_snapshot(
+            &json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": RESETS}),
+            T0,
+        )
+        .unwrap();
+        let recovered = claude_rate_limit_snapshot(
+            &json!({
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "unifiedWindows": {"five_hour": {"utilization": 0.42}}
+            }),
+            T0,
+        )
+        .unwrap();
+        let merged = merge(Some(&prior), recovered);
+        assert_eq!(merged["windows"][0]["status"], "allowed");
+        assert!(merged["limitReached"].is_null());
+    }
+
+    #[test]
+    fn claude_legacy_over_quota_utilization_is_scaled_as_fraction() {
+        let snapshot = claude_rate_limit_snapshot(
+            &json!({"status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 1.2, "resetsAt": RESETS}),
+            T0,
+        )
+        .unwrap();
+        assert_eq!(snapshot["windows"][0]["usedPercent"], 120.0);
     }
 
     #[test]

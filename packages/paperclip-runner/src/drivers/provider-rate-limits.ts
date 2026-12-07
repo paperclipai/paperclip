@@ -184,7 +184,16 @@ function claudeRateLimitStatus(raw: unknown): ProviderRateLimitWindow["status"] 
   return rawStatus === "allowed" ? "allowed" : rawStatus === "allowed_warning" ? "warning" : rawStatus === "rejected" ? "rejected" : null;
 }
 
-function claudeUtilizationPercent(
+function claudeLegacyUtilizationPercent(
+  utilization: number | null,
+  status: ProviderRateLimitWindow["status"],
+): number | null {
+  if (status === "rejected" && utilization === null) return 100;
+  if (utilization === null) return null;
+  return percent(utilization * 100);
+}
+
+function claudeBucketUtilizationPercent(
   utilization: number | null,
   status: ProviderRateLimitWindow["status"],
 ): number | null {
@@ -193,17 +202,26 @@ function claudeUtilizationPercent(
   return percent(utilization <= 1 ? utilization * 100 : utilization);
 }
 
-function claudeWindowFromBucket(type: string, bucket: Obj): ProviderRateLimitWindow | null {
+function claudeWindowFromBucket(
+  type: string,
+  bucket: Obj,
+  rateLimitType: string | null,
+  topLevel: Pick<Obj, "status" | "resetsAt">,
+): ProviderRateLimitWindow | null {
   const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
-  const status = claudeRateLimitStatus(bucket.status);
+  const useTopLevel = rateLimitType === type;
+  const status = claudeRateLimitStatus(
+    bucket.status !== undefined ? bucket.status : useTopLevel ? topLevel.status : undefined,
+  );
   const utilization = num(bucket.utilization);
+  const resetsAtRaw = bucket.resetsAt !== undefined ? bucket.resetsAt : useTopLevel ? topLevel.resetsAt : undefined;
   return {
     id: `claude.${type}`,
     label: known.label,
     shortLabel: known.shortLabel,
     windowMinutes: known.minutes,
-    usedPercent: claudeUtilizationPercent(utilization, status),
-    resetsAt: epochSecondsIso(bucket.resetsAt),
+    usedPercent: claudeBucketUtilizationPercent(utilization, status),
+    resetsAt: epochSecondsIso(resetsAtRaw),
     status,
   };
 }
@@ -217,12 +235,13 @@ export function claudeRateLimitSnapshot(
   const info = obj(obj(meta)?.["_claude/rateLimit"]);
   if (!info) return null;
   const unified = obj(info.unifiedWindows);
+  const rateLimitType = str(info.rateLimitType);
   const windows: ProviderRateLimitWindow[] = [];
   if (unified) {
     for (const [type, raw] of Object.entries(unified)) {
       const bucket = obj(raw);
       if (!bucket) continue;
-      const window = claudeWindowFromBucket(type, bucket);
+      const window = claudeWindowFromBucket(type, bucket, rateLimitType, info);
       if (window) windows.push(window);
     }
   }
@@ -236,7 +255,7 @@ export function claudeRateLimitSnapshot(
       label: known.label,
       shortLabel: known.shortLabel,
       windowMinutes: known.minutes,
-      usedPercent: claudeUtilizationPercent(utilization, status),
+      usedPercent: claudeLegacyUtilizationPercent(utilization, status),
       resetsAt: epochSecondsIso(info.resetsAt),
       status,
     });
@@ -252,7 +271,7 @@ export function claudeRateLimitSnapshot(
           label: known.label,
           shortLabel: known.shortLabel,
           windowMinutes: known.minutes,
-          usedPercent: claudeUtilizationPercent(utilization, status),
+          usedPercent: claudeLegacyUtilizationPercent(utilization, status),
           resetsAt: epochSecondsIso(info.resetsAt),
           status,
         });

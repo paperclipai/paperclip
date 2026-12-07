@@ -124,6 +124,46 @@ describe("claudeRateLimitSnapshot", () => {
     ]);
   });
 
+  it("applies top-level rejection to the matching unified window", () => {
+    const snapshot = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "rejected",
+      rateLimitType: "five_hour",
+      resetsAt,
+      unifiedWindows: {
+        five_hour: { utilization: 0.9 },
+        seven_day: { utilization: 0.2, status: "allowed" },
+      },
+    } }, null, T0);
+    expect(snapshot?.windows.find((window) => window.id === "claude.five_hour")).toMatchObject({
+      usedPercent: 90,
+      status: "rejected",
+    });
+    expect(snapshot?.limitReached?.windowId).toBe("claude.five_hour");
+  });
+
+  it("recovers when top-level allowed applies to the matching unified window", () => {
+    const rejected = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "rejected", rateLimitType: "five_hour", resetsAt,
+    } }, null, T0);
+    const recovered = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "allowed",
+      rateLimitType: "five_hour",
+      unifiedWindows: { five_hour: { utilization: 0.42 } },
+    } }, rejected, T0);
+    expect(recovered?.windows.find((window) => window.id === "claude.five_hour")).toMatchObject({
+      usedPercent: 42,
+      status: "allowed",
+    });
+    expect(recovered?.limitReached).toBeNull();
+  });
+
+  it("treats legacy over-quota utilization as a fraction", () => {
+    const snapshot = claudeRateLimitSnapshot({ "_claude/rateLimit": {
+      status: "allowed_warning", rateLimitType: "five_hour", utilization: 1.2, resetsAt,
+    } }, null, T0);
+    expect(snapshot?.windows[0]?.usedPercent).toBe(120);
+  });
+
   it("clears stale usedPercent when reset advances without a fresh percent", () => {
     const first = claudeRateLimitSnapshot({ "_claude/rateLimit": {
       status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.96, resetsAt,
