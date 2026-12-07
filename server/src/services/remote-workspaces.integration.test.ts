@@ -2371,6 +2371,25 @@ require('node:module').syncBuiltinESMExports();`);
       epoch: 2, dirty: true, writerRunId: run2Id,
     });
 
+    // The ownership settler must also keep the held epoch intact instead of abandoning it.
+    const { preparationOnlyWriterCondition, settlePreparationOnlyRemoteWorkspaceEpoch } = await import("./recovery/remote-workspace-unsaved-files-settlement.js");
+    const matchedByCondition = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .where(and(eq(executionWorkspaces.id, reserved.id), preparationOnlyWriterCondition()));
+    expect(matchedByCondition).toHaveLength(0);
+    const settled = await settlePreparationOnlyRemoteWorkspaceEpoch(db, {
+      recordId: reserved.id,
+      companyId: ids.company,
+      issueId: ids.issue,
+      runId: run2Id,
+      updatedAt: new Date(),
+      owner: { kind: "run", runId: run2Id },
+    }, { now: new Date(), proof: { verdict: "gone", reason: "deployment_replaced" } });
+    expect(settled).toEqual({ settled: false, reason: "workspace_recovery_required", watch: false });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: true, writerRunId: run2Id,
+      location: { leaseId: lease2Id, providerLeaseId: lease2!.providerLeaseId },
+    });
+
     // The recovery save path itself still fast-paths unchanged epoch 2 cleanly.
     const recovered = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: run2Id,
       lease: prepared2.lease, target: target2, assertOwned: async () => undefined });
