@@ -932,7 +932,9 @@ describe("shared ACPX engine runtime behavior", () => {
       expect(prompt).not.toContain("prior-run");
     }
     const freshPrompt = String(fresh.turnInputs[0]?.text);
-    for (const message of messages) expect(freshPrompt).toContain(JSON.stringify(message));
+    expect(freshPrompt).toContain(JSON.stringify(messages[49]));
+    expect(freshPrompt).not.toContain(messages[0]!.body);
+    expect(freshPrompt).toContain('"bodyOmitted":true');
     const resumedPrompt = String(resumed.turnInputs[0]?.text);
     expect(resumedPrompt).toContain(JSON.stringify(changedMessage));
     expect(resumedPrompt).not.toContain(messages[0]!.body);

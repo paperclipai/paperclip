@@ -68,6 +68,14 @@ describe("projectExecutionContinuationForPrompt", () => {
     messageSequence = 0;
   });
 
+  it("treats missing message arrays as empty", () => {
+    const projected = projectExecutionContinuationForPrompt({
+      ...baseEnvelope([message("only", "brief")]),
+      messages: undefined as unknown as ExecutionContinuationEnvelope["messages"],
+    });
+    expect(projected.messages).toEqual([]);
+  });
+
   it("keeps short threads byte-identical in message bodies and completed work", () => {
     const messages = [
       message("1", "origin task brief"),
