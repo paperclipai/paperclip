@@ -185,6 +185,36 @@ describeEmbeddedPostgres("dashboard service", () => {
     expect(await selectDashboardRunIds(db, companyId, 2)).toEqual([boundRunId, otherIssueRunId]);
   });
 
+  it("keeps the bound task key on an active run that only carries issue_id", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const taskId = randomUUID();
+    const activeRunId = randomUUID();
+    const siblingRunId = randomUUID();
+
+    await db.insert(companies).values({ id: companyId, name: "Active bound", issuePrefix: "ABD" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Builder", role: "engineer", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(issues).values({ id: taskId, companyId, title: "Bound active task" });
+    await db.insert(heartbeatRuns).values([
+      {
+        // Bound to the task only through the issue_id column; no context snapshot ids.
+        id: activeRunId, companyId, agentId, status: "running", scopeKind: "issue", issueId: taskId,
+        createdAt: new Date("2026-04-10T09:40:00.000Z"),
+      },
+      {
+        id: siblingRunId, companyId, agentId, status: "succeeded", scopeKind: "issue", issueId: taskId,
+        createdAt: new Date("2026-04-10T09:50:00.000Z"),
+      },
+    ]);
+
+    // The active run must share the task's card key so the sibling does not
+    // claim a second slot for the same task.
+    expect(await selectDashboardRunIds(db, companyId, 3)).toEqual([activeRunId]);
+  });
+
   it("reads only the active rows from the active-pool scans under default, generic, and custom plans", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

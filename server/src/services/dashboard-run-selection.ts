@@ -23,7 +23,7 @@ export async function selectDashboardRunIds(db: Db, companyId: string, limit: nu
   };
   const [activeRows, recentRuns] = await Promise.all([
     db.execute(sql`with active_runs as materialized (
-      select id, status, created_at, context_snapshot ->> 'issueId' as issue_id
+      select id, status, created_at, ${dashboardTaskIssueId()} as issue_id
       from heartbeat_runs
       where company_id = ${companyId}::uuid and status in (${ACTIVE_STATUS_LITERALS})
     )
