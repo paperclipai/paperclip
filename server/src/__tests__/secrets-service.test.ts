@@ -26,7 +26,7 @@ import {
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { LOW_TRUST_REVIEW_PRESET, type AgentEnvConfig } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
@@ -1652,7 +1652,7 @@ describeEmbeddedPostgres("secretService", () => {
     const secret = await svc.create(companyId, {
       name: "Shared credential", provider: "local_encrypted", value: "synthetic-value",
     });
-    const env = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
+    const env: AgentEnvConfig = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
     const [project] = await db.insert(projects).values({ companyId, name: "Shared project", env }).returning();
     await svc.syncEnvBindingsForTarget(companyId, { targetType: "project", targetId: project.id }, env);
     const beforeDelete = vi.fn();
@@ -1671,7 +1671,7 @@ describeEmbeddedPostgres("secretService", () => {
     const secret = await svc.create(companyId, {
       name: "Concurrent project credential", provider: "local_encrypted", value: "synthetic-value",
     });
-    const env = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
+    const env: AgentEnvConfig = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
     const [project] = await db.insert(projects).values({ companyId, name: "Project before save", env }).returning();
     const [secondProject] = await db.insert(projects).values({ companyId, name: "Another project" }).returning();
     const target = { targetType: "project", targetId: project.id } as const;
