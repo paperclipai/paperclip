@@ -4,6 +4,7 @@ import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-sessi
 import { applyNativeAcceptedOutcome, deriveNativeAcceptedOutcome, NATIVE_ACCEPTED_OUTCOME_KEY } from "./native-accepted-outcome.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
+import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { and, asc, eq, gt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -782,6 +783,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       } as unknown as Record<string, unknown>;
       await notifyNativeResultCommit(tx, this.#binding);
       await notifyNativeWorkspaceFinalization(tx, this.#binding);
+      await notifyQueuedRunDispatch(tx, { companyId: this.#binding.companyId });
       const inserted = await tx.insert(nativeRunResults).values({
         companyId: this.#binding.companyId,
         issueId: this.#binding.issueId,

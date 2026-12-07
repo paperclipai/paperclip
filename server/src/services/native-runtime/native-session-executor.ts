@@ -28,6 +28,8 @@ import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { NATIVE_HARNESS_BACKUP_DEADLINE_MS, NativeHarnessBackupDeadlineExceeded,
+  withinNativeHarnessBackupDeadline } from "./native-harness-backup-deadline.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -18672,14 +18674,18 @@ async function createRunnerdBackendWithinSessionClaim(
   // Set once the durable backup is stored. A later local publication, stamp,
   // or cleanup failure leaves that backup restorable, so it is not marked.
   let checkpointBackupStored = false;
+  // A close retry after the deadline would copy the same state again.
+  let checkpointDeadlineExceeded = false;
   const checkpointRemoteRunner = async (
     settlement: "settled" | "unsettled",
   ) => {
+    if (checkpointDeadlineExceeded) throw new NativeHarnessBackupDeadlineExceeded();
     let saved: boolean;
     checkpointBackupStored = false;
     try {
-      saved = await persistRemoteRunnerCheckpoint(settlement);
+      saved = await persistRemoteRunnerCheckpoint(settlement, AbortSignal.timeout(NATIVE_HARNESS_BACKUP_DEADLINE_MS));
     } catch (error) {
+      if (error instanceof NativeHarnessBackupDeadlineExceeded) checkpointDeadlineExceeded = true;
       if (!checkpointBackupStored && remoteTarget?.transport === "sandbox" && remoteTarget.reusableLeaseConfigured !== true) {
         providerStateUnsavedMarked = await markAcceptedRunProviderStateUnsaved(input.db, input.execution.binding)
           .catch(() => false) || providerStateUnsavedMarked;
@@ -18700,6 +18706,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   const persistRemoteRunnerCheckpoint = async (
     settlement: "settled" | "unsettled",
+    deadline: AbortSignal,
   ): Promise<boolean> => {
     if (
       !remoteCommandRunner ||
@@ -18723,13 +18730,13 @@ async function createRunnerdBackendWithinSessionClaim(
     // throws from inspectRemoteHarnessState and therefore fails closed.
     // A dropped sandbox connection repeats the read (bounded) instead of
     // losing the only backup of the provider session.
-    const inspectForCheckpoint = () => retryTransientRemoteCheckpointRead(
+    const inspectForCheckpoint = () => withinNativeHarnessBackupDeadline(deadline, () => retryTransientRemoteCheckpointRead(
       () => measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState()),
       (attempt, attempts) => input.onLog?.(
         "stderr",
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
       ),
-    );
+    ));
     let checkpointable = await inspectForCheckpoint();
     // The remote runner writes its suspended lifecycle and provider state
     // before the outer process-owner RPC necessarily observes completion.
@@ -18807,14 +18814,14 @@ async function createRunnerdBackendWithinSessionClaim(
                 return verified.providerSessionIdentity;
               };
               try {
-                const providerSessionIdentity = await retryTransientRemoteCheckpointRead(
+                const providerSessionIdentity = await withinNativeHarnessBackupDeadline(deadline, () => retryTransientRemoteCheckpointRead(
                   captureSettledState,
                   (attempt, attempts) => input.onLog?.(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ),
-                );
-                const manifest = await buildNativeHarnessBackupManifestStreamed({
+                ), pendingRoot);
+                const manifest = await withinNativeHarnessBackupDeadline(deadline, () => buildNativeHarnessBackupManifestStreamed({
                   backupRoot: pendingRoot,
                   execution: input.execution,
                   runnerInstanceId: input.runnerInstanceId,
@@ -18824,7 +18831,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     remoteTarget?.leaseId ??
                     input.durableEnvironmentLeaseId ??
                     "unknown",
-                });
+                }), pendingRoot);
                 if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
                 backupSpanAttributes.bytesTransferred =
                   manifest.directories.reduce(
@@ -18843,9 +18850,10 @@ async function createRunnerdBackendWithinSessionClaim(
                 renameSync(temporaryManifest, manifestPath);
 
                 if (durableStorage && backupOwner) {
-                  await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
+                  await withinNativeHarnessBackupDeadline(deadline, () => persistNativeHarnessBackup({ db: input.db,
+                    storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
-                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
+                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS }), pendingRoot);
                 }
                 // Without durable storage the local publication below is the
                 // save; its result is uncertain once it starts, so keep the
