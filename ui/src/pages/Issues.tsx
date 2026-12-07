@@ -238,7 +238,9 @@ function OrganizationIssues({
     writeTaskParams(next => writeIssueUpdatedParams(next, filter));
   }, [writeTaskParams]);
   const routineTasksOnly = searchParams.get("originKind") === "routine_execution";
-  const includeAgentCreatedTasks = showAgentCreatedTasks || routineTasksOnly;
+  // "Created by me" promises every task the user created, including routines
+  // they ran by hand (scope "agent"), so the agent-created toggle does not apply.
+  const includeAgentCreatedTasks = showAgentCreatedTasks || routineTasksOnly || createdByMe;
   const originKind = routineTasksOnly ? "routine_execution" : undefined;
   const createdByUserId = createdByMe ? "me" : undefined;
   const handleRoutineTasksOnlyChange = useCallback((checked: boolean) => {
@@ -411,6 +413,7 @@ function OrganizationIssues({
       initialSearch={syncedSearch}
       onSearchChange={handleSearchChange}
       enableAgentCreatedVisibilityFilter
+      agentCreatedTasksAlwaysShown={createdByMe}
       routineTasksOnly={routineTasksOnly}
       onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
       sort={sort}

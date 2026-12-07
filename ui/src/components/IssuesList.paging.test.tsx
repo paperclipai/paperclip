@@ -91,6 +91,28 @@ it.each([false, true])("renders provided board pages without per-status requests
   expect(api.listCompact).not.toHaveBeenCalled();
 });
 
+// "Created by me" only exists on the Streamlined Tasks page.
+it("shows a routine the user ran by hand when the caller scoped by creator", async () => {
+  settings.streamlined = true;
+  localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "list", groupBy: "none", nestingEnabled: false }));
+  const { createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>("../../storybook/fixtures/paperclipData");
+  const createdByMe = [
+    createIssue({ id: "mine-board", companyId: "company-1", title: "Task I wrote", parentId: null, scope: "board",
+      createdByUserId: "user-1", createdByAgentId: null, originKind: "manual" }),
+    createIssue({ id: "mine-routine", companyId: "company-1", title: "Routine I ran", parentId: null, scope: "agent",
+      createdByUserId: "user-1", createdByAgentId: null, originKind: "routine_execution" }),
+  ];
+  // The saved "Show agent-created tasks" toggle is off (mocked hook), so a
+  // plain list hides the routine row.
+  listProps = { enableAgentCreatedVisibilityFilter: true };
+  await render(createdByMe);
+  expect(titles()).toEqual(["Task I wrote"]);
+  listProps = { enableAgentCreatedVisibilityFilter: true, agentCreatedTasksAlwaysShown: true };
+  await render(createdByMe);
+  expect(titles()).toEqual(expect.arrayContaining(["Task I wrote", "Routine I ran"]));
+  expect(titles()).toHaveLength(2);
+});
+
 it.each([
   { streamlined: false, local: false }, { streamlined: true, local: false },
   { streamlined: false, local: true }, { streamlined: true, local: true },
