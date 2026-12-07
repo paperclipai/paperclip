@@ -16,6 +16,7 @@ import { RepeatedToolInputRejectionGuard } from "./repeated-tool-input-rejection
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -199,7 +200,7 @@ export async function startRunnerToolBridge(
   const admittedTools = [...visibleTools, ...privateTools];
   const servedTools = applyToolListBudget(
     visibleTools.map(tool => {
-      let inputSchema = tool.inputSchema;
+      let inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
       let description = tool.description;
       if (options.schemaPatternDialect === "re2") {
         inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;
