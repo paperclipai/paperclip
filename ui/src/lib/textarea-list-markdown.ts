@@ -37,16 +37,20 @@ const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 export const INDENT_STEP = "  ";
 const TAB_WIDTH = 4;
 
-export function measureIndentWidth(indent: string): number {
-  let width = 0;
-  for (const ch of indent) {
+function measureWhitespaceWidth(whitespace: string, startColumn: number): number {
+  let column = startColumn;
+  for (const ch of whitespace) {
     if (ch === "\t") {
-      width += TAB_WIDTH - (width % TAB_WIDTH);
+      column += TAB_WIDTH - (column % TAB_WIDTH);
     } else {
-      width += 1;
+      column += 1;
     }
   }
-  return width;
+  return column - startColumn;
+}
+
+export function measureIndentWidth(indent: string): number {
+  return measureWhitespaceWidth(indent, 0);
 }
 
 export function measureLineIndentWidth(line: string): number {
@@ -62,7 +66,7 @@ export function parseListLine(line: string): ParsedListLine | null {
     const spaceAfterMarker = checkbox
       ? (checkbox.match(/^[ \t]+/)?.[0] ?? " ")
       : space;
-    const markerWidth = marker.length + measureIndentWidth(spaceAfterMarker);
+    const markerWidth = marker.length + measureWhitespaceWidth(spaceAfterMarker, indentWidth + marker.length);
     const prefixLength = indent.length + marker.length + (checkbox?.length ?? 0) + space.length;
     return {
       kind: "unordered",
@@ -82,8 +86,9 @@ export function parseListLine(line: string): ParsedListLine | null {
   if (ordered) {
     const [, indent, numberText, space, content] = ordered;
     const indentWidth = measureIndentWidth(indent);
-    const markerWidth = numberText.length + 1 + measureIndentWidth(space);
-    const prefixLength = indent.length + numberText.length + 1 + space.length;
+    const markerLength = numberText.length + 1;
+    const markerWidth = markerLength + measureWhitespaceWidth(space, indentWidth + markerLength);
+    const prefixLength = indent.length + markerLength + space.length;
     return {
       kind: "ordered",
       indent,
