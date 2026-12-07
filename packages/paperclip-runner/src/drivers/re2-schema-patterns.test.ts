@@ -250,3 +250,128 @@ it("preserves literal objects inside enum and const verbatim while still transfo
   });
   expect(compactToolDescription("word ".repeat(30), 40)).toBe("word word word word word word word...");
 });
+
+it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never overflow agy and evict paperclip_finish or paperclip_block", async () => {
+  const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../catalog/semantic-action-catalog.js");
+  const {
+    ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+    antigravityBridgeToolListBudget,
+    estimateToolListBytes,
+  } = await import("./tool-list-budget.js");
+  const connectorTools = Array.from({ length: 45 }, (_, index) => ({
+    name: `slack_tool_${index}`,
+    description: `Perform Slack workspace operation ${index} on a channel, thread, or canvas with idempotency.`,
+    inputSchema: {
+      type: "object",
+      required: ["channel", "endpointId"],
+      properties: {
+        channel: { type: "string" },
+        text: { type: "string" },
+        threadTs: { type: "string" },
+        endpointId: { type: "string" },
+        idempotencyKey: { type: "string" },
+        limit: { type: "integer" },
+        cursor: { type: "string" },
+      },
+    },
+  }));
+  const serverBridgeTools = [
+    "connections_search", "connection_request", "paperclip_search_assigned_tools",
+    "paperclip_call_assigned_tool", "get_identity", "list_people", "get_task",
+    "comment_on_task", "list_task_documents", "read_task_document", "write_task_document",
+    "save_api_response", "list_assigned_skills", "read_assigned_skill", "read_tool_result",
+  ].map(name => ({
+    name,
+    description: `Paperclip server bridge tool ${name}.`,
+    inputSchema: { type: "object", properties: { id: { type: "string" }, query: { type: "string" }, limit: { type: "integer" } } },
+  }));
+  const catalogTools = PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+    name: action.operationId,
+    description: action.description,
+    inputSchema: action.inputSchema as Record<string, unknown>,
+  }));
+  const diagnostics: string[] = [];
+  const called: string[] = [];
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    toolListBudget: ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+    onDiagnostic: message => { diagnostics.push(message); },
+    tools: [...connectorTools, ...catalogTools, ...serverBridgeTools],
+    handler: async call => {
+      called.push(call.tool);
+      return { ok: true, tool: call.tool };
+    },
+  });
+  bridges.push(bridge);
+
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  const listedNames = new Set(listed.map(tool => tool.name));
+  const estimatedBytes = estimateToolListBytes(listed, ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes);
+  expect(estimatedBytes).toBeLessThanOrEqual(ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.maxBytes);
+
+  // Reserved lifecycle and core coordination tools must always survive budgeting.
+  for (const required of [
+    "paperclip_finish",
+    "paperclip_block",
+    "request_human_input",
+    "get_task_context",
+    "get_task_history",
+    "get_identity",
+    "call_api",
+    "search_api",
+    "create_project",
+    "handoff_case",
+    "paperclip_search_assigned_tools",
+    "paperclip_call_assigned_tool",
+  ]) {
+    expect(listedNames.has(required)).toBe(true);
+  }
+
+  // Some bulk connector tools were shed to stay under budget, with a diagnostic,
+  // yet remain admitted and callable via tools/call.
+  const omittedConnector = connectorTools.find(tool => !listedNames.has(tool.name));
+  expect(omittedConnector).toBeDefined();
+  expect(bridge.admittedToolNames).toContain(omittedConnector!.name);
+  expect(diagnostics.some(line => line.includes("tool_list_budget_trimmed"))).toBe(true);
+
+  const callResult = await rpc(bridge, {
+    id: 2,
+    method: "tools/call",
+    params: { name: omittedConnector!.name, arguments: { channel: "C123", endpointId: "ep-1" } },
+  });
+  expect(callResult.result.isError).not.toBe(true);
+  expect(called).toContain(omittedConnector!.name);
+
+  // Canonicalized names (preserveToolNames: false) still keep assigned-tool discovery
+  // in high priority under a tighter multi-server budget.
+  expect(antigravityBridgeToolListBudget(0).maxBytes).toBe(82_000);
+  expect(antigravityBridgeToolListBudget(1).maxBytes).toBe(66_000);
+  expect(antigravityBridgeToolListBudget(8).maxBytes).toBe(20_000);
+  const canonicalBridge = await startRunnerToolBridge({
+    preserveToolNames: false,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    toolListBudget: antigravityBridgeToolListBudget(4),
+    tools: [...connectorTools, ...catalogTools, ...serverBridgeTools],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(canonicalBridge);
+  const canonicalListed = (await rpc(canonicalBridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  expect(estimateToolListBytes(canonicalListed, ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes))
+    .toBeLessThanOrEqual(antigravityBridgeToolListBudget(4).maxBytes);
+  const canonicalNames = new Set(canonicalListed.map(tool => tool.name));
+  expect(canonicalNames.has("paperclip_finish")).toBe(true);
+  expect(canonicalNames.has("paperclip_block")).toBe(true);
+  expect(canonicalNames.has("search_assigned_tools")).toBe(true);
+  expect(canonicalNames.has("call_assigned_tool")).toBe(true);
+});
