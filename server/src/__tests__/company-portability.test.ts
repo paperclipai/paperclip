@@ -3210,7 +3210,17 @@ describe("company portability", () => {
     );
   });
 
-  it("imports a vendor-neutral package without .paperclip.yaml", async () => {
+  it.each([false, true])("imports a process agent (explicit adapter: %s)", async (explicitAdapter) => {
+    const extensionFiles = explicitAdapter ? {
+      ".paperclip.yaml": [
+        "schema: paperclip/v1",
+        "agents:",
+        "  claudecoder:",
+        "    adapter:",
+        "      type: process",
+        "",
+      ].join("\n"),
+    } : {};
     const portability = companyPortabilityService({} as any);
 
     companySvc.create.mockResolvedValue({
@@ -3228,6 +3238,7 @@ describe("company portability", () => {
         type: "inline",
         rootPath: "paperclip-demo",
         files: {
+          ...extensionFiles,
           "COMPANY.md": [
             "---",
             'schema: "agentcompanies/v1"',
@@ -3272,6 +3283,7 @@ describe("company portability", () => {
         slug: "claudecoder",
         name: "ClaudeCoder",
         adapterType: "process",
+        adapterTypeExplicit: explicitAdapter,
       }),
     ]);
     expect(preview.envInputs).toEqual([]);
@@ -3281,6 +3293,7 @@ describe("company portability", () => {
         type: "inline",
         rootPath: "paperclip-demo",
         files: {
+          ...extensionFiles,
           "COMPANY.md": [
             "---",
             'schema: "agentcompanies/v1"',
