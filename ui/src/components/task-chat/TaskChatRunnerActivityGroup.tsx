@@ -41,6 +41,8 @@ type Activity = TaskChatActivityPhaseItem["items"][number];
 type ToolActivity = Extract<Activity, { kind: "tool" }>;
 
 const READ_RUN_MIN = 3;
+const DISCLOSURE_CARET_CLASS =
+  "tc-hover-disclosure-caret size-3.5 shrink-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none";
 
 /** "120ms", "1.2s", "14s", "2m 03s". */
 export function formatToolDuration(ms: number): string {
@@ -481,15 +483,20 @@ function ExpandedActivity({
       {expandable ? (
         <button
           type="button"
-          className="flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="group/activity-row flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setOpen(!open)}
           aria-expanded={open}
           aria-controls={open ? detailId : undefined}
         >
           {content}
           <ChevronRight
-            className={cn("size-3.5 shrink-0", open && "rotate-90")}
+            className={cn(
+              DISCLOSURE_CARET_CLASS,
+              "group-hover/activity-row:opacity-100 group-focus-visible/activity-row:opacity-100",
+              open ? "rotate-90 opacity-80" : "opacity-0",
+            )}
             aria-hidden="true"
+            data-testid="task-chat-activity-row-caret"
           />
         </button>
       ) : (
@@ -553,7 +560,7 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
     <li className="min-w-0" data-activity-read-run={items.length}>
       <button
         type="button"
-        className="flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group/read-run flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={() => setOpen(!open)}
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
@@ -567,7 +574,15 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
             <span className="truncate font-mono text-xs text-muted-foreground">{readRunPreview(items)}</span>
           </span>
         </span>
-        <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} aria-hidden="true" />
+        <ChevronRight
+          className={cn(
+            DISCLOSURE_CARET_CLASS,
+            "group-hover/read-run:opacity-100 group-focus-visible/read-run:opacity-100",
+            open ? "rotate-90 opacity-80" : "opacity-0",
+          )}
+          aria-hidden="true"
+          data-testid="task-chat-read-run-caret"
+        />
       </button>
       {open ? (
         <ol id={listId} className="ml-2.5 flex min-w-0 flex-col border-l border-border pl-2" aria-label="Files read">
@@ -630,7 +645,7 @@ export function TaskChatRunnerActivityGroup({
         <div className="min-w-0">
           <button
             type="button"
-            className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="group/activity-phase flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="task-chat-activity-phase-toggle"
             onClick={() => setExpanded(!expanded)}
             aria-expanded={expanded}
@@ -669,8 +684,13 @@ export function TaskChatRunnerActivityGroup({
               ) : null}
               {expanded ? countLabel : item.active ? activities.length : null}
               <ChevronRight
-                className={cn("size-3.5", expanded && "rotate-90")}
+                className={cn(
+                  DISCLOSURE_CARET_CLASS,
+                  "group-hover/activity-phase:opacity-100 group-focus-visible/activity-phase:opacity-100",
+                  expanded ? "rotate-90 opacity-80" : "opacity-0",
+                )}
                 aria-hidden="true"
+                data-testid="task-chat-activity-phase-caret"
               />
             </span>
           </button>

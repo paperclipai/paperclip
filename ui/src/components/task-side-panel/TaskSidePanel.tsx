@@ -5,7 +5,7 @@ import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
 import { useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
-import { taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
+import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount } from "@/plugins/slots";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import {
@@ -186,7 +186,7 @@ function useTaskSidePanelFileRouting() {
   const state = useMemo(() => readFileViewerStateFromSearch(location.search), [location.search]);
   const browseState = useMemo(() => readBrowseStateFromSearch(location.search), [location.search]);
   const navigateSearch = useCallback((nextSearch: string, replace = false) => {
-    if (!shouldNavigateFileViewerSearch(nextSearch, location.search)) return;
+    if (!shouldNavigateFileViewerSearch(nextSearch, location.search, location.pathname)) return;
     navigate(
       { pathname: location.pathname, hash: location.hash, search: nextSearch },
       { ...FILE_VIEWER_NAVIGATE_OPTIONS, replace, state: location.state },
@@ -336,8 +336,10 @@ function TaskSidePanelForScope({
   const handledDocumentRequestRef = useRef<number | undefined>(undefined);
   const initialState = useMemo(() => {
     const restored = restoredRef.current?.state;
+    // The coordinator panel opens empty on demand, except a chat opens on
+    // the tasks from that conversation.
     let tabs = coordinatorWorkspaceEnabled
-      ? restoredRef.current?.userInteracted ? restored?.tabs ?? [] : []
+      ? restoredRef.current?.userInteracted ? restored?.tabs ?? [] : conversationAgentId ? [taskPanelAgentTasksTab()] : []
       : restored?.tabs ?? (conversationAgentId
       ? [taskPanelAgentTasksTab()]
       : issue.conversationAgentId ? [taskPanelArtifactsTab()] : [taskPanelPropertiesTab()]);
@@ -614,7 +616,7 @@ function TaskSidePanelForScope({
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
     if (tab?.payload.kind === "plugin-panel") {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
-      if (panel) dismissedPluginPanels.add(pluginPanelKey(panel));
+      if (panel) { dismissedPluginPanels.add(pluginPanelKey(panel)); notifyTaskPluginPanelClosed(panel, issue.id); }
     }
     controller.closeTab(tabId);
     if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {

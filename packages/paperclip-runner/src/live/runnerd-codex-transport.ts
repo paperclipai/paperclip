@@ -12,6 +12,7 @@ export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trus
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
 import { resolvePinnedOpenCodeCommand } from "../drivers/opencode/opencode-server-driver.js";
+import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS } from "../drivers/opencode/provider-proxy.js";
 import { bindAcpxCandidateAdmission, isAntigravityNativeTarget, parseAcpxCandidateAdmission, type AcpxCandidateAdmission, type AcpxCandidateStartupAdmission } from "../drivers/acpx/candidate-admission.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
 import { resolveClaudeEffort, admittedClaudeEffort } from "../drivers/acpx/claude-effort.js";
@@ -901,6 +902,22 @@ function providerTurnIsActiveFromCommittedEvents(
     }
   }
   return active;
+}
+
+function runnerHoldsRunTerminal(
+  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
+  runId: string,
+): boolean {
+  let held = false;
+  for (const event of events) {
+    if (event.envelope.runId !== runId) continue;
+    if (event.eventType === "turn.completed") {
+      held = record(record(event.envelope.payload).payload).awaitingProviderTurn === true;
+    } else if (["run.terminal", "turn.started", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) {
+      held = false;
+    }
+  }
+  return held;
 }
 
 function turnStartResponseReady(input: {
@@ -4051,11 +4068,12 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "WINDIR",
   "RUST_BACKTRACE",
   "OPENROUTER_API_KEY",
+  ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS,
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
 ]);
 
-function createSanitizedOpenCodeRunnerEnvironment(
+export function createSanitizedOpenCodeRunnerEnvironment(
   source: NodeJS.ProcessEnv | undefined,
 ): NodeJS.ProcessEnv {
   const candidate = { ...process.env, ...source };
@@ -4065,6 +4083,8 @@ function createSanitizedOpenCodeRunnerEnvironment(
     "PAPERCLIP_AGENT_PRIVATE_KEY",
     "PAPERCLIP_OPENROUTER_PROXY_URL",
     "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+    "OPENROUTER_API_KEY",
+    ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS,
   ]) {
     delete candidate[key];
     if (source?.[key] !== undefined) candidate[key] = source[key];
@@ -5561,9 +5581,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       && this.options.acpxAgent === "pi"
       && state !== "unreadable"
       && (state === null || (state.activeProviderTurnId === null && state.providerSettled));
+    const releaseRunTerminal = activeProviderTurnId === null && core !== null
+      && runnerHoldsRunTerminal(core.store.state.committedEvents, core.store.state.identity.runId);
     if (
       state === "unreadable" ||
-      (activeProviderTurnId === null && !stopIdlePi && this.options.recoveryPurpose !== "stop_cleanup") ||
+      (activeProviderTurnId === null && !stopIdlePi && !releaseRunTerminal && this.options.recoveryPurpose !== "stop_cleanup") ||
       core === null
     ) {
       return false;
@@ -5582,7 +5604,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       );
       if (command?.status === "completed") {
         this.#diagnostic(
-          activeProviderTurnId === null
+          releaseRunTerminal
+            ? "ended the provider turn wait before runner suspension"
+            : activeProviderTurnId === null
             ? "stopped idle Pi provider before runner suspension"
             : `stopped active provider turn ${activeProviderTurnId} before runner suspension`,
         );
@@ -9974,6 +9998,7 @@ export const runnerdRecoveryInternals = Object.freeze({
   RunnerSuspensionProofRefutedError,
   providerDrainStateFromSnapshot,
   providerTurnIsActiveFromCommittedEvents,
+  runnerHoldsRunTerminal,
   recoveredRunAttachment,
   cutOffRunAttachmentPayload,
   releaseRunnerProcessOwnership,

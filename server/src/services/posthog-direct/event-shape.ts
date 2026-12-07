@@ -28,8 +28,8 @@ import type { PostHogEventContext } from "./request-context.js";
  * existing insights keep working: same event names, metadata keys,
  * deterministic uuid, and enum fallback normalization. The intended Cloud
  * differences are real identifiers (distinct_id, agent_id, private refs) and
- * the added workspace properties (stack_id, company_id, user_id, environment,
- * $groups, $session_id, $window_id).
+ * the added workspace properties (stack_id, company_id, user_id, task_id,
+ * environment, $groups, $session_id, $window_id).
  */
 
 export const POSTHOG_WORKSPACE_GROUP_TYPE = "workspace";
@@ -134,6 +134,21 @@ export function deterministicEventId(input: {
     .digest("hex");
 }
 
+/**
+ * Cloud-only: `task_id` is a direct property, not a dimension, so
+ * `deterministicEventId` does not cover it. Fold it into the id so two
+ * same-name events for different tasks in the same millisecond do not share a
+ * PostHog uuid (and get deduplicated). Without a task the id is unchanged.
+ */
+export function directEventId(baseEventId: string, taskId: string | undefined): string {
+  if (!taskId) return baseEventId;
+  return createHash("sha256")
+    .update(baseEventId)
+    .update("\0task_id\0")
+    .update(taskId)
+    .digest("hex");
+}
+
 /** Same formula as the telemetry backend's `eventIdToPostHogUuid`. */
 export function eventIdToPostHogUuid(eventId: string): string {
   if (!/^[0-9a-f]{64}$/.test(eventId)) {
@@ -202,11 +217,11 @@ export function buildPostHogDirectEvent(
 ): PostHogDirectEvent | null {
   const normalized = normalizeDimensions(event.name, event.dimensions ?? {});
   if (!normalized) return null;
-  const eventId = deterministicEventId({
+  const eventId = directEventId(deterministicEventId({
     app: meta.app,
     installId: meta.installId,
     event: { name: event.name, occurredAt: event.occurredAt, dimensions: normalized.dimensions },
-  });
+  }), context?.taskId);
   const distinctId = resolveDistinctId(config, context);
   const hasPerson = Boolean(context?.userId);
   const resolvedVariant = resolveEventOnboardingVariant(config);
@@ -232,6 +247,7 @@ export function buildPostHogDirectEvent(
       stack_id: config.stackId,
       ...(context?.companyId ? { company_id: context.companyId } : {}),
       ...(context?.userId ? { user_id: context.userId } : {}),
+      ...(context?.taskId ? { task_id: context.taskId } : {}),
       attributed_via: context?.userId ? (context.attributedVia ?? "request") : "none",
       ...(config.environment ? { environment: config.environment } : {}),
       ...cloudExperimentProperties(config.cloudTrialInferenceEnabled, config.onboardingVariant),

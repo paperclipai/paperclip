@@ -2,69 +2,27 @@ import type { CSSProperties, ReactNode } from "react";
 import type { To } from "react-router-dom";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import panelDoc from "./assets/panel-doc.svg";
-import panelDocCorner from "./assets/panel-doc-corner.svg";
-import panelGlyphAudio from "./assets/panel-glyph-audio.svg";
-import panelGlyphSlides from "./assets/panel-glyph-slides.svg";
 import panelPlay from "./assets/panel-play.svg";
 import { usePreviewFailure } from "./ArtifactPrint";
-import { ROW_ICON, ROW_PLAY } from "./geometry";
-import { glyphOf, isAudio, labelOf, previewSourceOf, treatmentOf, type ArtifactSubject } from "./kinds";
+import { ROW_PLAY } from "./geometry";
+import { previewSourceOf, rowIconOf, treatmentOf, type ArtifactSubject } from "./kinds";
 import { panelDateLabel } from "./when";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 /**
  * One row, from the panel mock (node 2096:87691) and reused in the thread:
- * 8px padding, a 40px icon, 8px, then the file name (14/20 medium,
- * truncating before its extension) over "size · date" (12/16 muted), 6px
- * apart. The icon is the mock's grey document shape with its folded corner,
- * a 14px white glyph at (5, 5) and the type in 11px bold at (5, 22); PDF and
- * DOC use the mock's three bars, PPTX and audio the mock's own glyphs, other
- * types their lucide icon. Pictures and video show a 40px thumbnail instead,
- * video with a 32px play disc; a thumbnail that cannot be loaded gives way
- * to the document icon.
+ * 8px padding, a 40px-wide icon slot, 8px, then the file name (14/20 medium,
+ * truncating before its extension) over "size · date" (12/16 muted), 2px
+ * apart. The icon is the type's lucide icon in the muted ink. Pictures and
+ * video show a 40px thumbnail instead, video with a 32px play disc; a
+ * thumbnail that cannot be loaded gives way to the icon.
  */
 
-const ICON_LABEL: CSSProperties = {
-  left: ROW_ICON.label.left,
-  top: ROW_ICON.label.top,
-  fontSize: "var(--artifact-row-icon-label-size)",
-  lineHeight: "var(--artifact-row-icon-label-leading)",
-  color: "var(--artifact-row-ink)",
-};
-
-function Bars() {
-  return (
-    <span aria-hidden className="absolute flex flex-col gap-(--sz-3px)" style={{ left: ROW_ICON.glyph.left, top: ROW_ICON.glyph.top, width: ROW_ICON.glyph.size, height: ROW_ICON.glyph.size }}>
-      {ROW_ICON.bars.widths.map((width, i) => (
-        <span key={i} className="block h-(--sz-2px) rounded-full" style={{ width, background: "var(--artifact-row-ink)" }} />
-      ))}
-    </span>
-  );
-}
-
-function IconGlyph({ subject }: { subject: ArtifactSubject }) {
-  const { left, top, size } = ROW_ICON.glyph;
-  if (isAudio(subject)) return <img src={panelGlyphAudio} alt="" width={size} height={size} className="absolute" style={{ left, top }} />;
-  if (subject.kind === "slides") return <img src={panelGlyphSlides} alt="" width={size} height={12.667} className="absolute" style={{ left, top: top + 0.67 }} />;
-  const glyph = glyphOf(subject);
-  if (glyph === "bars" || subject.kind === "document") return <Bars />;
-  const Icon = glyph;
-  return <Icon aria-hidden className="absolute" style={{ left, top, width: size, height: size, color: "var(--artifact-row-ink)" }} strokeWidth={2} />;
-}
-
-/** The mock labels Markdown documents DOC; every other type is its extension. */
-const iconLabel = (subject: ArtifactSubject) => (subject.kind === "document" ? "DOC" : labelOf(subject));
-
 export function ArtifactRowIcon({ subject }: { subject: ArtifactSubject }) {
+  const Icon = rowIconOf(subject);
   return (
-    <span className="relative block shrink-0" style={{ width: ROW_ICON.size, height: ROW_ICON.size }}>
-      <img src={panelDoc} alt="" width={ROW_ICON.size} height={ROW_ICON.size} className="absolute left-0 top-0 block max-w-none" />
-      <img src={panelDocCorner} alt="" width={ROW_ICON.corner.size} height={ROW_ICON.corner.size} className="absolute block max-w-none" style={{ left: ROW_ICON.corner.left, top: ROW_ICON.corner.top }} />
-      <IconGlyph subject={subject} />
-      <span className="absolute whitespace-nowrap font-bold" style={ICON_LABEL}>
-        {iconLabel(subject)}
-      </span>
+    <span aria-hidden className="flex h-9 w-10 shrink-0 items-center justify-center text-muted-foreground">
+      <Icon className="size-8" strokeWidth={2} />
     </span>
   );
 }
@@ -132,7 +90,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
   const content = (
     <>
       {treatmentOf(subject) === "media" ? <Thumbnail subject={subject} /> : <ArtifactRowIcon subject={subject} />}
-      <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex h-5 w-full text-sm font-medium leading-5 text-foreground" title={name}>
           <span className="min-w-0 truncate">{stem}</span>
           <span className="shrink-0">{ext}</span>

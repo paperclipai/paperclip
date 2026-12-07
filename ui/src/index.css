@@ -481,7 +481,8 @@
   --motion-pane-reveal: var(--motion-duration-slow);
   --motion-ease-pane-reveal: var(--motion-ease-out-expo);
   --motion-pane-width-reset: 200ms;
-  --motion-ease-pane-width-reset: ease-in-out;
+  --motion-ease-in-out: ease-in-out;
+  --motion-ease-pane-width-reset: var(--motion-ease-in-out);
   --motion-side-panel-tab: var(--motion-duration-fast);
 
   /* Portable side-panel geometry and hierarchy. These stay centralized so
@@ -543,9 +544,6 @@
   --artifact-row-hover: #eeeeee;
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
-  --artifact-row-ink: #fafafa; /* the type label and glyph on the row's document icon */
-  --artifact-row-icon-label-size: 11px;
-  --artifact-row-icon-label-leading: 15px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
@@ -1056,6 +1054,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
   padding-bottom: 0;
+}
+
+/* Reading away from the latest message tucks the composer away with
+   the auto-hiding bottom nav so the thread takes the full height; heading back
+   toward the latest message brings both back. The shell clips the dock as it
+   slides below the main column. Typing (keyboard open) never collapses it. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    visibility 0s;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
+  padding-bottom: 0;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2339,18 +2368,46 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   padding-left: 1.6em;
 }
 
+.paperclip-mdxeditor-content li > ul,
+.paperclip-mdxeditor-content li > ol {
+  margin: 0.25em 0;
+}
+
 .paperclip-mdxeditor-content ul {
   list-style: disc;
+}
+
+.paperclip-mdxeditor-content ul ul {
+  list-style-type: circle;
+}
+
+.paperclip-mdxeditor-content ul ul ul {
+  list-style-type: square;
 }
 
 .paperclip-mdxeditor-content ol {
   list-style: decimal;
 }
 
+.paperclip-mdxeditor-content ol ol {
+  list-style-type: lower-alpha;
+}
+
+.paperclip-mdxeditor-content ol ol ol {
+  list-style-type: lower-roman;
+}
+
 .paperclip-mdxeditor-content li {
   display: list-item;
   margin: 0.3em 0;
   line-height: inherit;
+}
+
+.paperclip-mdxeditor-content li[class*="_nestedListItem_"],
+.paperclip-mdxeditor-content li:has(> ul:only-child),
+.paperclip-mdxeditor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
 }
 
 .paperclip-mdxeditor-content li::marker {
@@ -5330,7 +5387,7 @@ html:not(.dark) .coordinator-sidebar {
 .coordinator-workspace [cmdk-list] { flex: none; }
 /* PAP-775 (Paper "A · Compact cards"): a 20px card with a type label, the ask,
    an inset context panel and a footer of 32px actions. */
-.coordinator-decision-card { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
+.coordinator-decision-card { min-inline-size: 0; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-lg); padding: calc(var(--spacing) * 5); background: var(--card); box-shadow: var(--coordinator-card-shadow); }
 .coordinator-decision-card > .rounded-lg { border: 0; padding: 0; background: transparent; box-shadow: none; }
 .coordinator-decision-card [data-testid="interaction-status-badge"], .coordinator-decision-card [data-testid="interaction-addressee-badge"] { display: none; }
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
@@ -5366,7 +5423,21 @@ html:not(.dark) .coordinator-sidebar {
 .inbox-run-table tbody tr:is(:hover, :focus-within) { background: var(--task-row-surface-hover); }
 .coordinator-decision-card [data-needs-you-panel] :is(p, label) { font-size: var(--text-compact); line-height: calc(var(--spacing) * 5); }
 .coordinator-decision-card [data-needs-you-panel] :is(p, label, span).text-xs { font-size: var(--text-xs); line-height: calc(var(--spacing) * 4.5); }
-.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) { height: calc(var(--spacing) * 8); padding-inline: calc(var(--spacing) * 2.5); font-size: var(--text-compact); }
+[data-decision-actions] [data-wrap-label],
+.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) {
+  max-inline-size: 100%;
+  height: auto;
+  white-space: normal;
+}
+[data-decision-actions] [data-wrap-label] {
+  min-height: calc(var(--spacing) * 9);
+  padding-block: var(--spacing);
+}
+.coordinator-decision-card [data-decision-actions] :is(button, a):is([data-slot="button"], [data-variant]) {
+  min-height: calc(var(--spacing) * 8);
+  padding-inline: calc(var(--spacing) * 2.5);
+  font-size: var(--text-compact);
+}
 /* The footer owns its top spacing; nested stacks and empty live regions must
    not add margins around it. Match the card's bottom and right inset. */
 .coordinator-decision-card [data-decision-footer] { margin-block: 0; padding-block-start: calc(var(--spacing) * 5); row-gap: calc(var(--spacing) * 5); }
@@ -5724,6 +5795,31 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+
+.agent-pause-status {
+  --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
+  width: calc(var(--pause-label-width, 0px) + var(--spacing) * 4);
+}
+.agent-pause-status[data-visible="false"] {
+  width: calc(var(--spacing) * 6);
+  opacity: 0;
+}
+.agent-pause-label { opacity: 0; }
+.agent-pause-label[data-active="true"] { opacity: 1; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-pause-status {
+    transition: width var(--pause-travel-duration) var(--motion-ease-in-out),
+      opacity var(--pause-travel-duration) linear;
+  }
+  .agent-pause-label {
+    transition: opacity calc(var(--motion-duration-instant) / 2) linear;
+  }
+  .agent-pause-label[data-active="true"] {
+    transition-duration: var(--motion-duration-instant);
+    transition-delay: var(--motion-duration-fast);
+  }
+}
 
 /* Tighten the header’s surrounding vertical space by one spacing step per edge. */
 .agent-character-header {

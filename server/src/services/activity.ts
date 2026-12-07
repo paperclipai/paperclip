@@ -26,6 +26,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -496,15 +497,32 @@ export function activityService(db: Db) {
         : row.actorType === "user" ? userNames.get(row.actorId) : undefined) ?? activityActorFallbackName(row.actorType, row.actorId) }));
     },
 
-    forIssue: (issueId: string, limit?: number) => {
+    forIssue: (issueId: string, limit?: number, companyId?: string) => {
+      const companyPredicate = companyId
+        ? eq(activityLog.companyId, companyId)
+        : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
       const query = db
         .select()
         .from(activityLog)
         .where(
           or(
-            and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)),
-            and(or(eq(activityLog.action, "project.created"), eq(activityLog.action, "company.skill_created")), sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
-              sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`),
+            and(
+              ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
+              eq(activityLog.entityType, "issue"),
+              eq(activityLog.entityId, issueId),
+            ),
+            and(
+              companyPredicate,
+              eq(activityLog.entityType, "project"),
+              eq(activityLog.action, "project.created"),
+              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            ),
+            and(
+              companyPredicate,
+              eq(activityLog.entityType, "company_skill"),
+              eq(activityLog.action, "company.skill_created"),
+              sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            ),
           ),
         )
         .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
@@ -587,7 +605,7 @@ export function activityService(db: Db) {
               and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
               or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
                 ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
-            ...(selectedRunIds ? [inArray(heartbeatRuns.id, selectedRunIds)] : []),
+            ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
             // The task's runs: linked directly, or through the task's activity.
             // Collect the candidate ids first, each half by its own index. An
             // OR with a per-run EXISTS walks every run of the company instead.
@@ -618,7 +636,7 @@ export function activityService(db: Db) {
         .from(heartbeatRunEvents)
         .where(
           and(
-            inArray(heartbeatRunEvents.runId, runIds),
+            inUuidArray(heartbeatRunEvents.runId, runIds),
             eq(heartbeatRunEvents.eventType, "lifecycle"),
             sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
           ),
@@ -639,7 +657,7 @@ export function activityService(db: Db) {
         .where(
           and(
             eq(environmentLeases.companyId, companyId),
-            inArray(environmentLeases.heartbeatRunId, runIds),
+            inUuidArray(environmentLeases.heartbeatRunId, runIds),
           ),
         )
         .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt));
@@ -664,7 +682,7 @@ export function activityService(db: Db) {
           requestedByActorType: agentWakeupRequests.requestedByActorType,
           requestedByActorId: agentWakeupRequests.requestedByActorId,
         }).from(agentWakeupRequests)
-          .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, retryWakeIds)))
+          .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
         : Promise.resolve([]);
       const [exhaustionRows, leaseRows, executionByRunId, [savedPlan], retryWakes] = await Promise.all([
         exhaustionRowsQuery,
@@ -677,7 +695,7 @@ export function activityService(db: Db) {
       const retryPersonIds = [...new Set(retryWakes.flatMap(wake =>
         wake.requestedByActorType === "user" && wake.requestedByActorId && wake.requestedByActorId !== "local-board" ? [wake.requestedByActorId] : []))];
       const retryPersonNames = new Map((retryPersonIds.length
-        ? await db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, retryPersonIds))
+        ? await db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(sql`${authUsers.id} = any(${sql.param(retryPersonIds)}::text[])`)
         : []).filter(row => row.name?.trim()).map(row => [row.id, row.name!.trim()]));
       const retriedBy = (run: (typeof runs)[number]) => {
         const wakeId = retryWakeId(run);

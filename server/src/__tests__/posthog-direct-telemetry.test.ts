@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { trackAgentTaskRun, trackCompanyImported, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackTaskBlocked, trackTaskCompleted, trackTaskCreated } from "@paperclipai/shared/telemetry";
+import { trackAgentTaskRun, trackArtifactCreated, trackCompanyImported, trackInteractionCreated, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackPlanCreated, trackTaskBlocked, trackTaskCompleted, trackTaskCreated, type TelemetryClient } from "@paperclipai/shared/telemetry";
 
 const hoisted = vi.hoisted(() => ({ instanceRoot: "", posthogNodeLoads: 0 }));
 
@@ -506,6 +506,67 @@ describe("server telemetry sender selection", () => {
     expect(unattributed.properties).toMatchObject({ company_id: "company-bg", attributed_via: "none", $process_person_profile: false });
     expect(posthog.captured.find((captured) => captured.event === "agent.task_run")!.properties)
       .toMatchObject({ failure_cause: "provider_limit", normalized_properties: [] });
+  });
+
+  const TASK_ID = "00000000-0000-4000-8000-0000000000a1";
+  const TASK_SCOPED_EVENTS = ["task.completed", "task.blocked", "plan.created", "artifact.created", "interaction.created"];
+
+  function emitTaskScopedEvents(client: TelemetryClient) {
+    trackTaskCompleted(client, { completedByKind: "agent", isSubtask: false });
+    trackTaskBlocked(client, { blockedReason: "waiting_for_person", blockedByKind: "agent" });
+    trackPlanCreated(client, { createdByKind: "agent", atTaskCreation: false });
+    trackArtifactCreated(client, { artifactType: "pull_request", provider: "github", creationFlow: "direct" });
+    trackInteractionCreated(client, { interactionKind: "ask_user_questions", usedDeprecatedResolverPolicyAlias: false });
+  }
+
+  it("self-hosted: task-scoped events in a task scope send the same collector payload as without one", async () => {
+    const client = initTelemetry({ enabled: true }, { env: {} })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person }, () => emitTaskScopedEvents(client));
+    withTelemetryActor({ companyId: "company-bg", person, taskId: TASK_ID }, () => emitTaskScopedEvents(client));
+    const hashed = client.hashPrivateRef(TASK_ID);
+    await shutdownTelemetry();
+
+    const body = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
+    const events = (JSON.parse(body).events as Array<{ name: string; dimensions: Record<string, unknown> }>)
+      .filter((event) => event.name !== "server.started");
+    expect(events.map((event) => event.name)).toEqual([...TASK_SCOPED_EVENTS, ...TASK_SCOPED_EVENTS]);
+    const withoutTask = events.slice(0, TASK_SCOPED_EVENTS.length).map((event) => event.dimensions);
+    const withTask = events.slice(TASK_SCOPED_EVENTS.length).map((event) => event.dimensions);
+    expect(withTask).toEqual(withoutTask);
+    for (const dimensions of withTask) expect(dimensions).not.toHaveProperty("task_id");
+    expect(body).not.toContain("task_id");
+    expect(body).not.toContain(TASK_ID);
+    expect(body).not.toContain(hashed);
+    expect(body).not.toContain("user-creator");
+  });
+
+  it("Cloud: task-scoped events carry the raw task id from the scope and land on the task's person", async () => {
+    const posthog = fakePostHog();
+    const client = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    const person = resolveTelemetryPerson({ taskCreatedByUserId: "user-creator" });
+    withTelemetryActor({ companyId: "company-bg", person, taskId: TASK_ID }, () => emitTaskScopedEvents(client));
+    await shutdownTelemetry();
+
+    for (const event of TASK_SCOPED_EVENTS) {
+      const message = posthog.captured.find((captured) => captured.event === event)!;
+      expect(message.distinctId, event).toBe("user-creator");
+      expect(message.properties, event).toMatchObject({ task_id: TASK_ID, stack_id: "stack-123",
+        company_id: "company-bg", user_id: "user-creator", attributed_via: "task_creator" });
+      expect(message.properties, event).not.toHaveProperty("$process_person_profile");
+    }
+  });
+
+  it("Cloud: events outside a task scope carry no task_id", async () => {
+    const posthog = fakePostHog();
+    const client = initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory })!;
+    withTelemetryActor({ companyId: "company-bg" }, () => emitTaskScopedEvents(client));
+    await shutdownTelemetry();
+
+    for (const event of TASK_SCOPED_EVENTS) {
+      const message = posthog.captured.find((captured) => captured.event === event)!;
+      expect(message.properties, event).not.toHaveProperty("task_id");
+    }
   });
 
   it("Cloud: a live request's company wins over a background company scope", async () => {

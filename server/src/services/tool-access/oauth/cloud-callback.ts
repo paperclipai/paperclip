@@ -368,6 +368,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           connectorSubjectAgentId: subjectAgentId,
           resource: method.defaults?.serverUrl,
           scopes: [...profile.scopes],
+          connectedAt: now().toISOString(),
         },
       };
       [connection] = await tx
