@@ -3,6 +3,18 @@ import { projectTaskInterruption } from "../task-interruption-presentation.js";
 import { buildConfigurationIncompleteRecoveryNoticeSeed } from "./stranded-notice.js";
 
 describe("task recovery after a company secret is deleted", () => {
+  it("identifies an adapter setting and acknowledges other missing bindings", () => {
+    const notice = buildConfigurationIncompleteRecoveryNoticeSeed({
+      reason: "secret_binding_missing",
+      missingBindings: [
+        { bindingType: "secret_ref", consumerType: "agent", configPath: "apiKey", envKey: "apiKey", secretName: null },
+        { bindingType: "user_secret_ref", consumerType: "project", configPath: "env.OTHER_KEY", envKey: "OTHER_KEY" },
+      ],
+    });
+    expect(notice.body).toContain("apiKey (agent adapter configuration)");
+    expect(notice.nextAction).toContain("Fix the other missing bindings");
+  });
+
   it("names the affected variable and tells the operator to remove or replace its binding", () => {
     const secretId = "192e298c-1347-4baf-8300-93da5c164d5f";
     const configurationIncomplete = {

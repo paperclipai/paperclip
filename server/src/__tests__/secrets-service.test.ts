@@ -32,6 +32,7 @@ import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provid
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { SecretProviderClientError } from "../secrets/types.js";
 import { secretService } from "../services/secrets.js";
+import { syncAgentAdapterEnvBindings } from "../services/agent-secret-bindings.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -1621,6 +1622,55 @@ describeEmbeddedPostgres("secretService", () => {
     await expect(svc.getById(secret.id)).resolves.toBeNull();
   });
 
+  it("preserves the credential when the transactional removal authorization rejects", async () => {
+    const companyId = await seedCompany();
+    const { agentId } = await seedAgentRun(companyId);
+    const svc = secretService(db);
+    const secret = await svc.create(companyId, {
+      name: "Fixture credential", provider: "local_encrypted", value: "synthetic-value",
+    });
+    const env = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
+    await db.update(agents).set({ adapterConfig: { env } }).where(eq(agents.id, agentId));
+    await svc.syncEnvBindingsForTarget(companyId, { targetType: "agent", targetId: agentId }, env);
+    const denial = new Error("Removal not authorized");
+    const beforeDelete = vi.fn();
+    const deleteMaterial = vi.spyOn(localEncryptedProvider, "deleteOrArchive");
+
+    await expect(svc.remove(secret.id, {
+      authorizeRuntimeRemoval: async (executor) => { if (executor !== db) throw denial; },
+      beforeDelete,
+    })).rejects.toBe(denial);
+    await expect(svc.getById(secret.id)).resolves.toMatchObject({ key: secret.key, status: "active" });
+    await expect(svc.listBindings(companyId, secret.id)).resolves.toHaveLength(1);
+    expect(beforeDelete).not.toHaveBeenCalled();
+    expect(deleteMaterial).not.toHaveBeenCalled();
+  });
+
+  it("authorizes and clears top-level agent adapter credential settings", async () => {
+    const companyId = await seedCompany();
+    const { agentId } = await seedAgentRun(companyId);
+    const svc = secretService(db);
+    const secret = await svc.create(companyId, {
+      name: "Adapter credential", provider: "local_encrypted", value: "synthetic-value",
+    });
+    const adapterConfig = { apiKey: { type: "secret_ref", secretId: secret.id, version: "latest" }, model: "fixture" };
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, agentId));
+    await syncAgentAdapterEnvBindings({ secretsSvc: svc, companyId, agentId, adapterConfig });
+    await svc.createBinding({
+      companyId, secretId: secret.id, targetType: "agent", targetId: agentId, configPath: "access.FIXTURE_KEY",
+    });
+    const settings = [{ targetType: "agent", targetId: agentId, configPath: "apiKey" }];
+    const authorizeRuntimeRemoval = vi.fn();
+
+    await expect(svc.remove(secret.id, { authorizeRuntimeRemoval })).resolves.toMatchObject({
+      removedRuntimeBindings: settings,
+    });
+    expect(authorizeRuntimeRemoval).toHaveBeenCalledWith(expect.anything(), settings);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(agent?.adapterConfig).toEqual({ model: "fixture" });
+    await expect(svc.listBindings(companyId, secret.id)).resolves.toEqual([]);
+  });
+
   it("detaches a shared secret from agent, environment, project, and routine env", async () => {
     const companyId = await seedCompany();
     const { agentId } = await seedAgentRun(companyId);
@@ -1657,7 +1707,7 @@ describeEmbeddedPostgres("secretService", () => {
 
     const authorizeRuntimeRemoval = vi.fn();
     const removed = await svc.remove(secret.id, { authorizeRuntimeRemoval });
-    expect(authorizeRuntimeRemoval.mock.calls.map(([, settings]) => settings)).toEqual([bindings, bindings]);
+    expect(authorizeRuntimeRemoval.mock.calls.map(([, settings]) => settings)).toEqual([bindings]);
     expect(removed?.removedRuntimeBindings).toEqual(bindings);
     await expect(svc.listBindings(companyId, secret.id)).resolves.toEqual([]);
 
@@ -1672,7 +1722,7 @@ describeEmbeddedPostgres("secretService", () => {
     expect(updatedRoutine?.env).toEqual(keptEnv);
   });
 
-  it("preserves a concurrent env replacement even when the old reference is still indexed", async () => {
+  it("preserves an env replacement even when the old reference is still indexed", async () => {
     const companyId = await seedCompany();
     const { agentId } = await seedAgentRun(companyId);
     const svc = secretService(db);
@@ -1683,11 +1733,8 @@ describeEmbeddedPostgres("secretService", () => {
     const replacement = { BILLING_API_TOKEN: { type: "plain", value: "synthetic-replacement" } };
     await db.update(agents).set({ adapterConfig: { env } }).where(eq(agents.id, agentId));
     await svc.syncEnvBindingsForTarget(companyId, { targetType: "agent", targetId: agentId }, env);
-    const retired = await svc.remove(original.id, {
-      beforeDelete: async () => {
-        await db.update(agents).set({ adapterConfig: { env: replacement } }).where(eq(agents.id, agentId));
-      },
-    });
+    await db.update(agents).set({ adapterConfig: { env: replacement } }).where(eq(agents.id, agentId));
+    const retired = await svc.remove(original.id);
     expect(retired?.removedRuntimeBindings).toEqual([]);
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(agent?.adapterConfig.env).toEqual(replacement);

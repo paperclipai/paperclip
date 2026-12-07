@@ -56,7 +56,7 @@ import type {
   UserSecretCoverageSummary,
   UserSecretDefinition,
 } from "@paperclipai/shared";
-import { ENV_VAR_NAME_RE, hidesCompanySection } from "@paperclipai/shared";
+import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -4866,15 +4866,18 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
 function SecretDeleteUsage({ bindings }: { bindings: CompanySecretUsageBinding[] }) {
   if (bindings.length === 0) return <p className="text-sm text-muted-foreground">This secret is not used by any settings.</p>;
   const runtimeBindings = bindings.filter(({ target, configPath }) =>
-    ["agent", "environment", "project", "routine"].includes(target.type)
-    && configPath.startsWith("env.") && ENV_VAR_NAME_RE.test(configPath.slice("env.".length)));
+    secretRuntimeBindingPath(target.type, configPath));
   const runtimeBindingIds = new Set(runtimeBindings.map((binding) => binding.id));
   const otherBindings = bindings.filter((binding) => !runtimeBindingIds.has(binding.id));
   return (
     <div className="max-h-64 space-y-3 overflow-y-auto">
       {runtimeBindings.length > 0 && (
         <section>
-          <h3 className="text-sm font-medium">Environment variables that will be removed</h3>
+          <h3 className="text-sm font-medium">
+            {runtimeBindings.some(({ configPath }) => !configPath.startsWith("env."))
+              ? "Runtime settings that will be cleared"
+              : "Environment variables that will be removed"}
+          </h3>
           <SecretUsageTab loading={false} bindings={runtimeBindings} />
         </section>
       )}

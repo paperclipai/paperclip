@@ -193,19 +193,32 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
       !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
 
   const settings = new Set<string>();
+  let hasAdapterSetting = false;
+  let hasOtherMissingBindings = false;
   for (const binding of configuration.missingBindings) {
     if (binding?.bindingType !== "secret_ref" || binding.secretName !== null ||
-        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) continue;
+        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
     const scope = binding.consumerType;
-    if (!["agent", "project", "environment", "routine"].includes(scope)) continue;
-    settings.add(`${binding.envKey} (${scope} environment variables)`);
+    if (!["agent", "project", "environment", "routine"].includes(scope)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    hasAdapterSetting ||= adapterSetting;
+    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
   }
   if (!settings.size) return null;
   const names = [...settings].slice(0, 5).join(", ");
   const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
+  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
+  const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
   return {
-    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.`,
-    nextAction: "Remove the affected environment variable or replace its secret in the listed settings, then press Retry.",
+    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.${otherMissing}`,
+    nextAction: `Remove the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
   };
 }
 

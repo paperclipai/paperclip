@@ -9,20 +9,21 @@ import type { ActivityPublication } from "../../../types/activity-publication.js
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 
-export async function detachDeletedSecretFromAgentEnvironment(
+export async function detachDeletedSecretFromAgentConfig(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
   companyId: string,
   agentId: string,
-  envKey: string,
+  configPath: string[],
   secretId: string,
 ) {
   const ref = JSON.stringify({ type: "secret_ref", secretId });
+  const path = sql`array[${sql.join(configPath.map((key) => sql`${key}::text`), sql`, `)}]`;
   const [updated] = await tx.update(agents)
-    .set({ adapterConfig: sql`${agents.adapterConfig} #- array['env', ${envKey}::text]`, updatedAt: new Date() })
+    .set({ adapterConfig: sql`${agents.adapterConfig} #- ${path}`, updatedAt: new Date() })
     .where(and(
       eq(agents.companyId, companyId),
       eq(agents.id, agentId),
-      sql`(${agents.adapterConfig} -> 'env' -> ${envKey}::text) @> ${ref}::jsonb`,
+      sql`(${agents.adapterConfig} #> ${path}) @> ${ref}::jsonb`,
     ))
     .returning({ id: agents.id });
   return Boolean(updated);

@@ -1,6 +1,6 @@
 import { companySecrets, routineRevisions, routineRuns, routines, type Db } from "@paperclipai/db";
 import { envBindingSecretRefSchema, type RoutineRevisionSnapshotV1 } from "@paperclipai/shared";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 
 export function mergeExecutionEnv<T>(scopes: {
   environment: Record<string, T>;
@@ -82,7 +82,7 @@ export async function readRoutineExecutionEnvironments<T extends RoutineExecutio
   const candidateIds = [...new Set([...retiredCandidates.values()].flatMap((entries) => entries.map(({ secretId }) => secretId)))];
   if (candidateIds.length) {
     const retainedSecrets = await db.select({ id: companySecrets.id }).from(companySecrets)
-      .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, candidateIds)));
+      .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, candidateIds), ne(companySecrets.status, "deleted")));
     const existing = new Set(retainedSecrets.map(({ id }) => id));
     for (const [origin, candidates] of retiredCandidates) {
       const runtime = result.get(origin)!;
