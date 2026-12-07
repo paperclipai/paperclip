@@ -136,10 +136,19 @@ export function aiRoutingModel(
 }
 
 /** Catalog identity is derived from routing, including accounts saved before these rows existed. */
-export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol">): string {
+export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol" | "baseUrl">): string {
   if (routing?.kind === "gateway") {
-    return routing.protocol === "messages" ? "messages-api"
-      : routing.protocol === "chat" ? "chat-completions-api" : "responses-api";
+    if (routing.protocol === "chat") {
+      const normalizedBase = (routing.baseUrl ?? "").replace(/\/+$/, "");
+      if (
+        normalizedBase === QWENCLOUD_ENDPOINTS.international ||
+        normalizedBase === QWENCLOUD_ENDPOINTS.china
+      ) {
+        return "qwencloud";
+      }
+      return "chat-completions-api";
+    }
+    return routing.protocol === "messages" ? "messages-api" : "responses-api";
   }
   if (!routing && provider === "github") return "github-copilot";
   if (!routing && provider === "google") return "antigravity";

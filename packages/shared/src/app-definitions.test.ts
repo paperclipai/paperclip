@@ -379,8 +379,8 @@ describe("AppDefinition catalog", () => {
     expect(qwen.name).toBe("QwenCloud");
     expect(qwen.categories).toEqual(["ai"]);
     expect(qwen.urlPatterns).toEqual([
-      ${QWENCLOUD_ENDPOINTS.international}/*,
-      ${QWENCLOUD_ENDPOINTS.china}/*,
+      `${QWENCLOUD_ENDPOINTS.international}/*`,
+      `${QWENCLOUD_ENDPOINTS.china}/*`,
     ]);
     expect(aiProviderSetupPreset("qwencloud")).toEqual({
       provider: "gateway",
@@ -969,7 +969,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
