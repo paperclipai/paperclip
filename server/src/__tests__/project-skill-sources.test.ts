@@ -210,13 +210,49 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       () => adoptProjectSkillRepository(db, companyId, row.id, context.authorize));
     try {
       await vi.waitFor(async () => {
-        const result = await db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and query ilike '%companies%for no key update%'`);
+        const result = await db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and wait_event = 'advisory' and query ilike '%pg_advisory_xact_lock%'`);
         expect(result.length).toBeGreaterThan(0);
       });
       // A repository edit holding the company lock must still be able to lock
       // this binding. The old inverse adoption order fails with lock_not_available.
       await editTx.execute(sql`select id from project_skill_sources where id = ${binding!.id} for update nowait`);
     } finally { unlock(); await edit; await adoption; }
+  });
+
+  it('does not deadlock a repository edit with a company writer that references the project', async () => {
+    // Accounting and other company writers lock the company row before they
+    // reference project rows. A repository edit locks its project first, so the
+    // import queue must not wait for that company row.
+    const row = await workspace('company-writer-lock-order');
+    let unlock!: () => void, locked!: () => void;
+    const release = new Promise<void>(resolve => { unlock = resolve; });
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    const writer = db.transaction(async tx => {
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for('no key update');
+      locked();
+      await release;
+      // Inserting a row with a project foreign key takes this lock.
+      await tx.select({ id: projects.id }).from(projects).where(eq(projects.id, row.projectId)).for('key share');
+    });
+    await ready;
+    let settled = false;
+    const edit = projectService(db, { captureWorkspaceUpdates: false })
+      .updateWorkspace(row.projectId, row.id, { defaultRef: 'company-writer-lock-order-next' });
+    edit.then(() => { settled = true; }, () => { settled = true; });
+    try {
+      await vi.waitFor(async () => {
+        if (settled) return;
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+        expect(waiting.length).toBeGreaterThan(0);
+      });
+    } finally { unlock(); }
+    const results = await Promise.allSettled([writer, edit]);
+    expect(results.map(result => result.status === 'rejected' ? String((result.reason as Error).cause ?? result.reason) : result.status))
+      .toEqual(['fulfilled', 'fulfilled']);
+    const [binding] = await db.select().from(projectSkillSources).where(and(eq(projectSkillSources.workspaceId, row.id),
+      eq(projectSkillSources.trackingRef, 'company-writer-lock-order-next')));
+    expect(binding?.active).toBe(true);
+    await db.update(projectSkillSources).set({ active: false, lastError: null }).where(eq(projectSkillSources.workspaceId, row.id));
   });
 
   it('meters failed initial downloads across workers and retries before provider reads', async () => {
