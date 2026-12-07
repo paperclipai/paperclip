@@ -1145,7 +1145,7 @@ function commandEvictionPlan(
       continue;
     }
     if (command.type === "semantic_tool.result") {
-      if (command.status !== "completed") continue;
+      if (command.status !== "completed" || command.payload.operationId === "paperclip_finish") continue;
       const pairedEvents = getPairedInputIndices(command.commandId);
       if (
         pairedEvents.some((eventIndex) =>
@@ -4969,8 +4969,7 @@ export class DurablePrpControlPlane {
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: typeof event.itemId === "string" ? event.itemId : identity.itemId } }
       : null;
-    const liveCommandId = liveCall ? `command_tool_${createHash("sha256")
-      .update(`${identity.runId}\0${liveCall.callId}`).digest("hex").slice(0, 32)}` : null;
+    const liveCommandId = liveCall ? semanticToolCommandId(identity.runId, liveCall.callId) : null;
     const ownsLiveDispatch = existing === undefined && liveCommandId !== null
       && !this.#getCommand(liveCommandId) && !this.#pendingSemanticCalls.has(liveCommandId);
     // Reserve the original callback before exposing its checkpoint wait to
