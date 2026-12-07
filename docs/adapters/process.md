@@ -41,7 +41,7 @@ When a run has a task, use the Paperclip API to record the outcome before the sc
 
 An exit code of zero records a successful command. Paperclip reads the task comment and task state separately. For a wake that requires a comment, a successful run without one can trigger a `missing_issue_comment` follow-up. If a successful legacy run leaves the task open with no recorded outcome or active next step, Paperclip can also schedule an `issue_disposition_repair` run. Both follow-ups can invoke the same script again. Check the current task state before repeating an external operation.
 
-These task checks apply only to runs associated with a task. See the [execution policy guide](../guides/execution-policy.md) for comment and review rules.
+These task checks apply only to runs associated with a task. See the [Issues API](/api/issues) for the comment and status update requests.
 
 ## Example
 
