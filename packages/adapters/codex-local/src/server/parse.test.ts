@@ -361,22 +361,24 @@ describe("isCodexTransientUpstreamError", () => {
   });
 
   it.each([
-    "Feb 29th, 2027 2:04 AM",
-    "Apr 31st, 2026 2:04 AM",
-    "Nov 0th, 2026 2:04 AM",
-    "Nov 32nd, 2026 2:04 AM",
-    "Nov 5th, 2026 0:04 AM",
-    "Nov 5th, 2026 13:04 AM",
-    "Nov 5th, 2026 2:60 AM",
-    "Nov 5th, 2026 2:4 AM",
-    "Nov 5th, 2026 2:04 XM",
-    "Nov 5th, 2026 2:04",
-    "Novembork 5th, 2026 2:04 AM",
-    "Nov 5th, 0099 2:04 AM",
-  ])("rejects invalid dated usage-limit reset %s", (dateTime) => {
+    { dateTime: "Feb 29th, 2027 2:04 AM", now: new Date(2027, 1, 1, 12, 0) },
+    { dateTime: "Apr 31st, 2026 2:04 AM", now: new Date(2026, 3, 1, 12, 0) },
+    { dateTime: "Nov 0th, 2026 2:04 AM", now: new Date(2026, 9, 30, 12, 0) },
+    { dateTime: "Nov 32nd, 2026 2:04 AM", now: new Date(2026, 10, 20, 12, 0) },
+    { dateTime: "Nov 5th, 2026 0:04 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 13:04 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:60 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:4 AM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:04 XM", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Nov 5th, 2026 2:04", now: new Date(2026, 10, 4, 12, 0) },
+    { dateTime: "Novembork 5th, 2026 2:04 AM", now: new Date(2026, 10, 4, 12, 0) },
+    // `new Date(99, ...)` maps year 99 to 1999; anchor `now` close to that
+    // rollover so the calendar-year guard, not the window, rejects the input.
+    { dateTime: "Nov 5th, 0099 2:04 AM", now: new Date(1999, 10, 4, 12, 0) },
+  ])("rejects invalid dated usage-limit reset $dateTime", ({ dateTime, now }) => {
     const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at " + dateTime + ".";
     expect(isCodexProviderQuotaError({ errorMessage })).toBe(true);
-    expect(extractCodexRetryNotBefore({ errorMessage })).toBeNull();
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)).toBeNull();
   });
 
   it.each([
