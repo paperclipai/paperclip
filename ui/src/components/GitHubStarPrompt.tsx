@@ -33,6 +33,17 @@ function markSeen() {
   try { window.localStorage.setItem(STAR_PROMPT_SEEN_KEY, new Date().toISOString()); } catch { /* shown once per visit instead */ }
 }
 
+function readOrRecordEligibility(companyId: string, completedTasks: number) {
+  try {
+    const key = `paperclip.github-star-prompt.eligibility.${companyId}`;
+    const saved = window.localStorage.getItem(key);
+    if (saved !== null) return saved === "eligible";
+    const eligible = completedTasks < STAR_PROMPT_COMPLETED_TASKS;
+    window.localStorage.setItem(key, eligible ? "eligible" : "ineligible");
+    return eligible;
+  } catch { return false; }
+}
+
 /**
  * Asks self-hosted users to star the repository once they have finished
  * enough tasks to know whether Paperclip helps them. It shows at most once
@@ -46,17 +57,32 @@ export function GitHubStarPrompt() {
   const { onboardingOpen } = useDialogState();
   const [seen, setSeen] = useState(readSeen);
   const [open, setOpen] = useState(false);
-  const onboardingInProgress = useOnboardingInProgress(selectedCompanyId);
+  const [milestone, setMilestone] = useState<{ companyId: string; eligible: boolean } | null>(null);
   const health = useQuery({ queryKey: queryKeys.health, queryFn: () => healthApi.get(), enabled: false });
   const selfHosted = health.isSuccess && !health.data.cloud;
-  const eligible = selfHosted && !seen && !loading && Boolean(selectedCompanyId) && !onboardingOpen && !onboardingInProgress;
+  const onboardingCheckCompanyId = selfHosted && !seen && !loading && !onboardingOpen ? selectedCompanyId : null;
+  const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
+  const eligible = Boolean(onboardingCheckCompanyId) && !onboardingInProgress;
   const done = useQuery({
     queryKey: queryKeys.issues.starPromptDone(selectedCompanyId ?? "__none__"),
-    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { status: "done", limit: STAR_PROMPT_COMPLETED_TASKS }, { signal }),
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        selectedCompanyId!,
+        { status: "done", projection: "index", limit: STAR_PROMPT_COMPLETED_TASKS },
+        { signal },
+      ),
     enabled: eligible,
+    refetchOnWindowFocus: false,
     staleTime: 60_000,
   });
-  const reached = eligible && done.isSuccess && done.data.length >= STAR_PROMPT_COMPLETED_TASKS;
+  useEffect(() => {
+    if (!eligible || !selectedCompanyId || !done.isSuccess || done.isFetching
+      || milestone?.companyId === selectedCompanyId) return;
+    setMilestone({ companyId: selectedCompanyId, eligible: readOrRecordEligibility(selectedCompanyId, done.data.length) });
+  }, [eligible, selectedCompanyId, done.isSuccess, done.isFetching, done.data, milestone]);
+
+  const reached = eligible && milestone?.companyId === selectedCompanyId && milestone.eligible
+    && done.isSuccess && done.data.length >= STAR_PROMPT_COMPLETED_TASKS;
   const otherModalOpen = useModalOpen(reached);
   const taskNeedsAttention = useModalOpen(reached || open, TASK_ATTENTION_SELECTOR);
   const midTask = isTaskFocusPath(useLocation().pathname);

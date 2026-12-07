@@ -63,12 +63,51 @@ export async function requestAgentHireInTransaction(tx: Db, effects: LifecycleEf
   return records.create(...args);
 }
 
+export async function createHeadlessAgentInTransaction(
+  tx: Db,
+  effects: LifecycleEffects,
+  input: {
+    companyId: string;
+    name: string;
+    role: string;
+    createdByUserId: string | null;
+  },
+) {
+  if (!("nestedIndex" in tx)) {
+    throw new AgentLifecycleConflict("Headless agent creation requires a database transaction");
+  }
+  const [inserted] = await tx
+    .insert(agents)
+    .values({
+      companyId: input.companyId,
+      name: input.name,
+      role: input.role,
+      adapterType: "headless",
+      status: "active",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+      lifecycleHolds: [],
+      runtimeConfig: {
+        heartbeat: {
+          enabled: false,
+          wakeOnAssignment: false,
+          wakeOnOnDemand: false,
+          wakeOnAutomation: false,
+        },
+      },
+      createdByUserId: input.createdByUserId,
+    })
+    .returning();
+  await effects.recordCreation(tx, input.companyId, inserted!.id);
+  return inserted!;
+}
+
 export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   assertRootDatabase(db);
   const records = agentRecords(db, effects);
   const store = createLifecycleStore(db, effects);
-  async function change(id: string, command: "pause" | "resume" | "terminate" | "retry", reason?: string) {
-    const result = await store.change(id, command, { reason });
+  async function change(id: string, command: "pause" | "resume" | "terminate" | "retry", reason?: string, responsibleUserId?: string | null) {
+    const result = await store.change(id, command, { reason, responsibleUserId });
     if (result) scheduleAgentLifecycle(db, id);
     return result ? records.getById(id) : null;
   }
@@ -114,7 +153,7 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
     pauseAgent: (id: string, reason = "manual") => change(id, "pause", reason),
     resumeAgent: (id: string, reason = "user") => change(id, "resume", reason),
     terminateAgent: (id: string) => change(id, "terminate"),
-    retry: (id: string) => change(id, "retry"),
+    retry: (id: string, responsibleUserId?: string | null) => change(id, "retry", undefined, responsibleUserId),
     clearError: records.clearError,
     purgeAgent: (id: string) => purgeAgent(db, effects, id),
   };
