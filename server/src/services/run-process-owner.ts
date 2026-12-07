@@ -18,9 +18,8 @@ export type RunProcessIdentity = Pick<typeof heartbeatRuns.$inferSelect,
  * It is the shared `runProcessOwnerStamp` (native-owner-stamps.ts) with the
  * one-release local proof for rows saved before `process_host_hash` (#19871,
  * #19883; single-host servers only). A row that recorded only a process group
- * is judged by that group: its leader's PID is the group id. With
- * `PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER`, `proveRunProcessGone` can
- * also judge it by its controller, given the run's controller fields.
+ * is judged by that group: its leader's PID is the group id. The active
+ * execution reaper, the orphan sweep and hot-restart adoption all read it.
  *
  * Returns null when the run recorded no process.
  */
