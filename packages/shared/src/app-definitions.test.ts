@@ -29,7 +29,7 @@ import {
   SELF_SERVE_MCP_RESEARCH,
 } from "./self-serve-mcp-research.js";
 import { aiConnectionRouterAppDefinition } from "./ai-connection-router.js";
-import { aiConnectionCatalogSlug, aiProviderSetupPreset } from "./ai-provider-routing.js";
+import { aiConnectionCatalogSlug, aiProviderSetupPreset, QWENCLOUD_ENDPOINTS } from "./ai-provider-routing.js";
 import { appDefinitionSchema, appDefinitionsSchema } from "./validators/app-definition.js";
 
 const googleScope = (scope: string) =>
@@ -258,7 +258,7 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "qwencloud", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
@@ -372,6 +372,22 @@ describe("AppDefinition catalog", () => {
     for (const source of ["antigravity", "google", "google-ai"]) {
       expect(aiProviderSetupPreset(source)).toEqual({ provider: "google", label: "Antigravity" });
     }
+  });
+  it("registers QwenCloud with International and China regional endpoints and chat preset", () => {
+    const qwen = getAppStoreDefinition("qwencloud")!;
+    expect(qwen).toBeTruthy();
+    expect(qwen.name).toBe("QwenCloud");
+    expect(qwen.categories).toEqual(["ai"]);
+    expect(qwen.urlPatterns).toEqual([
+      ${QWENCLOUD_ENDPOINTS.international}/*,
+      ${QWENCLOUD_ENDPOINTS.china}/*,
+    ]);
+    expect(aiProviderSetupPreset("qwencloud")).toEqual({
+      provider: "gateway",
+      protocol: "chat",
+      baseUrl: QWENCLOUD_ENDPOINTS.international,
+      label: "QwenCloud",
+    });
   });
   it("registers the five native chat providers with only required setup credentials", () => {
     const expected = {

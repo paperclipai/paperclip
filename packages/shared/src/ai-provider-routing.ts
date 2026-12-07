@@ -146,16 +146,29 @@ export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProvi
   return routing?.kind ?? provider;
 }
 
+export const QWENCLOUD_ENDPOINTS = {
+  international: "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+  china: "https://maas.qianwenaiapi.com/compatible-mode/v1",
+} as const;
+
 /** Direct catalog setup presets; legacy gateway links still open their existing setup. */
 export function aiProviderSetupPreset(source: string | null): {
   provider: "openrouter" | "bedrock" | "gateway" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
+  baseUrl?: string;
   label?: string;
 } | undefined {
   switch (source) {
     case "responses-api": return { provider: "gateway", protocol: "responses", label: "Responses API" };
     case "messages-api": return { provider: "gateway", protocol: "messages", label: "Messages API" };
     case "chat-completions-api": return { provider: "gateway", protocol: "chat", label: "Chat Completions API" };
+    case "qwencloud":
+      return {
+        provider: "gateway",
+        protocol: "chat",
+        baseUrl: QWENCLOUD_ENDPOINTS.international,
+        label: "QwenCloud",
+      };
     case "antigravity":
     case "google":
     case "google-ai":
