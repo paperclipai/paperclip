@@ -3211,6 +3211,11 @@ describe("company portability", () => {
   });
 
   it.each([false, true])("imports a process agent (explicit adapter: %s)", async (explicitAdapter) => {
+    const processConfig = {
+      command: "node",
+      args: ["--version"],
+      env: { LOG_LEVEL: "debug" },
+    };
     const extensionFiles = explicitAdapter ? {
       ".paperclip.yaml": [
         "schema: paperclip/v1",
@@ -3218,6 +3223,11 @@ describe("company portability", () => {
         "  claudecoder:",
         "    adapter:",
         "      type: process",
+        "      config:",
+        "        command: node",
+        "        args: [--version]",
+        "        env:",
+        "          LOG_LEVEL: debug",
         "",
       ].join("\n"),
     } : {};
@@ -3284,6 +3294,7 @@ describe("company portability", () => {
         name: "ClaudeCoder",
         adapterType: "process",
         adapterTypeExplicit: explicitAdapter,
+        adapterConfig: explicitAdapter ? processConfig : {},
       }),
     ]);
     expect(preview.envInputs).toEqual([]);
@@ -3338,6 +3349,7 @@ describe("company portability", () => {
     expect(agentSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
       name: "ClaudeCoder",
       adapterType: "process",
+      ...(explicitAdapter ? { adapterConfig: expect.objectContaining(processConfig) } : {}),
     }), { createdByUserId: "user-1" });
   });
 
