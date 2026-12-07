@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import postgres from "postgres";
+import { connectPostgres as postgres } from "./postgres-connection.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -31,7 +31,8 @@ type RegisteredPostgresClient = ReturnType<typeof postgres>;
  */
 function hostPortKey(url: string): string {
   const parsed = new URL(url);
-  return `${parsed.hostname}:${parsed.port || "5432"}`;
+  const host = parsed.searchParams.get("host") || parsed.hostname;
+  return `${host}:${parsed.port || "5432"}`;
 }
 
 /**
@@ -952,6 +953,9 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0512_stormy_the_hood.sql",
   "0513_closed_wither.sql",
   "0516_exotic_spectrum.sql",
+  "0517_happy_luminals.sql",
+  "0519_serious_earthquake.sql",
+  "0520_fuzzy_rafael_vega.sql",
 ]);
 
 async function applyPendingMigrationsManually(

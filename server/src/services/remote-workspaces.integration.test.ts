@@ -313,6 +313,22 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       status: 409, message: "Workspace ownership changed.", details: { code: "remote_workspace_retired" } });
   });
 
+  it("refuses to move a writer's unsaved workspace to another sandbox with a stable conflict code", async () => {
+    const reserved = await reserve({ kind: "empty" });
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: await target("unsaved-first-sandbox") });
+    expect(readRemoteWorkspaceAuthority(prepared.workspace.metadata)).toMatchObject({ dirty: true, writerRunId: ids.run,
+      location: { providerLeaseId: `allocation-${ids.lease}` } });
+    const nextLeaseId = randomUUID();
+    const [nextLease] = await db.insert(environmentLeases).values({ id: nextLeaseId, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: ids.run, issueId: ids.issue,
+      provider: "daytona", providerLeaseId: `allocation-${nextLeaseId}`, status: "active" }).returning();
+    await expect(prepareRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: nextLease as EnvironmentLease, target: { ...await target("unsaved-second-sandbox"), leaseId: nextLeaseId } }))
+      .rejects.toMatchObject({ status: 409, message: "The prior workspace has unsaved work; recover it before replacing its allocation.",
+        details: { code: "remote_workspace_prior_allocation_unsaved" } });
+  });
+
   it.each(["archived", "cleanup_failed"] as const)("replaces a task's binding to its own %s workspace when no workspace is requested", async status => {
     const reserved = await reserve({ kind: "empty" });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));

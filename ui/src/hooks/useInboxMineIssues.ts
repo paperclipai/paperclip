@@ -14,7 +14,7 @@ export function useInboxMineIssues({ companyId, userId, enabled }: {
 }) {
   const client = useQueryClient();
   const contextKey = useMemo(() => [...queryKeys.issues.list(companyId!), "mine-context", userId], [companyId, userId]);
-  const queryKey = useMemo(() => [...queryKeys.issues.listMineByMe(companyId!), "index", "with-routine-executions", "live-descendant-summary", 100, userId], [companyId, userId]);
+  const queryKey = useMemo(() => queryKeys.issues.listMineByMeIndex(companyId!, userId), [companyId, userId]);
   const { data: snapshot } = useQuery<InboxMineSnapshot>({ queryKey: contextKey, enabled: false });
   const active = enabled && !!companyId && !!userId;
   const query = useQuery({
