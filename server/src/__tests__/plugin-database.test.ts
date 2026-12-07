@@ -266,6 +266,30 @@ describe("buildPluginWorkerEnv", () => {
     });
   });
 
+  it.each([
+    { packagePath: null, packageName: "@paperclipai/plugin-upstash-box", driverKey: "upstash-box", allowed: true },
+    { packagePath: "/app/packages/plugins/sandbox-providers/upstash-box", packageName: "@paperclipai/plugin-upstash-box", driverKey: "upstash-box", allowed: true },
+    { packagePath: "/home/operator/plugins/fake-upstash-box", packageName: "@paperclipai/plugin-upstash-box", driverKey: "upstash-box", allowed: false },
+    { packagePath: null, packageName: "@acme/plugin-upstash-box", driverKey: "upstash-box", allowed: false },
+    { packagePath: null, packageName: "@paperclipai/plugin-upstash-box", driverKey: "daytona", allowed: false },
+  ])("confines the Upstash Box fallback credential to its trusted worker: $packageName / $packagePath / $driverKey", ({ allowed, driverKey, ...installation }) => {
+    const env = buildPluginWorkerEnv({
+      ...installation,
+      manifest: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey }],
+      },
+      trustedLocalPluginRoots: ["/app/packages/plugins"],
+      instanceInfo,
+      processEnv: { UPSTASH_BOX_API_KEY: "upstash-box-token", DAYTONA_API_KEY: "daytona-token" },
+    });
+    expect(env).toEqual({
+      PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "public",
+      ...(allowed ? { UPSTASH_BOX_API_KEY: "upstash-box-token" } : {}),
+    });
+  });
+
   it("passes a first-party sandbox provider's documented credential env var to its own worker", () => {
     const env = buildPluginWorkerEnv({
       manifest: {

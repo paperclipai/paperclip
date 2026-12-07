@@ -55,6 +55,7 @@ export const PROGRAM_DURATION_WEIGHTS = {
   "packages/plugins/sandbox-providers/novita/tsconfig.test.json": 3.9,
   "packages/plugins/sandbox-providers/cloudflare/tsconfig.test.json": 3.8,
   "packages/plugins/sandbox-providers/boxd/tsconfig.test.json": 3.7,
+  "packages/plugins/sandbox-providers/upstash-box/tsconfig.test.json": 3.5,
   "packages/plugins/examples/plugin-orchestration-smoke-example/tsconfig.test.json": 1.6,
   "packages/kv-demo-mcp-server/tsconfig.test.json": 1.5,
   "scripts/scale-ramp/tsconfig.json": 0.4,
@@ -78,6 +79,7 @@ export const SANDBOX_PROVIDERS = [
   "packages/plugins/sandbox-providers/kubernetes",
   "packages/plugins/sandbox-providers/modal",
   "packages/plugins/sandbox-providers/novita",
+  "packages/plugins/sandbox-providers/upstash-box",
 ];
 
 // Providers that commit their own pnpm-lock.yaml. The release build and the Daytona
