@@ -3216,7 +3216,7 @@ describe("company portability", () => {
       args: ["--version"],
       env: { LOG_LEVEL: "debug" },
     };
-    const extensionFiles = explicitAdapter ? {
+    const extensionFiles: Record<string, string> = explicitAdapter ? {
       ".paperclip.yaml": [
         "schema: paperclip/v1",
         "agents:",
