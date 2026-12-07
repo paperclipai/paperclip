@@ -111,6 +111,7 @@ const ABANDONED_PARTIAL_GRACE_MS = 10 * 60 * 1000;
 const LEGACY_PARTIAL_STALE_MS = 24 * 60 * 60 * 1000;
 const PARTIAL_DEADLINE_PATTERN = /\.sql\.gz\.until-(\d+)\.partial$/;
 const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
 const PAPERCLIP_COMPLETION_MARKER = "-- Paperclip database backup complete";
 
@@ -495,6 +496,14 @@ function isDiskSpaceError(error: unknown): boolean {
   return /ENOSPC|no space left on device/i.test(typeof record.message === "string" ? record.message : "");
 }
 
+function backupTimeoutError(startedAtMs: number, guard: BackupGuardConfig): BackupGuardError {
+  const elapsedSeconds = (Date.now() - startedAtMs) / 1000;
+  return new BackupGuardError(
+    `Database backup aborted after ${Math.round(elapsedSeconds)}s `
+      + `(limit ${guard.maxDurationSeconds}s).`,
+  );
+}
+
 type BackupWatchdog = {
   check(): void;
   /** Measure the closed archive and free space before it is published. */
@@ -531,10 +540,6 @@ function createBackupWatchdog(opts: {
     }
   };
 
-  const timeoutError = (elapsedSeconds: number) => new BackupGuardError(
-    `Database backup aborted after ${Math.round(elapsedSeconds)}s `
-      + `(limit ${opts.guard.maxDurationSeconds}s).`,
-  );
   const sizeError = (archiveBytes: number) => new BackupGuardError(
     `Database backup aborted: archive reached ${formatByteCount(archiveBytes)} `
       + `(limit ${formatByteCount(opts.guard.maxOutputBytes)}).`,
@@ -549,7 +554,7 @@ function createBackupWatchdog(opts: {
     const nowMs = Date.now();
     const elapsedSeconds = (nowMs - startedAtMs) / 1000;
     if (elapsedSeconds > opts.guard.maxDurationSeconds) {
-      const reason = timeoutError(elapsedSeconds);
+      const reason = backupTimeoutError(startedAtMs, opts.guard);
       abort(reason);
       throw reason;
     }
@@ -632,27 +637,44 @@ function createBackupWatchdog(opts: {
  * Verify the compressed archive end to end: gzip must decompress without an
  * error (this also validates the CRC) and the final SQL must carry a completion
  * trailer. A killed or truncated dump never reaches the published filename.
+ * The read stops when the backup's time limit runs out, including a read that
+ * stalls and never yields another chunk.
  */
-async function verifyBackupArchive(partialFile: string): Promise<void> {
+async function verifyBackupArchive(
+  partialFile: string,
+  startedAtMs: number,
+  guard: BackupGuardConfig,
+): Promise<void> {
+  const deadlineMs = startedAtMs + guard.maxDurationSeconds * 1000;
+  if (Date.now() > deadlineMs) throw backupTimeoutError(startedAtMs, guard);
   const raw = createReadStream(partialFile);
   const gunzip = createGunzip();
   // `pipe` does not forward source errors. An open or read failure (EACCES,
   // EIO, EMFILE) would otherwise be an uncaught exception that stops the server.
   raw.once("error", (error) => gunzip.destroy(error));
+  // setTimeout fires at once for a delay above 2^31-1 ms, so a very long limit
+  // only arms the timer for that long and the per-chunk check still applies.
+  const expiry = setTimeout(() => {
+    if (Date.now() > deadlineMs) gunzip.destroy(backupTimeoutError(startedAtMs, guard));
+  }, Math.min(MAX_TIMER_DELAY_MS, deadlineMs - Date.now() + 1));
+  expiry.unref?.();
   let tail = "";
   try {
     for await (const chunk of raw.pipe(gunzip)) {
+      if (Date.now() > deadlineMs) throw backupTimeoutError(startedAtMs, guard);
       tail += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
       if (tail.length > BACKUP_VERIFY_TAIL_BYTES) {
         tail = tail.slice(-BACKUP_VERIFY_TAIL_BYTES);
       }
     }
   } catch (error) {
+    if (error instanceof BackupGuardError) throw error;
     throw new Error(
       `Backup archive verification failed for ${basename(partialFile)}: `
         + `${error instanceof Error ? error.message : String(error)}`,
     );
   } finally {
+    clearTimeout(expiry);
     raw.destroy();
     gunzip.destroy();
   }
@@ -686,8 +708,21 @@ async function cancelBackendQueries(
   }
 }
 
-async function publishBackupArchive(partialFile: string, backupFile: string): Promise<void> {
-  await verifyBackupArchive(partialFile);
+/**
+ * Verify and publish inside the backup's time limit. The deadline in the
+ * partial file name tells other backups when this partial is abandoned, so a
+ * verification that runs past it must not publish.
+ */
+async function publishBackupArchive(
+  partialFile: string,
+  backupFile: string,
+  startedAtMs: number,
+  guard: BackupGuardConfig,
+): Promise<void> {
+  await verifyBackupArchive(partialFile, startedAtMs, guard);
+  if (Date.now() > startedAtMs + guard.maxDurationSeconds * 1000) {
+    throw backupTimeoutError(startedAtMs, guard);
+  }
   await renameFile(partialFile, backupFile);
 }
 
@@ -1005,7 +1040,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  // The watchdog cancels the dump's statements by backend PID, so each dump
+  // connection must keep one backend for the whole backup. postgres.js
+  // otherwise replaces a connection after 30-60 minutes (max_lifetime), within
+  // the default one-hour limit, and the cancel would reach a stale PID.
+  const dumpConnectionOptions = { max: 1, connect_timeout: connectTimeout, max_lifetime: 0 };
+  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, dumpConnectionOptions);
   let sqlClosed = false;
   const closeSql = async () => {
     if (sqlClosed) return;
@@ -1061,14 +1101,14 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
-        sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        sql = connectPostgres(opts.connectionString, dumpConnectionOptions);
         sqlClosed = false;
       }
       if (dumped) {
         // Publish outside the fallback catch: pg_dump already exported the
         // database, so a verify or rename failure must surface as itself
         // instead of starting a second full export through JavaScript.
-        await publishBackupArchive(partialFile, backupFile);
+        await publishBackupArchive(partialFile, backupFile, startedAtMs, guard);
         const sizeBytes = statSync(backupFile).size;
         await opts.verifyBeforePrune?.(backupFile);
         const prunedCount = pruneOldBackups(opts.backupDir, retention, filenamePrefix);
@@ -1502,7 +1542,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
         emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
         await jsWriter.writeRaw("\n");
-        const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        const copySql = connectPostgres(opts.connectionString, dumpConnectionOptions);
         activeCopySql = copySql;
         let copyBackendPid: number | null = null;
         try {
@@ -1608,7 +1648,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     // is published.
     await jsWatchdog.finalCheck();
     jsWatchdog.stop();
-    await publishBackupArchive(partialFile, backupFile);
+    await publishBackupArchive(partialFile, backupFile, startedAtMs, guard);
 
     const sizeBytes = statSync(backupFile).size;
     await opts.verifyBeforePrune?.(backupFile);

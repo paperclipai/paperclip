@@ -6,16 +6,28 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import postgres from "postgres";
 
-// Count synchronous size probes of backup archives. Every call still goes to
-// the real implementation.
-const partialProbes = vi.hoisted(() => ({ count: 0 }));
+// Count synchronous size probes of backup archives, and optionally stall the
+// verification read of a partial archive. Every other call still goes to the
+// real implementation.
+const partialProbes = vi.hoisted(() => ({ count: 0, stallReads: false }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
+  const { PassThrough } = await import("node:stream");
   const statSync = ((target: fs.PathLike, ...rest: unknown[]) => {
     if (String(target).endsWith(".partial")) partialProbes.count++;
     return (actual.statSync as (...args: unknown[]) => unknown)(target, ...rest);
   }) as typeof actual.statSync;
-  return { ...actual, default: { ...actual, statSync }, statSync };
+  const createReadStream = ((target: fs.PathLike, ...rest: unknown[]) => {
+    // A stream that never yields models a read that hangs (slow or stuck disk).
+    if (partialProbes.stallReads && String(target).endsWith(".partial")) return new PassThrough();
+    return (actual.createReadStream as (...args: unknown[]) => unknown)(target, ...rest);
+  }) as typeof actual.createReadStream;
+  return {
+    ...actual,
+    default: { ...actual, statSync, createReadStream },
+    statSync,
+    createReadStream,
+  };
 });
 import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { closeRegisteredClients, createDb, ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
@@ -451,6 +463,114 @@ describe("runDatabaseBackup", () => {
 
     const result = await owner!;
     expect(fs.existsSync(result.backupFile)).toBe(true);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it.each(["pg_dump", "javascript"] as const)(
+    "stops %s archive verification when maxDurationSeconds elapses and publishes nothing",
+    async (backupEngine) => {
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir(`paperclip-db-verify-deadline-${backupEngine}-`);
+      const run = async () => {
+        const startedAt = Date.now();
+        partialProbes.stallReads = true;
+        try {
+          await expect(runDatabaseBackup({
+            connectionString,
+            backupDir,
+            retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+            backupEngine,
+            maxDurationSeconds: 2,
+            guardCheckIntervalMs: 20,
+            freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+          })).rejects.toThrow(/Database backup aborted after/);
+        } finally {
+          partialProbes.stallReads = false;
+        }
+        expect(Date.now() - startedAt).toBeLessThan(15_000);
+      };
+      if (backupEngine === "pg_dump") {
+        await withPgDumpFixture(
+          backupDir,
+          "#!/bin/sh\nprintf 'SELECT 1;\\n-- PostgreSQL database dump complete\\n'\n",
+          run,
+        );
+      } else {
+        await run();
+      }
+      expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  it("cancels the current backend after the dump connection outlives its postgres.js max_lifetime", async () => {
+    const connectionString = await createTempDatabase();
+    const backupDir = createTempDir("paperclip-db-lifetime-cancel-");
+    const holder = postgres(connectionString, { max: 2, onnotice: () => {} });
+    cleanups.push(() => holder.end({ timeout: 0 }));
+    // Tables dump in name order: the backup waits on a_fixture first, then on
+    // b_fixture.
+    await holder.unsafe(`
+      CREATE TABLE a_fixture (id integer PRIMARY KEY);
+      INSERT INTO a_fixture VALUES (1);
+      CREATE TABLE b_fixture (id integer PRIMARY KEY);
+      INSERT INTO b_fixture VALUES (1);
+    `);
+    const firstLock = await holder.reserve();
+    const secondLock = await holder.reserve();
+    const previousLifetime = process.env.PGMAX_LIFETIME;
+    try {
+      await firstLock`BEGIN`;
+      await firstLock`LOCK TABLE a_fixture IN ACCESS EXCLUSIVE MODE`;
+      await secondLock`BEGIN`;
+      await secondLock`LOCK TABLE b_fixture IN ACCESS EXCLUSIVE MODE`;
+
+      // postgres.js reads PGMAX_LIFETIME when no max_lifetime option is given.
+      // One second stands in for its 30-60 minute default: the lifetime ends
+      // while the backup waits on a_fixture, so the next query would run on a
+      // new backend that the watchdog has never seen.
+      process.env.PGMAX_LIFETIME = "1";
+      const releaseFirst = setTimeout(() => {
+        void firstLock`ROLLBACK`.catch(() => {});
+      }, 2_000);
+      try {
+        await expect(runDatabaseBackup({
+          connectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          backupEngine: "javascript",
+          maxDurationSeconds: 5,
+          guardCheckIntervalMs: 20,
+          freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
+        })).rejects.toThrow(/Database backup aborted after/);
+      } finally {
+        clearTimeout(releaseFirst);
+        if (previousLifetime === undefined) delete process.env.PGMAX_LIFETIME;
+        else process.env.PGMAX_LIFETIME = previousLifetime;
+      }
+
+      // The statement waiting on b_fixture must be cancelled, whichever
+      // backend it runs on.
+      const observer = postgres(connectionString, { max: 1, onnotice: () => {} });
+      try {
+        let waiting = -1;
+        for (let attempt = 0; attempt < 50 && waiting !== 0; attempt++) {
+          const rows = await observer<{ n: number }[]>`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'
+          `;
+          waiting = rows[0]?.n ?? -1;
+          if (waiting !== 0) await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+        }
+        expect(waiting).toBe(0);
+      } finally {
+        await observer.end();
+      }
+    } finally {
+      await firstLock`ROLLBACK`.catch(() => {});
+      await secondLock`ROLLBACK`.catch(() => {});
+      firstLock.release();
+      secondLock.release();
+    }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("does not stat the archive for every emitted JavaScript backup line", async () => {
