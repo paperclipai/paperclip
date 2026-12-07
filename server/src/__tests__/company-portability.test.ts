@@ -3225,7 +3225,7 @@ describe("company portability", () => {
         "      type: process",
         "      config:",
         "        command: node",
-        "        args: [--version]",
+        '        args: ["--version"]',
         "        env:",
         "          LOG_LEVEL: debug",
         "",
