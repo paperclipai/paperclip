@@ -6,23 +6,30 @@ import { reviseRoutineAfterSecretRemoval } from "./routine-revision-writes.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-export async function removeSecretRuntimeBindings(tx: DbTransaction, companyId: string, secretId: string) {
-  const bindings = await tx.select({
+export async function listSecretRuntimeBindings(db: Db | DbTransaction, companyId: string, secretId: string) {
+  const bindings = await db.select({
     targetType: companySecretBindings.targetType,
     targetId: companySecretBindings.targetId,
     configPath: companySecretBindings.configPath,
   }).from(companySecretBindings)
     .where(and(eq(companySecretBindings.companyId, companyId), eq(companySecretBindings.secretId, secretId)))
     .orderBy(companySecretBindings.targetType, companySecretBindings.targetId, companySecretBindings.configPath);
+  return bindings.filter(({ targetType, targetId, configPath }) =>
+    ["agent", "environment", "project", "routine"].includes(targetType)
+    && isUuidLike(targetId) && configPath.startsWith("env.") && ENV_VAR_NAME_RE.test(configPath.slice(4)));
+}
 
+export type SecretRuntimeBindings = Awaited<ReturnType<typeof listSecretRuntimeBindings>>;
+
+export async function removeSecretRuntimeBindings(
+  tx: DbTransaction, companyId: string, secretId: string, bindings: SecretRuntimeBindings,
+) {
   const removed: typeof bindings = [];
   const changedRoutines = new Map<string, typeof routines.$inferSelect>();
   const ref = JSON.stringify({ type: "secret_ref", secretId });
   for (const binding of bindings) {
     const { configPath, targetId, targetType } = binding;
-    if (!configPath.startsWith("env.") || !isUuidLike(targetId)) continue;
     const envKey = configPath.slice("env.".length);
-    if (!ENV_VAR_NAME_RE.test(envKey)) continue;
     // Match the saved ref in the UPDATE itself. The indexed binding can be
     // stale if the variable was edited while deletion was in progress.
     const matches = (env: SQLWrapper) =>

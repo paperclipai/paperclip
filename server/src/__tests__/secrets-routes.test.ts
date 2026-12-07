@@ -1108,7 +1108,11 @@ describe("secret routes", () => {
     expect(res.body).toEqual({ ok: true });
     expect(mockSecretService.remove).toHaveBeenCalledWith(
       "33333333-3333-4333-8333-333333333333",
-      { beforeDelete: expect.any(Function), protectConnectionSignIn: true },
+      {
+        authorizeRuntimeRemoval: expect.any(Function),
+        beforeDelete: expect.any(Function),
+        protectConnectionSignIn: true,
+      },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -1120,6 +1124,35 @@ describe("secret routes", () => {
       }),
     );
   });
+
+  it.each(["project", "environment", "agent"] as const)(
+    "denies deletion when the caller cannot edit the bound %s",
+    async (targetType) => {
+      const secretId = "33333333-3333-4333-8333-333333333333";
+      const targetId = "44444444-4444-4444-8444-444444444444";
+      mockSecretService.getById.mockResolvedValue({ id: secretId, companyId: "company-1", scope: "company" });
+      mockAccessService.decide.mockResolvedValue({ allowed: false });
+      mockSecretService.remove.mockImplementation(async (_id, options) => {
+        await options.authorizeRuntimeRemoval?.({}, [{ targetType, targetId, configPath: "env.TEST_CREDENTIAL" }]);
+        return { id: secretId, companyId: "company-1", removedRuntimeBindings: [] };
+      });
+
+      const res = await request(createApp()).delete(`/api/secrets/${secretId}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("permission");
+      expect(mockLogActivity).not.toHaveBeenCalled();
+      if (targetType === "project") {
+        expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+          action: "project:read", resource: { type: "project", companyId: "company-1", projectId: targetId },
+        }));
+      } else if (targetType === "agent") {
+        expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+          action: "agent_config:update", resource: { type: "agent", companyId: "company-1", agentId: targetId },
+        }));
+      }
+    },
+  );
 
   describe("GET /companies/:companyId/secrets/catalog", () => {
     const fullSecrets = [

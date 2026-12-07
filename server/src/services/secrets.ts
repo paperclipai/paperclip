@@ -71,7 +71,7 @@ import type {
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
-import { removeSecretRuntimeBindings } from "./secret-runtime-binding-removal.js";
+import { listSecretRuntimeBindings, removeSecretRuntimeBindings, type SecretRuntimeBindings } from "./secret-runtime-binding-removal.js";
 import { logActivity } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
@@ -1006,6 +1006,8 @@ function assertSelectableProviderConfig(config: {
 }
 
 export type RemoveSecretOptions = {
+  /** For user-initiated deletes, check access before changing the secret and again before changing its targets. */
+  authorizeRuntimeRemoval?: (db: Db | DbTransaction, bindings: SecretRuntimeBindings) => Promise<void>;
   /** Runs after the secret is marked deleted and before its row is removed. */
   beforeDelete?: (secret: typeof companySecrets.$inferSelect) => Promise<void>;
   expectedVersion?: number;
@@ -3484,6 +3486,9 @@ export function secretService(db: Db | DbTransaction) {
       if (options.protectConnectionSignIn) {
         await assertNoConnectionSignsInWith(preCheckSecret.companyId, { secretId }, "deleting");
       }
+      if (preCheckSecret.scope === "company" && options.authorizeRuntimeRemoval) {
+        await options.authorizeRuntimeRemoval(db, await listSecretRuntimeBindings(db, preCheckSecret.companyId, secretId));
+      }
       if (options.expectedVersion !== undefined) {
         const now = new Date();
         const claimed = await db
@@ -3568,9 +3573,10 @@ export function secretService(db: Db | DbTransaction) {
           }
           await tx.select({ id: companySecrets.id }).from(companySecrets)
             .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
-          const removed = secret.scope === "company"
-            ? await removeSecretRuntimeBindings(tx, secret.companyId, secretId)
-            : [];
+          const bindings = secret.scope === "company"
+            ? await listSecretRuntimeBindings(tx, secret.companyId, secretId) : [];
+          if (bindings.length) await options.authorizeRuntimeRemoval?.(tx, bindings);
+          const removed = await removeSecretRuntimeBindings(tx, secret.companyId, secretId, bindings);
           // The foreign key removes the index entries in the same transaction
           // as the runtime settings.
           await tx.delete(companySecrets).where(eq(companySecrets.id, secretId));

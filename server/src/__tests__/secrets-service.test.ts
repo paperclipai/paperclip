@@ -1644,8 +1644,21 @@ describeEmbeddedPostgres("secretService", () => {
     ] as const;
     for (const target of targets) await svc.syncEnvBindingsForTarget(companyId, target, env);
 
-    const removed = await svc.remove(secret.id);
-    expect(removed?.removedRuntimeBindings).toEqual(targets.map((target) => ({ ...target, configPath: "env.BILLING_API_TOKEN" })));
+    const bindings = targets.map((target) => ({ ...target, configPath: "env.BILLING_API_TOKEN" }));
+    const denial = new Error("Caller cannot change shared settings");
+    const beforeDelete = vi.fn();
+    await expect(svc.remove(secret.id, {
+      authorizeRuntimeRemoval: async () => { throw denial; },
+      beforeDelete,
+    })).rejects.toBe(denial);
+    expect(beforeDelete).not.toHaveBeenCalled();
+    await expect(svc.getById(secret.id)).resolves.toMatchObject({ id: secret.id, status: "active" });
+    await expect(svc.listBindingReferences(companyId, secret.id)).resolves.toHaveLength(targets.length);
+
+    const authorizeRuntimeRemoval = vi.fn();
+    const removed = await svc.remove(secret.id, { authorizeRuntimeRemoval });
+    expect(authorizeRuntimeRemoval.mock.calls.map(([, settings]) => settings)).toEqual([bindings, bindings]);
+    expect(removed?.removedRuntimeBindings).toEqual(bindings);
     await expect(svc.listBindings(companyId, secret.id)).resolves.toEqual([]);
 
     const keptEnv = { BILLING_MODE: env.BILLING_MODE };
