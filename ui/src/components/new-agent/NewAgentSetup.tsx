@@ -32,6 +32,7 @@ import type {
 } from "@paperclipai/shared";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
@@ -199,6 +200,22 @@ function Setup({
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
+  const activeBinding = runtimeAiBinding ?? connection?.aiConnection;
+  const codexConnectionId =
+    activeBinding && activeBinding.mode !== "responsible_user"
+      ? activeBinding.connectionId
+      : null;
+  const codexGrantId =
+    activeBinding && activeBinding.mode !== "responsible_user"
+      ? activeBinding.grantId
+      : undefined;
+  const codexUsage = useQuery({
+    queryKey: ["ai-connection-usage", companyId, codexConnectionId, codexGrantId ?? null],
+    queryFn: () => aiConnectionsApi.probeUsage(companyId!, codexConnectionId!, codexGrantId),
+    enabled: Boolean(companyId && brandType === "codex_local" && codexConnectionId),
+    staleTime: 60_000,
+    retry: false,
+  });
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
   const [createdInSession, setCreated] = useState<Agent | null>(null);
