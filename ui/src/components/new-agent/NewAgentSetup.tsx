@@ -482,7 +482,10 @@ function Setup({
       runner,
       resolvedRunner: runner === "auto" ? setupRunner ?? defaultRunner : runner,
       model:
-        model || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
+        model
+        || (brandType === "codex_local"
+          ? resolveCodexLocalDefaultModelForPlan(codexUsage.data?.planType)
+          : ""),
       thinkingEffort: effort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
       envBindings: nextConnection?.env ?? {},

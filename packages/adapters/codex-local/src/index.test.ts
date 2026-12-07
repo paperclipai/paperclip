@@ -5,7 +5,9 @@ import {
   codexChatGptRetirementForModel,
   codexCliVersionAtLeast,
   codexLocalReasoningEffortsForModel,
+  DEFAULT_CODEX_LOCAL_FREE_OR_GO_MODEL,
   DEFAULT_CODEX_LOCAL_MODEL,
+  resolveCodexLocalDefaultModelForPlan,
   isCodexLocalFastModeSupported,
   minimumCodexCliVersionForModel,
   models,
@@ -176,5 +178,23 @@ describe("codex local adapter metadata", () => {
     expect(normalizeCodexModel("future-model")).toBe("future-model");
     expect(normalizeCodexModel("")).toBe("");
     expect(normalizeCodexModel(null)).toBe("");
+  });
+});
+
+describe("resolveCodexLocalDefaultModelForPlan", () => {
+  it("selects gpt-6-luna for Free and Go plans regardless of casing or whitespace", () => {
+    expect(DEFAULT_CODEX_LOCAL_FREE_OR_GO_MODEL).toBe("gpt-6-luna");
+    expect(resolveCodexLocalDefaultModelForPlan("free")).toBe("gpt-6-luna");
+    expect(resolveCodexLocalDefaultModelForPlan(" go ")).toBe("gpt-6-luna");
+    expect(resolveCodexLocalDefaultModelForPlan("GO")).toBe("gpt-6-luna");
+  });
+
+  it("keeps DEFAULT_CODEX_LOCAL_MODEL for Plus, Pro, Team, Enterprise, or unknown plans", () => {
+    expect(resolveCodexLocalDefaultModelForPlan("plus")).toBe(DEFAULT_CODEX_LOCAL_MODEL);
+    expect(resolveCodexLocalDefaultModelForPlan("pro")).toBe(DEFAULT_CODEX_LOCAL_MODEL);
+    expect(resolveCodexLocalDefaultModelForPlan("team")).toBe(DEFAULT_CODEX_LOCAL_MODEL);
+    expect(resolveCodexLocalDefaultModelForPlan("enterprise")).toBe(DEFAULT_CODEX_LOCAL_MODEL);
+    expect(resolveCodexLocalDefaultModelForPlan(null)).toBe(DEFAULT_CODEX_LOCAL_MODEL);
+    expect(resolveCodexLocalDefaultModelForPlan(undefined)).toBe(DEFAULT_CODEX_LOCAL_MODEL);
   });
 });
