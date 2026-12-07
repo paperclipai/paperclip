@@ -2534,6 +2534,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   async function recoverActiveExecutions(scope: RecoveryScope = {}, options: {
     staleThresholdMs?: number; resumedRunIds?: Set<string>; deferEnvironmentCleanup?: boolean;
+    suppressQueueDispatch?: boolean;
   } = {}) {
     const now = new Date();
     const staleThresholdMs = options.staleThresholdMs ?? 5 * 60_000;
@@ -2649,6 +2650,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       nativeControllerPid,
       nativeControllerProcessStartedAt,
       nativeControllerLeaseExpiresAt,
+      nativeResultId,
       nativeWorkspaceFinalizationPending,
     } of activeRuns) {
       if (run.runtimeMode === "native" && readNativeStartupCleanup(run)) continue;
@@ -2665,7 +2667,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // The accepted result, not a missing provider process, owns this suffix.
       // The reconciler above either finishes it, records a bounded failure, or
       // preserves its explicit physical-copyback hold. Keep its source lease.
-      if (nativeWorkspaceFinalizationPending) continue;
+      // Startup fencing intentionally skips the reconciler so readiness does
+      // not wait on workspace exports. Its narrower pass must retain the same
+      // ownership boundary: a persisted accepted result is never process loss.
+      if (nativeWorkspaceFinalizationPending || (options.suppressQueueDispatch && nativeResultId)) continue;
       const nativeRun = run.runtimeMode === "native";
       const nativeLocalProcess = nativeRun && !!(run.processPid || run.processGroupId) &&
         await nativeProcessIsLocal(run);
@@ -3057,7 +3062,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
       });
-      await startNextQueuedRunForAgent(run.agentId);
+      // Scheduler-disabled startup is fencing only. It may settle a dead
+      // controller, but must not turn that settlement into new provider work.
+      if (!options.suppressQueueDispatch) await startNextQueuedRunForAgent(run.agentId);
       runningProcesses.delete(run.id);
       reaped.push(run.id);
     }
@@ -3080,6 +3087,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const reaped = await recoverActiveExecutions({}, {
         staleThresholdMs,
         deferEnvironmentCleanup: true,
+        suppressQueueDispatch: true,
       });
       return { reaped: reaped.length, runIds: reaped };
     }

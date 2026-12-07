@@ -1692,6 +1692,17 @@ async function startServerWithDatabaseTeardown(
       await startupTimeline.precondition("plugin_workers", () => timeStartupRecovery("plugin_workers", () => app.locals.bundledPluginsStartup));
       await startupTimeline.precondition("orphan_reaping", () => reapStartupOrphanedRuns(accountingHeartbeat));
     }
+    // Residual recovery can resume a native execution even when periodic
+    // scheduling is disabled. Shutdown must drain and hand off that work
+    // before closing the database, just as it does for the scheduler service.
+    drainHeartbeatRunsForShutdown = (signal, runIds) => (
+      accountingHeartbeat.drainRunningRunsForShutdown(signal, new Date(), runIds)
+    );
+    drainHeartbeatExecutionFinalizers = () =>
+      accountingHeartbeat.drainActiveRunExecutions();
+    handOffNativeRunsForShutdown = signal => accountingHeartbeat.handOffNativeRunsForShutdown(signal);
+    releaseSettledNativeProcessesForShutdown = () => releaseOwnedSettledNativeRunProcessesAtShutdown(db as any);
+    prepareHotRestartShutdown = accountingHeartbeat.prepareHotRestartShutdown;
   }
 
   if (heartbeat) {
