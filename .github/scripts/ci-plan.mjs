@@ -15,7 +15,7 @@ export const HOSTED_SHARD_COUNTS = {
   "ci:workspaces-a": 1,
   "ci:workspaces-b": 1,
   "ci:serialized": 4,
-  "ci:e2e": 4,
+  "ci:e2e": 5,
   "ci:runner-e2e-support": 2,
   "ci:runner-package": 3,
   "ci:runner-vitest": 1,

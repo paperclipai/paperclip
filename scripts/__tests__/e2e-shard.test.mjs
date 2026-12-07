@@ -22,6 +22,7 @@ import {
   selectE2eShard,
   selectE2eSpecsForPlan,
 } from "../e2e-shard.mjs";
+import { HOSTED_SHARD_COUNTS } from "../../.github/scripts/ci-plan.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const script = path.join(repoRoot, "scripts", "e2e-shard.mjs");
@@ -35,7 +36,10 @@ const routingWorkflow = path.join(repoRoot, ".github", "workflows", "ci-routing.
 const ciTaskMatrixPath = path.join(repoRoot, ".github", "ci-task-matrix.json");
 const SHARD_COUNT = JSON.parse(readFileSync(ciTaskMatrixPath, "utf8")).e2e_shards.length;
 const TARGET_AWS_SHARD_COUNT = 16;
-const TARGET_HOSTED_SHARD_COUNT = 4;
+const TARGET_HOSTED_SHARD_COUNT = HOSTED_SHARD_COUNTS["ci:e2e"];
+// Measured hosted (4-vCPU) Playwright wall time tracks the plan estimate, so the
+// heaviest planned hosted shard is the longest e2e check on hosted PR runs.
+const HOSTED_E2E_CEILING_MS = 7.5 * 60_000;
 
 function runShard(args, ciPlan = "") {
   const result = spawnSync(process.execPath, [script, ...args], {
@@ -276,7 +280,7 @@ test("resolveSerialSlowdown only calibrates 2-worker (4-vCPU hosted) runners", (
   assert.equal(resolveSerialSlowdown(8), 1);
 });
 
-test("4-shard hosted partitioning splits serial specs across two shards with the hosted calibration", () => {
+test("hosted partitioning splits serial specs across two shards with the hosted calibration", () => {
   const durations = loadShardDurations(durationsManifest);
   const specs = listE2eSpecs();
   const options = { parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP, serialSlowdown: SERIAL_SLOWDOWN_2W };
@@ -287,6 +291,19 @@ test("4-shard hosted partitioning splits serial specs across two shards with the
   assert.ok(
     serialShards.length >= 2,
     `hosted runs must not put every serial spec on one shard: ${serialShards.map((s) => s.files.length).join(",")}`,
+  );
+});
+
+test("hosted e2e shards keep the heaviest estimated shard under the hosted ceiling", () => {
+  const durations = loadShardDurations(durationsManifest);
+  const shards = partitionE2eShards(listE2eSpecs(), TARGET_HOSTED_SHARD_COUNT, durations, {
+    parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP,
+    serialSlowdown: SERIAL_SLOWDOWN_2W,
+  });
+  const heaviest = Math.max(...shards.map((shard) => shard.estimatedWallMs));
+  assert.ok(
+    heaviest <= HOSTED_E2E_CEILING_MS,
+    `heaviest hosted e2e shard is ${(heaviest / 60_000).toFixed(2)}m, over the ${HOSTED_E2E_CEILING_MS / 60_000}m ceiling`,
   );
 });
 
@@ -348,7 +365,7 @@ test("16-shard AWS partitioning stays complete, segregated, and balanced under 8
   );
 });
 
-test("4-shard hosted partitioning stays complete and segregated on 4-vCPU runners", () => {
+test("hosted partitioning stays complete and segregated on 4-vCPU runners", () => {
   const durations = loadShardDurations(durationsManifest);
   const specs = listE2eSpecs();
   const shards = partitionE2eShards(specs, TARGET_HOSTED_SHARD_COUNT, durations, {
@@ -358,11 +375,11 @@ test("4-shard hosted partitioning stays complete and segregated on 4-vCPU runner
   const combined = shards.flatMap((shard) => shard.files);
   assert.deepEqual([...combined].sort(), [...specs].sort());
   for (const shard of shards) {
-    assert.ok(shard.files.length > 0, "no 4-shard hosted bucket may be empty");
+    assert.ok(shard.files.length > 0, "no hosted bucket may be empty");
     const serialCount = shard.files.filter(isSerialE2eSpec).length;
     assert.ok(
       serialCount === 0 || serialCount === shard.files.length,
-      `4-shard hosted bucket must not mix serial and parallel specs: ${shard.files.join(", ")}`,
+      `hosted bucket must not mix serial and parallel specs: ${shard.files.join(", ")}`,
     );
   }
 });

@@ -50,7 +50,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
   const awsJobs = Object.values(full.jobs).reduce((sum, lane) => sum + lane.total, 0);
   const hostedJobs = Object.values(full.jobs).reduce((sum, lane) => sum + (lane.hosted_total ?? lane.total), 0);
   assert.equal(awsJobs, 72);
-  assert.equal(hostedJobs, 33);
+  assert.equal(hostedJobs, 34);
   assert.ok(Buffer.byteLength(JSON.stringify(full)) < 32_768, "dual-profile plan stays compact for GITHUB_OUTPUT/env");
 
   for (const [job, lane] of Object.entries(full.jobs)) {
@@ -94,7 +94,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
     { group: "general-workspaces-a", group_label: "workspaces-a (1/1)", shard_index: 0, shard_count: 1, task: "ci:workspaces-a" },
   ]);
   assert.equal(uiPr.jobs.e2e_shards.selected, 16);
-  assert.equal(uiPr.jobs.e2e_shards.hosted_selected, 4);
+  assert.equal(uiPr.jobs.e2e_shards.hosted_selected, 5);
 
   const futureEntries = Array.from({ length: 10 }, (_, shard_index) => ({
     task: "ci:future", shard_index, shard_count: 10, shard_label: `${shard_index + 1}/10`,
@@ -105,7 +105,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
 
   const summary = planSummary(full);
   assert.match(summary, /28\/28 \(hosted: 12\/12\)/);
-  assert.match(summary, /16\/16 \(hosted: 4\/4\)/);
+  assert.match(summary, /16\/16 \(hosted: 5\/5\)/);
 });
 
 test("a UI component retains browser and build coverage without unrelated server/Rust jobs", () => {
