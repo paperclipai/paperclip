@@ -17164,6 +17164,9 @@ async function createRunnerdBackendWithinSessionClaim(
         runId: input.execution.binding.runId,
         normalizedSessionId: nativeSessionKey(input.execution),
         runtimeContextDigest: input.execution.runtimeContext.aggregateDigest,
+        ...(input.toolRefreshOnResume === true
+          ? { runtimeContextMcp: input.execution.runtimeContext.mcp }
+          : {}),
       })
     : undefined;
   if (retainedSystemInstructions === null) throw new Error("native_runner_recovery_instructions_unavailable");

@@ -33,6 +33,11 @@ import { withStagedPrivateWrite } from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import {
+  canonicalNativeRuntimeContextDigest,
+  parseNativeRuntimeContext,
+  type NativeRuntimeContextSnapshot,
+} from "../contracts/runtime-context.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, ACPX_CREDENTIAL_NAMES, CLAUDE_ROUTING_ENV_KEYS, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
 import { piCredentialNames } from "../drivers/acpx/pi-provider-config.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
@@ -1185,6 +1190,7 @@ export function inspectStagedRunAttachment(state: unknown, expectedTarget?: Dura
  * Inspection is evidence only; the caller still authorizes the runner and lease. */
 export function inspectRetainedRunInstructions(state: unknown, expected: {
   runId: string; normalizedSessionId: string; runtimeContextDigest: string;
+  runtimeContextMcp?: NativeRuntimeContextSnapshot["mcp"];
 }): string | null {
   try {
     if (!isRecord(state) || !exactIdentity(state.identity) || !isStoredCoreState(state, state.identity)) return null;
@@ -1196,8 +1202,14 @@ export function inspectRetainedRunInstructions(state: unknown, expected: {
       : matches(state.identity) ? state.runAttachTemplate : null;
     if (!isRecord(template) || !isRecord(template.provider)) return null;
     const { instructions, runtimeContext } = template.provider;
-    return isRecord(runtimeContext) && runtimeContext.aggregateDigest === expected.runtimeContextDigest
-      && typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null;
+    if (typeof instructions !== "string" || instructions.trim().length === 0 || !isRecord(runtimeContext)) return null;
+    const matchesDigest = runtimeContext.aggregateDigest === expected.runtimeContextDigest
+      || (expected.runtimeContextMcp !== undefined
+        && canonicalNativeRuntimeContextDigest({
+          ...parseNativeRuntimeContext(runtimeContext),
+          mcp: expected.runtimeContextMcp,
+        }) === expected.runtimeContextDigest);
+    return matchesDigest ? instructions : null;
   } catch { return null; }
 }
 

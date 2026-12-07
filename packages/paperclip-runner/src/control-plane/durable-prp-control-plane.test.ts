@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import { authorizedToolSetForProvider, createCapabilityRunnerdCodexTransport, createCapabilityRunnerdProviderEnvironment, runnerCodexDynamicToolsFit, waitForRunnerCommand } from "../live/runnerd-codex-transport.js";
 import { providerTurnStartBefore } from "../live/provider-turn-tool-order.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
@@ -449,6 +450,71 @@ it("recovers only the matching run's admitted instructions from a valid checkpoi
     const corrupted = structuredClone(core.store.state);
     corrupted.stagedRunAttachment = { ...corrupted.stagedRunAttachment!, templateDigest: `sha256:${"f".repeat(64)}` };
     expect(inspectRetainedRunInstructions(corrupted, targetExpected)).toBeNull();
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("recovers retained instructions across an authorized MCP-only tool refresh while failing closed on non-MCP changes", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-retained-instructions-mcp-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const promptText = "Follow Paperclip instructions.";
+  const promptDigest = createHash("sha256").update(promptText).digest("hex");
+  const buildContext = (
+    mcpDigest: string,
+    instructionsBundleDigest = "a".repeat(64),
+  ): NativeRuntimeContextSnapshot => {
+    const base: Omit<NativeRuntimeContextSnapshot, "aggregateDigest"> = {
+      prompt: { revision: "paperclip-execution.v8", text: promptText, digest: promptDigest },
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: "/remote/context/instructions",
+          digest: instructionsBundleDigest,
+          manifestDigest: "b".repeat(64),
+          fileCount: 1,
+          totalBytes: 128,
+        },
+      },
+      skills: [],
+      mcp: { assignmentSetId: `sha256:${mcpDigest}`, digest: mcpDigest, bindingId: `native-mcp:${identity.runId}` },
+    };
+    return { ...base, aggregateDigest: canonicalNativeRuntimeContextDigest(base) };
+  };
+  const priorContext = buildContext("1".repeat(64));
+  const refreshedContext = buildContext("2".repeat(64));
+  const changedInstructionsContext = buildContext("2".repeat(64), "c".repeat(64));
+  const template = { provider: { instructions: "Exact admitted instructions.\n", runtimeContext: priorContext } };
+  try {
+    core.persistRunAttachTemplate(template);
+    // Without tool-refresh MCP allowance, a different aggregateDigest still fails closed.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+    })).toBeNull();
+    // With an authorized MCP-only refresh, retained instructions are recovered.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+      runtimeContextMcp: refreshedContext.mcp,
+    })).toBe(template.provider.instructions);
+    // Any non-MCP change (e.g. instructions bundle digest) still fails closed.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: changedInstructionsContext.aggregateDigest,
+      runtimeContextMcp: changedInstructionsContext.mcp,
+    })).toBeNull();
+    // A tampered/malformed stored runtimeContext still fails closed.
+    const tampered = structuredClone(core.store.state);
+    (tampered.runAttachTemplate as { provider: { runtimeContext: { aggregateDigest: string } } }).provider.runtimeContext.aggregateDigest = "f".repeat(64);
+    expect(inspectRetainedRunInstructions(tampered, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+      runtimeContextMcp: refreshedContext.mcp,
+    })).toBeNull();
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
