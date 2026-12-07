@@ -8,6 +8,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import type { AgentEnvConfig } from "@paperclipai/shared";
 import {
   costEvents,
   agents,
@@ -1166,7 +1167,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
 
       bundle.mockResolvedValue("2.1.257");
-      const env = { CLAUDE_CODE_EXECUTABLE: { type: "plain", value: "/usr/local/bin/claude" } };
+      const env = {
+        CLAUDE_CODE_EXECUTABLE: { type: "plain", value: "/usr/local/bin/claude" },
+      } satisfies AgentEnvConfig;
       const [project] = await db.insert(projects).values({ companyId, name: "Claude repair", env }).returning();
       await db.update(issues).set({ projectId: project!.id }).where(eq(issues.id, sourceIssueId));
       expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
