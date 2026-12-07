@@ -201,14 +201,29 @@ function Setup({
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
   const activeBinding = runtimeAiBinding ?? connection?.aiConnection;
+  const rawBinding = activeBinding as Record<string, unknown> | null | undefined;
+  const rawConnection = connection as Record<string, unknown> | null | undefined;
   const codexConnectionId =
-    activeBinding && activeBinding.mode !== "responsible_user"
+    (activeBinding && "connectionId" in activeBinding && typeof activeBinding.connectionId === "string" && activeBinding.connectionId
       ? activeBinding.connectionId
-      : null;
+      : null)
+    ?? (typeof rawBinding?.selectedAccountId === "string" && rawBinding.selectedAccountId
+      ? rawBinding.selectedAccountId
+      : null)
+    ?? (typeof rawBinding?.accountId === "string" && rawBinding.accountId
+      ? rawBinding.accountId
+      : null)
+    ?? (typeof rawConnection?.connectionId === "string" && rawConnection.connectionId
+      ? rawConnection.connectionId
+      : typeof rawConnection?.id === "string" && rawConnection.id
+        ? rawConnection.id
+        : null);
   const codexGrantId =
-    activeBinding && activeBinding.mode !== "responsible_user"
+    activeBinding && "grantId" in activeBinding && typeof activeBinding.grantId === "string" && activeBinding.grantId
       ? activeBinding.grantId
-      : undefined;
+      : typeof rawBinding?.selectedGrantId === "string" && rawBinding.selectedGrantId
+        ? rawBinding.selectedGrantId
+        : undefined;
   const codexUsage = useQuery({
     queryKey: ["ai-connection-usage", companyId, codexConnectionId, codexGrantId ?? null],
     queryFn: () => aiConnectionsApi.probeUsage(companyId!, codexConnectionId!, codexGrantId),
