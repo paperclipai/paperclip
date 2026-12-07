@@ -101,7 +101,9 @@ export const TOOL_INPUT_CORRECTION_EXAMPLES: readonly { tool: string; argument: 
 function requestHumanInput(input: Input): string[] {
   if (input.interactionKind !== "questions") return [];
   const payload = record(input.payload);
-  if (payload && (has(payload, "questionSet") || has(payload, "questions"))) return [];
+  const hasQuestionSet = payload !== null && has(payload, "questionSet");
+  const hasLegacyQuestions = payload !== null && Array.isArray(payload.questions) && payload.questions.length > 0;
+  if (hasQuestionSet || hasLegacyQuestions) return [];
   return [`interactionKind: "questions" requires payload.questionSet: send payload: ${JSON.stringify(QUESTIONS_PAYLOAD_EXAMPLE)}${payload ? ", alongside the payload fields you already sent" : ""}.`];
 }
 

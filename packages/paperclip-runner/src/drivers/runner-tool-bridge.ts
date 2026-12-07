@@ -16,9 +16,11 @@ import { RepeatedToolInputRejectionGuard } from "./repeated-tool-input-rejection
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 
 import {
+  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
+  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_DESCRIPTION,
   PRP_COMPLETION_TOOL_NAME,
@@ -122,6 +124,11 @@ const RESERVED_TOOLS: readonly RunnerToolDefinition[] = [
   },
 ];
 
+const RESERVED_ADVERTISED_SCHEMAS: ReadonlyMap<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>([
+  [PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA],
+  [PRP_BLOCK_TOOL_NAME, PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA],
+]);
+
 function inputCoercionDiagnostics(onDiagnostic: ((message: string) => void) | undefined) {
   let recorded = 0;
   // Names the coerced fields, never their values.
@@ -177,7 +184,7 @@ export async function startRunnerToolBridge(
   }
   const admittedTools = [...visibleTools, ...privateTools];
   const servedTools = visibleTools.map(tool => {
-    let inputSchema = tool.inputSchema;
+    let inputSchema = RESERVED_ADVERTISED_SCHEMAS.get(tool.name) ?? tool.inputSchema;
     let description = tool.description;
     if (options.schemaPatternDialect === "re2") {
       inputSchema = re2PortableSchema(inputSchema) as Record<string, unknown>;

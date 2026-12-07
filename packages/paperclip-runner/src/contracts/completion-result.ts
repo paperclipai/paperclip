@@ -462,3 +462,60 @@ export const PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA = {
     blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
   },
 } as const;
+
+const advertisedVerificationSchema = {
+  type: "array",
+  description: providerVerificationCompatibilitySchema.description,
+  items: {
+    type: "object",
+    additionalProperties: true,
+    required: ["status"],
+    properties: {
+      commandOrCheck: { type: "string", minLength: 1 },
+      status: {
+        enum: ["passed", "failed", "not_run"],
+        description: providerVerificationCompatibilitySchema.items.properties.status.description,
+      },
+      reasonCode: providerVerificationCompatibilitySchema.items.properties.reasonCode,
+      detail: { type: "string" },
+      artifactRef: providerVerificationCompatibilitySchema.items.properties.artifactRef,
+    },
+  },
+} as const;
+
+const advertisedCommonResultProperties = {
+  summary: commonResultProperties.summary,
+  completionClaim: completionClaimSchema,
+  evidence: commonResultProperties.evidence,
+  verification: advertisedVerificationSchema,
+  artifacts: commonResultProperties.artifacts,
+} as const;
+
+/**
+ * Slimmer canonical-only schemas advertised to models in `tools/list`.
+ * Legacy aliases (extra status/disposition enums, optional `schema`, legacy
+ * verification keys, and empty `attentionRequests` on block) are still
+ * validated and normalized via `PRP_*_PROVIDER_INPUT_SCHEMA`.
+ */
+export const PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  required: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.required,
+  properties: {
+    ...advertisedCommonResultProperties,
+    reportedWorkDisposition: { enum: ["done", "needs_review", "yielded"] },
+    attentionRequests: providerAttentionCompatibilitySchema,
+    continuation: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.properties.continuation,
+  },
+} as const;
+
+export const PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  required: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA.required,
+  properties: {
+    ...advertisedCommonResultProperties,
+    reportedWorkDisposition: { type: "string", const: "blocked" },
+    blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
+  },
+} as const;

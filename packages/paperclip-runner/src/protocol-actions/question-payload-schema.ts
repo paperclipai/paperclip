@@ -39,31 +39,6 @@ export const questionPayloadSchema = {
       },
       additionalProperties: false,
     },
-    questions: {
-      type: "array", minItems: 1, maxItems: 64,
-      items: {
-        type: "object", required: ["id", "prompt", "selectionMode", "options"],
-        properties: {
-          id: { type: "string", minLength: 1, maxLength: 160 },
-          prompt: { type: "string", minLength: 1, maxLength: 4000 },
-          selectionMode: { enum: ["single", "multi"] },
-          required: { type: "boolean" },
-          options: {
-            type: "array", minItems: 1, maxItems: 129,
-            items: {
-              type: "object", required: ["id", "label"],
-              properties: {
-                id: { type: "string", minLength: 1, maxLength: 160 },
-                label: { type: "string", minLength: 1, maxLength: 1000 },
-                freeText: { type: "boolean" },
-              },
-              additionalProperties: true,
-            },
-          },
-        },
-        additionalProperties: true,
-      },
-    },
   },
   additionalProperties: true,
 } as const;
