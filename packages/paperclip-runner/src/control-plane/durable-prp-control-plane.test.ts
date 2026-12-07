@@ -157,12 +157,17 @@ it("allows terminal completion semantic_tool.result commands in a bounded slice 
     expect(() => core.queueCommand("semantic_tool.result", {
       callId: "call-overflow", operationId: "call_api", result: { ok: true }, isError: false,
     }, "command_tool_overflow")).toThrow("command_journal_full");
+    // Queue retirement commands first (500..516) to verify terminal completion
+    // tool results still receive their 16-slot allowance regardless of ordering.
+    for (let index = 0; index < 16; index += 1) {
+      core.queueCommand("turn.stop", {}, `command_retire_first_${index}`);
+    }
     expect(core.queueCommand("semantic_tool.result", {
       callId: "call-finish-1", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
-    }, "command_finish_1").controllerSeq).toBe(501);
+    }, "command_finish_1").controllerSeq).toBe(517);
     expect(core.queueCommand("semantic_tool.result", {
       callId: "call-block-1", operationId: "paperclip_block", result: { accepted: true }, isError: false,
-    }, "command_block_1").controllerSeq).toBe(502);
+    }, "command_block_1").controllerSeq).toBe(518);
     for (let index = 2; index < 16; index += 1) {
       core.queueCommand("semantic_tool.result", {
         callId: `call-finish-${index}`, operationId: "paperclip_finish", result: { accepted: true }, isError: false,
@@ -172,7 +177,6 @@ it("allows terminal completion semantic_tool.result commands in a bounded slice 
       callId: "call-finish-overflow", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
     }, "command_finish_overflow")).toThrow("command_journal_full");
     // Retirement commands still have room after the terminal tool reserve is exhausted.
-    expect(core.queueCommand("turn.stop", {}, "command_retire_stop").type).toBe("turn.stop");
     expect(core.queueCommand("runner.suspend", {}, "command_retire_suspend").type).toBe("runner.suspend");
     expect(core.queueCommand("session.close", {}, "command_retire_close").type).toBe("session.close");
   } finally {

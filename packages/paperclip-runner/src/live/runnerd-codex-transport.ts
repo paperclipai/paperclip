@@ -111,7 +111,7 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
-import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY } from "../drivers/codex/codex-driver-values.js";
+import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
 import { crashPoint } from "../crash-point.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
@@ -2454,6 +2454,12 @@ export function rehydrateRunnerdResultNotification(
   activeTurnId: string,
   itemId: string,
 ): Record<string, unknown> {
+  const isRunnerFallback = result.runnerFallback === true;
+  const canonicalResult = isRunnerFallback
+    ? Object.fromEntries(
+        Object.entries(result).filter(([key]) => key !== "runnerFallback"),
+      )
+    : result;
   return {
     threadId: openedThreadId,
     // The durable controller turn belongs to the runner envelope, while a
@@ -2461,7 +2467,8 @@ export function rehydrateRunnerdResultNotification(
     // is observed during the latter and must be bound to that active turn.
     turnId: activeTurnId,
     itemId,
-    result,
+    result: canonicalResult,
+    ...(isRunnerFallback ? { [RUNNERD_SYNTHESIZED_FALLBACK]: true } : {}),
   };
 }
 

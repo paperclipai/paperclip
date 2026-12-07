@@ -43,7 +43,7 @@ import {
   type PrpEvent,
   type PrpStructuredRunResult,
 } from "./codex-app-server-driver.test-support.js";
-import { RUNNERD_CANONICAL_ITEM } from "./codex-driver-values.js";
+import { RUNNERD_CANONICAL_ITEM, RUNNERD_SYNTHESIZED_FALLBACK } from "./codex-driver-values.js";
 
 describe("Codex app-server Codex driver", () => {
   it.each([
@@ -358,6 +358,7 @@ describe("Codex app-server Codex driver", () => {
     // Simulate runnerd synthesizing a terminal fallback when semantic_tool.result
     // did not reach runnerd before turn/completed.
     transport.push("paperclip/runResult", {
+      [RUNNERD_SYNTHESIZED_FALLBACK]: true,
       threadId: "thread-1",
       turnId: "turn-1",
       itemId: "item-run-result-runner-fallback-succeeded",
@@ -408,14 +409,35 @@ describe("Codex app-server Codex driver", () => {
     expect((await session.snapshot()).semanticResult?.result).toEqual(result);
   });
 
-  it("ignores a runnerd-synthesized stopped fallback paperclip/runResult after paperclip_finish was committed", async () => {
+  it("ignores a runnerd-synthesized fallback even when the accepted paperclip_finish report matches fallback shape", async () => {
     const transport = new FakeCodexTransport();
     const session = await makeDriver([transport]).openSession({
-      runId: "run-result-runner-fallback-stopped",
-      normalizedSessionId: "normalized-result-runner-fallback-stopped",
+      runId: "run-result-runner-fallback-same-shape",
+      normalizedSessionId: "normalized-result-runner-fallback-same-shape",
       workingDirectory: WORKSPACE,
     });
     await session.startTurn({ message: { role: "user", text: "Complete." } });
+    const fallbackShapedToolResult: PrpStructuredRunResult = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: "Accepted completion report with provider evidence ref.",
+      completionClaim: {
+        contractRevision: "1",
+        objectiveSatisfied: true,
+        criteria: [
+          {
+            criterionId: "objective",
+            status: "satisfied",
+            evidenceRefs: ["provider:codex:agent-message"],
+          },
+        ],
+        remainingWork: [],
+      },
+      evidence: [{ ref: "provider:codex:agent-message" }],
+      verification: [],
+      attentionRequests: [],
+      artifacts: [],
+    };
     expect(
       await transport.invoke({
         id: "tool-result",
@@ -425,45 +447,18 @@ describe("Codex app-server Codex driver", () => {
           turnId: "turn-1",
           callId: "tool-result",
           tool: "paperclip_finish",
-          arguments: result,
+          arguments: fallbackShapedToolResult,
         },
       }),
     ).toMatchObject({ success: true });
     transport.push("paperclip/runResult", {
+      [RUNNERD_SYNTHESIZED_FALLBACK]: true,
       threadId: "thread-1",
       turnId: "turn-1",
-      itemId: "item-run-result-runner-fallback-stopped",
+      itemId: "item-run-result-runner-fallback-same-shape",
       result: {
-        schema: "paperclip.run_result.v1",
-        reportedWorkDisposition: "needs_review",
-        summary: "The Codex run stopped before it completed.",
-        completionClaim: {
-          contractRevision: "1",
-          objectiveSatisfied: false,
-          criteria: [
-            {
-              criterionId: "objective",
-              status: "unknown",
-              evidenceRefs: [],
-            },
-          ],
-          remainingWork: [
-            {
-              description: "Review the stopped Codex run and continue the task.",
-              blocksCompletion: true,
-            },
-          ],
-        },
-        evidence: [],
-        verification: [],
-        attentionRequests: [
-          {
-            kind: "review",
-            summary: "Review the stopped Codex run before continuing.",
-            ownerClass: "human",
-          },
-        ],
-        artifacts: [],
+        ...fallbackShapedToolResult,
+        summary: "Synthesized fallback from final agent message.",
       },
     });
     transport.push("turn/completed", {
@@ -475,10 +470,12 @@ describe("Codex app-server Codex driver", () => {
     expect(events.some((event) => event.eventType === "session.failed")).toBe(
       false,
     );
-    expect((await session.snapshot()).semanticResult?.result).toEqual(result);
+    expect((await session.snapshot()).semanticResult?.result).toEqual(
+      fallbackShapedToolResult,
+    );
   });
 
-  it("still fails closed on a non-fallback conflicting paperclip/runResult after paperclip_finish", async () => {
+  it("still fails closed on an unmarked paperclip/runResult even if its payload resembles a fallback", async () => {
     const transport = new FakeCodexTransport();
     const session = await makeDriver([transport]).openSession({
       runId: "run-result-non-fallback-conflict",
@@ -499,13 +496,31 @@ describe("Codex app-server Codex driver", () => {
         },
       }),
     ).toMatchObject({ success: true });
-    const changed = structuredClone(result);
-    changed.summary = "Different provider result.";
     transport.push("paperclip/runResult", {
       threadId: "thread-1",
       turnId: "turn-1",
       itemId: "other-result",
-      result: changed,
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "Different provider proxy result without runner fallback marker.",
+        completionClaim: {
+          contractRevision: "1",
+          objectiveSatisfied: true,
+          criteria: [
+            {
+              criterionId: "objective",
+              status: "satisfied",
+              evidenceRefs: ["provider:codex:agent-message"],
+            },
+          ],
+          remainingWork: [],
+        },
+        evidence: [{ ref: "provider:codex:agent-message" }],
+        verification: [],
+        attentionRequests: [],
+        artifacts: [],
+      },
     });
 
     const events: PrpEvent[] = [];

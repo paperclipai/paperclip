@@ -3172,11 +3172,22 @@ export class DurablePrpControlPlane {
       type === "semantic_tool.result"
       && typeof payload.operationId === "string"
       && terminalToolResultOperations.has(payload.operationId);
+    const terminalToolResultsInReserve =
+      isTerminalToolResult && journalLength >= maxCommands
+        ? this.#store.state.commands
+            .slice(maxCommands)
+            .filter(
+              (entry) =>
+                entry.type === "semantic_tool.result"
+                && typeof entry.payload.operationId === "string"
+                && terminalToolResultOperations.has(entry.payload.operationId),
+            ).length
+        : 0;
     if (
       journalLength >= maxJournalCommands
       || (journalLength >= maxCommands
         && !retirementCommandTypes.has(type)
-        && !(isTerminalToolResult && journalLength < maxCommands + terminalToolResultReserve))
+        && !(isTerminalToolResult && terminalToolResultsInReserve < terminalToolResultReserve))
     ) {
       throw new CommandJournalLimitError("command_journal_full");
     }
