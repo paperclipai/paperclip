@@ -241,6 +241,109 @@ describe("buildDeskShelves", () => {
   });
 });
 
+describe("buildDeskShelves large feed", () => {
+  const NOW = Date.parse("2026-07-09T12:00:00Z");
+  const COUNT = 500;
+  const BASE = Date.parse("2026-06-01T00:00:00Z");
+  const projects = Array.from({ length: 5 }, (_, index) => ({
+    id: `proj-${index}`,
+    name: `Project ${index}`,
+    urlKey: `project-${index}`,
+    color: null,
+    icon: null,
+  }));
+
+  type FeedRow = {
+    id: string;
+    createdAt: string;
+    rank: number;
+    activityAt: string;
+    project: (typeof projects)[number];
+  };
+
+  const rows: FeedRow[] = Array.from({ length: COUNT }, (_, index) => {
+    const minute = (index * 37) % 250;
+    const project = projects[index % projects.length]!;
+    const createdAt = new Date(BASE + (minute * projects.length + (index % projects.length)) * 60_000).toISOString();
+    return { id: `item-${index}`, createdAt, rank: index % 7, activityAt: createdAt, project };
+  });
+
+  let createdAtReads = 0;
+  const items = rows.map((row) => {
+    const item = buildItem({
+      id: row.id,
+      createdAt: row.createdAt,
+      activityAt: row.activityAt,
+      rank: row.rank,
+      project: row.project,
+    });
+    Object.defineProperty(item, "createdAt", {
+      get() {
+        createdAtReads += 1;
+        if (createdAtReads > COUNT * 2) throw new Error(`createdAt read ${createdAtReads} times`);
+        return row.createdAt;
+      },
+    });
+    return item;
+  });
+
+  const expectedOldest = [...rows]
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.rank - b.rank)
+    .map((row) => row.id);
+  const expectedNewest = [...rows]
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || a.rank - b.rank)
+    .map((row) => row.id);
+
+  it("orders 500 interleaved items in both directions with bounded createdAt reads", () => {
+    createdAtReads = 0;
+    const oldest = buildDeskShelves(items, NOW, "oldest");
+    expect(oldest.map((shelf) => shelf.key)).toEqual(["desk:earlier"]);
+    const oldestIds = oldest[0]!.items.map((item) => item.id);
+    expect(oldestIds[0]).toBe(expectedOldest[0]);
+    expect(oldestIds.at(-1)).toBe(expectedOldest.at(-1));
+    expect(oldestIds).toEqual(expectedOldest);
+    expect(createdAtReads).toBe(COUNT * 2);
+
+    createdAtReads = 0;
+    const newest = buildDeskShelves(items, NOW, "newest");
+    const newestIds = newest[0]!.items.map((item) => item.id);
+    expect(newestIds[0]).toBe(expectedNewest[0]);
+    expect(newestIds.at(-1)).toBe(expectedNewest.at(-1));
+    expect(newestIds).toEqual(expectedNewest);
+    expect(createdAtReads).toBe(COUNT * 2);
+  });
+
+  it("keeps grouped group order and intra-group order for the same 500 items", () => {
+    const groups = groupAttentionItems(sortAttentionItems(items, "oldest"), "project");
+    const latestByProject = new Map<string, number>();
+    const projectByItemId = new Map(rows.map((row) => [row.id, row.project.id]));
+    for (const row of rows) {
+      latestByProject.set(
+        row.project.id,
+        Math.max(latestByProject.get(row.project.id) ?? 0, Date.parse(row.activityAt)),
+      );
+    }
+    const expectedGroupKeys = [...projects]
+      .sort((a, b) => {
+        const diff = (latestByProject.get(b.id) ?? 0) - (latestByProject.get(a.id) ?? 0);
+        return diff !== 0 ? diff : a.name.localeCompare(b.name);
+      })
+      .map((project) => `project:${project.id}`);
+    expect(groups.map((group) => group.key)).toEqual(expectedGroupKeys);
+    const expectedByProject = new Map<string, string[]>();
+    for (const id of expectedOldest) {
+      const projectId = projectByItemId.get(id)!;
+      const ids = expectedByProject.get(projectId) ?? [];
+      ids.push(id);
+      expectedByProject.set(projectId, ids);
+    }
+    for (const group of groups) {
+      const projectId = group.key.slice("project:".length);
+      expect(group.items.map((item) => item.id)).toEqual(expectedByProject.get(projectId));
+    }
+  });
+});
+
 describe("attentionIsNewToday", () => {
   const NOW = Date.parse("2026-07-09T12:00:00Z");
   it("is true when the item surfaced on the current UTC day", () => {

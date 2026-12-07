@@ -365,8 +365,10 @@ export function buildDeskShelves(
   sortOrder: AttentionSortOrder = "newest",
 ): DeskShelf[] {
   const sign = sortOrder === "oldest" ? -1 : 1;
+  const arrivals = new Map(items.map((item) => [item, attentionArrivalTimestamp(item)] as const));
+  const newTodayByItem = new Map(items.map((item) => [item, attentionIsNewToday(item, now)] as const));
   const byArrival = (a: AttentionItem, b: AttentionItem) => {
-    const diff = attentionArrivalTimestamp(b) - attentionArrivalTimestamp(a);
+    const diff = arrivals.get(b)! - arrivals.get(a)!;
     if (diff !== 0) return sign * diff;
     return a.rank - b.rank;
   };
@@ -379,8 +381,8 @@ export function buildDeskShelves(
       return byArrival(a, b);
     });
   const rest = items.filter((item) => !attentionIsDecideNow(item, now)).sort(byArrival);
-  const newToday = rest.filter((item) => attentionIsNewToday(item, now));
-  const earlier = rest.filter((item) => !attentionIsNewToday(item, now));
+  const newToday = rest.filter((item) => newTodayByItem.get(item));
+  const earlier = rest.filter((item) => !newTodayByItem.get(item));
 
   const shelves: DeskShelf[] = [];
   if (decideNow.length > 0) shelves.push({ key: "desk:decide-now", label: "Decide now", items: decideNow });
