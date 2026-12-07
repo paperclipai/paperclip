@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 /** Provider-neutral semantic completion tools and their strict model-facing schemas. */
 export const PRP_COMPLETION_TOOL_NAME = "paperclip_finish" as const;
 export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
@@ -521,16 +523,33 @@ export const PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA = {
   },
 } as const;
 
-const RESERVED_ADVERTISED_INPUT_SCHEMAS: ReadonlyMap<string, Record<string, unknown>> = new Map<string, Record<string, unknown>>([
-  [PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA],
-  [PRP_BLOCK_TOOL_NAME, PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA],
+const RESERVED_ADVERTISED_INPUT_SCHEMAS: ReadonlyMap<
+  string,
+  { provider: Record<string, unknown>; advertised: Record<string, unknown> }
+> = new Map([
+  [
+    PRP_COMPLETION_TOOL_NAME,
+    {
+      provider: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
+      advertised: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
+    },
+  ],
+  [
+    PRP_BLOCK_TOOL_NAME,
+    {
+      provider: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
+      advertised: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
+    },
+  ],
 ]);
 
 /**
  * Return the model-facing `tools/list` schema for a runner tool without
  * weakening `tools/call` validation:
  * - `paperclip_finish` / `paperclip_block`: canonical-only advertised schema
- *   (matched by tool name so caller-supplied/cloned tools get the same savings).
+ *   when the tool uses the standard provider compatibility schema (matched
+ *   structurally so cloned/caller-supplied schemas get the same savings while
+ *   custom synthetic schemas stay untouched).
  * - `request_human_input`: omits legacy `payload.questions` from `tools/list`
  *   while AJV call validation continues to validate both `questionSet` and
  *   legacy `questions` shapes.
@@ -540,7 +559,11 @@ export function advertisedRunnerToolInputSchema(
   inputSchema: Record<string, unknown>,
 ): Record<string, unknown> {
   const reserved = RESERVED_ADVERTISED_INPUT_SCHEMAS.get(toolName);
-  if (reserved) return reserved;
+  if (reserved) {
+    return inputSchema === reserved.provider || isDeepStrictEqual(inputSchema, reserved.provider)
+      ? reserved.advertised
+      : inputSchema;
+  }
   if (toolName !== "request_human_input") return inputSchema;
   const properties = inputSchema.properties;
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return inputSchema;
