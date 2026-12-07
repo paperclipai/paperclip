@@ -53,13 +53,10 @@ function projectMessagesForPrompt(
 
   return messages.map((message) => {
     if (message.deleted || includeBody.has(message.id)) return message;
-  // ponytail: boolean omit flag instead of a second projection pass; callers read full bodies only before persist.
-    // ponytail: omit flag avoids re-walking the list; stored continuation keeps full bodies server-side.
     return { ...message, body: "", bodyOmitted: true } as ContinuationMessage;
   });
 }
 
-/** Prompt-only projection; stored executionContinuation stays full. */
 export function projectExecutionContinuationForPrompt(
   continuation: ExecutionContinuationEnvelope,
   options: { bodyShownAboveIds?: ReadonlySet<string> } = {},

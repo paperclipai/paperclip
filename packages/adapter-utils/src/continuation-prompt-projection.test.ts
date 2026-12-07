@@ -111,7 +111,34 @@ describe("projectExecutionContinuationForPrompt", () => {
     const envelope = baseEnvelope(messages, { completedWork: longWork });
     const projected = projectExecutionContinuationForPrompt(envelope);
     expect(projected.completedWork?.length).toBe(CONTINUATION_PROMPT_COMPLETED_WORK_CHARS);
+    expect(projected.completedWork).toMatch(/\n\[completedWork truncated\]$/);
     expect(envelope.completedWork?.length).toBe(longWork.length);
+  });
+
+  it("protects the latest user request via findLast when objectiveSource is not a comment", () => {
+    const originBody = "ORIGIN-" + "a".repeat(2_000);
+    const latestBody = "LATEST-" + "z".repeat(2_000);
+    const messages = [
+      message("origin", originBody),
+      message("old-a", "x".repeat(7_000)),
+      message("old-b", "y".repeat(7_000)),
+      message("latest", latestBody),
+    ];
+    const envelope = baseEnvelope(messages, {
+      objective: "issue description objective",
+      objectiveSource: {
+        kind: "description",
+        id: "issue-1",
+        revision: null,
+      },
+    });
+    const projected = projectExecutionContinuationForPrompt(envelope);
+    const byId = Object.fromEntries(projected.messages.map((row) => [row.id, row]));
+
+    expect(byId.latest?.body).toBe(latestBody);
+    expect(byId.origin?.body).toBe(originBody);
+    expect(byId["old-a"]).toMatchObject({ body: "", bodyOmitted: true });
+    expect(byId["old-b"]?.body.length).toBe(7_000);
   });
 
   it("does not mutate messages used for resume-delta body comparison", () => {
@@ -143,6 +170,23 @@ describe("projectExecutionContinuationForPrompt", () => {
     );
   });
 });
+
+const BODY_OMITTED_FETCH_HINT =
+  "A message with bodyOmitted has an empty body because it did not fit this prompt; fetch that comment with a Paperclip tool when its text is needed.";
+
+function historyMessagesFromWakePrompt(
+  prompt: string,
+): ExecutionContinuationEnvelope["messages"] {
+  const hintAt = prompt.indexOf(BODY_OMITTED_FETCH_HINT);
+  expect(hintAt).toBeGreaterThanOrEqual(0);
+  const afterHint = prompt.slice(hintAt + BODY_OMITTED_FETCH_HINT.length);
+  const jsonStart = afterHint.indexOf("```text\n") + "```text\n".length;
+  const jsonEnd = afterHint.indexOf("\n```", jsonStart);
+  const history = JSON.parse(afterHint.slice(jsonStart, jsonEnd)) as {
+    messages: ExecutionContinuationEnvelope["messages"];
+  };
+  return history.messages;
+}
 
 describe("continuation prompt wiring", () => {
   beforeEach(() => {
@@ -186,6 +230,7 @@ describe("continuation prompt wiring", () => {
     const prompt = renderPaperclipWakePrompt(wake);
     expect(prompt).toContain(originBody);
     expect(prompt).toContain(latestBody);
+    expect(prompt).toContain(BODY_OMITTED_FETCH_HINT);
     expect(prompt).toContain('"bodyOmitted":true');
     expect(prompt).not.toContain(omittedBody);
 
@@ -203,5 +248,57 @@ describe("continuation prompt wiring", () => {
     expect(
       JSON.stringify(wake.executionContinuation),
     ).toContain(omittedBody);
+  });
+
+  it("keeps bodyShownAbove wake comments out of bodyOmitted when they are not origin or the latest request", () => {
+    const originBody = "origin-" + "a".repeat(2_000);
+    const agentShownBody = "agent-shown-" + "b".repeat(2_000);
+    const latestBody = "latest-" + "z".repeat(2_000);
+    const omittedBody = "m".repeat(7_000);
+    const messages = [
+      message("origin", originBody),
+      message("agent-shown", agentShownBody, "agent"),
+      message("middle-old", omittedBody, "agent"),
+      message("middle-new", "n".repeat(7_000), "agent"),
+      message("latest", latestBody),
+    ];
+    const executionContinuation = baseEnvelope(messages);
+    const wake = {
+      reason: "issue_commented",
+      issue: {
+        id: "issue-1",
+        identifier: "PAP-1",
+        title: "Budget test",
+        status: "in_progress",
+      },
+      commentIds: ["agent-shown", "latest"],
+      latestCommentId: "latest",
+      commentWindow: { requestedCount: 2, includedCount: 2, missingCount: 0 },
+      comments: [
+        {
+          id: "agent-shown",
+          body: agentShownBody,
+          author: { type: "agent", id: "agent-1" },
+          createdAt: messages[1]!.createdAt,
+        },
+        {
+          id: "latest",
+          body: latestBody,
+          author: { type: "user", id: "user-1" },
+          createdAt: messages[4]!.createdAt,
+        },
+      ],
+      executionContinuation,
+      fallbackFetchNeeded: false,
+    };
+
+    const prompt = renderPaperclipWakePrompt(wake);
+    expect(prompt).toContain(agentShownBody);
+    const historyMessages = historyMessagesFromWakePrompt(prompt);
+    const agentShown = historyMessages.find((row) => row.id === "agent-shown");
+    const omitted = historyMessages.find((row) => row.id === "middle-old");
+    expect(agentShown).toMatchObject({ bodyShownAbove: true });
+    expect(agentShown).not.toMatchObject({ bodyOmitted: true });
+    expect(omitted).toMatchObject({ body: "", bodyOmitted: true });
   });
 });
