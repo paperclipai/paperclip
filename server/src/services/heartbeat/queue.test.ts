@@ -1180,6 +1180,33 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
+  it("refuses to merge a wake for one issue into a run holding another issue's context", async () => {
+    const f = await fixture("running");
+    const [otherIssue] = await db.insert(issues).values({ companyId: f.company.id,
+      title: "Adopted follow-up task", status: "in_progress", assigneeAgentId: f.agent.id,
+      executionRunId: f.run.id, executionAgentNameKey: f.agent.name, executionLockedAt: new Date(),
+    }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    deps.liveRunExecutions.has.mockImplementation((id) => id === f.run.id);
+    const queue = createHeartbeatQueue(db, deps);
+
+    const merged = await queue.enqueueWakeup(f.agent.id, {
+      source: "automation", triggerDetail: "system", reason: "issue_disposition_repair",
+      requestedByActorType: "system",
+      payload: { issueId: otherIssue.id }, contextSnapshot: { issueId: otherIssue.id },
+    });
+
+    expect(merged).toBeNull();
+    const [preserved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    expect(preserved.contextSnapshot).toMatchObject({ issueId: f.issue.id });
+    const receipts = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id));
+    expect(receipts.find(row => row.id !== f.wake.id)).toMatchObject({
+      status: "deferred_issue_execution", runId: null, reason: "issue_execution_deferred",
+      payload: { issueId: otherIssue.id } });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   async function strandedMention(runtimeMode = "legacy") {
     const seeded = await fixture("succeeded");
     await db.update(heartbeatRuns).set({ runtimeMode, nativeIssueId: runtimeMode === "native" ? seeded.issue.id : null, finishedAt: new Date() }).where(eq(heartbeatRuns.id, seeded.run.id));

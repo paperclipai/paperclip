@@ -76,6 +76,26 @@ export function hasInteractionContinuationWakeContext(contextSnapshot: Record<st
  * attests exactly one conversation, so a reply from another conversation on
  * the same issue queues as its own wake.
  */
+function contextIssueIds(context: unknown): Set<string> {
+  const parsed = parseObject(context);
+  const ids = [parsed.issueId, parsed.taskId]
+    .map((value) => readNonEmptyString(value))
+    .filter((value): value is string => value !== null);
+  return new Set(ids);
+}
+
+/**
+ * One run executes exactly one issue. When lock adoption left the issue's
+ * execution holder pointing at a run that already works another issue, the
+ * name-key match would otherwise merge this wake into that run and overwrite
+ * its saved issue context; the wake stays behind the run instead.
+ */
+function contextsDescribeDifferentIssues(activeRunContext: unknown, wakeContext: Record<string, unknown>): boolean {
+  const active = contextIssueIds(activeRunContext);
+  const incoming = contextIssueIds(wakeContext);
+  return active.size > 0 && incoming.size > 0 && [...incoming].every((id) => !active.has(id));
+}
+
 export function wakeMustNotJoinActiveRun(
   activeRunContext: unknown,
   wakeContext: Record<string, unknown>,
@@ -83,7 +103,8 @@ export function wakeMustNotJoinActiveRun(
 ): boolean {
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
-  return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
+  return contextsDescribeDifferentIssues(activeRunContext, wakeContext) ||
+    hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);
