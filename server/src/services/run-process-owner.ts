@@ -1,4 +1,7 @@
 import type { heartbeatRuns } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
+import { CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_TTL_MS } from "./controller-instance-lease.js";
+import { UNKNOWN_PROCESS_SPACE } from "./controller-process-identity.js";
 import { CROSS_SPACE_REASONS, proveOwnerGone, type LocalOwnerStamp, type OwnerProof, type ProcessProbe } from "./owner-proof.js";
 import { runProcessOwnerStamp } from "./native-runtime/native-owner-stamps.js";
 import { legacyControllerOwnerStamp } from "./legacy-controller-lease.js";
@@ -7,7 +10,7 @@ import { legacyControllerOwnerStamp } from "./legacy-controller-lease.js";
  * (`persistHeartbeatRunProcessMetadata`). */
 export type RunProcessIdentity = Pick<typeof heartbeatRuns.$inferSelect,
   "processPid" | "processGroupId" | "processStartedAt" | "processHostHash">
-  & Partial<Pick<typeof heartbeatRuns.$inferSelect, "controllerBootId" | "controllerProcess">>;
+  & Partial<Pick<typeof heartbeatRuns.$inferSelect, "controllerBootId" | "controllerProcess" | "controllerLeaseExpiresAt">>;
 
 /**
  * The owner stamp the lost-process reapers judge a run's adapter child by.
@@ -15,9 +18,9 @@ export type RunProcessIdentity = Pick<typeof heartbeatRuns.$inferSelect,
  * It is the shared `runProcessOwnerStamp` (native-owner-stamps.ts) with the
  * one-release local proof for rows saved before `process_host_hash` (#19871,
  * #19883; single-host servers only). A row that recorded only a process group
- * is judged by that group: its leader's PID is the group id. The active
- * execution reaper, the orphan sweep and hot-restart adoption all read it, so
- * they reach one verdict for one row.
+ * is judged by that group: its leader's PID is the group id. With
+ * `PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER`, `proveRunProcessGone` can
+ * also judge it by its controller, given the run's controller fields.
  *
  * Returns null when the run recorded no process.
  */
@@ -27,7 +30,6 @@ export function lostProcessOwnerStamp(run: RunProcessIdentity, scope: string): L
   return runProcessOwnerStamp({ ...run, processPid: pid }, scope, { legacyFallback: true });
 }
 
-/** Operator opt-in: agent children never outlive the server's container, so they end with its boot. */
 export function agentProcessesEndWithContainer(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER?.trim().toLowerCase() === "true";
 }
@@ -37,9 +39,18 @@ async function proveChildEndedWithController(run: RunProcessIdentity, childStamp
   const controllerStamp = legacyControllerOwnerStamp({
     controllerBootId: run.controllerBootId ?? null, controllerProcess: run.controllerProcess ?? null,
   });
-  if (!controllerStamp?.processSpace || controllerStamp.processSpace !== childStamp.processSpace) return null;
-  const controllerProof = await proveOwnerGone(controllerStamp, probe);
-  return controllerProof.verdict === "gone" ? controllerProof : null;
+  const sharedProcessSpace = controllerStamp?.processSpace;
+  if (!controllerStamp || !sharedProcessSpace || sharedProcessSpace === UNKNOWN_PROCESS_SPACE
+    || sharedProcessSpace !== childStamp.processSpace) return null;
+  const controllerProof = await proveOwnerGone({
+    ...controllerStamp,
+    touchedAt: run.controllerLeaseExpiresAt?.toISOString() ?? null,
+    stoppedGraceMs: CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS,
+  }, probe);
+  if (controllerProof.verdict !== "gone") return null;
+  logger.info({ scope: childStamp.scope, processPid: childStamp.pid, controllerBootId: controllerStamp.bootId,
+    reason: controllerProof.reason }, "agent process judged ended with its replaced container");
+  return controllerProof;
 }
 
 /** Proves whether a run's adapter child is gone. Null when no process was

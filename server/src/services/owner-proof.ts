@@ -62,6 +62,7 @@ export type LocalOwnerStamp = {
   requireRecordedProcessSpace?: boolean;
   /** When the owned record was last written, if the caller knows (for the controller lease proof). */
   touchedAt?: string | null;
+  stoppedGraceMs?: number;
 };
 
 export type RemoteOwnerStamp = {
@@ -146,7 +147,8 @@ export type ProcessProbe = {
    * starts this one (a Railway service with an attached volume). */
   deployment?: { worker: WorkspaceWorker; exclusiveVolume: boolean; volumeId?: string | null } | null;
   /** The lease state of another server boot (controller_instances), when this server can read it. */
-  controllerInstance?: (bootId: string, touchedAt: Date | null) => Promise<ControllerInstanceState | null>;
+  controllerInstance?: (bootId: string, touchedAt: Date | null,
+    options?: { stoppedGraceMs?: number }) => Promise<ControllerInstanceState | null>;
   /** Report without changing any lease row (a read-only reconciliation pass). */
   readOnly?: boolean;
 };
@@ -177,9 +179,10 @@ export function currentProcessProbe(): ProcessProbe {
     processSpace: currentProcessSpaceHash(),
     pidExists: processExists,
     processGroupExists,
-    controllerInstance: async function (this: ProcessProbe, bootId, touchedAt) {
+    controllerInstance: async function (this: ProcessProbe, bootId, touchedAt, options) {
       const db = registeredControllerInstanceDb();
-      return db ? proveControllerInstance(db, bootId, touchedAt, { readOnly: this?.readOnly === true }) : null;
+      return db ? proveControllerInstance(db, bootId, touchedAt,
+        { readOnly: this?.readOnly === true, stoppedGraceMs: options?.stoppedGraceMs }) : null;
     },
     readStartedAt: async pid => {
       const startedAt = await observedProcessStartedAt(pid);
@@ -253,7 +256,8 @@ async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe):
     || validPid(stamp.processGroupId ?? null)) return proof;
   // Another host or PID space: the owner's server boot answers through its lease. Only a record the
   // server process itself held qualifies; agent processes in a recorded group may outlive it.
-  const instance = await probe.controllerInstance(stamp.bootId, stamp.touchedAt ? new Date(stamp.touchedAt) : null);
+  const instance = await probe.controllerInstance(stamp.bootId, stamp.touchedAt ? new Date(stamp.touchedAt) : null,
+    { stoppedGraceMs: stamp.stoppedGraceMs });
   if (instance === "stopped") return { verdict: "gone", reason: "controller_stopped" };
   if (instance === "fenced") return { verdict: "gone", reason: "controller_fenced" };
   if (instance === "live") return { verdict: "alive", reason: "controller_lease_held" };

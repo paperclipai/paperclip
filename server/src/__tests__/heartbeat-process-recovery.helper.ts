@@ -41,7 +41,10 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { currentControllerProcessStamp } from "../services/controller-process-identity.js";
-import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
+import {
+  registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests, tickControllerInstanceLease,
+} from "../services/controller-instance-lease.js";
+import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 import fs from "node:fs/promises";
@@ -4064,10 +4067,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       const oldContainer = "replaced-agent-container";
       const oldServer = { bootId: oldBootId, pid: 7, hostHash: oldContainer,
         processStartedAt: new Date(Date.now() - 60 * 60_000).toISOString() };
+      const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
 
       beforeEach(async () => {
         await db.insert(controllerInstances).values({ bootId: oldBootId, processSpace: oldContainer, pid: oldServer.pid,
-          leaseExpiresAt: new Date(Date.now() - 60_000), stoppedAt: new Date() });
+          leaseExpiresAt: minutesAgo(6), stoppedAt: minutesAgo(5) });
         registerControllerInstanceDb(db);
       });
       afterEach(async () => {
@@ -4076,11 +4080,14 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         await db.delete(controllerInstances);
       });
 
-      async function seedChildInReplacedContainer(childContainer = oldContainer) {
+      async function seedChildInReplacedContainer(input: { childContainer?: string; controllerContainer?: string;
+        leaseExpiredSeconds?: number } = {}) {
         const fixture = await seedInterruptibleRun({ alreadyRetried: false, owner: "replaced_server",
-          controllerBootId: oldBootId, controllerProcess: oldServer });
-        await db.update(heartbeatRuns).set({ processPid: 4242, processGroupId: 4242, processHostHash: childContainer,
-          processStartedAt: new Date(Date.now() - 30 * 60_000) }).where(eq(heartbeatRuns.id, fixture.runId));
+          controllerBootId: oldBootId, controllerProcess: { ...oldServer, hostHash: input.controllerContainer ?? oldContainer },
+          leaseExpiredSeconds: input.leaseExpiredSeconds });
+        await db.update(heartbeatRuns).set({ processPid: 4242, processGroupId: 4242,
+          processHostHash: input.childContainer ?? oldContainer, processStartedAt: minutesAgo(30) })
+          .where(eq(heartbeatRuns.id, fixture.runId));
         return fixture;
       }
 
@@ -4088,6 +4095,14 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         await heartbeatService(db).reapOrphanedRuns();
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         return run!;
+      }
+
+      async function holdThisBootsLease() {
+        const coordinator = { register: () => ({ ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} }) } as unknown as
+          ReturnType<typeof createDeliveryWorkCoordinator>;
+        registerControllerInstanceLeaseWork(db, coordinator, { onLost: vi.fn() });
+        currentControllerProcessStamp();
+        await tickControllerInstanceLease();
       }
 
       it("keeps the run detached by default, because its child cannot be proven stopped", async () => {
@@ -4099,7 +4114,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         expect(run.error).toContain("different_process_space");
       });
 
-      it("releases the run once its server's boot stopped, when agent children end with the container", async () => {
+      it("releases the run after its server's boot stopped, when agent children end with the container", async () => {
         vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
         const fixture = await seedChildInReplacedContainer();
 
@@ -4109,10 +4124,36 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         await expectOneRestartContinuation(fixture, 0);
       });
 
+      it("waits while a just-stopped server may still be exiting, then releases the run", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        await db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, oldBootId));
+        const fixture = await seedChildInReplacedContainer();
+
+        expect(await reapAndRead(fixture.runId)).toMatchObject({ status: "running", errorCode: "process_detached" });
+
+        await db.update(controllerInstances).set({ stoppedAt: minutesAgo(2) }).where(eq(controllerInstances.bootId, oldBootId));
+        expect(await reapAndRead(fixture.runId)).toMatchObject({ status: "failed", errorCode: "process_lost" });
+      });
+
+      it("releases the run after an unclean exit, once a newer boot fences the expired one", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        await db.update(controllerInstances).set({ stoppedAt: null, leaseExpiresAt: minutesAgo(30) })
+          .where(eq(controllerInstances.bootId, oldBootId));
+        await holdThisBootsLease();
+        const fixture = await seedChildInReplacedContainer({ leaseExpiredSeconds: 30 * 60 });
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "failed", errorCode: "process_lost" });
+        const [oldBoot] = await db.select().from(controllerInstances).where(eq(controllerInstances.bootId, oldBootId));
+        expect(oldBoot!.fencedAt).not.toBeNull();
+      });
+
       it("keeps the run while its server's boot still holds a live lease", async () => {
         vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
         await db.update(controllerInstances).set({ stoppedAt: null, leaseExpiresAt: new Date(Date.now() + 60_000) })
           .where(eq(controllerInstances.bootId, oldBootId));
+        await holdThisBootsLease();
         const fixture = await seedChildInReplacedContainer();
 
         const run = await reapAndRead(fixture.runId);
@@ -4123,14 +4164,22 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
       it("keeps the run detached when the child ran outside its server's container", async () => {
         vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
-        const fixture = await seedChildInReplacedContainer("another-container");
+        const fixture = await seedChildInReplacedContainer({ childContainer: "another-container" });
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+      });
+
+      it("keeps the run detached when neither process space could be read", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer({ childContainer: "unknown", controllerContainer: "unknown" });
 
         const run = await reapAndRead(fixture.runId);
 
         expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
       });
     });
-
 
     it("keeps the failure budget for a run that failed on its own", async () => {
       const fixture = await seedInterruptibleRun({ alreadyRetried: true, owner: "this_server" });
