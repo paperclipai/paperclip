@@ -40,6 +40,9 @@ import {
   defaultSvgIcons,
   type IconKey,
   type RealmPlugin,
+  activeEditor$,
+  insertMarkdown$,
+  rootEditor$,
 } from "@mdxeditor/editor";
 import {
   buildAgentMentionHref,
@@ -48,6 +51,7 @@ import {
   buildRoutineMentionHref,
   buildUserMentionHref,
 } from "@paperclipai/shared";
+import { $createParagraphNode, $getRoot, HISTORY_MERGE_TAG, HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG } from "lexical";
 import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
@@ -118,6 +122,7 @@ interface MarkdownEditorProps {
 export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
+  appendDraftMarkdown?: (markdown: string) => void;
   clear: () => void;
 }
 
@@ -802,6 +807,33 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const containerRef = useRef<HTMLDivElement>(null);
   const ref = useRef<MDXEditorMethods>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const appendRichMarkdown = useRef<((markdown: string, hasDraft: boolean) => void) | null>(null);
+  const draftInsertionPlugin = useMemo<RealmPlugin>(() => ({
+    init(realm) {
+      appendRichMarkdown.current = (markdown, hasDraft) => {
+        const editor = realm.getValue(rootEditor$);
+        if (!editor?.getRootElement()?.isConnected || editor.isComposing()) return;
+        realm.pub(activeEditor$, editor);
+        editor.update(() => { $getRoot().selectEnd(); }, {
+          discrete: true, tag: [HISTORY_MERGE_TAG, SKIP_DOM_SELECTION_TAG],
+        });
+        editor.update(() => {
+          const root = $getRoot();
+          if (hasDraft) {
+            const paragraph = $createParagraphNode();
+            root.append(paragraph);
+            paragraph.select();
+          } else {
+            root.selectEnd();
+          }
+          realm.pub(insertMarkdown$, markdown);
+          root.selectEnd();
+        }, { tag: HISTORY_PUSH_TAG });
+        editor.focus(undefined, { defaultSelection: "rootEnd" });
+      };
+    },
+  }), []);
+
   const valueRef = useRef(editorValue);
   valueRef.current = editorValue;
   const latestValueRef = useRef(editorValue);
@@ -917,13 +949,28 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
     },
     insertMarkdown,
+    appendDraftMarkdown: (markdown) => {
+      if (readOnly || !markdown.trim()) return;
+      if (!richEditorError) {
+        initialChildOnChangeRef.current = false;
+        appendRichMarkdown.current?.(prepareMarkdownForEditor(markdown), value.length > 0);
+        return;
+      }
+      const textarea = fallbackTextareaRef.current;
+      if (!textarea || textarea.readOnly) return;
+      const existing = textarea.value;
+      const separator = existing ? "\n".repeat(Math.max(0, 2 - (existing.match(/\n*$/)?.[0].length ?? 0))) : "";
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(existing.length, existing.length);
+      textarea.ownerDocument.execCommand("insertText", false, separator + markdown);
+    },
     clear: () => {
       latestValueRef.current = "";
       echoIgnoreMarkdownRef.current = "";
       ref.current?.setMarkdown("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError]);
+  }), [insertMarkdown, readOnly, richEditorError, value]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1041,6 +1088,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
       linkDialogPlugin(),
       mentionDeletionPlugin(),
+      draftInsertionPlugin,
       listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
       thematicBreakPlugin(),
@@ -1053,7 +1101,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     ];
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload]);
+  }, [draftInsertionPlugin, hasImageUpload]);
 
   useEffect(() => {
     if (editorValue !== latestValueRef.current) {

@@ -48,8 +48,11 @@ import {
   ChevronDown,
   CircleHelp,
   Loader2,
+  History,
   X,
 } from "lucide-react";
+import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import {
   Attachment,
@@ -469,15 +472,24 @@ export function TaskChatComposer({
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
-  const inputHistory = useTaskChatInputHistory(
-    inputHistorySource?.scope,
-    Boolean(inputHistorySource && draftOwner === inputHistorySource.scope.userId && !creation && !disabled && !pause &&
-      !queuedEdit && !submitting && !uncertainSubmission && !takeover && attachments.length === 0 && body === ""),
-    inputHistorySource?.queuedIds,
-    inputHistorySource?.comments,
-    inputHistorySource?.liveBoundary,
-    inputHistorySource?.activity,
-  );
+  const inputHistoryScope = inputHistorySource?.scope;
+  const historyAvailable = Boolean(inputHistoryScope && draftOwner === inputHistoryScope.userId &&
+    !creation && !disabled && !pause && !queuedEdit && !submitting && !uncertainSubmission && !takeover);
+  const touchHistoryKey = mobile && historyAvailable && inputHistoryScope
+    ? JSON.stringify([inputHistoryScope.companyId, inputHistoryScope.issueId, inputHistoryScope.userId, draftKey])
+    : null;
+  const [historyPanelKey, setHistoryPanelKey] = useState<string | null>(null);
+  const historyOpen = touchHistoryKey !== null && historyPanelKey === touchHistoryKey;
+  const historyChoice = useRef<{ key: string; id: string } | null>(null);
+  const historyViewportStyle = useMobileEntityPickerViewportStyle();
+  useLayoutEffect(() => {
+    historyChoice.current = null;
+    setHistoryPanelKey(null);
+  }, [touchHistoryKey]);
+  const inputHistory = useTaskChatInputHistory(inputHistoryScope,
+    historyAvailable && attachments.length === 0 && body === "",
+    inputHistorySource?.queuedIds, inputHistorySource?.comments, inputHistorySource?.liveBoundary,
+    inputHistorySource?.activity, historyOpen || historyChoice.current !== null);
   const editorBody = inputHistory.active?.body ?? body;
 
   function changeBody(value: string) {
@@ -1640,6 +1652,59 @@ export function TaskChatComposer({
               triggerTestId="task-chat-composer-add"
               menuTestId="task-chat-composer-add-menu"
             />
+            {touchHistoryKey ? (
+              <Dialog open={historyOpen} onOpenChange={open => {
+                if (open) inputHistory.cancel();
+                setHistoryPanelKey(open ? touchHistoryKey : null);
+              }}>
+                <DialogTrigger asChild>
+                  <button type="button" aria-label="History"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <History className="size-4" aria-hidden />
+                  </button>
+                </DialogTrigger>
+                <DialogContent aria-describedby={undefined} showCloseButton={false} style={historyViewportStyle}
+                  className="composer-mobile-dialog flex flex-col translate-y-0 gap-0 overflow-hidden p-0 md:translate-y-0"
+                  onCloseAutoFocus={event => {
+                    const choice = historyChoice.current;
+                    historyChoice.current = null;
+                    if (!choice || choice.key !== touchHistoryKey || !isCurrentAccount()) return;
+                    const entry = inputHistory.list.find(row => row.id === choice.id);
+                    if (!entry || !editorRef.current?.appendDraftMarkdown) return;
+                    event.preventDefault();
+                    editorRef.current.appendDraftMarkdown(entry.body);
+                  }}>
+                  <div className="flex shrink-0 items-center gap-2 px-3 py-2">
+                    <DialogTitle className="flex-1 text-sm font-medium">History</DialogTitle>
+                    <DialogClose asChild>
+                      <button type="button" aria-label="Close history" className="grid size-11 place-items-center rounded-md text-muted-foreground hover:bg-accent">
+                        <X className="size-4" aria-hidden />
+                      </button>
+                    </DialogClose>
+                  </div>
+                  <div className="min-h-0 overflow-y-auto overscroll-contain p-2 pt-0">
+                    {inputHistory.list.map(entry => (
+                      <button key={entry.id} type="button" onClick={() => {
+                        historyChoice.current = { key: touchHistoryKey, id: entry.id };
+                        setHistoryPanelKey(null);
+                      }} className="flex min-h-11 w-full items-center rounded-md px-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                        <span className="line-clamp-3 whitespace-pre-wrap break-all">{entry.body}</span>
+                      </button>
+                    ))}
+                    {inputHistory.listLoading ? <p role="status" className="p-2 text-sm text-muted-foreground">Loading</p> : null}
+                    {inputHistory.listError ? <p role="alert" className="p-2 text-sm text-destructive">Could not load history</p> : null}
+                    {!inputHistory.listLoading && !inputHistory.listError && inputHistory.list.length === 0 && inputHistory.listStarted ? (
+                      <p className="p-2 text-sm text-muted-foreground">No sent messages yet</p>
+                    ) : null}
+                    {!inputHistory.listLoading && (inputHistory.hasOlder || inputHistory.listError) ? (
+                      <button type="button" onClick={inputHistory.loadListPage} className="min-h-11 w-full rounded-md px-2 text-left text-sm hover:bg-accent">
+                        {inputHistory.listError ? "Retry" : "Earlier messages"}
+                      </button>
+                    ) : null}
+                  </div>
+                </DialogContent>
+              </Dialog>
+            ) : null}
             {creation?.privacy?.private ? <ComposerPrivacyChip inherited={creation.privacy.inherited} onRemove={() => creation.privacy!.onChange(false)} disabled={disabled} /> : null}
             {queuedEdit ? (
               <span className="px-1 text-xs font-medium text-muted-foreground">

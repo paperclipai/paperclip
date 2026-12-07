@@ -86,12 +86,14 @@ export function useTaskChatInputHistory(
   comments: readonly IssueComment[] = EMPTY_COMMENTS,
   liveBoundary?: IssueComment | null,
   activity: readonly ActivityEvent[] = EMPTY_ACTIVITY,
+  listEnabled = false,
 ) {
   const key = scope ? scopeKey(scope) : null;
   const issueId = scope?.issueId;
   const [cache, setCache] = useState<PageCache | null>(null);
   const [position, setPosition] = useState<Position | null>(null);
   const currentPosition = useRef<Position | null>(null);
+  const [requestedPage, setRequestedPage] = useState<{ key: string; after: string | undefined } | null>(null);
   const [prefetchKey, setPrefetchKey] = useState<string | null>(null);
   const [failure, setFailure] = useState<{ key: string; error: unknown } | null>(null);
   const liveRows = useRef(comments);
@@ -143,6 +145,7 @@ export function useTaskChatInputHistory(
     cancel();
     setCache(null);
     setPrefetchKey(null);
+    setRequestedPage(null);
     setRemovedIds(new Set());
     return () => {
       request.current?.abort();
@@ -192,11 +195,12 @@ export function useTaskChatInputHistory(
   });
 
   const failureForTask = failure?.key === key ? failure?.error : undefined;
-  const shouldPrefetch = cursor?.waiting || (prefetchKey === key && after === undefined) ||
+  const requestedForList = listEnabled && (after === undefined || (requestedPage?.key === key && requestedPage.after === after));
+  const shouldPrefetch = requestedForList || cursor?.waiting || (prefetchKey === key && after === undefined) ||
     (activeIndex >= 0 && entries.length - activeIndex <= PREFETCH_DISTANCE);
 
   useEffect(() => {
-    if (!enabled || !key || !scope || !issueId || !shouldPrefetch || after === null || failureForTask || request.current) return;
+    if ((!enabled && !listEnabled) || !key || !scope || !issueId || !shouldPrefetch || after === null || failureForTask || request.current) return;
     const timer = setTimeout(() => {
       const controller = new AbortController();
       request.current = controller;
@@ -225,7 +229,7 @@ export function useTaskChatInputHistory(
       });
     }, PREFETCH_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [after, enabled, failureForTask, issueId, key, shouldPrefetch]);
+  }, [after, enabled, failureForTask, issueId, key, listEnabled, shouldPrefetch]);
 
   function move(direction: InputHistoryDirection, atEdge: () => boolean): boolean {
     if (!scope || !key || !enabled) return false;
@@ -260,5 +264,19 @@ export function useTaskChatInputHistory(
     return true;
   }
 
-  return { active, cancel, move, prefetch, error: enabled ? failureForTask : undefined };
+  function loadListPage() {
+    if (!listEnabled || !key || after === null) return;
+    setFailure(null);
+    setRequestedPage({ key, after });
+  }
+
+  return {
+    active, cancel, move, prefetch, error: enabled ? failureForTask : undefined,
+    list: listEnabled ? entries : [],
+    listError: listEnabled ? failureForTask : undefined,
+    listLoading: requestedForList && !failureForTask,
+    listStarted: after !== undefined,
+    hasOlder: typeof after === "string",
+    loadListPage,
+  };
 }
