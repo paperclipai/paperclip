@@ -6,7 +6,8 @@ import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
 import { useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
-import { PluginSlotMount } from "@/plugins/slots";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
+import { api } from "@/api/client";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import {
   useCallback,
@@ -18,7 +19,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import {
   isArtifactReviewDocumentKey,
   type Issue,
@@ -264,7 +265,7 @@ export function TaskSidePanel(props: TaskSidePanelProps) {
 }
 
 function TaskSidePanelForScope({
-  pluginPanels = EMPTY_PLUGIN_PANELS,
+  pluginPanels: agentPanels = EMPTY_PLUGIN_PANELS,
   pluginPanelsLoading = false,
   openedPluginPanelKeys,
   dismissedPluginPanelKeys,
@@ -311,6 +312,34 @@ function TaskSidePanelForScope({
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
+  const { slots: taskSlots, isLoading: taskSlotsLoading } = usePluginSlots({
+    slotTypes: ["detailTab"], entityType: "issue", taskSidePanel: true,
+    companyId: issue.companyId, enabled: !conversationAgentId && !issue.id.startsWith("chat:"),
+  });
+  const manualSlots = useMemo(() => conversationAgentId || issue.id.startsWith("chat:") ? [] :
+    taskSlots.filter(slot => slot.entityTypes?.length === 1 && slot.entityTypes[0] === "issue" && slot.taskSidePanel),
+    [conversationAgentId, issue.id, taskSlots]);
+  const availability = useQueries({
+    queries: manualSlots.map(slot => ({
+      queryKey: ["task-plugin-availability", accountScope, issue.companyId, issue.id, slot.pluginId, slot.id, slot.pluginVersion],
+      queryFn: ({ signal }: { signal: AbortSignal }) => api.get<{ available: boolean }>(
+        `/plugins/${encodeURIComponent(slot.pluginId)}/api${slot.taskSidePanel!.availabilityPath.replace(":entityId", encodeURIComponent(issue.id))}`,
+        { signal, cache: "no-store" },
+      ),
+      retry: false,
+    })),
+    combine: results => ({
+      available: results.map(result => result.isSuccess && result.data.available === true),
+      pending: results.some(result => result.isPending),
+    }),
+  });
+  const pluginPanels = useMemo<TaskPluginPanel[]>(() => [
+    ...agentPanels,
+    ...manualSlots.flatMap((slot, index) => availability.available[index]
+      ? [{ slot, entityId: issue.id, entityType: "issue" as const, autoOpen: false }] : []),
+  ], [agentPanels, availability.available, issue.id, manualSlots]);
+  const waitForPluginPanels = pluginPanelsLoading || taskSlotsLoading || availability.pending;
+
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
   const { data: documentsData } = useIssueDocuments(issue.id);
@@ -388,7 +417,7 @@ function TaskSidePanelForScope({
   useEffect(() => {
     const ids = new Set(pluginPanels.map(taskPluginPanelId));
     for (const tab of controller.tabs) {
-      if (!pluginPanelsLoading && tab.payload.kind === "plugin-panel" && !ids.has(tab.id)) controller.closeTab(tab.id);
+      if (!waitForPluginPanels && tab.payload.kind === "plugin-panel" && !ids.has(tab.id)) controller.closeTab(tab.id);
     }
     for (const panel of pluginPanels) {
       if (!panel.autoOpen || !panel.runId) continue;
@@ -400,7 +429,7 @@ function TaskSidePanelForScope({
       if (firstArrival) setLauncherOpen(false);
       controller.openTab(taskPanelPluginTab(panel), firstArrival);
     }
-  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, pluginPanelsLoading, controller.tabs, controller.closeTab, controller.openTab]);
+  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, waitForPluginPanels, controller.tabs, controller.closeTab, controller.openTab]);
   const browsersQuery = useTaskBrowsers(issue.id, issue.companyId);
   const newestLiveBrowser = browsersQuery.data?.findLast((browser) => browser.status === "running" || browser.status === "idle");
   useEffect(() => {
@@ -678,7 +707,7 @@ function TaskSidePanelForScope({
     for (const [index, browser] of (browsersQuery.data ?? []).entries()) {
       primary.push({ id: `browser:${browser.id}`, label: (browsersQuery.data?.length ?? 0) > 1 ? `Browser ${index + 1}` : "Browser", description: browser.status, icon: <Globe />, alreadyOpen: controller.tabs.some(tab => tab.id === `browser:${browser.id}`) });
     }
-    for (const panel of pluginPanels) primary.push({ id: taskPluginPanelId(panel), label: panel.slot.displayName, icon: <AppWindow />, alreadyOpen: controller.tabs.some(tab => tab.id === taskPluginPanelId(panel)) });
+    for (const panel of pluginPanels) primary.push({ id: taskPluginPanelId(panel), label: panel.slot.taskSidePanel?.launcherLabel ?? panel.slot.displayName, icon: <AppWindow />, alreadyOpen: controller.tabs.some(tab => tab.id === taskPluginPanelId(panel)) });
     if (fileTabsEnabled) {
       primary.push({ id: "files", label: "Files", icon: <FolderOpen />, shortcut: "G F", alreadyOpen: controller.tabs.some((tab) => tab.id === "files") });
     }
@@ -827,7 +856,7 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
     content = panel ? (
-      <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: "agent" }} />
+      <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: panel.entityType ?? "agent" }} />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {
     content = (

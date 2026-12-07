@@ -13,7 +13,13 @@ import { TaskSidePanel } from "./TaskSidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }), useNavigate: () => vi.fn() }));
-vi.mock("@/plugins/slots", () => ({ PluginSlotMount: ({ slot }: { slot: ResolvedPluginSlot }) => <div data-testid="plugin-view">{slot.displayName}</div> }));
+let slots: ResolvedPluginSlot[] = [];
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({ slots, isLoading: false }),
+  PluginSlotMount: ({ slot, context }: { slot: ResolvedPluginSlot; context: { entityType: string } }) =>
+    <div data-testid="plugin-view" data-entity={context.entityType}>{slot.displayName}</div>,
+}));
+vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div /> }));
 vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }) }));
@@ -48,6 +54,7 @@ async function click(label: string) {
 }
 
 beforeEach(() => {
+  slots = [];
   window.localStorage.clear();
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   Element.prototype.scrollTo = () => undefined;
@@ -118,4 +125,26 @@ it("omits the run for an idle task and closes the tab even when the request fail
   expect(post).toHaveBeenCalledExactlyOnceWith("/plugins/live-view/api/agents/agent/view/close?issueId=task", {});
   expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it("only offers an available issue view and mounts it when selected", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view", launcherLabel: "Open issue view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  const get = vi.mocked(api.get).mockImplementation(async path =>
+    String(path).endsWith("/issues/task/view") ? { available: true } : []);
+  await render([]);
+  await vi.waitFor(() => expect(get).toHaveBeenCalledWith("/plugins/live-view/api/issues/task/view", expect.anything()));
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+  await click("Open a new tab");
+  await vi.waitFor(() => {
+    const entry = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes("Open issue view"));
+    expect(entry).toBeDefined();
+  });
+  const entry = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes("Open issue view"))!;
+  await act(async () => entry.click());
+  expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+  expect(post).not.toHaveBeenCalled();
 });
