@@ -16,6 +16,7 @@ import {
 
 const noop = () => {};
 const getUnavailable = () => null;
+const touchDismissed = new WeakMap<QueryClient, Map<string, ReturnType<typeof bindAccount>>>();
 let detachedClient: QueryClient | undefined;
 
 export function useReplySuggestion(
@@ -24,6 +25,7 @@ export function useReplySuggestion(
   draftOwner: string | undefined,
   hasDraft: () => boolean,
   fill: (text: string) => void,
+  touch = false,
 ) {
   const client = useContext(QueryClientContext);
   if (!client) detachedClient ??= new QueryClient();
@@ -80,12 +82,14 @@ export function useReplySuggestion(
   }
 
   const snapshot = useSyncExternalStore(subscribe, () => {
-    if (!focused || composition) return null;
+    if ((!touch && !focused) || composition) return null;
     const candidate = readSuggestion();
     return candidate ? JSON.stringify(candidate) : null;
   }, getUnavailable);
   const suggestion = snapshot ? JSON.parse(snapshot) as InputSuggestion : null;
-  const visible = suggestion && !hasDraft() && !(ignored?.sourceId === suggestion.sourceId && ignored.account.isCurrentAccount()) ? suggestion : null;
+  const visible = suggestion && !hasDraft() &&
+    !(ignored?.sourceId === suggestion.sourceId && ignored.account.isCurrentAccount()) &&
+    !(touch && client && touchDismissed.get(client)?.get(suggestion.sourceId)?.isCurrentAccount()) ? suggestion : null;
   return {
     suggestion: visible,
     refreshDraft,
@@ -107,10 +111,16 @@ export function useReplySuggestion(
     },
     apply(action: "fill" | "dismiss") {
       const editor = editorRef.current;
-      if (!account || !visible || !editor || editor.ownerDocument.activeElement !== editor || composing.current || hasDraft()) return false;
+      if (!account || !visible || (!touch && (!editor || editor.ownerDocument.activeElement !== editor)) ||
+        composing.current || hasDraft()) return false;
       const confirmed = readSuggestion();
       if (confirmed?.sourceId !== visible.sourceId || confirmed.text !== visible.text) return false;
       if (action === "fill") fill(confirmed.text);
+      if (touch && client) {
+        const dismissed = touchDismissed.get(client) ?? new Map<string, ReturnType<typeof bindAccount>>();
+        dismissed.set(confirmed.sourceId, account);
+        touchDismissed.set(client, dismissed);
+      }
       setIgnored({ sourceId: confirmed.sourceId, account });
       return true;
     },

@@ -7,7 +7,7 @@ import { expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { useReplySuggestion } from "./useReplySuggestion";
 
-it("rechecks native reads, focus, draft and account before applying a suggestion", async () => {
+it.each([false, true])("rechecks native reads, draft and account (touch: %s)", async (touch) => {
   const client = new QueryClient();
   const ref = "task";
   const reads = {
@@ -36,7 +36,7 @@ it("rechecks native reads, focus, draft and account before applying a suggestion
   let hasDraft = false;
   let adopt: () => boolean;
   function Composer() {
-    const hint = useReplySuggestion(reads, true, "reader", () => hasDraft, fill);
+    const hint = useReplySuggestion(reads, true, "reader", () => hasDraft, fill, touch);
     adopt = () => hint.apply("fill");
     return <section>
       <div tabIndex={0} contentEditable onFocus={event => hint.focus(event.target)}
@@ -49,7 +49,7 @@ it("rechecks native reads, focus, draft and account before applying a suggestion
   try {
     await act(() => root.render(<QueryClientProvider client={client}><Composer /></QueryClientProvider>));
     const editor = container.querySelector<HTMLDivElement>("[contenteditable]")!;
-    await act(() => editor.focus());
+    if (!touch) await act(() => editor.focus());
     const button = container.querySelector("button")!;
     expect(button.textContent).toBe("Confirm the result.");
     await act(() => {

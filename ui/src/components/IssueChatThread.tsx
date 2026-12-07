@@ -1,3 +1,6 @@
+import { TouchReplySuggestion } from "./task-chat/TouchReplySuggestion";
+import { useReplySuggestion } from "./task-chat/useReplySuggestion";
+import type { InputSuggestionReads } from "./task-chat/input-suggestion-source";
 import { createUuid } from "@/lib/uuid";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
@@ -538,6 +541,7 @@ export interface IssueChatComposerHandle {
 }
 
 interface IssueChatComposerProps {
+  replySuggestionReads?: InputSuggestionReads;
   onSend: IssueChatThreadProps["onAdd"];
   confirmedSubmissionIds: ReadonlySet<string>;
   onStop?: () => Promise<void>;
@@ -567,6 +571,7 @@ interface IssueChatComposerProps {
 }
 
 interface IssueChatThreadProps {
+  classicReplySuggestionReads?: InputSuggestionReads;
   executionBlocked?: boolean;
   interruption?: import("@paperclipai/shared").TaskInterruptionPresentation | null;
   retryPreparing?: boolean;
@@ -4662,6 +4667,7 @@ const IssueChatComposer = forwardRef<
 >(function IssueChatComposer(
   {
     onSend,
+    replySuggestionReads,
     confirmedSubmissionIds,
     onStop,
     stopPending,
@@ -4775,6 +4781,14 @@ const IssueChatComposer = forwardRef<
       : [],
   );
   const composerAttachmentsRef = useRef(composerAttachments);
+  const suggestion = useReplySuggestion(replySuggestionReads,
+    Boolean(draftKey && !submitting && !uncertainSubmission && !composerPause && !composerDisabledReason && !hasActiveRun),
+    draftOwner,
+    () => Boolean(bodyRef.current || composerAttachmentsRef.current.length || submittingRef.current ||
+      (draftKey && (loadDraftIfAvailable(draftKey) !== "" || loadDraftAttachments(draftKey).length || loadDraftSubmission(draftKey)))),
+    changeBody, true,
+  );
+
   function setComposerAttachments(
     update:
       | ComposerAttachmentItem[]
@@ -5473,6 +5487,8 @@ const IssueChatComposer = forwardRef<
     <div
       ref={composerContainerRef}
       data-testid="issue-chat-composer"
+      onCompositionStartCapture={() => suggestion.compose(true)}
+      onCompositionEndCapture={() => suggestion.compose(false)}
       data-pending-work-mode={pendingWorkMode}
       className={cn(
         "relative rounded-md border border-border/70 bg-background/95 p-(--sz-15px) shadow-(--shadow-extract-4) backdrop-blur transition-(--tp-border-color-background-color-box-shadow) duration-150 supports-[backdrop-filter]:bg-background/85 dark:shadow-(--shadow-extract-5)",
@@ -5528,6 +5544,11 @@ const IssueChatComposer = forwardRef<
             setUncertainSubmission(null);
           }}
         />
+      ) : null}
+      {suggestion.suggestion ? (
+        <TouchReplySuggestion text={suggestion.suggestion.text}
+          onFill={() => { if (suggestion.apply("fill")) editorRef.current?.focus(); }}
+          onDismiss={() => { suggestion.apply("dismiss"); }} />
       ) : null}
       <MarkdownEditor
         ref={editorRef}
@@ -5817,6 +5838,7 @@ const IssueChatComposer = forwardRef<
 });
 
 export function IssueChatThread({
+  classicReplySuggestionReads,
   comments,
   interactions = [],
   feedbackVotes = [],
@@ -6859,6 +6881,7 @@ export function IssueChatThread({
               <IssueChatComposer
                 ref={composerRef}
                 onSend={sendComposerComment}
+                replySuggestionReads={classicReplySuggestionReads}
                 onImageUpload={imageUploadHandler}
                 onAttachImage={onAttachImage}
                 draftKey={draftKey}

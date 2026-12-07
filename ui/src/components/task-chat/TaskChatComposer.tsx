@@ -1,3 +1,4 @@
+import { TouchReplySuggestion } from "./TouchReplySuggestion";
 import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
@@ -475,12 +476,13 @@ export function TaskChatComposer({
   });
   const replySuggestion = useReplySuggestion(
     replySuggestionReads,
-    Boolean(!mobile && !creation && !disabled && !pause && !queuedEdit && !submitting &&
+    Boolean(!creation && !disabled && !pause && !queuedEdit && !submitting &&
       !uncertainSubmission && !takeover && !pendingTakeover),
     draftOwner,
     () => Boolean(bodyRef.current || attachmentsRef.current.length || submittingRef.current ||
       draftKey && (loadDraftIfAvailable(draftKey) !== "" || loadDraftAttachments(draftKey).length || loadDraftSubmission(draftKey))),
     changeBody,
+    mobile,
   );
   const refreshReplySuggestionDraft = replySuggestionReads ? replySuggestion.refreshDraft : undefined;
   function changeBody(value: string) {
@@ -1492,6 +1494,11 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
+          {mobile && replySuggestion.suggestion ? (
+            <TouchReplySuggestion text={replySuggestion.suggestion.text}
+              onFill={() => { if (replySuggestion.apply("fill")) editorRef.current?.focus(); }}
+              onDismiss={() => { replySuggestion.apply("dismiss"); }} />
+          ) : null}
           <div
             data-testid="task-chat-composer-input"
             onFocusCapture={event => replySuggestion.focus(event.target)}
@@ -1501,7 +1508,7 @@ export function TaskChatComposer({
           >
             <MarkdownEditor
               ref={editorRef}
-              onReplySuggestion={replySuggestionReads ? replySuggestion.apply : undefined}
+              onReplySuggestion={!mobile && replySuggestionReads ? replySuggestion.apply : undefined}
               value={body}
               onChange={changeBody}
               placeholder={
@@ -1530,7 +1537,7 @@ export function TaskChatComposer({
               }
             />
           </div>
-          {replySuggestion.suggestion ? (
+          {!mobile && replySuggestion.suggestion ? (
             <button
               type="button"
               tabIndex={-1}
