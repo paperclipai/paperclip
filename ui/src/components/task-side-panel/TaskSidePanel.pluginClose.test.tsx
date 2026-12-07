@@ -12,6 +12,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskSidePanel } from "./TaskSidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div>Task properties</div> }));
 vi.mock("@/lib/router", () => ({ useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }), useNavigate: () => vi.fn() }));
 vi.mock("@/plugins/slots", () => ({ PluginSlotMount: ({ slot }: { slot: ResolvedPluginSlot }) => <div data-testid="plugin-view">{slot.displayName}</div> }));
 vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
@@ -118,4 +119,18 @@ it("omits the run for an idle task and closes the tab even when the request fail
   expect(post).toHaveBeenCalledExactlyOnceWith("/plugins/live-view/api/agents/agent/view/close?issueId=task", {});
   expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it("does not reopen a dismissed panel when the same run arrives after remount", async () => {
+  const automatic = { ...live, autoOpen: true };
+  await render([automatic]);
+  await click("Close Live view");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render([]);
+  await render([automatic]);
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+  await render([{ ...automatic, runId: "new-run" }]);
+  expect(container.querySelector("[data-testid=plugin-view]")?.textContent).toBe("Live view");
+  expect(post).toHaveBeenCalledTimes(1);
 });

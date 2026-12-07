@@ -56,6 +56,8 @@ import {
   SidePanelTabs,
   SidePanelMobileTabs,
   useScrollbarWhileScrolling,
+  sidePanelTabsReducer,
+  type SidePanelTabsState,
   useSidePanelTabs,
   type SidePanelLauncherItem,
   type SidePanelLauncherSection,
@@ -81,6 +83,7 @@ import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate } from "@/lib/router";
 import {
+  readTaskSidePanelDismissals,
   readTaskSidePanelState,
   taskPanelBrowserTab,
   taskPanelPluginTab,
@@ -94,6 +97,7 @@ import {
   taskPanelSubtasksTab,
   taskPanelWorkspaceFileTab,
   writeTaskSidePanelState,
+  type TaskSidePanelDismissals,
   type TaskSidePanelTabPayload,
 } from "@/lib/task-side-panel-state";
 import { cn } from "@/lib/utils";
@@ -324,7 +328,8 @@ function TaskSidePanelForScope({
   const taskCount = tasksTab?.count ?? childIssues.length;
   const taskLabel = tasksTab ? "Tasks" : "Subtasks";
   const initialSubtasksAvailableRef = useRef(showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true));
-  const subtasksDismissedRef = useRef(
+  const subtasksDismissedRef = useRef(restoredRef.current?.dismissals?.subtasks === true);
+  const legacyEmptyTabsRef = useRef(
     restoredRef.current?.userInteracted === true
       && restoredRef.current.state.tabs.length === 0,
   );
@@ -358,9 +363,9 @@ function TaskSidePanelForScope({
       && tabs.length === 1 && tabs[0]!.id === "artifacts") {
       tabs = [taskPanelAgentTasksTab()];
     }
-    if (!initialSubtasksAvailableRef.current) {
+    if (!initialSubtasksAvailableRef.current || subtasksDismissedRef.current) {
       tabs = tabs.filter((tab) => tab.payload.kind !== "subtasks");
-    } else if (!coordinatorWorkspaceEnabled && !subtasksDismissedRef.current) {
+    } else if (!coordinatorWorkspaceEnabled && !legacyEmptyTabsRef.current) {
       tabs = insertSubtasksAfterProperties(tabs);
     }
     const requestedActive = restored?.activeTabId ?? "properties";
@@ -372,14 +377,17 @@ function TaskSidePanelForScope({
     };
   }, []);
 
-  const persist = useCallback((state: { tabs: SidePanelTabRecord<TaskSidePanelTabPayload>[]; activeTabId: string | null }) => {
+  const persist = useCallback((
+    state: SidePanelTabsState<TaskSidePanelTabPayload>,
+    updateDismissals?: (dismissals: TaskSidePanelDismissals) => void,
+  ) => {
     writeTaskSidePanelState(accountScope, issue.companyId, issue.id, {
       state,
       launcherOpen,
       userInteracted: userInteractedRef.current,
       autoPlanHandled: autoPlanHandledRef.current,
       updatedAt: Date.now(),
-    });
+    }, updateDismissals);
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
   const localOpenedPluginPanels = useRef(new Set<string>());
@@ -392,17 +400,18 @@ function TaskSidePanelForScope({
     for (const tab of controller.tabs) {
       if (!pluginPanelsLoading && tab.payload.kind === "plugin-panel" && !ids.has(tab.id)) controller.closeTab(tab.id);
     }
+    const { pluginRuns } = readTaskSidePanelDismissals(accountScope, issue.companyId, issue.id);
     for (const panel of pluginPanels) {
       if (!panel.autoOpen || !panel.runId) continue;
       const key = pluginPanelKey(panel);
-      if (dismissedPluginPanels.has(key)) continue;
+      if (dismissedPluginPanels.has(key) || pluginRuns?.[taskPluginPanelId(panel)] === panel.runId) continue;
       const firstArrival = !openedPluginPanels.has(key);
       openedPluginPanels.add(key);
       if (!firstArrival && controller.tabs.some(tab => tab.id === taskPluginPanelId(panel))) continue;
       if (firstArrival) setLauncherOpen(false);
       controller.openTab(taskPanelPluginTab(panel), firstArrival);
     }
-  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, pluginPanelsLoading, controller.tabs, controller.closeTab, controller.openTab]);
+  }, [accountScope, issue.companyId, issue.id, dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, pluginPanelsLoading, controller.tabs, controller.closeTab, controller.openTab]);
   const browsersQuery = useTaskBrowsers(issue.id, issue.companyId);
   const newestLiveBrowser = browsersQuery.data?.findLast((browser) => browser.status === "running" || browser.status === "idle");
   useEffect(() => {
@@ -444,11 +453,11 @@ function TaskSidePanelForScope({
 
   useEffect(() => {
     if (!subtasksAvailable) {
-      subtasksDismissedRef.current = false;
+      legacyEmptyTabsRef.current = false;
       if (hasSubtasksTab) controller.closeTab("subtasks");
       return;
     }
-    if (!coordinatorWorkspaceEnabled && !hasSubtasksTab && !subtasksDismissedRef.current) {
+    if (!coordinatorWorkspaceEnabled && !hasSubtasksTab && !subtasksDismissedRef.current && !legacyEmptyTabsRef.current) {
       controller.resetTabs({
         tabs: insertSubtasksAfterProperties(controller.tabs),
         activeTabId: controller.activeTabId,
@@ -612,13 +621,41 @@ function TaskSidePanelForScope({
     });
   }, [activeTab]);
 
+  function setSubtasksDismissed(dismissed: boolean, state: SidePanelTabsState<TaskSidePanelTabPayload>) {
+    subtasksDismissedRef.current = dismissed;
+    legacyEmptyTabsRef.current = false;
+    persist(state, dismissals => {
+      if (dismissed) dismissals.subtasks = true;
+      else delete dismissals.subtasks;
+    });
+  }
+
+  function setPluginPanelDismissed(panel: TaskPluginPanel, dismissed: boolean, state: SidePanelTabsState<TaskSidePanelTabPayload>) {
+    const key = pluginPanelKey(panel);
+    if (dismissed) dismissedPluginPanels.add(key);
+    else dismissedPluginPanels.delete(key);
+    if (!panel.runId) return;
+    const runId = panel.runId;
+    const tabId = taskPluginPanelId(panel);
+    persist(state, dismissals => {
+      const runs = dismissals.pluginRuns ??= {};
+      if (dismissed) runs[tabId] = runId;
+      else if (runs[tabId] === runId) delete runs[tabId];
+    });
+  }
+
   function closeTab(tabId: string) {
     markInteracted();
-    if (tabId === "subtasks") subtasksDismissedRef.current = true;
+    if (tabId === "subtasks") {
+      setSubtasksDismissed(true, sidePanelTabsReducer(controller, { type: "close", tabId }));
+    }
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
     if (tab?.payload.kind === "plugin-panel") {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
-      if (panel) { dismissedPluginPanels.add(pluginPanelKey(panel)); notifyTaskPluginPanelClosed(panel, issue.id); }
+      if (panel) {
+        setPluginPanelDismissed(panel, true, sidePanelTabsReducer(controller, { type: "close", tabId }));
+        notifyTaskPluginPanelClosed(panel, issue.id);
+      }
     }
     controller.closeTab(tabId);
     if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {
@@ -736,17 +773,16 @@ function TaskSidePanelForScope({
     else if (item.id.startsWith("plugin:")) {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === item.id);
       if (panel) {
-        dismissedPluginPanels.delete(pluginPanelKey(panel));
-        controller.openTab(taskPanelPluginTab(panel));
+        const tab = taskPanelPluginTab(panel);
+        setPluginPanelDismissed(panel, false, sidePanelTabsReducer(controller, { type: "open", tab }));
+        controller.openTab(tab);
       }
     }
     else if (item.id === "properties") controller.openTab(taskPanelPropertiesTab());
     else if (item.id === "subtasks") {
-      subtasksDismissedRef.current = false;
-      controller.resetTabs({
-        tabs: insertSubtasksAfterProperties(controller.tabs),
-        activeTabId: "subtasks",
-      });
+      const state = { tabs: insertSubtasksAfterProperties(controller.tabs), activeTabId: "subtasks" };
+      setSubtasksDismissed(false, state);
+      controller.resetTabs(state);
     }
     else if (item.id === "artifacts") controller.openTab(taskPanelArtifactsTab());
     else if (item.id === "agent-tasks") controller.openTab(taskPanelAgentTasksTab());
