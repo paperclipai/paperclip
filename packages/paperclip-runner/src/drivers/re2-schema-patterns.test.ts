@@ -253,7 +253,11 @@ it("preserves literal objects inside enum and const verbatim while still transfo
 
 it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never overflow agy and evict paperclip_finish or paperclip_block", async () => {
   const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../catalog/semantic-action-catalog.js");
-  const { ANTIGRAVITY_MCP_TOOL_LIST_BUDGET } = await import("./runner-tool-bridge.js");
+  const {
+    ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+    antigravityBridgeToolListBudget,
+    estimateToolListBytes,
+  } = await import("./tool-list-budget.js");
   const connectorTools = Array.from({ length: 45 }, (_, index) => ({
     name: `slack_tool_${index}`,
     description: `Perform Slack workspace operation ${index} on a channel, thread, or canvas with idempotency.`,
@@ -302,12 +306,13 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
   });
   bridges.push(bridge);
 
-  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools!;
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
   const listedNames = new Set(listed.map(tool => tool.name));
-  const estimatedBytes = listed.reduce(
-    (sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8") + ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes,
-    0,
-  );
+  const estimatedBytes = estimateToolListBytes(listed, ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes);
   expect(estimatedBytes).toBeLessThanOrEqual(ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.maxBytes);
 
   // Reserved lifecycle and core coordination tools must always survive budgeting.
@@ -342,4 +347,31 @@ it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never 
   });
   expect(callResult.result.isError).not.toBe(true);
   expect(called).toContain(omittedConnector!.name);
+
+  // Canonicalized names (preserveToolNames: false) still keep assigned-tool discovery
+  // in high priority under a tighter multi-server budget.
+  expect(antigravityBridgeToolListBudget(0).maxBytes).toBe(82_000);
+  expect(antigravityBridgeToolListBudget(1).maxBytes).toBe(66_000);
+  expect(antigravityBridgeToolListBudget(8).maxBytes).toBe(20_000);
+  const canonicalBridge = await startRunnerToolBridge({
+    preserveToolNames: false,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    toolListBudget: antigravityBridgeToolListBudget(4),
+    tools: [...connectorTools, ...catalogTools, ...serverBridgeTools],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(canonicalBridge);
+  const canonicalListed = (await rpc(canonicalBridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  expect(estimateToolListBytes(canonicalListed, ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes))
+    .toBeLessThanOrEqual(antigravityBridgeToolListBudget(4).maxBytes);
+  const canonicalNames = new Set(canonicalListed.map(tool => tool.name));
+  expect(canonicalNames.has("paperclip_finish")).toBe(true);
+  expect(canonicalNames.has("paperclip_block")).toBe(true);
+  expect(canonicalNames.has("search_assigned_tools")).toBe(true);
+  expect(canonicalNames.has("call_assigned_tool")).toBe(true);
 });
