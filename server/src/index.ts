@@ -1398,7 +1398,7 @@ async function startServerWithDatabaseTeardown(
   });
   const externalObjects = externalObjectService(db as any, {
     pluginWorkerManager,
-    enabled: async () => (await instanceSettingsService(db).getExperimental()).enableExternalObjects === true,
+    enabled: async (reader) => (await instanceSettingsService(db).getExperimentalReadOnly(reader)).enableExternalObjects === true,
   });
 
   // The retry backstop for orphan sandboxes. An acquire that rejects a

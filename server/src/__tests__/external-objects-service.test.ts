@@ -9,6 +9,7 @@ import {
   activityLog,
   externalObjectMentions,
   externalObjects,
+  instanceSettings,
   issueComments,
   issues,
   plugins,
@@ -28,6 +29,7 @@ import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-obje
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createGitHubExternalObjectProvider } from "../services/github-external-object-provider.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_OBJECTS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -1116,6 +1118,48 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     expect(await db.select().from(externalObjectMentions)).toHaveLength(0);
   });
+
+  it("syncs a comment through a one-connection pool, on its own transaction and on the caller's", async () => {
+    const { companyId, issueId } = await createIssue();
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({
+      id: commentId,
+      companyId,
+      issueId,
+      authorType: "user",
+      authorUserId: "local-board",
+      body: "See https://github.com/acme/app/issues/88",
+    });
+    const setFlag = (enableExternalObjects: boolean) => db.insert(instanceSettings)
+      .values({ singletonKey: "default", general: {}, experimental: { enableExternalObjects } })
+      .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental: { enableExternalObjects } } });
+    await setFlag(true);
+    const narrowDb = createDb(externalDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    const settings = instanceSettingsService(narrowDb);
+    const svc = externalObjectService(narrowDb, {
+      github: false,
+      enabled: async (reader) => (await settings.getExperimentalReadOnly(reader)).enableExternalObjects === true,
+    });
+    const within = async (work: Promise<unknown>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          work.then(() => "synced" as const),
+          new Promise<"deadlocked">(resolve => { timer = setTimeout(() => resolve("deadlocked"), 15_000); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      expect(await within(svc.syncComment(commentId))).toBe("synced");
+      expect(await within(narrowDb.transaction(tx => svc.syncCommentSafely(commentId, tx as never)))).toBe("synced");
+    } finally {
+      await narrowDb.$client.end({ timeout: 1 });
+      await setFlag(false);
+    }
+    expect(await db.select().from(externalObjectMentions)).toHaveLength(1);
+  }, 45_000);
 
   it("skips terminal objects when refreshing due objects", async () => {
     const { companyId, issueId } = await createIssue();
