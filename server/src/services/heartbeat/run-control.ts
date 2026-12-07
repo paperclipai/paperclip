@@ -446,27 +446,34 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const closeResult = await (
         options.closeWarmNativeSessionsForRun ??
         (async ({ runId, reason }) => {
-          const environmentIds = await db
-            .selectDistinct({ environmentId: environmentLeases.environmentId })
+          const activeLeases = await db
+            .select({
+              environmentId: environmentLeases.environmentId,
+              providerLeaseId: environmentLeases.providerLeaseId,
+            })
             .from(environmentLeases)
             .where(
               and(
+                eq(environmentLeases.companyId, input.companyId),
                 eq(environmentLeases.heartbeatRunId, runId),
                 eq(environmentLeases.status, "active"),
               ),
-            )
-            .then((rows) =>
-              rows.flatMap((row) =>
-                typeof row.environmentId === "string" &&
-                row.environmentId.length > 0
-                  ? [row.environmentId]
-                  : [],
-              ),
             );
+          const targets = new Map<string, { environmentId: string; providerLeaseId?: string }>();
+          for (const row of activeLeases) {
+            if (typeof row.environmentId !== "string" || row.environmentId.length === 0) continue;
+            const providerLeaseId = typeof row.providerLeaseId === "string" && row.providerLeaseId.length > 0
+              ? row.providerLeaseId
+              : undefined;
+            const key = `${row.environmentId}\0${providerLeaseId ?? ""}`;
+            if (!targets.has(key)) targets.set(key, { environmentId: row.environmentId, providerLeaseId });
+          }
           const aggregate = { closed: 0, busy: 0, failed: 0 };
-          for (const environmentId of environmentIds) {
+          for (const target of targets.values()) {
             const result = await closeWarmNativeSessionsForEnvironment({
-              environmentId,
+              environmentId: target.environmentId,
+              ...(target.providerLeaseId ? { providerLeaseId: target.providerLeaseId } : {}),
+              runId,
               reason,
             });
             aggregate.closed += result.closed;

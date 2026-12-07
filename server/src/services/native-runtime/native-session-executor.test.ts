@@ -25979,3 +25979,121 @@ describe("released native session tool authority", () => {
     expect(state.createAssignedMcpTools).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
+  it("ignores warm sessions on other sandboxes in the same environment while still gating the same providerLeaseId", async () => {
+    const environmentId = `shared-env-${randomUUID()}`;
+    const warmRunId = `warm-run-${randomUUID()}`;
+    const otherRunId = `other-run-${randomUUID()}`;
+    const warmProviderLeaseId = `sandbox-warm-${randomUUID()}`;
+    const otherProviderLeaseId = `sandbox-other-${randomUUID()}`;
+    const warmExecution: NativeExecutionInputV1 = {
+      ...execution,
+      binding: { ...execution.binding, runId: warmRunId, issueId: `issue-${randomUUID()}` },
+      session: {
+        ...execution.session,
+        normalizedSessionId: `warm-session-${randomUUID()}`,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      },
+    };
+    const close = vi.fn(async () => {});
+    let sessionRegistered!: () => void;
+    const registered = new Promise<void>(resolve => { sessionRegistered = resolve; });
+    let finishTurn!: () => void;
+    const turnGate = new Promise<void>(resolve => { finishTurn = resolve; });
+
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      sessionRegistered();
+      await turnGate;
+      return {
+        result: { summary: "done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: "turn-1",
+        normalizedSessionId: warmExecution.session.normalizedSessionId,
+        providerSessionId: null,
+        driverKind: "test",
+        driverVersion: "1",
+        nativeEventCount: 0,
+        highestContiguousSourceSeq: 0,
+      };
+    });
+
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId,
+      leaseId: `lease-${randomUUID()}`,
+      remoteCwd: "/work",
+      sandboxLeaseAcquisition: {
+        outcome: "created" as const,
+        providerLeaseId: warmProviderLeaseId,
+      },
+    };
+
+    const runPromise = executePaperclipNativeSession({
+      db: leaseDb(warmExecution),
+      execution: warmExecution,
+      runnerInstanceId: "runner-warm",
+      useRunnerd: false,
+      runnerExecutionTarget: target,
+    });
+
+    try {
+      await registered;
+
+      // While the warm session is busy on warmProviderLeaseId, destroying an unrelated
+      // sandbox or an unleased run in the same shared environment must NOT see busy: 1.
+      const unrelatedBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: otherProviderLeaseId,
+        runId: otherRunId,
+        reason: "unrelated per-turn lease destroyed",
+      });
+      expect(unrelatedBusy).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+
+      const unrelatedRunOnlyBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        runId: otherRunId,
+        reason: "unrelated unleased run destroyed",
+      });
+      expect(unrelatedRunOnlyBusy).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+
+      // Destroying the SAME sandbox must still observe busy: 1 and fail closed.
+      const sameLeaseBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: warmProviderLeaseId,
+        runId: otherRunId,
+        reason: "same sandbox destroyed",
+      });
+      expect(sameLeaseBusy).toEqual({ closed: 0, busy: 1, failed: 0, failures: [] });
+
+      finishTurn();
+      await runPromise;
+
+      // Once idle, destroying an unrelated sandbox must NOT close this warm session.
+      const unrelatedIdle = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: otherProviderLeaseId,
+        runId: otherRunId,
+        reason: "unrelated per-turn lease destroyed",
+      });
+      expect(unrelatedIdle).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+      expect(close).not.toHaveBeenCalled();
+
+      // Destroying the SAME sandbox closes the idle warm session.
+      const sameLeaseIdle = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: warmProviderLeaseId,
+        runId: otherRunId,
+        reason: "same sandbox destroyed",
+      });
+      expect(sameLeaseIdle).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      finishTurn();
+      await runPromise.catch(() => undefined);
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
+    }
+  });
+});
