@@ -71,6 +71,85 @@ Structured gateway event logs use:
 
 UI/CLI parsers consume these lines to render transcript updates.
 
+## Opt-in Vertex API metering
+
+Set `vertexBilling` in the adapter config to use run-owned OpenClaw message
+receipts for paid Vertex requests. Existing agents without this field keep the
+legacy behavior. Metered mode requires `sessionKeyStrategy: "run"`, a protocol-v4
+gateway with message subscriptions, and the host usage-checkpoint sink.
+
+Set the effective agent's `utilityModel` to an empty string. Disable
+`gateway.controlUi.sessionObserver` and `session.notifyOnCreate` in OpenClaw.
+Activity recaps, observers and Home notifications can start independent
+completions after a run stops. Metered mode checks these settings with
+`config.get` before dispatch.
+It also requires matching `configRevisionHash` and `appliedConfigHash`, so a
+saved but unapplied configuration cannot authorize paid work. Add
+`sessions_spawn` and `sessions_send` to the gateway's `tools.deny` list. Internal
+child/peer runs do not have this run's accounting source. Delegate through the
+control plane to separately metered agents instead.
+It does not change gateway settings. Other independent gateway jobs must have
+their own accounting and controls.
+
+Example operator rate card (USD per million tokens):
+
+```json
+{
+  "sessionKeyStrategy": "run",
+  "vertexBilling": {
+    "model": "gemini-3.8-flash",
+    "location": "eu",
+    "rateCards": [
+      {
+        "version": "vertex-non-global-standard-2026-12",
+        "validFrom": "2026-12-01T00:00:00Z",
+        "validUntil": "2027-01-01T00:00:00Z",
+        "inputUsdPerMillion": "0.825",
+        "cachedInputUsdPerMillion": "0.0825",
+        "outputUsdPerMillion": "4.125",
+        "evidence": "https://cloud.google.com/model-garden/pricing; non-global standard Gemini 3.8 Flash"
+      }
+    ]
+  }
+}
+```
+
+Supply the next reviewed card before expiry. Cards have non-overlapping UTC
+windows. Each message selects its rates by timestamp, including runs across a
+price change. Unknown or expired rates fail before paid work. The operator must
+match region, model, input type and service tier to the configured gateway.
+The example covers standard text/code requests; it does not estimate separate
+grounding, cache storage, media, priority, batch or other service charges.
+
+The adapter subscribes before dispatch and reads only run-owned assistant
+message metadata. Input excludes cache reads. Output already includes reasoning
+tokens. Duplicate message IDs do not add spend. Live and final receipts use
+`provider=biller=google-vertex`, `billingType=api`, exact decimal USD, and operator
+rate provenance with `costStatus=estimated`. These values feed the existing
+ledger and budget evaluator; they are list-price estimates, not Google invoices.
+Gateway catalog costs are not trusted as invoices or assumed to be nonzero.
+Content, credentials and session-row snapshots do not enter usage receipts.
+
+Host cancellation, timeout or receipt failure sends `chat.abort` for this exact
+run. The adapter waits for `agent.wait` to return a terminal response with
+`endedAt`. An abort acknowledgement or a client wait timeout is not stop proof.
+Unconfirmed stops remain explicit errors and do not call `onProviderStopped`.
+Missing usage remains incomplete. Work is never replayed after dispatch.
+An in-flight request can already have incurred cost before a receipt reaches
+the asynchronous budget evaluator. This is not a provider-side spending cap.
+
+Optional real-runtime check, with OpenClaw 2026.12.4 installed separately:
+
+```sh
+OPENCLAW_SMOKE_PACKAGE=/path/to/node_modules/openclaw pnpm exec vitest run \
+  --config packages/adapters/openclaw-gateway/vitest.config.ts \
+  packages/adapters/openclaw-gateway/src/server/metered-runtime.test.ts
+```
+
+This check connects to a local simulated Vertex server. It sends no cloud
+requests and needs no Google credentials. It verifies live pricing and a host
+budget signal while a real OpenClaw tool call is active.
+
 ## No-remote-git contract
 
 Like every Paperclip adapter, this one must treat the local execution-workspace

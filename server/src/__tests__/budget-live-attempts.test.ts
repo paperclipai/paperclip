@@ -25,10 +25,10 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await database?.cleanup(); });
 
-  async function fixture(rejectedZero = true) {
+  async function fixture(rejectedZero = true, adapterType = "codex_local") {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Live attempts", issuePrefix: "LAT" });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Provider", adapterType: "codex_local" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Provider", adapterType });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running" });
     const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "agent", scopeId: agentId,
       metric: "billed_cents", windowKind: "lifetime", amount: 100, notifyEnabled: false }).returning();
@@ -40,7 +40,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     } }) as Db;
-    const recorder = await createRunUsageRecorder(proxy, { companyId, runId, adapterType: "codex_local" }, directory);
+    const recorder = await createRunUsageRecorder(proxy, { companyId, runId, adapterType }, directory);
     const identity = { usageBasis: "per_run" as const, provider: "openai", biller: "openai",
       billingType: "metered_api" as const, model: "gpt-6.1-sol" };
     if (rejectedZero) await recorder.capture({ ...identity, attemptId: randomUUID(), complete: true,
@@ -72,6 +72,27 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(costEvents)).toHaveLength(1);
     await flushBudgetEvaluationWork(db, { companyId: f.companyId });
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).not.toContain("budget");
+  });
+
+  it("holds a metered OpenClaw agent from live Vertex estimates and settles one API charge", async () => {
+    const f = await fixture(false, "openclaw_gateway");
+    await db.update(budgetPolicies).set({ amount: 10 }).where(eq(budgetPolicies.id, f.policy.id));
+    const receipt = { attemptId: f.runId, provider: "google-vertex", biller: "google-vertex",
+      billingType: "api" as const, model: "gemini-3.8-flash", usageBasis: "per_run" as const,
+      usage: { inputTokens: 80000, cachedInputTokens: 20000, cacheWriteTokens: 0, outputTokens: 15000 },
+      costUsdExact: "0.129525000", costStatus: "estimated" as const,
+      pricingProvenance: { source: "operator" as const, version: "vertex-operator-rates/v1", evidence: "Synthetic reviewed rate card" }, complete: false };
+    await f.recorder.capture(receipt);
+    await f.recorder.capture(receipt);
+    expect(await computeObservedSpend(db, f.policy)).toMatchObject({ liveObservedCents: "12.9525000", ledgerCents: "0.0000000" });
+    await flushBudgetEvaluationWork(db, { companyId: f.companyId });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).toContain("budget");
+    await f.recorder.capture({ ...receipt, complete: true });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await accountRunCost(db, f.runId);
+    await accountRunCost(db, f.runId);
+    expect(await computeObservedSpend(db, f.policy)).toMatchObject({ liveObservedCents: "0.0000000", ledgerCents: "12.9525000" });
+    expect(await db.select().from(costEvents)).toMatchObject([{ provider: "google-vertex", biller: "google-vertex", billingType: "metered_api", costStatus: "estimated" }]);
   });
 
   it("replays the fsynced per-attempt exposure after a failed database write", async () => {

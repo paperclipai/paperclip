@@ -19,6 +19,8 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import crypto, { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
+import { createMeteredGatewayRun } from "./metered-run.js";
+import { readVertexBilling } from "./vertex-accounting.js";
 
 type SessionKeyStrategy = "fixed" | "issue" | "run";
 
@@ -1134,6 +1136,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   );
 
   const sessionKeyStrategy = normalizeSessionKeyStrategy(ctx.config.sessionKeyStrategy);
+  let vertexBilling;
+  try {
+    vertexBilling = readVertexBilling(ctx.config.vertexBilling);
+    if (vertexBilling && (sessionKeyStrategy !== "run" || !ctx.onUsage)) {
+      throw new Error("vertexBilling requires sessionKeyStrategy=run and a usage checkpoint sink");
+    }
+  } catch (error) {
+    return { exitCode: 1, signal: null, timedOut: false, errorCode: "openclaw_gateway_billing_config",
+      errorMessage: error instanceof Error ? error.message : "Invalid Vertex billing configuration" };
+  }
   const configuredSessionKey = nonEmpty(ctx.config.sessionKey);
   const configuredAgentId = nonEmpty(ctx.config.agentId);
   const sessionKey = resolveSessionKey({
@@ -1209,8 +1221,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const assistantChunks: string[] = [];
     let lifecycleError: string | null = null;
     let deviceIdentity: GatewayDeviceIdentity | null = null;
+    let meteredRun: ReturnType<typeof createMeteredGatewayRun> | null = null;
 
     const onEvent = async (frame: GatewayEventFrame) => {
+      meteredRun?.event(frame);
       if (frame.event !== "agent") {
         if (frame.event === "shutdown") {
           await ctx.onLog(
@@ -1330,6 +1344,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // setup and backoff. The first agent request is the remote-work boundary:
       // once it is sent, retrying would be unsafe because the gateway may have
       // accepted work even if the response is lost.
+      if (vertexBilling) {
+        meteredRun = createMeteredGatewayRun({ ctx, client, settings: vertexBilling, sessionKey, agentParams,
+          requestTimeoutMs: connectTimeoutMs, waitTimeoutMs, onDispatch: reportDispatch });
+        return await meteredRun.execute();
+      }
       reportDispatch();
       const acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
         timeoutMs: connectTimeoutMs,
