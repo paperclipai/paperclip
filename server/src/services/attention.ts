@@ -831,6 +831,15 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
           and cm.principal_id = ${companies.budgetOwnerUserId}
           and cm.status = 'active'
       ) then ${companies.budgetOwnerUserId} else null end`,
+      soleWritableCompanyUserId: sql<string | null>`(
+        select case when count(*) = 1 then min(cm.principal_id) filter (
+          where cm.membership_role is distinct from 'viewer'
+        ) else null end
+        from ${companyMemberships} cm
+        where cm.company_id = ${companyId}
+          and cm.principal_type = 'user'
+          and cm.status = 'active'
+      )`,
     })
     .from(companies)
     .where(eq(companies.id, companyId))
@@ -839,6 +848,7 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
     prefix: row?.issuePrefix ?? "PAP",
     defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
     budgetOwnerUserId: row?.budgetOwnerUserId ?? null,
+    soleWritableCompanyUserId: row?.soleWritableCompanyUserId ?? null,
   };
 }
 
@@ -989,6 +999,7 @@ export type AttentionAudienceInput = {
   addresseeUserId?: string | null;
   /** `approvals.requested_by_user_id`. */
   requestedByUserId?: string | null;
+  agentRequestedApproval?: boolean;
   /** A blocker/recovery owner that names a concrete user (never `"board"`). */
   ownerUserId?: string | null;
   /** The current execution review participant, when it is a user. */
@@ -1033,6 +1044,7 @@ export type AttentionAudienceCompanyConfig = {
   defaultDecisionOwnerUserId?: string | null;
   /** The company's budget owner, or `null` when none is set. */
   budgetOwnerUserId?: string | null;
+  soleWritableCompanyUserId?: string | null;
 };
 
 /**
@@ -1086,6 +1098,9 @@ export function resolveAttentionAudience(
   // "For you" list instead of waiting in Unassigned.
   const escalation = escalationOwnerAudience(ctx, companyConfig);
   if (escalation) return escalation;
+  if (input.agentRequestedApproval && companyConfig.soleWritableCompanyUserId) {
+    return { kind: "user", userId: companyConfig.soleWritableCompanyUserId, reason: "escalation_owner" };
+  }
   // Step 6: no owner — the card goes to the claimable Unassigned pool.
   return { kind: "pool", userId: null, reason: "none" };
 }
@@ -1670,7 +1685,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+          }), {
+            issueId: linkedIssueId,
+            requestedByUserId: approval.requestedByUserId,
+            agentRequestedApproval: approval.requestedByAgentId !== null,
+          }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
@@ -2347,16 +2366,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           companyId,
           audienceContextIssueIds,
         );
-        const audienceConfig: AttentionAudienceCompanyConfig = {
-          defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
-          budgetOwnerUserId: companyConfig.budgetOwnerUserId,
-        };
         const resolvedItems: AttentionItem[] = [];
         for (const item of dedupedItems) {
           const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
           const ctx = input.issueId ? audienceContext.get(input.issueId) ?? null : null;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
-          const audience = resolveAttentionAudience(input, ctx, audienceConfig);
+          const audience = resolveAttentionAudience(input, ctx, companyConfig);
           // Rule 10: label stale cards and move old ones to a person or Company.
           // Nothing here withdraws a card or treats it as answered.
           item.stale = summaryOnly
@@ -2376,7 +2391,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             since: change.since,
             required: item.required,
             now,
-            companyConfig: audienceConfig,
+            companyConfig,
             ctx,
           });
           // Explicit recipients stay private to their addressee until required
