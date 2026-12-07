@@ -19180,6 +19180,127 @@ describe("runnerd provider runtime wiring", () => {
     } finally { restore.mockRestore(); header.mockRestore(); verify.mockRestore(); await controller.stop(); }
   });
 
+  it("recovers retained system instructions on reattach_remote_runner after an authorized MCP-only tool refresh", async () => {
+    const priorContext = nativeRuntimeContextFixture();
+    const refreshedContext = structuredClone(priorContext);
+    refreshedContext.mcp = { ...priorContext.mcp, assignmentSetId: `sha256:${"1".repeat(64)}`, digest: "1".repeat(64), bindingId: "native-mcp:resumed-run" };
+    refreshedContext.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshedContext);
+    const changedInstructionsContext = structuredClone(refreshedContext);
+    changedInstructionsContext.instructions.bundle.digest = "2".repeat(64);
+    changedInstructionsContext.aggregateDigest = canonicalNativeRuntimeContextDigest(changedInstructionsContext);
+
+    const current = {
+      ...scopedNativeExecution("reattach-tool-refresh-instructions"),
+      schema: "paperclip.native-execution-input.v5" as const,
+      provider: { kind: "opencode" as const, model: "openrouter/deepseek/deepseek-v4.1-flash-1017", permissionMode: "allow" as const },
+      executionMode: "default" as const,
+      planningContext: null,
+      runtimeContext: refreshedContext,
+    };
+    const root = await initializeScopedRunnerRoot(current, "reattach-tool-refresh-runner");
+    const identity = {
+      runnerInstanceId: "reattach-tool-refresh-runner",
+      environmentLeaseId: "reattach-tool-refresh-lease",
+      runId: current.binding.runId,
+      normalizedSessionId: current.session.normalizedSessionId!,
+      turnId: "reattach-turn",
+      itemId: "reattach-item",
+    };
+    const controller = new DurablePrpControlPlane({
+      stateDirectory: join(root, "control-plane"),
+      identity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const retained = "Admitted OpenCode system instructions from prior warm turn.";
+    controller.persistRunAttachTemplate({
+      provider: { kind: "opencode", instructions: retained, runtimeContext: priorContext },
+    });
+    const restartRecovery = {
+      kind: "reattach_remote_runner" as const,
+      runId: current.binding.runId,
+      leaseOwner: "controller",
+      controllerGeneration: 2,
+      providerAttempt: 1,
+      restartKind: "hard" as const,
+      recoveryRequestId: null,
+      remote: { kind: "sandbox" as const, leaseId: "reattach-tool-refresh-lease", providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+    };
+    const execute = vi.fn(async (request: { args: string[] }) => ({
+      exitCode: 0,
+      timedOut: false,
+      stderr: "",
+      stdout: request.args[1]?.includes("base64")
+        ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "running" })).toString("base64")
+        : request.args[1]?.includes("cat --")
+          ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+          : "",
+    }));
+    const remoteTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId: "environment",
+      leaseId: "reattach-tool-refresh-lease",
+      providerKey: "daytona",
+      remoteCwd: "/workspace",
+      runner: { execute },
+      effectiveCapabilities: { runnerWebSocketIngress: true },
+      sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "sandbox" },
+    };
+    const controllerPersistence = {
+      bootId: "successor",
+      runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` },
+    };
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue(null);
+    try {
+      // Without toolRefreshOnResume, the MCP-changed aggregateDigest must still fail closed.
+      await expect(createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: "reattach-tool-refresh-runner",
+        runnerIngressAuthorized: true,
+        controllerPersistence,
+        restartRecovery: restartRecovery as never,
+        runnerExecutionTarget: remoteTarget as never,
+        toolRefreshOnResume: false,
+      })).rejects.toThrow("native_runner_recovery_instructions_unavailable");
+
+      // With toolRefreshOnResume, a non-MCP change must still fail closed.
+      await expect(createRunnerdBackend({
+        db: leaseDb(current),
+        execution: { ...current, runtimeContext: changedInstructionsContext },
+        runnerInstanceId: "reattach-tool-refresh-runner",
+        runnerIngressAuthorized: true,
+        controllerPersistence,
+        restartRecovery: restartRecovery as never,
+        runnerExecutionTarget: remoteTarget as never,
+        toolRefreshOnResume: true,
+      })).rejects.toThrow("native_runner_recovery_instructions_unavailable");
+
+      // With toolRefreshOnResume and an MCP-only change, reattach recovers the admitted instructions.
+      state.createBackend.mockClear();
+      await createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: "reattach-tool-refresh-runner",
+        runnerIngressAuthorized: true,
+        controllerPersistence,
+        restartRecovery: restartRecovery as never,
+        runnerExecutionTarget: remoteTarget as never,
+        toolRefreshOnResume: true,
+      });
+      expect(state.createBackend).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ retainedSystemInstructions: retained }),
+      );
+    } finally {
+      restore.mockRestore();
+      header.mockRestore();
+      await controller.stop();
+    }
+  });
+
   it("passes the run checkpoint active turn into restart recovery", async () => {
     state.createBackend.mockClear();
     state.createTransport.mockClear();
