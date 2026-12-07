@@ -160,9 +160,13 @@ const activeRecoveryRunColumns = {
 } as const;
 
 /** Recovery owns reconciliation; the service retains execution and lifecycle effects. */
-export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDependencies,
+export interface HeartbeatRecoveryDependencies extends Omit<Pick<HeartbeatRetryDependencies,
   "getAgent" | "appendRunEvent" | "setRunStatusIfRunning" |
-  "setWakeupStatus" | "releaseIssueExecutionAndPromote" | "finalizeAgentStatus"> {
+  "setWakeupStatus" | "releaseIssueExecutionAndPromote" | "finalizeAgentStatus">, "releaseIssueExecutionAndPromote"> {
+  releaseIssueExecutionAndPromote: (
+    run: Pick<HeartbeatRun, "id" | "companyId">,
+    options?: { suppressImmediateRecovery?: boolean },
+  ) => Promise<unknown>;
   enterShutdown: () => void;
   getRun: (runId: string, options?: Parameters<ReturnType<typeof createHeartbeatRunState>["getRun"]>[1]) => Promise<
     Awaited<ReturnType<ReturnType<typeof createHeartbeatRunState>["getRun"]>> | null
