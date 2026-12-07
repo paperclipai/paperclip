@@ -88,6 +88,28 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
     return stopped!;
   }
 
+  /** Record the durable Stop another web server accepted while this run prepared. */
+  async function recordOperatorStop(db: ReturnType<typeof createDb>, runId: string) {
+    const recordedAt = new Date().toISOString();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const intentId = `native-cancellation:${randomUUID()}`;
+    const [audit] = await db.insert(activityLog).values({ companyId: run!.companyId, actorType: "system",
+      actorId: "native-session-cancellation", action: "native.cancellation_intent_recorded", entityType: "heartbeat_run",
+      entityId: runId, agentId: run!.agentId, runId, details: { intentId, scope: "run",
+        reasonCode: "cancellation_run_only", effects: ["release_run_resources"] } }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+      nativeCancellation: { schema: "paperclip.native-cancellation.v1", intentId, intentAuditId: audit!.id,
+        companyId: run!.companyId, runId, issueId: run!.nativeIssueId, scope: "run", reasonCode: "cancellation_run_only",
+        effects: ["release_run_resources"], dispatchState: "pending", dispatched: false, decisionId: null,
+        priorCoordinatorDecisionId: null, recordedAt },
+      cancelledByActorType: "user", cancelledByUserId: "operator",
+      executionCancellation: { state: "requested", requestedAt: recordedAt },
+      cancellation: { reason: "Cancelled by a board operator", source: "operator", expected: true,
+        initiator: { id: "operator", type: "user" }, recordedAt },
+      startupCancellation: { errorCode: "cancelled", requestedAt: recordedAt, beforeNativeSelection: false },
+    })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+  }
+
   it("settles an operator Stop recorded before budget admission as that cancellation, not a run failure", async () => {
     const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
     const opened: string[] = [];
@@ -95,24 +117,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
     try {
       admission.beforeReserve = async runId => {
         admission.beforeReserve = undefined;
-        const recordedAt = new Date().toISOString();
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-        const intentId = `native-cancellation:${randomUUID()}`;
-        const [audit] = await db.insert(activityLog).values({ companyId: run!.companyId, actorType: "system",
-          actorId: "native-session-cancellation", action: "native.cancellation_intent_recorded", entityType: "heartbeat_run",
-          entityId: runId, agentId: run!.agentId, runId, details: { intentId, scope: "run",
-            reasonCode: "cancellation_run_only", effects: ["release_run_resources"] } }).returning();
-        await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-          nativeCancellation: { schema: "paperclip.native-cancellation.v1", intentId, intentAuditId: audit!.id,
-            companyId: run!.companyId, runId, issueId: run!.nativeIssueId, scope: "run", reasonCode: "cancellation_run_only",
-            effects: ["release_run_resources"], dispatchState: "pending", dispatched: false, decisionId: null,
-            priorCoordinatorDecisionId: null, recordedAt },
-          cancelledByActorType: "user", cancelledByUserId: "operator",
-          executionCancellation: { state: "requested", requestedAt: recordedAt },
-          cancellation: { reason: "Cancelled by a board operator", source: "operator", expected: true,
-            initiator: { id: "operator", type: "user" }, recordedAt },
-          startupCancellation: { errorCode: "cancelled", requestedAt: recordedAt, beforeNativeSelection: false },
-        })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+        await recordOperatorStop(db, runId);
       };
       const { issueId, runId } = await startTask(db, heartbeat);
       const stopped = await expectSettledAsStop(db, runId, issueId, opened, "Recovered durable native run cancellation");
@@ -122,6 +127,38 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();
       await db.$client.end();
+    }
+  }, 90_000);
+
+  // Staging (ephemeral web servers): the executor found the Stop at admission
+  // and settled it itself, but waited 20 s for a remote owner to acknowledge
+  // it. That owner was this executor, which had already exited, so the wait
+  // timed out and the run ended `failed` with "Stop is recorded; the native
+  // session is still starting and will stop when it opens."
+  it("settles that Stop on an ephemeral server without waiting for its own exited executor", async () => {
+    const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
+    const opened: string[] = [];
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: nativeBackend(db, opened) });
+    try {
+      admission.beforeReserve = async runId => {
+        admission.beforeReserve = undefined;
+        // Volume-free mode from admission on: workspace preparation for a
+        // remote sandbox is outside this regression.
+        vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+        await recordOperatorStop(db, runId);
+      };
+      const startedAt = Date.now();
+      const { issueId, runId } = await startTask(db, heartbeat);
+      const stopped = await expectSettledAsStop(db, runId, issueId, opened, "Recovered durable native run cancellation");
+      expect(stopped.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "acknowledged", dispatched: false });
+      // The 20 s remote-owner acknowledgement wait never starts.
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+    } finally {
+      admission.beforeReserve = undefined;
+      await heartbeat.drainActiveRunExecutions();
+      await closeIdleWarmNativeSessionsForRestart();
+      await db.$client.end();
+      vi.unstubAllEnvs();
     }
   }, 90_000);
 

@@ -3955,9 +3955,14 @@ export function heartbeatService(
         }
         if (err instanceof NativeCancellationPendingRecoveryError) {
           await preserveNativeWorkspaceOnFailure();
+          // A fresh attempt that never entered dispatch had no provider work and
+          // no other controller, so it settles the recorded Stop itself. A
+          // restart-recovery or reattach attempt may still have a live remote
+          // runner; it keeps waiting for that owner's acknowledgement.
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
+            nativeDispatchMayHaveStarted() ? undefined : { nativeExitedBeforeDispatch: true },
           );
           return;
         }

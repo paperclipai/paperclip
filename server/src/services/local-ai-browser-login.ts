@@ -63,6 +63,13 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       },
     });
   }
+  if (process.platform === "win32") {
+    return {
+      outcome: "failure",
+      error: "Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.",
+      abort: () => {},
+    };
+  }
   const controller = new AbortController();
   let exited: Promise<void> | undefined;
   const state: LocalBrowserLoginState = { abort: () => {

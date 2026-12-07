@@ -41,6 +41,23 @@ export type AttentionHistoryPhase =
   | "approvals"
   | "handled_for";
 
+export type AttentionReviewLivenessSubPhase =
+  | "load_issues"
+  | "agents"
+  | "active_runs"
+  | "wakes"
+  | "interactions"
+  | "approvals"
+  | "recovery_actions"
+  | "recovery_issues"
+  | "tool_continuations"
+  | "external_waits"
+  | "external_waits.candidates"
+  | "external_waits.github_inherited"
+  | "external_waits.chat_authorization"
+  | "users"
+  | "classify";
+
 export type AttentionReadSpanAttributes = {
   "attention.read.mode"?: AttentionReadMode;
   "attention.read.view"?: AttentionFeedView;
@@ -53,7 +70,19 @@ export type AttentionReadSpanAttributes = {
   "attention.read.suspect_review_count"?: number;
   "attention.read.idle_chat_issue_count"?: number;
   "attention.read.queue_materialized"?: boolean;
+  "attention.read.review_liveness.input_count"?: number;
+  "attention.read.review_liveness.active_review_count"?: number;
+  "attention.read.review_liveness.row_count"?: number;
+  "attention.read.review_liveness.scanned_row_count"?: number;
+  "attention.read.review_liveness.skipped_issue_refetch"?: boolean;
+  "attention.read.review_liveness.external_wait_candidate_count"?: number;
 };
+
+export type AttentionReviewLivenessTracer = <T>(
+  subPhase: AttentionReviewLivenessSubPhase,
+  work: (setAttributes: (attrs: AttentionReadSpanAttributes) => void) => Promise<T>,
+  attributes?: AttentionReadSpanAttributes,
+) => Promise<T>;
 
 export type AttentionHistorySpanAttributes = {
   "attention.history.scope"?: "mine" | "all";
@@ -204,7 +233,13 @@ type AttentionTiming<Phase extends string, Attrs extends Record<string, ClosedSp
   header(): string;
 };
 
-export type AttentionReadTiming = AttentionTiming<AttentionReadPhase, AttentionReadSpanAttributes>;
+export type AttentionReadTiming = AttentionTiming<AttentionReadPhase, AttentionReadSpanAttributes> & {
+  /**
+   * Emit a foldable OTel child span beneath `attention.read.lane_review_liveness`
+   * without adding sub-phase entries to the `Server-Timing` HTTP header.
+   */
+  traceReviewLiveness: AttentionReviewLivenessTracer;
+};
 export type AttentionHistoryTiming = AttentionTiming<AttentionHistoryPhase, AttentionHistorySpanAttributes>;
 
 function createAttentionTiming<
@@ -264,12 +299,23 @@ function createAttentionTiming<
 }
 
 export function createAttentionReadTiming(): AttentionReadTiming {
-  return createAttentionTiming<AttentionReadPhase, AttentionReadSpanAttributes>({
+  const base = createAttentionTiming<AttentionReadPhase, AttentionReadSpanAttributes>({
     tracerName: "paperclip.attention-read",
     rootSpanName: "attention.read",
     rootMetricName: "paperclip_attention",
     phaseMetricPrefix: "attention",
   });
+  return {
+    ...base,
+    traceReviewLiveness(subPhase, work, attributes) {
+      return runTracedSpan(
+        "paperclip.attention-read",
+        `attention.read.lane_review_liveness.${subPhase}`,
+        attributes,
+        work,
+      );
+    },
+  };
 }
 
 export function createAttentionHistoryTiming(): AttentionHistoryTiming {

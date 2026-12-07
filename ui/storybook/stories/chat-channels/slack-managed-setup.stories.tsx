@@ -34,7 +34,7 @@ export const DefaultJourney: Story = {
     await userEvent.click(await within(document.body).findByRole("button", { name: "Select Maya" }));
     await waitFor(() => expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled());
     await userEvent.click(canvas.getByRole("button", { name: "Continue" }));
-    await expect(await canvas.findByRole("button", { name: "Connect another Slack workspace" })).toBeVisible();
+    await expect(await canvas.findByRole("button", { name: "Pick another workspace" })).toBeVisible();
     await userEvent.click(await canvas.findByRole("button", { name: "Continue" }));
     await expect(await canvas.findByRole("heading", { name: "Send a message to your agent" })).toBeVisible();
     await expect(canvas.queryByLabelText("App configuration access token")).not.toBeInTheDocument();
@@ -54,7 +54,7 @@ export const ChooseAgentAdvanced: Story = {
 export const AuthorizeWorkspace: Story = { name: "02 · Connect · First authorization", args: { scenario: "create", workspaceCount: 0 } };
 export const AddToSlack: Story = { name: "02 · Connect · Returning workspace", args: { scenario: "create" }, play: async ({ canvasElement }) => {
   const canvas = within(canvasElement);
-  await expect(await canvas.findByRole("button", { name: "Connect another Slack workspace" })).toBeVisible();
+  await expect(await canvas.findByRole("button", { name: "Pick another workspace" })).toBeVisible();
   await expect(canvas.queryByText("Use your own app")).not.toBeInTheDocument();
   await userEvent.click(await canvas.findByRole("button", { name: "Continue" }));
   await expect(await canvas.findByRole("heading", { name: "Send a message to your agent" })).toBeVisible();
@@ -80,20 +80,20 @@ export const WorkspaceReconnect: Story = {
         await expect(canvas.getByRole("button", { name: /^Continue$/ })).toBeDisabled();
         return;
       }
-      await expect(await canvas.findByRole("button", { name: "Connect another Slack workspace" })).toBeVisible();
+      await expect(await canvas.findByRole("button", { name: "Pick another workspace" })).toBeVisible();
       await expect(canvas.queryByRole("alert")).not.toBeInTheDocument();
       await userEvent.click(await canvas.findByRole("button", { name: /^Continue$/ }));
       await expect(await canvas.findByRole("heading", { name: "Send a message to your agent" })).toBeVisible();
       return;
     }
     if (args.scenario === "manager_authorization_failed" && (args.workspaceCount ?? 0) > 1 && !canvas.queryByRole("alert")) {
-      await userEvent.click(await canvas.findByRole("button", { name: "Connect another Slack workspace" }));
+      await userEvent.click(await canvas.findByRole("button", { name: "Pick another workspace" }));
     }
     await expect(await canvas.findByRole("alert")).toHaveTextContent("Reconnect your Slack workspace to continue setting up this agent.");
     await waitFor(() => expect(canvas.getByRole("button", { name: "Reconnect Slack workspace" })).toBeEnabled());
     await expect(canvas.getByRole("button", { name: "Save & exit" })).toBeVisible();
     await expect(canvas.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
-    await expect(canvas.queryByRole("button", { name: "Connect another Slack workspace" })).not.toBeInTheDocument();
+    await expect(canvas.queryByRole("button", { name: "Pick another workspace" })).not.toBeInTheDocument();
   },
 };
 export const MobileWorkspaceReconnect: Story = { ...WorkspaceReconnect, name: "Mobile · Reconnect workspace", globals: { viewport: { value: "mobile1", isRotated: false } } };

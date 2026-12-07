@@ -2590,6 +2590,26 @@ function StandardConnectionSetupFlow({
   }
 
   const credentialSourceMethods = connectionMethodsForCredentialSource(entry, credentialSource);
+  const changeConnectionMethod = (nextMethod: ConnectionMethodDef | null) => {
+    setConnectionMethodKey(nextMethod?.key ?? "");
+    setOAuthError(null);
+    setAuthorizationFallbackUrl(null);
+    // Capability/auth changes must not broaden the audience selected
+    // on Access (including choices restored after Cloud enrollment).
+    if (
+      !reconnectGrantKind
+      && nextMethod?.grantKinds
+      && !nextMethod.grantKinds.includes(grantKind)
+    ) {
+      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
+    }
+    setCredentials({});
+    setCuratedOAuthClientId("");
+    setCuratedOAuthClientSecret("");
+    setVercelConnector("");
+    setConfigValues(defaultMethodConfig(nextMethod));
+    setPluginSettings({});
+  };
   const setupCredentialSourceMethods = preEnrollmentManagedMethod
     ? [preEnrollmentManagedMethod]
     : credentialSourceMethods;
@@ -2949,9 +2969,14 @@ function StandardConnectionSetupFlow({
     ?? (!connectionMethodKey && entry?.methods.every(method => method.ai) ? entry.methods[0]?.ai : undefined);
   const awsRoleStep = awsRoleSetup.renderStep({
     testing: connectMutation.isPending, connect: connectApp,
+    selectMethod: (key) => {
+      const nextMethod = credentialSourceMethods.find((candidate) => candidate.key === key);
+      if (nextMethod) changeConnectionMethod(nextMethod);
+    },
     accessLevel: configValues.accessLevel === "full" || configValues.accessLevel === "read_only" ? configValues.accessLevel : undefined,
   });
   const credentialStep = awsRoleStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) ?? (aiMethod && selectedCompanyId ? <><AiConnectionCredentialStep
+    connectPage
     defaults={reconnectConnection ? undefined : connectionDefaults}
     companyId={selectedCompanyId} provider={aiMethod.provider} fixedMethod={Boolean(aiConnection && aiConnection.mode !== "responsible_user")} initialMethod={reconnectConnection?.connectionPurpose === "ai" ? (reconnectConnection.config?.ai as { method: "subscription" | "api_key" }).method : aiMethod.method}
     connectionId={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.id : undefined}
@@ -3166,26 +3191,7 @@ function StandardConnectionSetupFlow({
           onVercelConnectorChange={setVercelConnector}
           vercelConnectAvailability={galleryQuery.data?.credentialSources?.vercelConnect ?? null}
           methodKey={connectionMethodKey}
-          onMethodChange={(nextMethod) => {
-            setConnectionMethodKey(nextMethod?.key ?? "");
-            setOAuthError(null);
-            setAuthorizationFallbackUrl(null);
-            // Capability/auth changes must not broaden the audience selected
-            // on Access (including choices restored after Cloud enrollment).
-            if (
-              !reconnectGrantKind
-              && nextMethod?.grantKinds
-              && !nextMethod.grantKinds.includes(grantKind)
-            ) {
-              setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
-            }
-            setCredentials({});
-            setCuratedOAuthClientId("");
-            setCuratedOAuthClientSecret("");
-            setVercelConnector("");
-            setConfigValues(defaultMethodConfig(nextMethod));
-            setPluginSettings({});
-          }}
+          onMethodChange={changeConnectionMethod}
           configValues={configValues}
           onConfigChange={setConfigValues}
           pluginSettings={pluginSettings}
