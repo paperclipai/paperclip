@@ -1,3 +1,5 @@
+import { createUuid } from "@/lib/uuid";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -10,6 +12,8 @@ import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
 import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
+import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
+export { IssueAssigneePausedNotice };
 import { useEmailComment } from "./EmailMessageCard";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import type {
@@ -277,7 +281,15 @@ import {
 } from "./IssueRecoveryActionCard";
 import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
+import {
+  ActorProfileIdentity,
+  CommentKvLabelsBar,
+  resolveActorProfileAttribution,
+} from "./CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
+import { safeExternalHttpUrl } from "../lib/safe-url";
 
 interface IssueChatMessageContext {
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
@@ -564,6 +576,7 @@ interface IssueChatThreadProps {
   hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
+  onboardingWelcomeAnimation?: import("@/lib/onboarding-chat").WelcomeAnimation;
   /** App-authoritative resources interleaved by the default task thread. */
   documents?: IssueDocumentSummary[];
   workProducts?: IssueWorkProduct[];
@@ -640,6 +653,7 @@ interface IssueChatThreadProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    nativeCommand?: "swarm",
   ) => Promise<void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
@@ -812,106 +826,6 @@ class IssueChatErrorBoundary extends Component<
     }
     return this.props.children;
   }
-}
-
-export function IssueAssigneePausedNotice({
-  agent,
-  issueStatus,
-  onResume,
-  resuming,
-}: {
-  agent: Agent | null;
-  issueStatus: string | undefined;
-  onResume?: () => Promise<void> | void;
-  resuming?: boolean;
-}) {
-  if (!agent || agent.status !== "paused" || issueStatusIsTerminalDisposition(issueStatus)) return null;
-
-  // Lifecycle setup is shown by the queued turn and its inline connection card.
-  // Resume changes operator holds; it cannot complete verification.
-  if (!agent.pauseReason && ["preparing", "verifying", "resuming"].includes(agent.lifecycleState ?? "")) return null;
-
-  // A freshly created agent is stored as paused with pauseReason "setup" until
-  // its setup finishes. That is not an operator pause, so say what is actually
-  // happening and point at the real recovery path instead of "Resume agent".
-  if (agent.pauseReason === "setup") {
-    // Only computer preparation advances on its own (matches NewAgentSetup).
-    // A "verifying" or parked draft waits for the user to finish the wizard.
-    const stillPreparing = ["preparing", "pausing"].includes(agent.lifecycleState ?? "");
-    return (
-      <div data-testid="issue-assignee-paused-notice" className="mb-3">
-        <InlineBanner
-          tone="info"
-          compact
-          title={
-            <>
-              <span className="font-medium">{agent.name}</span> is still being set up.
-            </>
-          }
-          actions={
-            stillPreparing ? undefined : (
-              <Button size="sm" variant="outline" asChild>
-                <Link to={agentUrl(agent)} data-testid="issue-assignee-finish-setup">
-                  Finish setup
-                </Link>
-              </Button>
-            )
-          }
-        >
-          {stillPreparing
-            ? "Its computer is being prepared. Runs start automatically when setup finishes."
-            : "Its setup isn't finished yet. Finish setup to let it start runs."}
-        </InlineBanner>
-      </div>
-    );
-  }
-
-  const pauseDetail =
-    agent.pauseReason === "budget"
-      ? "It was paused by a budget hard stop."
-      : agent.pauseReason === "import"
-        ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
-        : agent.pauseReason === "system"
-          ? "It was paused by the system."
-          : agent.pauseReason === "company_archived"
-            ? "It was paused because its company is archived."
-            : agent.pauseReason === "manual"
-              ? "It was paused manually."
-              : "";
-  // Budget pauses clear on their own when the budget resets and archive pauses
-  // clear when the company is restored; resuming by hand would fight either, so
-  // the action is only offered for the rest.
-  const canResume = Boolean(onResume) && agent.pauseReason !== "budget" && agent.pauseReason !== "company_archived";
-
-  return (
-    <div data-testid="issue-assignee-paused-notice" className="mb-3">
-      <InlineBanner
-        tone="warning"
-        icon={PauseCircle}
-        compact
-        title={
-          <>
-            <span className="font-medium">{agent.name}</span> is paused.
-          </>
-        }
-        actions={
-          canResume ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onResume}
-              disabled={resuming}
-              data-testid="issue-assignee-paused-resume"
-            >
-              {resuming ? "Resuming…" : "Resume agent"}
-            </Button>
-          ) : undefined
-        }
-      >
-        New runs will not start until the agent is resumed.{pauseDetail ? ` ${pauseDetail}` : ""}
-      </InlineBanner>
-    </div>
-  );
 }
 
 function fallbackAuthorLabel(message: ThreadMessage) {
@@ -1904,11 +1818,7 @@ function IssueChatProviderActivity({
                 typeof entry === "object" && entry !== null
                   ? (entry as Record<string, unknown>)
                   : {};
-              const href =
-                typeof source.url === "string" &&
-                /^https?:\/\//.test(source.url)
-                  ? source.url
-                  : null;
+              const href = safeExternalHttpUrl(source.url);
               return (
                 <div key={String(source.sourceId ?? index)}>
                   {href ? (
@@ -2069,6 +1979,7 @@ function IssueChatUserMessage({
     onCancelQueued,
     onDeleteComment,
     currentUserId,
+    userLabelMap,
     userProfileMap,
   } = useContext(IssueChatCtx);
   const custom = message.metadata.custom as Record<string, unknown>;
@@ -2080,6 +1991,15 @@ function IssueChatUserMessage({
     typeof custom.authorName === "string" ? custom.authorName : null;
   const authorUserId =
     typeof custom.authorUserId === "string" ? custom.authorUserId : null;
+  const actorProfile =
+    typeof custom.actorProfile === "string" ? custom.actorProfile : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
@@ -2108,7 +2028,14 @@ function IssueChatUserMessage({
   } = resolveIssueChatHumanAuthor({
     authorName,
     authorUserId,
+    actorProfile,
     currentUserId,
+    userProfileMap,
+  });
+  const profileAttribution = resolveActorProfileAttribution({
+    actorProfile,
+    authorUserId,
+    userLabelMap,
     userProfileMap,
   });
   const authorAvatar = (
@@ -2144,9 +2071,13 @@ function IssueChatUserMessage({
           isCurrentUser ? "justify-end" : "justify-start",
         )}
       >
-        <span className="text-sm font-medium text-foreground">
-          {resolvedAuthorName}
-        </span>
+        {profileAttribution ? (
+          <ActorProfileIdentity attribution={profileAttribution} showAvatar={false} />
+        ) : (
+          <span className="text-sm font-medium text-foreground">
+            {resolvedAuthorName}
+          </span>
+        )}
         <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
@@ -2216,6 +2147,11 @@ function IssueChatUserMessage({
               message={message}
               onAccent={isCurrentUser && !queued}
             />
+            <StandaloneSchemaBlockList
+              markdown={getThreadMessageCopyText(message)}
+              schemaBlocks={commentSchemaBlocks}
+            />
+            <CommentKvLabelsBar kvLabels={commentKvLabels} />
           </div>
         )}
       </div>
@@ -2399,6 +2335,13 @@ function IssueChatAssistantMessage({
   const agentIcon = agentId ? agentMap?.get(agentId)?.icon : undefined;
   const commentId =
     typeof custom.commentId === "string" ? custom.commentId : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
     ? custom.sourceTrust
     : null;
@@ -2668,6 +2611,11 @@ function IssueChatAssistantMessage({
             ) : (
               <div className="min-w-0 max-w-full space-y-3">
                 <IssueChatAssistantParts message={message} hasCoT={false} />
+                <StandaloneSchemaBlockList
+                  markdown={copyText}
+                  schemaBlocks={commentSchemaBlocks}
+                />
+                <CommentKvLabelsBar kvLabels={commentKvLabels} />
                 {notices.length > 0 ? (
                   <div className="space-y-2">
                     {notices.map((notice, index) => (
@@ -5182,7 +5130,7 @@ const IssueChatComposer = forwardRef<
         setBody(trimmed);
         return;
       }
-      attemptId = crypto.randomUUID();
+      attemptId = createUuid();
       if (requestOwner === undefined) markRequestUnbound(attemptId);
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
@@ -6227,12 +6175,14 @@ export function IssueChatThread({
     onRefresh: onRefreshLatestComments,
   });
   const sendComposerComment = useCallback<IssueChatThreadProps["onAdd"]>(
-    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings) => {
+    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand) => {
       pendingSubmitScrollRef.current = true;
-      clientRequestId ??= crypto.randomUUID();
+      clientRequestId ??= createUuid();
       const attempt = beginSubmission(clientRequestId, undefined, reopen);
       try {
-        await (runSettings
+        await (nativeCommand
+          ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand)
+          : runSettings
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings)
           : onAdd(body, reopen, reassignment, attachmentIds, clientRequestId));
       } catch (error) {
@@ -6708,7 +6658,7 @@ export function IssueChatThread({
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <IssueChatCtx.Provider value={chatCtx}>
-        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
+        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4", ANALYTICS_MASK_CLASS)}>
           {resolvedShowJumpToLatest ? (
             <div className="flex justify-end">
               <button
@@ -6925,7 +6875,9 @@ export function IssueChatThread({
                 mentions={mentions}
                 agentMap={agentMap}
                 hasActiveRun={!!hasActiveRun}
-                onStop={hasActiveRun ? onCancelRun : undefined}
+                // A run still waiting in line is stoppable too: Stop takes the
+                // task out of the agent's queue before it ever starts.
+                onStop={activeRunIds.size > 0 ? onCancelRun : undefined}
                 stopPending={stopPending}
                 stopScope={stopScope}
                 currentUserId={currentUserId}

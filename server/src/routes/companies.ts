@@ -1183,24 +1183,31 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a board user can import them instead.`, authorizationDeniedDetails(decision));
       } } : {}),
     });
-    await logActivity(db, {
-      companyId: result.company.id,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      entityType: "company",
-      entityId: result.company.id,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "company.imported",
-      details: {
-        include: body.include ?? null,
-        agentCount: result.agents.length,
-        warningCount: result.warnings.length,
-        companyAction: result.company.action,
-        importMode: "agent_safe",
-      },
-    });
+    try {
+      await logActivity(db, {
+        companyId: result.company.id,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        entityType: "company",
+        entityId: result.company.id,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "company.imported",
+        details: {
+          include: body.include ?? null,
+          agentCount: result.agents.length,
+          warningCount: result.warnings.length,
+          companyAction: result.company.action,
+          importMode: "agent_safe",
+        },
+      });
+    } catch (activityError) {
+      logger.warn(
+        { err: activityError, companyId: result.company.id },
+        "failed to write the company.imported activity entry for a committed import",
+      );
+    }
     res.json(result);
   });
 
@@ -1270,6 +1277,23 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (!existingCompany) {
       res.status(404).json({ error: "Company not found" });
       return;
+    }
+
+    // PAP-749 task 1d-lite: ownerless cards route to the default decision owner,
+    // so it must be a person who is an active member of this company.
+    if (typeof body.defaultDecisionOwnerUserId === "string") {
+      const membership = await access.getMembership(companyId, "user", body.defaultDecisionOwnerUserId);
+      if (membership?.status !== "active") {
+        throw unprocessable("Default decision owner must be an active member of this company");
+      }
+    }
+    // PAP-749 task 1d: budget hard stops also go to the budget owner, so the
+    // same rule applies.
+    if (typeof body.budgetOwnerUserId === "string") {
+      const membership = await access.getMembership(companyId, "user", body.budgetOwnerUserId);
+      if (membership?.status !== "active") {
+        throw unprocessable("Budget owner must be an active member of this company");
+      }
     }
 
     if (req.actor.type !== "agent") {

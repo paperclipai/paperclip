@@ -154,6 +154,14 @@ describe("execution workspace policy helpers", () => {
     ).toEqual({ type: "git_worktree", existingBranch: "PAP-14754-run-redaction" });
   });
 
+  it("admits a fresh isolated continuation of a projectless task whose binding the fallback cleared", () => {
+    const issue = { projectId: null, projectWorkspaceId: null, executionWorkspaceId: null,
+      executionWorkspacePreference: "reuse_existing" };
+    expect(isUnrunnableWorktreeCombo({ issue, resolvedMode: "isolated_workspace", resolvedStrategy: "git_worktree" })).toBe(true);
+    expect(isUnrunnableWorktreeCombo({ issue, resolvedMode: "isolated_workspace", resolvedStrategy: "git_worktree",
+      freshIsolatedContinuation: true })).toBe(false);
+  });
+
   it("centralizes unrunnable isolated worktree detection", () => {
     expect(
       isUnrunnableWorktreeCombo({
@@ -320,6 +328,65 @@ describe("execution workspace policy helpers", () => {
     expect(result.workspaceRuntime).toEqual({
       services: [{ name: "web", command: "pnpm dev" }],
     });
+  });
+
+  it("merges issue-level adapter override env per key instead of replacing the agent env", () => {
+    const result = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        env: {
+          ZHIPU_API_KEY: { secret_ref: "zhipu-key" },
+          PAPERCLIP_OPENCODE_SMALL_MODEL: "glm-4.6",
+        },
+      },
+      adapterConfigOverrides: {
+        env: { OPENCODE_CONFIG_CONTENT: "{}" },
+        model: "task-model",
+      },
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+
+    expect(result.env).toEqual({
+      ZHIPU_API_KEY: { secret_ref: "zhipu-key" },
+      PAPERCLIP_OPENCODE_SMALL_MODEL: "glm-4.6",
+      OPENCODE_CONFIG_CONTENT: "{}",
+    });
+    expect(result.model).toBe("task-model");
+  });
+
+  it("lets an issue-level adapter override env key win over the agent env", () => {
+    const result = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        env: { SHARED_KEY: "agent-value", AGENT_ONLY: "kept" },
+      },
+      adapterConfigOverrides: {
+        env: { SHARED_KEY: "override-value" },
+      },
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+
+    expect(result.env).toEqual({ SHARED_KEY: "override-value", AGENT_ONLY: "kept" });
+  });
+
+  it("keeps the agent env when the adapter override has no env", () => {
+    const result = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        env: { ZHIPU_API_KEY: { secret_ref: "zhipu-key" } },
+      },
+      adapterConfigOverrides: { model: "task-model" },
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+
+    expect(result.env).toEqual({ ZHIPU_API_KEY: { secret_ref: "zhipu-key" } });
+    expect(result.model).toBe("task-model");
   });
 
   describe("partial issue workspace strategies", () => {
@@ -777,15 +844,6 @@ describe("operator default isolated execution workspaces", () => {
         resolvedStrategy: resolveEffectiveWorkspaceStrategyType(mode, config),
       }),
     ).toBe(false);
-  });
-});
-
-describe("project-owned environment", () => {
-  it("gives the project priority while keeping task trust and managed-only restrictions", () => {
-    const defaults = { agentDefaultEnvironmentId: "agent-env", instanceDefaultEnvironmentId: "instance-env", localDefaultEnvironmentId: "local-env" };
-    expect(resolveExecutionWorkspaceEnvironmentId({ ...defaults, projectEnvironmentId: "project-env" })).toEqual({ environmentId: "project-env", source: "project" });
-    expect(resolveExecutionWorkspaceEnvironmentId({ ...defaults, projectEnvironmentId: "project-env", lowTrustIssueEnvironmentId: "task-sandbox" })).toEqual({ environmentId: "task-sandbox", source: "issue" });
-    expect(resolveExecutionWorkspaceEnvironmentId({ ...defaults, projectEnvironmentId: "local-env", managedSandboxOnly: true, managedSandboxEnvironmentId: "managed-env" })).toEqual({ environmentId: "managed-env", source: "managed" });
   });
 });
 

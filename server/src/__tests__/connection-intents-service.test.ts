@@ -1,7 +1,7 @@
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -43,6 +43,8 @@ import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { attentionService } from "../services/attention.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -203,25 +205,48 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect(serialized).not.toContain(claims.sub);
   });
 
-  it("discovers GitHub review bots independently from chat connectors", async () => {
+  it("tells the agent to configure a single match only when the person asked to set it up", async () => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const issueId = String(run!.contextSnapshot?.issueId);
+    const say = (body: string) => db.insert(issueComments).values({
+      companyId: claims.company_id, issueId, authorUserId: "responsible-user", body,
+      createdAt: new Date(Date.now() + 1000),
+    }).returning().then(rows => rows[0]!);
+    const said: string[] = [];
+    try {
+      for (const body of ["Read my Notion and tell me the latest on the launch.", "What is the easiest way to connect Notion here?",
+        "Connect Slack, then read my Notion."]) {
+        said.push((await say(body)).id);
+        const result = await connectionIntentService(db).search(claims, "Notion");
+        expect(result.results).toEqual([expect.objectContaining({ service: "notion", state: "available" })]);
+        expect(result.instruction).not.toMatch(/^The person asked you to set up/);
+        expect(result.instruction).toContain("call connection_request with service notion");
+        expect(result.instruction).toMatch(/\[Connect Notion\]\(\/[A-Z0-9]+\/apps\/connect\?source=notion\)/);
+        expect(result.instruction).toContain("Do not create a connection or a saved draft yourself");
+      }
+      said.push((await say("Connect Notion, then continue the launch summary here.")).id);
+      const requested = await connectionIntentService(db).search(claims, "Notion");
+      expect(requested.instruction).toMatch(/^The person asked you to set up this connection\. If method\.management\.allowed, use search_api\/call_api/);
+    } finally {
+      await db.delete(issueComments).where(inArray(issueComments.id, said));
+    }
+  });
+
+  it("always discovers GitHub review bots while keeping experimental chat connectors gated", async () => {
     const settings = instanceSettingsService(db);
     const previous = await settings.getExperimental();
     const service = connectionIntentService(db);
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: true });
+      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
       expect((await service.search(claims, "github")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
-      await settings.updateExperimental({ enableChatConnectors: true, enableGitHubReviewBots: false });
-      expect((await service.search(claims, "github")).results.some(item =>
-        item.service === "github-code-review-bot")).toBe(false);
     } finally {
       await settings.updateExperimental({
         enableChatConnectors: previous.enableChatConnectors,
-        enableGitHubReviewBots: previous.enableGitHubReviewBots,
       });
     }
   });
@@ -256,6 +281,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const ranked = await connectionIntentService(db).search(claims, "Synthetic notes service connect my account with an API key");
     expect(ranked.results.length).toBeGreaterThan(1);
     expect(ranked.instruction).toMatch(/^These are ranked connection matches[\s\S]*\[Connect your own MCP server\]\(\/[A-Z0-9]+\/apps\/byo\)/);
+    expect(ranked.instruction).toMatch(/for a catalog app \(a service without the connection: prefix\), link its setup page as \[Connect <app name>\]\(\/[A-Z0-9]+\/apps\/connect\?source=<service>\) instead, because connection_request ends your turn[\s\S]*A saved connection \(service connection:<id>\) has no catalog setup page: use connection_request for it\./);
     const result = await connectionIntentService(db).search(claims, "Synthetic notes service");
     expect(result.instruction).toMatch(/\[Connect your own MCP server\]\(\/[A-Z0-9]+\/apps\/byo\)/);
     expect(result.instruction).toContain("Do not create the connection yourself, ask for the key in chat");
@@ -428,6 +454,8 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       .rejects.toThrow("was not found");
     expect((await service.search(claims, "github")).results).toEqual([
       expect.objectContaining({ service: "github", state: "available" }),
+      expect.objectContaining({ service: "github-code-review-bot", state: "available" }),
+      expect.objectContaining({ service: "github-copilot", state: "available" }),
     ]);
     await expect(service.request(claims, "github")).resolves.toMatchObject({
       state: "needs_user_action",
@@ -448,10 +476,17 @@ describeEmbeddedPostgres("connectionIntentService", () => {
             auth: "api_key",
             purpose: "tool",
           }),
+        ],
+      }),
+    );
+    const copilot = search.results.find((result) => result.service === "github-copilot");
+    expect(copilot).toEqual(
+      expect.objectContaining({
+        methods: [
           expect.objectContaining({
             key: "copilot-token",
             purpose: "ai",
-            setupPath: expect.stringContaining("/apps/connect?source=github"),
+            setupPath: expect.stringMatching(/\/apps\/connect\?source=github-copilot$/),
           }),
         ],
       }),
@@ -885,6 +920,49 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     await expect(service.search(claims, "notion"))
       .rejects.toThrow("no longer active");
   });
+  it("resumes transferred AI authentication with the recipient's account without sharing it with the original person", async () => {
+    const companyId = claims.company_id, agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
+    const recipient = `recipient-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: recipient, name: "Recipient", email: `${recipient}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: recipient, status: "active", membershipRole: "member" });
+    const binding = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
+    await db.insert(agents).values({ id: agentId, companyId, name: "Transferred agent", adapterType: "codex_local", runtimeConfig: { aiConnection: binding } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Transferred authentication", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: recipient });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, status: "running", contextSnapshot: { issueId } });
+    const origin = await initializeRunIdentity(db, { companyId, runId: sourceRunId, issueId, responsibleUserId: claims.responsible_user_id!, cause: "company_default" });
+    const [app] = await db.insert(toolApplications).values({ companyId, applicationKey: `handoff-${agentId}`, name: "OpenAI", type: "mcp_http", metadata: { sourceTemplateKey: "openai" } }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: app!.id, name: "Recipient account", uid: `handoff-${agentId}`, connectionPurpose: "ai", transport: "runtime_auth", authKind: "api_key", credentialPolicy: "per_user", healthStatus: "ok", status: "active", enabled: true, config: { sourceTemplateKey: "openai", ai: { provider: "openai", method: "api_key" } } }).returning();
+    const [grant] = await db.insert(connectionGrants).values({ companyId, connectionId: connection!.id, kind: "user", subjectUserId: recipient, createdByUserId: recipient }).returning();
+    await db.insert(aiProviderDefaults).values({ companyId, userId: recipient, provider: "openai", grantId: grant!.id });
+    const service = connectionIntentService(db);
+    const sourceClaims = { ...claims, sub: agentId, run_id: sourceRunId };
+    const pending = await service.request(sourceClaims, "openai", { purpose: "ai" });
+    expect(pending.state).toBe("needs_user_action");
+    await attentionService(db).transfer(companyId, {
+      sourceKind: "issue_thread_interaction", sourceId: pending.interactionId!, toUserId: recipient,
+      actor: { type: "board", source: "session", userId: claims.responsible_user_id! },
+    });
+    await expect(service.complete(pending.interactionId!, connection!.id, claims.responsible_user_id!)).rejects.toThrow("Only the addressed user");
+    await service.complete(pending.interactionId!, connection!.id, recipient);
+    const wakeup = vi.fn().mockResolvedValue(null);
+    await connectionIntentDeliveryService(db, { wakeup } as never).deliver(pending.interactionId!);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    const contextSnapshot = wakeup.mock.calls[0][1].contextSnapshot;
+    expect(contextSnapshot).toMatchObject({ interactionId: pending.interactionId, forceFreshSession: true });
+    const continuedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: continuedRunId, companyId, agentId, status: "running", contextSnapshot });
+    const continued = await initializeRunIdentity(db, {
+      companyId, runId: continuedRunId, issueId, interactionId: contextSnapshot.interactionId,
+      responsibleUserId: claims.responsible_user_id!, cause: contextSnapshot.wakeReason,
+    });
+    expect(continued).toMatchObject({ responsibleUserId: recipient, parentContextId: origin.id, cause: "connection_handoff" });
+    expect(await service.request({ ...sourceClaims, run_id: continuedRunId, responsible_user_id: recipient }, "openai", { purpose: "ai" }))
+      .toMatchObject({ state: "ready", connectionId: connection!.id });
+    expect(await service.usableConnectionForAgent({ companyId, agentId, responsibleUserId: claims.responsible_user_id!, serviceSlug: "openai", purpose: "ai" })).toBeNull();
+    const [saved] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId!));
+    expect(saved).toMatchObject({ sourceIdentityContextId: origin.id, addresseeUserId: recipient, resolvedByUserId: recipient });
+  });
+
   it("keeps runtime authentication separate from obsolete Anthropic tool requests", async () => {
     const companyId = claims.company_id;
     const agentId = randomUUID();
@@ -948,6 +1026,160 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     });
   });
 
+
+  it("requests Copilot authentication through the GitHub Copilot connector", async () => {
+    const companyId = claims.company_id;
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const aiRunId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Copilot Agent", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
+      runtimeConfig: { aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Copilot authentication", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: aiRunId, companyId, agentId, status: "running", responsibleUserId: claims.responsible_user_id, contextSnapshot: { issueId } });
+    const service = connectionIntentService(db);
+    const aiRequest = await service.request({ ...claims, sub: agentId, run_id: aiRunId }, "github", { purpose: "ai" });
+    expect(aiRequest).toMatchObject({ service: "github-copilot", state: "needs_user_action" });
+    const setup = await service.setupOptions(aiRequest.interactionId!);
+    expect(setup.service).toMatchObject({ service: "github-copilot", name: "GitHub Copilot" });
+    expect(setup.service.methods.map((method) => method.key)).toEqual(["copilot-token"]);
+    expect(setup.aiConnection).toMatchObject({ provider: "github", method: "api_key" });
+  });
+
+  async function copilotAccountFixture(agentRuntimeConfig: Record<string, unknown>, run: { status: "running" | "failed"; errorCode?: string }) {
+    const companyId = claims.company_id;
+    const userId = claims.responsible_user_id!;
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "Copilot Agent", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" }, runtimeConfig: agentRuntimeConfig }).returning();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Copilot authentication", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: run.status, errorCode: run.errorCode ?? null, responsibleUserId: userId, contextSnapshot: { issueId } });
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `app-gallery:github:${randomUUID()}`, name: `GitHub ${randomUUID()}`, type: "mcp_http", metadata: { sourceTemplateKey: "github" } }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Older Copilot account", uid: `ai-${randomUUID()}`, connectionPurpose: "ai", transport: "runtime_auth", authKind: "api_key", credentialPolicy: "per_user", healthStatus: "ok", status: "active", enabled: true, config: { sourceTemplateKey: "github", ai: { provider: "github", method: "api_key" } } }).returning();
+    const [grant] = await db.insert(connectionGrants).values({ companyId, connectionId: connection!.id, kind: "user", subjectUserId: userId, createdByUserId: userId }).returning();
+    await db.delete(aiProviderDefaults).where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId), eq(aiProviderDefaults.provider, "github")));
+    await db.insert(aiProviderDefaults).values({ companyId, userId, provider: "github", grantId: grant!.id });
+    return { companyId, userId, agent: agent!, issueId, runId, connection: connection! };
+  }
+
+  it("completes a Copilot request saved before the connector split with an older Copilot account", async () => {
+    const f = await copilotAccountFixture({ aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } }, { status: "running" });
+    const card = await issueThreadInteractionService(db).createConnectionIntent({ id: f.issueId, companyId: f.companyId }, {
+      payload: { version: 1, serviceSlug: "github", serviceName: "GitHub", serviceLogoUrl: null, requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name, phase: "requested", purpose: "ai" },
+      sourceRunId: f.runId,
+      addresseeUserId: f.userId,
+      idempotencyKey: `connection-intent:${f.runId}:${f.userId}:github:ai`,
+    });
+    expect((await connectionIntentService(db).setupOptions(card.id)).service).toMatchObject({ service: "github-copilot" });
+    await expect(connectionIntentService(db).complete(card.id, f.connection.id, f.userId)).resolves.toMatchObject({ status: "accepted" });
+  });
+
+  it("keeps a Copilot request declined before the connector split declined in its continuation", async () => {
+    const companyId = claims.company_id;
+    const userId = claims.responsible_user_id!;
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const continuationRunId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Copilot Agent", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
+      runtimeConfig: { aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Copilot authentication", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    const intents = connectionIntentService(db);
+    const card = await issueThreadInteractionService(db).createConnectionIntent({ id: issueId, companyId }, {
+      payload: { version: 1, serviceSlug: "github", serviceName: "GitHub", serviceLogoUrl: null, requestingAgentId: agentId,
+        requestingAgentName: "Copilot Agent", phase: "requested", purpose: "ai" },
+      sourceRunId: runId,
+      addresseeUserId: userId,
+      idempotencyKey: `connection-intent:${runId}:${userId}:github:ai`,
+    });
+    await intents.decline(card.id, userId);
+    await db.insert(heartbeatRuns).values({ id: continuationRunId, companyId, agentId, status: "running", responsibleUserId: userId,
+      contextSnapshot: { issueId, interactionId: card.id } });
+    await expect(intents.request({ ...claims, sub: agentId, run_id: continuationRunId }, "github", { purpose: "ai" }))
+      .rejects.toThrow("The user declined this connection");
+  });
+
+  it("adopts a Copilot account for an agent without a saved AI connection", async () => {
+    const f = await copilotAccountFixture({}, { status: "failed", errorCode: "copilot_auth_required" });
+    const intents = connectionIntentService(db);
+    const card = await intents.requestForRunAuthFailure(f.runId);
+    expect(card).toMatchObject({ service: "github-copilot", state: "needs_user_action" });
+    const setup = await intents.setupOptions(card!.interactionId!);
+    expect(setup).toMatchObject({ aiConnectionRequiresAdoption: true, aiConnection: { provider: "github", mode: "responsible_user" } });
+    await expect(intents.complete(card!.interactionId!, f.connection.id, f.userId, {
+      validatedAdoption: { agentUpdatedAt: f.agent.updatedAt, binding: setup.aiConnection! },
+    })).resolves.toMatchObject({ status: "accepted" });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0]!.runtimeConfig.aiConnection).toMatchObject({ provider: "github", mode: "responsible_user" });
+  });
+
+  it("does not create a Connect OpenRouter card on auth failures for Cloud starter-trial agents", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const userId = `trial-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Starter Trial Auth Repair Co",
+      issuePrefix: `ST${randomUUID().slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      membershipRole: "owner",
+      status: "active",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Starter Chief of Staff",
+      role: "ceo",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna" },
+      runtimeConfig: { cloudTrialInference: true },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Chat with Starter Chief of Staff",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "failed",
+      responsibleUserId: userId,
+      errorCode: "provider_auth_failed",
+      contextSnapshot: { issueId },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openrouter",
+          phase: "turn",
+          category: "authentication",
+          retryability: "non_retryable",
+          httpStatus: 401,
+          message: "No cookie auth credentials found",
+        },
+      },
+    });
+    const intents = connectionIntentService(db);
+    await expect(intents.requestForRunAuthFailure(runId)).resolves.toBeNull();
+    expect(
+      await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.issueId, issueId)),
+    ).toHaveLength(0);
+  });
 
   async function accessFixture(source = "composio") {
     const [company] = await db.insert(companies).values({ name: "Grant fixture", issuePrefix: `G${randomUUID().slice(0, 7)}` }).returning();
@@ -1110,6 +1342,38 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       responsibleUserId: "grant-user", serviceSlug: "notion" })).resolves.toMatchObject({ id: f.connection.id });
   });
 
+  it("names a shared connection whose sign-in must be renewed instead of a generic attention reason", async () => {
+    const f = await accessFixture("sentry");
+    const [profile] = await db.insert(toolProfiles).values({ companyId: f.company.id, profileKey: randomUUID(), name: "Sentry", defaultAction: "allow", status: "active" }).returning();
+    await db.insert(toolProfileBindings).values({ companyId: f.company.id, profileId: profile.id, targetType: "agent", targetId: f.agent.id });
+    const sentry = async () => (await f.service.search(f.claims, "sentry")).results.find(item => item.service === "sentry");
+    expect(await sentry()).toMatchObject({ state: "ready", connectionId: f.connection.id });
+    // The rows a rejected refresh writes for an organization grant: the grant
+    // needs reauthorization and the connection is disabled. lastError is unchanged.
+    await db.update(connectionGrants).set({ status: "needs_reauthorization" })
+      .where(eq(connectionGrants.connectionId, f.connection.id));
+    await db.update(toolConnections).set({ authKind: "oauth", status: "draft", enabled: false })
+      .where(eq(toolConnections.id, f.connection.id));
+    const result = await sentry();
+    expect(result).toMatchObject({ state: "needs_user_action", connectionId: null });
+    expect(result?.reason).toContain("Saved sentry");
+    expect(result?.reason).toMatch(/sign in again|signed in again/i);
+    expect(result?.reason).toMatch(/reconnect/i);
+  });
+
+  it("does not name another person's private connection that must be renewed", async () => {
+    const f = await accessFixture("sentry");
+    await db.update(connectionGrants).set({ kind: "user", subjectUserId: "other-user", status: "needs_reauthorization" })
+      .where(eq(connectionGrants.connectionId, f.connection.id));
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.connection.id));
+    await db.update(toolConnections).set({
+      name: "Private Sentry of another person", authKind: "oauth", credentialPolicy: "per_user", status: "draft", enabled: false,
+    }).where(eq(toolConnections.id, f.connection.id));
+    const result = (await f.service.search(f.claims, "sentry")).results.find(item => item.service === "sentry");
+    expect(result).toBeDefined();
+    expect(result?.reason).not.toContain("Private Sentry of another person");
+  });
+
   it("creates a scoped access card and atomically accepts repeated clicks without granting other agents", async () => {
     const f = await accessFixture();
     const request = await f.service.request(f.claims, "composio", { connectionId: f.connection.id, toolNames: ["COMPOSIO_SEARCH_TOOLS", "COMPOSIO_MANAGE_CONNECTIONS"] });
@@ -1161,6 +1425,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const profile = effective.profiles.find(profile => profile.profileKey.startsWith("connection-intent:"))!;
     await access.deleteProfile(profile.id, { force: false });
     expect((await access.getEffectiveProfilesForAgent(f.company.id, f.agent.id)).allowedTools).toEqual([]);
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, f.company.id))).toEqual([]);
     for (const tool of f.catalog.slice(0, 2)) {
       const decision = await toolAccessPolicyService(db).decide({
         companyId: f.company.id, actor: { actorType: "agent", actorId: f.agent.id, agentId: f.agent.id },
@@ -1168,6 +1433,88 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       });
       expect(decision.decision).toBe("deny");
     }
+  });
+
+  it("removes connection_intent approval policies on profile or entry deletion and ignores orphaned ones at runtime", async () => {
+    const f = await accessFixture();
+    const writeTool = f.catalog[1]!;
+    const request = await f.service.request(f.claims, "composio", { connectionId: f.connection.id });
+    await f.service.complete(request.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true });
+
+    const access = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map(entry => entry.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+
+    const decideWrite = () => policySvc.decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: f.agent.id, agentId: f.agent.id },
+      request: { connectionId: f.connection.id, catalogEntryId: writeTool.id, toolName: writeTool.toolName, arguments: {} },
+    });
+
+    // While the connection-intent profile is active, its Ask-first policy still applies.
+    expect(await decideWrite()).toMatchObject({ decision: "require_approval", reasonCode: "requires_approval_policy" });
+
+    // Deleting the connection-intent profile removes its connection_intent policies and restores app:<connectionId> Allowed access.
+    const effective = await access.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
+    const intentProfile = effective.profiles.find(profile => profile.profileKey.startsWith("connection-intent:"))!;
+    await access.deleteProfile(intentProfile.id, { force: false });
+
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, f.company.id))).toEqual([]);
+    expect(await decideWrite()).toMatchObject({ decision: "allow", allowed: true, reasonCode: "allow_profile" });
+
+    // An already-orphaned connection_intent policy (with no active connection-intent profile) must not override Allowed at runtime.
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: `connection-intent:${f.agent.id}:${writeTool.id}`,
+      policyType: "require_approval",
+      priority: 0,
+      enabled: true,
+      selectors: { connectionId: f.connection.id, catalogEntryId: writeTool.id },
+      conditions: { actor: { agentId: f.agent.id } },
+      config: { source: "connection_intent", connectionId: f.connection.id, agentId: f.agent.id },
+    });
+    expect(await decideWrite()).toMatchObject({ decision: "allow", allowed: true, reasonCode: "allow_profile" });
+
+    // A separate operator-authored require_approval policy still applies.
+    const [operatorPolicy] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Operator approval rule",
+      policyType: "require_approval",
+      priority: 10,
+      enabled: true,
+      selectors: { connectionId: f.connection.id, catalogEntryId: writeTool.id },
+    }).returning();
+    expect(await decideWrite()).toMatchObject({ decision: "require_approval", matchedPolicyIds: [operatorPolicy!.id] });
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, operatorPolicy!.id));
+
+    // Removing the write entry from an active connection-intent profile also cleans up its Ask-first policy.
+    await db.delete(toolPolicies).where(eq(toolPolicies.companyId, f.company.id));
+    const fresh = await accessFixture();
+    const freshWrite = fresh.catalog[1]!;
+    const freshReq = await fresh.service.request(fresh.claims, "composio", { connectionId: fresh.connection.id });
+    await fresh.service.complete(freshReq.interactionId!, fresh.connection.id, "grant-user", { canManageOrganizationGrant: true });
+    await access.finishGalleryAppConnection(fresh.company.id, fresh.connection.id, {
+      enabledCatalogEntryIds: fresh.catalog.map(entry => entry.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    const freshEffective = await access.getEffectiveProfilesForAgent(fresh.company.id, fresh.agent.id);
+    const freshIntentProfile = freshEffective.profiles.find(profile => profile.profileKey.startsWith("connection-intent:"))!;
+    const [writeEntry] = await db.select().from(toolProfileEntries).where(and(
+      eq(toolProfileEntries.profileId, freshIntentProfile.id),
+      eq(toolProfileEntries.catalogEntryId, freshWrite.id),
+    ));
+    await access.deleteProfileEntry(writeEntry!.id);
+    expect(await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, fresh.company.id))).toEqual([]);
+    expect(await policySvc.decide({
+      companyId: fresh.company.id,
+      actor: { actorType: "agent", actorId: fresh.agent.id, agentId: fresh.agent.id },
+      request: { connectionId: fresh.connection.id, catalogEntryId: freshWrite.id, toolName: freshWrite.toolName, arguments: {} },
+    })).toMatchObject({ decision: "allow", allowed: true, reasonCode: "allow_profile" });
   });
 
   it("preserves explicit blocks and rejects unrelated or invented requested tools", async () => {

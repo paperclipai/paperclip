@@ -8,7 +8,7 @@ import type {
   NativeExecutionInput,
   PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
-import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -60,9 +60,7 @@ export function nativeToolContractFingerprintForTarget(
           chatTaskTools: "durable_task_binding_and_accepted_origin.v1",
           githubResponses: "bound_working_comment_progress_and_final.v1",
           githubInstructionSkills: "trusted_configuration_native_selection.v1",
-          ...(executionTargetKind === "remote"
-            ? { assignedMcpTools: "codex_server_gateway_prp_relay.v1" }
-            : {}),
+          assignedMcpTools: "codex_server_gateway_prp_relay.v1",
         },
         tools: [
           { name: "register_deliverable", version: 2 },
@@ -101,6 +99,19 @@ export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
+/**
+ * `runnerProfileJson` key on a run whose result was accepted but whose
+ * provider state backup was not saved. Its per-turn sandbox is released after
+ * the run, so that backup was the only copy of the provider session. The next
+ * run on the session starts a fresh provider session instead of resuming.
+ * Records without the key, including every record written before it existed,
+ * keep the ordinary resume path.
+ */
+export const NATIVE_PROVIDER_STATE_UNSAVED_KEY = "nativeProviderStateUnsaved";
+
+export function isNativeProviderStateUnsaved(profile: unknown): boolean {
+  return record(record(profile)[NATIVE_PROVIDER_STATE_UNSAVED_KEY]).code === NATIVE_PROVIDER_STATE_INCOMPATIBLE;
+}
 /** The saved session owned a side-effecting call without a delivered result.
  * Recovery requires an explicit reconciliation of that action. */
 export const NATIVE_PROVIDER_SIDE_EFFECT_PENDING = "native_provider_side_effect_pending";
@@ -199,7 +210,7 @@ export function selectNativeSessionResumeRun<
   return null;
 }
 
-const NATIVE_SESSION_PROVIDER_EVENT_TYPES = [
+export const NATIVE_SESSION_PROVIDER_EVENT_TYPES = [
   "harness.ready",
   "session.started",
   "session.resumed",
@@ -273,11 +284,12 @@ async function isUnstartedInheritedFollowUp(
 ): Promise<boolean> {
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
-  if (run.runtimeMode !== "native" || run.status !== "failed" || run.processPid !== null ||
+  if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) || run.processPid !== null ||
       run.processGroupId !== null || run.processStartedAt !== null || run.runnerProfileJson.nativeControllerRecovery != null ||
       identity.runId !== run.id || identity.sessionId !== input.normalizedSessionId || checkpoint.cursor !== null) return false;
   const [evidence] = await db.select({
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+    startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
     phase: nativeRunFinalizations.phase,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -292,9 +304,14 @@ async function isUnstartedInheritedFollowUp(
   )).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
   const recovery = record(evidence?.executionRecovery);
-  return Boolean(evidence && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false &&
+  const startup = record(evidence?.startupCleanup);
+  const unstarted = run.status === "cancelled"
+    ? startup.schema === "paperclip.native-startup-cleanup.v1" && startup.runId === run.id &&
+      startup.state === "complete" && startup.beforeProviderWork === true
+    : recovery.kind === "bootstrap" && recovery.providerWorkStarted === false && evidence?.controllerPid === null;
+  return Boolean(evidence && unstarted &&
     evidence.phase === "terminal_failure" && evidence.resultId === null && evidence.leaseOwner === null &&
-    evidence.controllerPid === null && !evidence.controllerCheckpoint && !evidence.result &&
+    !evidence.controllerCheckpoint && !evidence.result &&
     !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id));
 }
 
@@ -362,11 +379,13 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         nativeExecutionInput: unknown;
         sessionCheckpoint: unknown;
         nativeControllerRecovery: unknown;
+        nativeProviderStateUnsaved?: unknown;
       }>`jsonb_build_object(
         'nativeToolContractFingerprint', ${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint',
         'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
         'sessionCheckpoint', ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint',
-        'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery'
+        'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
+        '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
       )`,
       contextSnapshot: sql<{
         paperclipWake: unknown;
@@ -597,6 +616,15 @@ export function buildNativeExecutionWithCheckpoint(input: {
   };
 }
 
+export function nativeRuntimeContextsMatch(
+  previous: NativeRuntimeContextSnapshot,
+  current: NativeRuntimeContextSnapshot,
+  toolRefreshOnResume?: boolean,
+): boolean {
+  return previous.aggregateDigest === current.aggregateDigest ||
+    (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
+}
+
 /**
  * Rebind a completed prior run's provider checkpoint to a new heartbeat run.
  * The provider/driver session identity is retained, while every per-turn and
@@ -625,6 +653,9 @@ export function rebindNativeSessionCheckpoint(input: {
   // reconciled continuation then starts a fresh session in the same workspace.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
+  // The source's result was accepted, but its provider state was never saved
+  // and its sandbox is gone. Resuming would only fail, so start fresh now.
+  if (isNativeProviderStateUnsaved(previousProfile)) return null;
   if (
     previousProfile.nativeToolContractFingerprint !==
     nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
@@ -679,12 +710,7 @@ export function rebindNativeSessionCheckpoint(input: {
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     ("runtimeContext" in previousExecution &&
       "runtimeContext" in current &&
-      previousExecution.runtimeContext.aggregateDigest !== current.runtimeContext.aggregateDigest &&
-      !(input.toolRefreshOnResume === true &&
-        canonicalNativeRuntimeContextDigest({
-          ...previousExecution.runtimeContext,
-          mcp: current.runtimeContext.mcp,
-        }) === current.runtimeContext.aggregateDigest))
+      !nativeRuntimeContextsMatch(previousExecution.runtimeContext, current.runtimeContext, input.toolRefreshOnResume))
   )
     return null;
 
