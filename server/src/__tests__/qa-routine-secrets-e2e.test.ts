@@ -270,7 +270,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
       {},
     );
 
-    await secrets.remove(secret.id);
+    await secrets.remove(secret.id, { authorizeRuntimeRemoval: vi.fn() });
     const [updated] = await db.select().from(routinesTable).where(eq(routinesTable.id, routine.id));
     expect(updated?.latestRevisionNumber).toBe(routine.latestRevisionNumber + 1);
     const [savedRun] = await db.insert(routineRuns).values({
@@ -331,7 +331,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
     // Commit the deletion after the status update reads the routine and before it locks the row.
     const transaction = db.transaction.bind(db);
     const beforeUpdateLock = vi.spyOn(db, "transaction").mockImplementationOnce(async (callback, config) => {
-      await secrets.remove(secret.id);
+      await secrets.remove(secret.id, { authorizeRuntimeRemoval: vi.fn() });
       return transaction(callback, config);
     });
     try {

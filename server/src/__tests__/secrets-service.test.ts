@@ -1646,6 +1646,80 @@ describeEmbeddedPostgres("secretService", () => {
     expect(deleteMaterial).not.toHaveBeenCalled();
   });
 
+  it("retains a company credential used by runtime settings during subsystem cleanup", async () => {
+    const companyId = await seedCompany();
+    const svc = secretService(db);
+    const secret = await svc.create(companyId, {
+      name: "Shared credential", provider: "local_encrypted", value: "synthetic-value",
+    });
+    const env = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
+    const [project] = await db.insert(projects).values({ companyId, name: "Shared project", env }).returning();
+    await svc.syncEnvBindingsForTarget(companyId, { targetType: "project", targetId: project.id }, env);
+    const beforeDelete = vi.fn();
+
+    await expect(svc.remove(secret.id, { beforeDelete })).resolves.toBeNull();
+    expect(beforeDelete).not.toHaveBeenCalled();
+    await expect(svc.getById(secret.id)).resolves.toMatchObject({ status: "active" });
+    await expect(svc.listBindings(companyId, secret.id)).resolves.toHaveLength(1);
+    const [saved] = await db.select().from(projects).where(eq(projects.id, project.id));
+    expect(saved.env).toEqual(env);
+  });
+
+  it("lets a project save finish its secret binding write before deleting that secret", async () => {
+    const companyId = await seedCompany();
+    const svc = secretService(db);
+    const secret = await svc.create(companyId, {
+      name: "Concurrent project credential", provider: "local_encrypted", value: "synthetic-value",
+    });
+    const env = { TEST_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } };
+    const [project] = await db.insert(projects).values({ companyId, name: "Project before save", env }).returning();
+    const [secondProject] = await db.insert(projects).values({ companyId, name: "Another project" }).returning();
+    const target = { targetType: "project", targetId: project.id } as const;
+    const secondTarget = { targetType: "project", targetId: secondProject.id } as const;
+    await svc.syncEnvBindingsForTarget(companyId, target, env);
+    const projectLocked = deferred<number>();
+    const finishSave = deferred<void>();
+    const removalStarted = deferred<number>();
+    const save = db.transaction(async (tx) => {
+      await tx.update(projects).set({ name: "Saved project" }).where(eq(projects.id, project.id));
+      const [backend] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      projectLocked.resolve(Number(backend.pid));
+      await finishSave.promise;
+      await tx.select({ id: companySecrets.id }).from(companySecrets)
+        .where(eq(companySecrets.id, secret.id)).for("key share", { noWait: true });
+      await svc.syncEnvBindingsForTarget(companyId, target, env, { db: tx });
+      await tx.update(projects).set({ env }).where(eq(projects.id, secondProject.id));
+      await svc.syncEnvBindingsForTarget(companyId, secondTarget, env, { db: tx });
+    });
+    await awaitEntryOrOperationFailure(projectLocked.promise.then(() => undefined), save, "project save");
+    const authorizeRuntimeRemoval = vi.fn();
+    const remove = db.transaction(async (tx) => {
+      const [backend] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      removalStarted.resolve(Number(backend.pid));
+      return secretService(tx).remove(secret.id, { authorizeRuntimeRemoval });
+    });
+    const completed = Promise.allSettled([save, remove]);
+    try {
+      await awaitEntryOrOperationFailure(removalStarted.promise.then(() => undefined), remove, "secret removal");
+      const [writerPid, removePid] = await Promise.all([projectLocked.promise, removalStarted.promise]);
+      await vi.waitFor(async () => {
+        const [backend] = await db.execute(sql`select pg_blocking_pids(${removePid}) as blockers`);
+        expect(backend.blockers).toEqual([writerPid]);
+      });
+    } finally {
+      finishSave.resolve();
+      await completed;
+    }
+    await save;
+    const affected = [target, secondTarget].map((item) => ({ ...item, configPath: "env.TEST_TOKEN" }));
+    await expect(remove).resolves.toMatchObject({ removedRuntimeBindings: expect.arrayContaining(affected) });
+    expect(authorizeRuntimeRemoval).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.arrayContaining(affected));
+    const [saved] = await db.select().from(projects).where(eq(projects.id, project.id));
+    expect(saved).toMatchObject({ name: "Saved project", env: {} });
+    const [secondSaved] = await db.select().from(projects).where(eq(projects.id, secondProject.id));
+    expect(secondSaved.env).toEqual({});
+  });
+
   it("authorizes and clears top-level agent adapter credential settings", async () => {
     const companyId = await seedCompany();
     const { agentId } = await seedAgentRun(companyId);
@@ -1734,7 +1808,7 @@ describeEmbeddedPostgres("secretService", () => {
     await db.update(agents).set({ adapterConfig: { env } }).where(eq(agents.id, agentId));
     await svc.syncEnvBindingsForTarget(companyId, { targetType: "agent", targetId: agentId }, env);
     await db.update(agents).set({ adapterConfig: { env: replacement } }).where(eq(agents.id, agentId));
-    const retired = await svc.remove(original.id);
+    const retired = await svc.remove(original.id, { authorizeRuntimeRemoval: vi.fn() });
     expect(retired?.removedRuntimeBindings).toEqual([]);
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(agent?.adapterConfig.env).toEqual(replacement);

@@ -22,6 +22,22 @@ export async function listSecretRuntimeBindings(db: Db | DbTransaction, companyI
 type IndexedRuntimeBindings = Awaited<ReturnType<typeof listSecretRuntimeBindings>>;
 export type SecretRuntimeBindings = Array<Omit<IndexedRuntimeBindings[number], "id">>;
 
+export function secretRuntimeTargetKey(binding: SecretRuntimeBindings[number]) {
+  return `${binding.targetType}:${binding.targetId}`;
+}
+
+export async function lockSecretRuntimeTargets(tx: DbTransaction, companyId: string, bindings: IndexedRuntimeBindings) {
+  // Agent settings are already locked by the secret removal transaction.
+  const tables = { environment: environments, project: projects, routine: routines };
+  for (const [targetType, table] of Object.entries(tables)) {
+    const ids = [...new Set(bindings.filter((binding) => binding.targetType === targetType).map((binding) => binding.targetId))];
+    if (ids.length === 0) continue;
+    await tx.select({ id: table.id }).from(table)
+      .where(and(inArray(table.id, ids), "companyId" in table ? eq(table.companyId, companyId) : undefined))
+      .orderBy(table.id).for("no key update");
+  }
+}
+
 export async function removeSecretRuntimeBindings(
   tx: DbTransaction, companyId: string, secretId: string, bindings: IndexedRuntimeBindings,
 ) {

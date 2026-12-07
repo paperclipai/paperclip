@@ -71,7 +71,10 @@ import type {
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
-import { listSecretRuntimeBindings, removeSecretRuntimeBindings, type SecretRuntimeBindings } from "./secret-runtime-binding-removal.js";
+import {
+  listSecretRuntimeBindings, lockSecretRuntimeTargets, removeSecretRuntimeBindings,
+  secretRuntimeTargetKey, type SecretRuntimeBindings,
+} from "./secret-runtime-binding-removal.js";
 import { logActivity } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
@@ -1006,7 +1009,7 @@ function assertSelectableProviderConfig(config: {
 }
 
 export type RemoveSecretOptions = {
-  /** Check access to affected settings in the transaction that claims the deletion. */
+  /** Check access to affected settings in the claim transaction. Omit during cleanup to retain runtime-bound secrets. */
   authorizeRuntimeRemoval?: (db: Db | DbTransaction, bindings: SecretRuntimeBindings) => Promise<void>;
   /** Runs after the secret is marked deleted and before its row is removed. */
   beforeDelete?: (secret: typeof companySecrets.$inferSelect) => Promise<void>;
@@ -3491,53 +3494,73 @@ export function secretService(db: Db | DbTransaction) {
       if (options.protectConnectionSignIn) {
         await assertNoConnectionSignsInWith(preCheckSecret.companyId, { secretId }, "deleting");
       }
-      const claimed = await claimSecretRemoval(preCheckSecret, options);
-      if (!claimed) return null;
-      await finishSecretRemoval(claimed.secret, options);
-      return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
+      return removeSecretUnlocked(preCheckSecret, options);
     });
   }
 
-  async function claimSecretRemoval(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions) {
+  async function removeSecretUnlocked(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions = {}) {
+    const claimed = await claimSecretRemoval(preCheckSecret, options);
+    if (!claimed) return null;
+    await finishSecretRemoval(claimed.secret, options);
+    return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
+  }
+
+  const runtimeTargetsChanged = new Error("Secret runtime targets changed during removal");
+
+  async function withSecretRemovalRetry<T>(apply: () => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await db.transaction(async (tx) => {
-          if (preCheckSecret.scope === "company") {
-            await tx.select({ id: agents.id }).from(agents)
-              .where(eq(agents.companyId, preCheckSecret.companyId)).orderBy(agents.id).for("no key update");
-          }
-          const [secret] = await tx.select().from(companySecrets)
-            .where(eq(companySecrets.id, preCheckSecret.id)).for("update", { noWait: true });
-          if (!secret || (options.expectedVersion !== undefined &&
-            (secret.deletedAt != null || secret.latestVersion !== options.expectedVersion))) return null;
-
-          // Binding writers hold key-share locks and validate the same row before
-          // saving. Authorize and detach the locked set before provider cleanup.
-          const bindings = secret.scope === "company"
-            ? await listSecretRuntimeBindings(tx, secret.companyId, secret.id) : [];
-          if (bindings.length) {
-            await options.authorizeRuntimeRemoval?.(tx, bindings.map(({ id: _id, ...binding }) => binding));
-          }
-          const removedRuntimeBindings = await removeSecretRuntimeBindings(tx, secret.companyId, secret.id, bindings);
-          if (secret.status !== "deleted") {
-            const now = new Date();
-            await tx.update(companySecrets).set({
-              key: `${secret.key}__deleted__${secret.id}`,
-              name: `${secret.name}__deleted__${secret.id}`,
-              status: "deleted",
-              deletedAt: secret.deletedAt ?? now,
-              updatedAt: now,
-            }).where(eq(companySecrets.id, secret.id));
-          }
-          return { secret, removedRuntimeBindings };
-        });
+        return await apply();
       } catch (error) {
         const failure = error as { code?: string; cause?: { code?: string } };
         const code = failure?.cause?.code ?? failure?.code;
-        if (code !== "55P03" && code !== "40P01") throw error;
+        if (error !== runtimeTargetsChanged && code !== "55P03" && code !== "40P01") throw error;
         if (attempt >= 2) throw conflict("Secret changed during removal. Retry removal.", { retryable: true });
       }
     }
+  }
+
+  function lockSecretRemovalAgents(tx: DbTransaction, companyId: string) {
+    return tx.select({ id: agents.id }).from(agents)
+      .where(eq(agents.companyId, companyId)).orderBy(agents.id).for("no key update");
+  }
+
+  async function claimSecretRemoval(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions) {
+    const { companyId, id: secretId, scope } = preCheckSecret;
+    return withSecretRemovalRetry(() => db.transaction(async (tx) => {
+      const knownTargets = new Set<string>();
+      if (scope === "company") {
+        // Settings saves lock the target before taking a key-share lock on the secret.
+        // Follow that order and restart if a new target commits during discovery.
+        const initial = await listSecretRuntimeBindings(tx, companyId, secretId);
+        await lockSecretRemovalAgents(tx, companyId);
+        await lockSecretRuntimeTargets(tx, companyId, initial);
+        for (const binding of initial) knownTargets.add(secretRuntimeTargetKey(binding));
+      }
+      const [secret] = await tx.select().from(companySecrets)
+        .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
+      if (!secret || (options.expectedVersion !== undefined &&
+        (secret.deletedAt != null || secret.latestVersion !== options.expectedVersion))) return null;
+
+      const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
+      if (bindings.length) {
+        if (!options.authorizeRuntimeRemoval) return null;
+        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw runtimeTargetsChanged;
+        await options.authorizeRuntimeRemoval(tx, bindings.map(({ id: _id, ...binding }) => binding));
+      }
+      const removedRuntimeBindings = await removeSecretRuntimeBindings(tx, companyId, secretId, bindings);
+      if (secret.status !== "deleted") {
+        const now = new Date();
+        await tx.update(companySecrets).set({
+          key: `${secret.key}__deleted__${secretId}`,
+          name: `${secret.name}__deleted__${secretId}`,
+          status: "deleted",
+          deletedAt: secret.deletedAt ?? now,
+          updatedAt: now,
+        }).where(eq(companySecrets.id, secretId));
+      }
+      return { secret, removedRuntimeBindings };
+    }));
   }
 
   async function finishSecretRemoval(secret: CompanySecretRow, options: RemoveSecretOptions) {
@@ -3575,8 +3598,13 @@ export function secretService(db: Db | DbTransaction) {
         }
       }
     }
-    // The foreign key removes the remaining index entries and settled proposals.
-    await db.delete(companySecrets).where(eq(companySecrets.id, secretId));
+    // Preserve the lock order for the remaining binding cascades and their triggers.
+    await withSecretRemovalRetry(() => db.transaction(async (tx) => {
+      if (secret.scope !== "instance") await lockSecretRemovalAgents(tx, secret.companyId);
+      await tx.select({ id: companySecrets.id }).from(companySecrets)
+        .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
+      await tx.delete(companySecrets).where(eq(companySecrets.id, secretId));
+    }));
   }
 
   async function assertNoConnectionSignsInWith(
@@ -3696,7 +3724,7 @@ export function secretService(db: Db | DbTransaction) {
           eq(companySecrets.scope, "instance"), scope.agentId !== undefined ? eq(companySecrets.ownerAgentId, scope.agentId) : eq(companySecrets.ownerProjectId, scope.projectId),
           eq(companySecrets.ownerPluginId, scope.pluginId), eq(companySecrets.key, normalizedKey), ne(companySecrets.status, "deleted")));
         if (value === null) {
-          if (existing) await removeSecretUnlocked(existing.id);
+          if (existing) await removeSecretUnlocked(existing);
         } else if (existing) {
           await rotateUnlocked(existing.id, { value, expectedLatestVersion: existing.latestVersion });
         } else {
