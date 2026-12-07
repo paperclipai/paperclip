@@ -10,7 +10,7 @@ import {
   ShieldX,
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMessageBody } from "./TaskChatBubble";
 import { cn } from "@/lib/utils";
 import { useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -630,16 +630,7 @@ export function TaskChatRunnerActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <div
-          className="min-w-0 px-1 text-sm text-foreground/90"
-          data-testid="task-chat-phase-interstitial"
-          data-reply-run={item.interstitial.channel === "final" ? item.interstitial.sourceRunId : undefined}
-          data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
-        >
-          <MarkdownBody softBreaks linkIssueReferences>
-            {item.interstitial.text}
-          </MarkdownBody>
-        </div>
+        <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
       ) : null}
       {latest ? (
         <div className="min-w-0">

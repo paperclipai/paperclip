@@ -6412,6 +6412,11 @@ describe("TaskChatThread live transcript", () => {
         issueStatus: "in_progress",
         activeRun: activeRun,
       });
+      const expectReplyLayout = () => {
+        const reply = container.querySelector('[data-conversation-text="final"]');
+        expect(reply?.textContent).toContain(summary);
+        expect(reply?.parentElement?.querySelector('button[aria-label="Copy message"]')).toBeTruthy();
+      };
       // The terminal run/event query wins the race, but the canonical comment
       // request is still pending. The settled answer already owns the turn.
       renderThread({
@@ -6424,6 +6429,7 @@ describe("TaskChatThread live transcript", () => {
         2,
       );
       expect(container.textContent?.split(summary)).toHaveLength(2);
+      expectReplyLayout();
       expect(
         container.querySelector('[data-testid="task-chat-live-transcript"]'),
       ).toBeNull();
@@ -6453,6 +6459,7 @@ describe("TaskChatThread live transcript", () => {
         2,
       );
       expect(container.textContent?.split(summary)).toHaveLength(2);
+      expectReplyLayout();
       expect(
         container.querySelector('[data-testid="task-chat-final-response"]'),
       ).toBeNull();
