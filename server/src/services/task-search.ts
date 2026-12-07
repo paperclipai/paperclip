@@ -11,7 +11,7 @@ export function escapeTaskSearchPattern(value: string) {
 }
 
 export function parseTaskSearch(text: string) {
-  const normalizedQuery = text.slice(0, COMPANY_SEARCH_MAX_QUERY_LENGTH).trim().replace(/\s+/g, " ").toLowerCase();
+  const normalizedQuery = text.slice(0, COMPANY_SEARCH_MAX_QUERY_LENGTH).trim().replace(/\s+/g, " ").replace(/[A-Z]/g, (c) => c.toLowerCase());
   const parsed = Array.from(normalizedQuery.matchAll(/"([^"]+)"|([^\s"]+)/g), (match) => ({
     text: match[1] ?? match[2]!, quoted: match[1] !== undefined,
   }));

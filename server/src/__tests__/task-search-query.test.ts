@@ -12,6 +12,11 @@ describe("task search query intent", () => {
     expect(parseTaskSearch('callback "callback"').terms).toEqual([{ text: "callback", quoted: true }]);
   });
 
+  it("folds ASCII case but keeps non-ASCII term case", () => {
+    expect(parseTaskSearch("Баг:").tokens).toEqual(["Баг:"]);
+    expect(parseTaskSearch("API task").tokens).toEqual(["api", "task"]);
+  });
+
   it("normalizes task identifiers without guessing their numbers", () => {
     for (const q of ["PAP-42", "pap42", "PAP 42"]) expect(parseTaskSearch(q).identifierQuery).toBe("pap-42");
     expect(parseTaskSearch("T123-42").identifierQuery).toBe("t123-42");
