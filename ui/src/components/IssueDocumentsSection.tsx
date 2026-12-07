@@ -398,6 +398,8 @@ function AccountIssueDocumentsSection({
   const [documentConflict, setDocumentConflict] = useState<DocumentConflictState | null>(null);
   const draftOwner = useDraftOwner();
   const draftScope = draftOwner !== undefined ? `${draftOwner}:${documentSubject.id}` : null;
+  const draftScopeRef = useRef(draftScope);
+  draftScopeRef.current = draftScope;
   const newDraftScope = draftScope ? `${draftScope}:${generalDocumentsOnly ? "general" : "all"}` : null;
   const [foldedDocumentKeys, setFoldedDocumentKeys] = useState<string[]>(() => loadFoldedDocumentKeys(documentSubject.id));
   const [annotationPanelOpenKeys, setAnnotationPanelOpenKeys] = useState<string[]>(
@@ -743,7 +745,15 @@ function AccountIssueDocumentsSection({
       }
       syncDocumentCaches(saved);
       invalidateIssueDocuments();
-      if (!isCurrent()) return;
+      if (!isCurrent()) {
+        if (!draftScope || currentDraft.isNew || !attempted.baseRevisionId) return;
+        setDraft((value) => {
+          if (draftScopeRef.current !== draftScope || !value || value.isNew ||
+            value.key !== normalizedKey || value.baseRevisionId !== attempted.baseRevisionId) return value;
+          return { ...value, baseRevisionId: saved.latestRevisionId };
+        });
+        return;
+      }
       setError(null);
       setDocumentConflict((current) => current?.key === normalizedKey ? null : current);
       setDraft((value) => {

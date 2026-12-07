@@ -314,6 +314,37 @@ it("keeps the draft on this device and cancels the queued Save after confirming 
   });
 });
 
+it("keeps the reopened draft and advances its base when its earlier autosave finishes", async () => {
+  await withDocumentEditor(async ({ typeBody, clickAction, editor, open }) => {
+    const first = deferred<IssueDocument>();
+    const second = deferred<IssueDocument>();
+    api.upsertDocument.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    await typeBody("First edit");
+    await waitForRender(() => expect(api.upsertDocument).toHaveBeenCalledExactlyOnceWith(
+      "issue-1", "notes", { title: "Notes", format: "markdown", body: "First edit", baseRevisionId: "revision-4" },
+    ));
+    await typeBody("Retained after preview");
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await clickAction("Return to preview");
+    expect(editor("notes")).toBeNull();
+    await open("notes");
+    expect(editor("notes")?.value).toBe("Retained after preview");
+    const saved = { ...notes, body: "First edit", latestRevisionId: "revision-5", latestRevisionNumber: 5 };
+    api.listDocuments.mockResolvedValue([saved, other]);
+    await act(async () => first.resolve(saved));
+    expect(editor("notes")?.value).toBe("Retained after preview");
+    await clickAction("Save");
+    await waitForRender(() => expect(api.upsertDocument).toHaveBeenNthCalledWith(
+      2, "issue-1", "notes", { title: "Notes", format: "markdown", body: "Retained after preview", baseRevisionId: "revision-5" },
+    ));
+    const final = { ...saved, body: "Retained after preview", latestRevisionId: "revision-6", latestRevisionNumber: 6 };
+    api.listDocuments.mockResolvedValue([final, other]);
+    await act(async () => second.resolve(final));
+    expect(editor("notes")?.value).toBe(final.body);
+    expect(storedNotes()).toBeNull();
+  });
+});
+
 it("does not let a late Save for one document send or close the next document", async () => {
   await withDocumentEditor(async ({ typeBody, clickAction, editor, open }) => {
     const first = deferred<IssueDocument>();
