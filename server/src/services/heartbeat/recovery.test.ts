@@ -228,7 +228,13 @@ describePostgres("heartbeat recovery module ownership", () => {
     return (await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", runtimeMode: "legacy" }).returning())[0];
   }
 
-  it.each(["unlaunched", "dispatched", "reassigned", "ambiguous"] as const)("claims the same expired portable preparation only with its original task lock (%s)", async state => {
+  it.each([
+    ["unlaunched", false],
+    ["unlaunched", true],
+    ["dispatched", false],
+    ["reassigned", false],
+    ["ambiguous", false],
+  ] as const)("claims the same expired portable preparation only with its original task lock (%s, fencing-only=%s)", async (state, suppressQueueDispatch) => {
     const run = await seedRun(), deps = callbacks(db);
     const environmentId = randomUUID(), leaseId = randomUUID();
     const oldBootId = randomUUID();
@@ -245,9 +251,13 @@ describePostgres("heartbeat recovery module ownership", () => {
       heartbeatRunId: run.id, issueId: run.issueId, provider: "plugin:fixture:tasks", providerLeaseId: "competing-task", status: "active" });
     const scope = { companyId: run.companyId, runId: run.id };
     const recovery = createHeartbeatRecovery(db, deps);
-    await Promise.all([recovery.recoverActiveExecutions(scope), recovery.recoverActiveExecutions(scope)]);
+    await Promise.all([
+      recovery.recoverActiveExecutions(scope, { suppressQueueDispatch }),
+      recovery.recoverActiveExecutions(scope, { suppressQueueDispatch }),
+    ]);
     if (state === "unlaunched") {
-      expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id, { portablePreparationLeaseId: leaseId });
+      if (suppressQueueDispatch) expect(deps.executeRun).not.toHaveBeenCalled();
+      else expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id, { portablePreparationLeaseId: leaseId });
       expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       expect(current).toMatchObject({ status: "running", controllerBootId: legacyControllerBootId, executionStage: "preparing" });

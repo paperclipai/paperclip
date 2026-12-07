@@ -2174,6 +2174,15 @@ async function startServerWithDatabaseTeardown(
     trackHeartbeatSchedulerWork(startupTimeline.background("residual_recovery", () =>
       accountingHeartbeat.registerResidualRecoveryWork(deliveryWork,
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready));
+    // Residual recovery can resume native sessions in this mode. Their
+    // result-bearing copy-back retries need the same durable owner without
+    // re-enabling periodic scheduling or queued-run dispatch.
+    const nativeWorkspaceFinalization = accountingHeartbeat.registerNativeWorkspaceFinalizationWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+    unsubscribeNativeWorkspaceFinalization = nativeWorkspaceFinalization.stop;
+    server.on("close", nativeWorkspaceFinalization.stop);
+    trackHeartbeatSchedulerWork(startupTimeline.background("native_workspace_finalization", () =>
+      nativeWorkspaceFinalization.ready));
     // A failed acquire can also leak a paid provider sandbox, so keep the
     // pending_cleanup worker and its deadlines independent of the scheduler.
     trackHeartbeatSchedulerWork(startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup));

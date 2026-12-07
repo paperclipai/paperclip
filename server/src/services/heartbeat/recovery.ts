@@ -2904,6 +2904,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
       if (!revokedState) continue;
       if (revokedState.portablePreparationLeaseId) {
+        // Startup fencing proves that the prior controller stopped, but it
+        // must not resume portable preparation or start provider work before
+        // readiness. The residual recovery owner will resume this lease later.
+        if (options.suppressQueueDispatch) {
+          scope.onDeferredDeadline?.(Date.now() + 30_000);
+          continue;
+        }
         const execution = executeRun(run.id, { portablePreparationLeaseId: revokedState.portablePreparationLeaseId }).catch(error => {
           logger.error({ err: error, runId: run.id }, "portable task preparation recovery failed");
         });

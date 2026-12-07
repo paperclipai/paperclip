@@ -964,15 +964,13 @@ describe("startServer feedback export wiring", () => {
     }
   });
 
-  it.each([false, true])("registers workspace finalization with its shutdown subscription only when maintenance is enabled (%s)", async enabled => {
+  it.each([false, true])("registers workspace finalization with its shutdown subscription independently of scheduling (%s)", async enabled => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
     await startServer(); await settleStartupHousekeeping();
-    expect(heartbeatServiceMock.registerNativeWorkspaceFinalizationWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    if (enabled) {
-      expect(heartbeatServiceMock.registerNativeWorkspaceFinalizationWork.mock.calls[0][1]()).toBe(true);
-      const worker = heartbeatServiceMock.registerNativeWorkspaceFinalizationWork.mock.results[0].value;
-      expect(fakeServer.on).toHaveBeenCalledWith("close", worker.stop);
-    }
+    expect(heartbeatServiceMock.registerNativeWorkspaceFinalizationWork).toHaveBeenCalledTimes(1);
+    expect(heartbeatServiceMock.registerNativeWorkspaceFinalizationWork.mock.calls[0][1]()).toBe(true);
+    const worker = heartbeatServiceMock.registerNativeWorkspaceFinalizationWork.mock.results[0].value;
+    expect(fakeServer.on).toHaveBeenCalledWith("close", worker.stop);
   });
 
   it.each([false, true])("registers retained cleanup with its shutdown subscription only when maintenance is enabled (%s)", async enabled => {
@@ -1816,7 +1814,12 @@ describe("startServer feedback export wiring", () => {
     const second = new Promise<void>(resolve => { releaseSecond = resolve; });
     const scan = vi.spyOn(workspaceRecovery, "reconcileRetainedWorkspaces").mockResolvedValue([first, second]);
     const register = vi.spyOn(workspaceRecoveryWork, "registerWorkspaceRecoveryWork");
-    const drain = vi.fn(async () => undefined);
+    const drain = vi.fn(async () => ({
+      interrupted: 0,
+      interruptedRunIds: [],
+      retryRunIds: [],
+      restartSuspendedRunIds: [],
+    }));
     const heartbeat = { ...heartbeatServiceMock,
       drainRunningRunsForShutdown: drain,
       prepareHotRestartShutdown: vi.fn(async () => ({ skipDrain })),
