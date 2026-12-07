@@ -224,10 +224,42 @@ function Setup({
       : typeof rawBinding?.selectedGrantId === "string" && rawBinding.selectedGrantId
         ? rawBinding.selectedGrantId
         : undefined;
+  const responsibleUserAccounts = useQuery({
+    queryKey: ["ai-connections", companyId],
+    queryFn: () => aiConnectionsApi.list(companyId!),
+    enabled: Boolean(
+      companyId
+      && brandType === "codex_local"
+      && activeBinding?.mode === "responsible_user"
+      && !codexConnectionId,
+    ),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const matchedResponsibleConnection =
+    activeBinding?.mode === "responsible_user"
+      ? responsibleUserAccounts.data?.connections.find(
+          (c) =>
+            c.provider === activeBinding.provider
+            && c.isDefault
+            && c.ownerUserId === responsibleUserAccounts.data?.currentUserId
+            && c.ownership === "personal",
+        )
+      : undefined;
+  const resolvedCodexConnectionId =
+    codexConnectionId
+    ?? (typeof matchedResponsibleConnection?.id === "string" && matchedResponsibleConnection.id
+      ? matchedResponsibleConnection.id
+      : null);
+  const resolvedCodexGrantId =
+    codexGrantId
+    ?? (typeof matchedResponsibleConnection?.grantId === "string" && matchedResponsibleConnection.grantId
+      ? matchedResponsibleConnection.grantId
+      : undefined);
   const codexUsage = useQuery({
-    queryKey: ["ai-connection-usage", companyId, codexConnectionId, codexGrantId ?? null],
-    queryFn: () => aiConnectionsApi.probeUsage(companyId!, codexConnectionId!, codexGrantId),
-    enabled: Boolean(companyId && brandType === "codex_local" && codexConnectionId),
+    queryKey: ["ai-connection-usage", companyId, resolvedCodexConnectionId, resolvedCodexGrantId ?? null],
+    queryFn: () => aiConnectionsApi.probeUsage(companyId!, resolvedCodexConnectionId!, resolvedCodexGrantId),
+    enabled: Boolean(companyId && brandType === "codex_local" && resolvedCodexConnectionId),
     staleTime: 60_000,
     retry: false,
   });
