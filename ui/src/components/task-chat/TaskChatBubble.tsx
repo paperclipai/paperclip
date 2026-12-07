@@ -306,6 +306,7 @@ function TaskChatBubbleContent({
         <div
           data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
             && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
+          data-quote-comment={!item.optimistic && !item.streaming ? item.id : undefined}
           data-conversation-text={isHuman ? (isOwnMessage ? "human" : "progress") : item.channel === "progress" ? "progress" : "final"}
           // Stable hook so the TaskChatLab bubble-treatment explorations
           // (PAP-501) can scope background/border overrides to the agent

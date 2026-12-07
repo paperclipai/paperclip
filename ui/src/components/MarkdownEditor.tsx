@@ -1,3 +1,6 @@
+import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
+import type { LexicalEditor } from "lexical";
+import { insertRichQuote, plainQuote, type DraftQuoteRequest } from "../lib/editor-quote";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { AgentAvatar } from "./AgentAvatar";
 import {
@@ -116,6 +119,7 @@ interface MarkdownEditorProps {
 export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
+  insertQuote: (request: DraftQuoteRequest) => void;
   clear: () => void;
 }
 
@@ -798,6 +802,47 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   );
   const containerRef = useRef<HTMLDivElement>(null);
   const ref = useRef<MDXEditorMethods>(null);
+  const richQuoteEditor = useRef<LexicalEditor | null>(null);
+  const quoting = useMemo(() => realmPlugin({
+    init(realm) {
+      realm.pub(createRootEditorSubscription$, [(editor) => {
+        richQuoteEditor.current = editor;
+        return () => { if (richQuoteEditor.current === editor) richQuoteEditor.current = null; };
+      }]);
+    },
+  })(), []);
+  const composingQuote = useRef(false);
+  const pendingQuote = useRef<DraftQuoteRequest | null>(null);
+  const readOnlyForQuote = useRef(readOnly);
+  readOnlyForQuote.current = readOnly;
+  const applyQuote = useCallback(async (request: DraftQuoteRequest) => {
+    if (pendingQuote.current !== request || composingQuote.current || readOnlyForQuote.current || !request.current()) return;
+    const quote = await request.validate();
+    if (pendingQuote.current !== request || composingQuote.current) return;
+    pendingQuote.current = null;
+    if (!quote || !request.current() || readOnlyForQuote.current || !containerRef.current?.isConnected) return;
+
+    const editor = richQuoteEditor.current;
+    if (editor?.getRootElement()?.isConnected) {
+      initialChildOnChangeRef.current = false;
+      insertRichQuote(editor, quote, request.atEnd);
+      return;
+    }
+    const textarea = fallbackTextareaRef.current;
+    if (!textarea || textarea.readOnly) return;
+    const inside = textarea.ownerDocument.activeElement === textarea
+      && textarea.selectionStart === textarea.selectionEnd && !request.atEnd;
+    const at = inside ? textarea.selectionStart : textarea.value.length;
+    const before = textarea.value.slice(0, at);
+    const after = textarea.value.slice(at);
+    const prefix = before ? "\n".repeat(Math.max(0, 2 - (before.match(/\n*$/)?.[0].length ?? 0))) : "";
+    const suffix = after ? "\n".repeat(Math.max(0, 2 - (after.match(/^\n*/)?.[0].length ?? 0))) : "";
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(at, at);
+    // The native editing command preserves the textarea's undo transaction.
+    textarea.ownerDocument.execCommand("insertText", false, prefix + plainQuote(quote) + suffix);
+  }, []);
+
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
   const valueRef = useRef(editorValue);
   valueRef.current = editorValue;
@@ -914,13 +959,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
     },
     insertMarkdown,
+    insertQuote: (request) => {
+      if (!request.current() || readOnlyForQuote.current) return;
+      pendingQuote.current = request;
+      void applyQuote(request);
+    },
     clear: () => {
       latestValueRef.current = "";
       echoIgnoreMarkdownRef.current = "";
       ref.current?.setMarkdown("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError]);
+  }), [applyQuote, insertMarkdown, richEditorError]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1031,6 +1081,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         }
       : undefined;
     const all: RealmPlugin[] = [
+      quoting,
       headingsPlugin(),
       listsPlugin(),
       quotePlugin(),
@@ -1050,7 +1101,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     ];
     all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload]);
+  }, [hasImageUpload, quoting]);
 
   useEffect(() => {
     if (editorValue !== latestValueRef.current) {
@@ -1416,6 +1467,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
+          onCompositionStart={() => {
+            composingQuote.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingQuote.current = false;
+            const request = pendingQuote.current;
+            if (request) requestAnimationFrame(() => void applyQuote(request));
+          }}
           onKeyDown={(event) => {
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
@@ -1484,6 +1543,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           initialChildOnChangeRef.current = false;
         }
       }}
+      onCompositionEnd={() => {
+        composingQuote.current = false;
+        const request = pendingQuote.current;
+        if (request) requestAnimationFrame(() => void applyQuote(request));
+      }}
+      onCompositionStartCapture={() => { composingQuote.current = true; }}
       onKeyDownCapture={(e) => {
         if (readOnly || e.nativeEvent.isComposing || e.keyCode === 229) return;
         const targetInsideEditable =
