@@ -113,7 +113,8 @@ function createIssue(): Issue {
   };
 }
 
-it("keeps the fetched conflict revision until the document list has a newer revision", async () => {
+it.each([false, true])("reloads the fetched remote revision (newer list revision: %s)", async (useNewer) => {
+  vi.clearAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const doc = createIssueDocument({ key: "report", title: "Report", body: "Original report" });
   api.listDocuments.mockResolvedValue([doc]);
@@ -163,6 +164,17 @@ it("keeps the fetched conflict revision until the document list has a newer revi
       latestRevisionId: "revision-6",
       latestRevisionNumber: 6,
     };
+    if (!useNewer) {
+      const previousWrites = api.upsertDocument.mock.calls.length;
+      await act(async () => button("Reload remote")!.click());
+      expect(editor().value).toBe("Agent update");
+      expect(client.getQueryData(queryKeys.issues.documents("issue-1"))).toMatchObject([
+        { id: doc.id, latestRevisionNumber: 5, body: "Agent update" },
+      ]);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 1000)); });
+      expect(api.upsertDocument).toHaveBeenCalledTimes(previousWrites);
+      return;
+    }
     await act(async () => client.setQueryData(queryKeys.issues.documents("issue-1"), [latest]));
     await vi.waitFor(async () => {
       await act(async () => {});
