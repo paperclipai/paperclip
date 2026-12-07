@@ -4766,6 +4766,7 @@ export function heartbeatService(
     // gate on suppression should prefer this over the env-only resolver.
     resolveSchedulingSuppression: getSchedulingSuppression,
     drainRunningRunsForShutdown,
+    drainLocallyOwnedRunsForShutdown: recovery.drainLocallyOwnedRunsForShutdown,
     handOffNativeRunsForShutdown,
     drainActiveRunExecutions,
     scheduleNativeSessionResumeDispatch,

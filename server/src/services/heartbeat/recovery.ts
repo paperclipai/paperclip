@@ -1540,6 +1540,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     };
   }
 
+  // The accounting-only service has no scheduler lease. Its shutdown path may
+  // therefore settle only work this process started or currently controls;
+  // old unstamped legacy rows remain for their actual owner or the reaper.
+  async function drainLocallyOwnedRunsForShutdown(
+    signal: "SIGINT" | "SIGTERM",
+    now = new Date(),
+    runIds: readonly string[] | null = null,
+  ) {
+    const locallyOwned = new Set([
+      ...activeRunExecutions,
+      ...runningProcesses.keys(),
+      ...adapterExecutionControls.keys(),
+      ...runsHandedOffByThisController,
+    ]);
+    const candidates = runIds ?? [...locallyOwned];
+    return drainRunningRunsForShutdown(signal, now, candidates.filter(runId => locallyOwned.has(runId)));
+  }
+
   // Clamp the stored attempt count to the range [0, cap]. The SQL reader
   // `pendingCleanupAttemptsSql` clamps to the same range, so both readers yield
   // the same value for every input. The claim predicate compares the two values,
@@ -3042,7 +3060,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
 
       if (!retriedRun) {
-        await releaseIssueExecutionAndPromote(finalizedRun);
+        // Fencing-only startup must still release the durable issue claim, but
+        // its release effects must not promote queued work before readiness.
+        if (options.suppressQueueDispatch) {
+          await releaseIssueExecutionAndPromote(finalizedRun, {
+            suppressImmediateRecovery: true,
+          });
+        } else {
+          await releaseIssueExecutionAndPromote(finalizedRun);
+        }
       }
 
       await appendRunEvent(finalizedRun, {
@@ -3276,6 +3302,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     recoverActiveExecutions,
     sweepOrphanedActiveLeases,
     drainRunningRunsForShutdown,
+    drainLocallyOwnedRunsForShutdown,
     handOffNativeRunsForShutdown,
   };
 }

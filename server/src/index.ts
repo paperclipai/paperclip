@@ -1696,7 +1696,7 @@ async function startServerWithDatabaseTeardown(
     // scheduling is disabled. Shutdown must drain and hand off that work
     // before closing the database, just as it does for the scheduler service.
     drainHeartbeatRunsForShutdown = (signal, runIds) => (
-      accountingHeartbeat.drainRunningRunsForShutdown(signal, new Date(), runIds)
+      accountingHeartbeat.drainLocallyOwnedRunsForShutdown(signal, new Date(), runIds)
     );
     drainHeartbeatExecutionFinalizers = () =>
       accountingHeartbeat.drainActiveRunExecutions();
