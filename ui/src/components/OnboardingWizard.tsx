@@ -2112,14 +2112,6 @@ function OnboardingWizardInner({
   // error — leaves the pass sitting in state. Switch to an API key, paste one,
   // press Connect again, and without these two the wizard would hire against a
   // key nothing ever tested.
-  //
-  // Clear only what is set. Most of these inputs are typed fields, so this runs
-  // on every keystroke, and a `setState` here schedules a render even when the
-  // value is already null. When keystrokes arrive back to back, each commit then
-  // leaves that render pending, and React counts every such commit toward its
-  // nested-update limit. The 52nd character threw "Maximum update depth
-  // exceeded" from the keystroke itself. The current values are read from this
-  // render, not listed as dependencies: a new result must not clear itself.
   useEffect(() => {
     if (step !== 4) return;
     if (adapterEnvResult !== null) setAdapterEnvResult(null);

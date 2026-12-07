@@ -10,20 +10,6 @@ import { DialogProvider, useDialog } from "../context/DialogContext";
 import { onboardingDraftStorage } from "../lib/onboarding-state";
 import { OnboardingWizard } from "./OnboardingWizard";
 
-/**
- * Sentry PAPERCLIP-FRONTEND-1R: "Maximum update depth exceeded" thrown from the
- * connect step's own field `onChange`.
- *
- * The step's probe-reset effect runs on every change to a typed field (API key,
- * model ID, command, ...). It used to call `setState(null)` even when nothing was
- * set, and that still schedules a render. When keystrokes arrive back to back,
- * each commit leaves that render pending, React counts the commit toward its
- * nested-update limit, and the 52nd character throws.
- *
- * Like `wizard-preview-main.tsx`, this stands the real wizard up by answering
- * its `fetch` calls, so the effect under test is the shipped one. Events are
- * dispatched outside `act`, so React schedules work as it does in a browser.
- */
 
 const COMPANY = { id: "company-burst", name: "Initech", issuePrefix: "INI", status: "active" };
 const SETUP_AGENT = {
@@ -142,15 +128,11 @@ describe("OnboardingWizard connect step typing", () => {
       "the API key field",
     );
 
-    // React reports an error thrown in an event listener as a window error
-    // event, not to the caller.
     const reported: unknown[] = [];
     onWindowError = (event: ErrorEvent) => { reported.push(event.error); event.preventDefault(); };
     window.addEventListener("error", onWindowError);
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     const key = "sk-ant-".padEnd(80, "x");
-    // Back to back, with no task between keystrokes: the shape of fast typing,
-    // key repeat, or a tool that enters text one character at a time.
     for (let length = 1; length <= key.length; length += 1) {
       setValue.call(field, key.slice(0, length));
       field.dispatchEvent(new Event("input", { bubbles: true }));
