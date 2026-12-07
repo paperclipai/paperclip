@@ -335,7 +335,7 @@ export function MarkdownDocumentOutline({ children, fold = false, editScope }: {
               <nav ref={sectionListRef} aria-label="Sections" className={cn("paperclip-document-outline-sections overflow-y-auto overscroll-contain p-1.5", editScope && "min-h-0")}>
                 <ul className="space-y-0.5">
                   {sections.map(({ heading, title, level }, index) => (
-                    <li key={index} style={{ paddingInlineStart: `${(level - firstLevel) * 12}px` }}>
+                    <li key={index} style={{ paddingInlineStart: `calc(${(level - firstLevel) * 3} * var(--spacing))` }}>
                       <Button type="button" variant="ghost" size="sm"
                         className="h-auto min-h-8 w-full justify-start whitespace-normal wrap-anywhere px-2 py-1.5 text-left text-sm font-normal pointer-coarse:min-h-(--sz-44px) aria-[current=location]:bg-accent aria-[current=location]:font-medium"
                         aria-current={active === heading ? "location" : undefined}
