@@ -126,6 +126,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   getRun: vi.fn(async (): Promise<unknown> => null),
   getActiveRunForAgent: vi.fn(async (): Promise<unknown> => null),
   getQueuedAssignmentRunForIssue: vi.fn(async (): Promise<unknown> => null),
+  getLiveRunForIssue: vi.fn(async (_input: unknown): Promise<unknown> => null),
   cancelRun: vi.fn(async (): Promise<unknown> => null),
   resumeTaskRetry: vi.fn(async () => undefined),
 }));
@@ -597,6 +598,7 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueService.getAttachmentById.mockReset();
     mockIssueService.getByIdentifier.mockReset();
     mockIssueService.getById.mockReset();
+    mockHeartbeatService.getLiveRunForIssue.mockReset().mockResolvedValue(null);
     mockIssueService.getByIdForUpdate.mockReset();
     mockIssueService.getComment.mockReset();
     mockIssueService.getDependencyReadiness.mockReset();
@@ -1007,6 +1009,8 @@ describe("agent issue mutation checkout ownership", () => {
     ],
     ["attachment delete", (app: express.Express) => request(app).delete("/api/attachments/attachment-1")],
   ])("rejects peer agent %s on another agent's active checkout", async (_name, sendRequest) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ checkoutRunId: ownerRunId, executionRunId: ownerRunId }));
+    mockHeartbeatService.getRun.mockResolvedValue({ id: ownerRunId, companyId, agentId: ownerAgentId, status: "running" });
     const res = await sendRequest(await createApp(peerActor()));
 
     expect(res.status, JSON.stringify(res.body)).toBe(409);
@@ -1023,6 +1027,80 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockWorkProductService.update).not.toHaveBeenCalled();
     expect(mockStorageService.putFile).not.toHaveBeenCalled();
     expect(mockStorageService.deleteObject).not.toHaveBeenCalled();
+  });
+
+  it("still applies the run lock while the lock-holding run is queued", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ executionRunId: ownerRunId }));
+    mockHeartbeatService.getRun.mockResolvedValue({ id: ownerRunId, companyId, agentId: ownerAgentId, status: "queued" });
+
+    const res = await request(createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ title: "Blocked" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details.code).toBe("issue_write_assignee_run_lock");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  // in_progress alone is not a live run. With no lock, or a lock
+  // whose run has ended, the write falls through to the idle-issue rules.
+  it.each([
+    ["no lock", {}, null],
+    ["a lock whose run has finished", { checkoutRunId: ownerRunId, executionRunId: ownerRunId }, "succeeded"],
+    ["a lock whose run is gone", { checkoutRunId: ownerRunId }, "missing"],
+  ])("lets a peer agent patch an in_progress task with %s", async (_name, lock, runStatus) => {
+    mockIssueService.getById.mockResolvedValue(makeIssue(lock));
+    mockHeartbeatService.getRun.mockResolvedValue(
+      runStatus === null || runStatus === "missing"
+        ? null
+        : { id: ownerRunId, companyId, agentId: ownerAgentId, status: runStatus },
+    );
+
+    const res = await request(createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ title: "Handed over" });
+
+    expect(res.body.details?.code, JSON.stringify(res.body)).not.toBe("issue_write_assignee_run_lock");
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    // The write is conditional on the lock the check read, so a run that takes
+    // the task before the service locks the row makes it fail.
+    expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining({
+      expectedExecutionLock: {
+        executionRunId: (lock as { executionRunId?: string }).executionRunId ?? null,
+        checkoutRunId: (lock as { checkoutRunId?: string }).checkoutRunId ?? null,
+      },
+    }));
+  });
+
+  it("applies the run lock to a live run that works on the task before it stamps the lock", async () => {
+    mockHeartbeatService.getLiveRunForIssue.mockResolvedValueOnce({ id: ownerRunId, agentId: ownerAgentId, status: "queued" });
+
+    const res = await request(createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ title: "Blocked" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details.code).toBe("issue_write_assignee_run_lock");
+    expect(mockHeartbeatService.getLiveRunForIssue).toHaveBeenCalledWith({
+      companyId, issueId, excludeRunId: peerActor().runId,
+    });
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("decides the run lock from the issue as read at decision time", async () => {
+    // The request read the issue with no lock; the owner's run stamped it after.
+    mockIssueService.getById
+      .mockResolvedValueOnce(makeIssue())
+      .mockResolvedValue(makeIssue({ executionRunId: ownerRunId }));
+    mockHeartbeatService.getRun.mockResolvedValue({ id: ownerRunId, companyId, agentId: ownerAgentId, status: "running" });
+
+    const res = await request(createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ title: "Blocked" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details.code).toBe("issue_write_assignee_run_lock");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("applies the idle-issue rule, not the run lock, to a closed channel when no run is live", async () => {
+    const res = await request(createApp(peerActor())).delete(`/api/issues/${issueId}`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.error).toBe("Agent cannot mutate another agent's issue");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
   it("allows mentioned peer agents to post comments without ownership of an active checkout", async () => {

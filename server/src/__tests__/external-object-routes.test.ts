@@ -34,6 +34,7 @@ const mockExternalObjectsService = vi.hoisted(() => ({
   listForIssue: vi.fn(),
   refreshIssueObjects: vi.fn(),
 }));
+const mockGetRun = vi.hoisted(() => vi.fn(async (_runId: string): Promise<unknown> => null));
 const mockInstanceSettingsService = vi.hoisted(() => ({
   getExperimental: vi.fn(),
 }));
@@ -69,7 +70,7 @@ function registerRouteMocks() {
     heartbeatService: () => ({
       wakeup: vi.fn(async () => undefined),
       reportRunActivity: vi.fn(async () => undefined),
-      getRun: vi.fn(async () => null),
+      getRun: mockGetRun,
       getActiveRunForAgent: vi.fn(async () => null),
       getQueuedAssignmentRunForIssue: vi.fn(async () => null),
       cancelRun: vi.fn(async () => null),
@@ -281,6 +282,8 @@ describe("external object routes", () => {
   });
 
   it("requires active checkout ownership for agent manual refresh", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ checkoutRunId: ownerRunId, executionRunId: ownerRunId }));
+    mockGetRun.mockResolvedValue({ id: ownerRunId, companyId, agentId: ownerAgentId, status: "running" });
     const app = await createApp(peerActor());
 
     const res = await request(app)

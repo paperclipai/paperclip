@@ -1149,6 +1149,15 @@ describeEmbeddedPostgres(
         expect(response.status, JSON.stringify(response.body)).toBe(201);
       }
 
+      // The run lock needs a live run behind it; in_progress alone is not
+      // a lock.
+      const [rootRun] = await db.insert(heartbeatRuns).values({
+        companyId: fixture.company.id, agentId: fixture.agents.cto.id, status: "running",
+        contextSnapshot: { issueId: fixture.issues.reviewRoot.id },
+      }).returning();
+      await db.update(issues).set({ checkoutRunId: rootRun!.id, executionRunId: rootRun!.id })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
+
       const checkedOutPeerUpdate = await request(standardApp)
         .patch(`/api/issues/${fixture.issues.reviewRoot.id}`)
         .send({ status: "blocked" });
@@ -1171,6 +1180,10 @@ describeEmbeddedPostgres(
       expect(documentWrite.body.details.code).toBe(
         "issue_write_assignee_run_lock",
       );
+
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, rootRun!.id));
+      await db.update(issues).set({ checkoutRunId: null, executionRunId: null })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
 
       for (const closedParent of [
         { assigneeAgentId: null, intent: { reopen: true } },
@@ -1204,6 +1217,69 @@ describeEmbeddedPostgres(
           .where(eq(issues.id, fixture.issues.reviewRoot.id));
         expect(persistedParent?.status).toBe("done");
       }
+    });
+
+    it("keeps the run lock for a queued assignment run that has not stamped the issue", async () => {
+      // A queued run is stamped on the issue only when it is claimed, so the
+      // lock columns stay empty while it waits.
+      const fixture = await seedLowTrustFixture(db);
+      const issueId = fixture.issues.reviewRoot.id;
+      const [queuedRun] = await db.insert(heartbeatRuns).values({
+        companyId: fixture.company.id, agentId: fixture.agents.cto.id, status: "queued",
+        invocationSource: "assignment",
+        contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      }).returning();
+
+      for (const body of [{ title: "Peer rename" }, { assigneeAgentId: fixture.agents.standard.id }]) {
+        const res = await request(createApp(db, standardReportActor(fixture)))
+          .patch(`/api/issues/${issueId}`)
+          .send(body);
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details.code).toBe("issue_write_assignee_run_lock");
+      }
+
+      const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, queuedRun!.id));
+      expect(run?.status).toBe("queued");
+      const [row] = await db.select({ title: issues.title, assigneeAgentId: issues.assigneeAgentId })
+        .from(issues).where(eq(issues.id, issueId));
+      expect(row).toEqual({ title: "Review root", assigneeAgentId: fixture.agents.cto.id });
+    });
+
+    it("refuses a peer write when the owner's run takes the task after the run-lock check", async () => {
+      const fixture = await seedLowTrustFixture(db);
+      const issueId = fixture.issues.reviewRoot.id;
+      // The owner's run starts and stamps the issue after the route's check,
+      // just before the write opens its transaction.
+      let started = false;
+      const racingDb = new Proxy(db, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+          return async (...args: Parameters<Db["transaction"]>) => {
+            if (!started) {
+              started = true;
+              const [ownerRun] = await target.insert(heartbeatRuns).values({
+                companyId: fixture.company.id, agentId: fixture.agents.cto.id, status: "running",
+                startedAt: new Date(), contextSnapshot: { issueId },
+              }).returning();
+              await target.update(issues).set({ checkoutRunId: ownerRun!.id, executionRunId: ownerRun!.id })
+                .where(eq(issues.id, issueId));
+            }
+            return target.transaction(...args);
+          };
+        },
+      });
+
+      const res = await request(createApp(racingDb, standardReportActor(fixture)))
+        .patch(`/api/issues/${issueId}`)
+        .send({ title: "Peer rename" });
+
+      expect(started).toBe(true);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details.code).toBe("issue_execution_lock_changed");
+      const [row] = await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId));
+      expect(row?.title).toBe("Review root");
     });
 
     it("relays blocked and cancelled stops once without laundering child prose", async () => {

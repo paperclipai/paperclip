@@ -2157,6 +2157,24 @@ export function createHeartbeatRunState(db: Db) {
       return run ?? null;
     },
 
+    /**
+     * A queued, running or retry-waiting run that works on the issue, whether
+     * or not it has stamped the issue's lock columns yet (a queued run is
+     * stamped only when it is claimed). `excludeRunId` leaves out the caller's
+     * own run.
+     */
+    getLiveRunForIssue: async (input: { companyId: string; issueId: string; excludeRunId?: string | null }) => {
+      const [run] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status })
+        .from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+          sql`(${heartbeatRuns.issueId} = ${input.issueId}::uuid or ${heartbeatRuns.nativeIssueId} = ${input.issueId}::uuid
+            or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
+          input.excludeRunId ? sql`${heartbeatRuns.id} <> ${input.excludeRunId}::uuid` : undefined,
+        )).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
+      return run ?? null;
+    },
+
     getActiveRunIssueSummaryForAgent: async (agentId: string) => {
       const [run] = await db
         .select(heartbeatRunIssueSummaryColumns)
