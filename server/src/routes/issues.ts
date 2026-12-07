@@ -5827,7 +5827,7 @@ export function issueRoutes(
 
   type IssueEdgeReference = IssueRelationIssueSummary | IssueLockedStub;
 
-  async function readableIssueEdgeIds(req: Request, companyId: string, ids: string[]) {
+  async function readableIssueIds(req: Request, companyId: string, ids: string[]) {
     const uniqueIds = [...new Set(ids)];
     if (uniqueIds.length === 0) return new Set<string>();
     const rows = await db
@@ -5863,7 +5863,7 @@ export function issueRoutes(
       edgeIds.add(issue.id);
       pending.push(...(issue.terminalBlockers ?? []));
     }
-    const readableIds = await readableIssueEdgeIds(req, companyId, [...edgeIds]);
+    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
     const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
@@ -5887,7 +5887,7 @@ export function issueRoutes(
     inbound: Array<{ issue: IssueRelationIssueSummary }>;
   }>(req: Request, companyId: string, summary: T) {
     const items = [...summary.outbound, ...summary.inbound];
-    const readableIds = await readableIssueEdgeIds(req, companyId, items.map((item) => item.issue.id));
+    const readableIds = await readableIssueIds(req, companyId, items.map((item) => item.issue.id));
     const redactItems = <I extends { issue: IssueRelationIssueSummary }>(rows: I[]) => rows.map((item) => ({
       ...item,
       issue: readableIds.has(item.issue.id) ? item.issue : lockedIssueStub(item.issue),
@@ -5912,7 +5912,7 @@ export function issueRoutes(
       edgeIds.add(issue.id);
       pending.push(...(issue.terminalBlockers ?? []));
     }
-    const readableIds = await readableIssueEdgeIds(req, companyId, [...edgeIds]);
+    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
     const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
@@ -6057,26 +6057,6 @@ export function issueRoutes(
       status: issue.status,
     })));
     return rows.filter((_, index) => decisions[index]?.allowed);
-  }
-
-  async function readAuthorizedIssueIds(req: Request, companyId: string, requestedIssueIds: string[]) {
-    if (requestedIssueIds.length === 0) return [];
-    const candidates = await db
-      .select({
-        id: issueRows.id,
-        companyId: issueRows.companyId,
-        projectId: issueRows.projectId,
-        parentId: issueRows.parentId,
-        assigneeAgentId: issueRows.assigneeAgentId,
-        assigneeUserId: issueRows.assigneeUserId,
-        status: issueRows.status,
-      })
-      .from(issueRows)
-      .where(and(
-        eq(issueRows.companyId, companyId),
-        inArray(issueRows.id, requestedIssueIds),
-      ));
-    return (await filterIssuesForActor(req, candidates)).map((issue) => issue.id);
   }
 
   async function actorCanReadCompanyScope(req: Request, companyId: string) {
@@ -10350,7 +10330,7 @@ export function issueRoutes(
       timing.time("stalled_dependencies", async () => {
         const stalled = await listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id });
         if (stalled.length === 0) return stalled;
-        const readable = await readableIssueEdgeIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
+        const readable = await readableIssueIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
         return stalled.filter(entry => readable.has(entry.stalledIssueId));
       }),
     ]);
@@ -11531,9 +11511,9 @@ export function issueRoutes(
       res.status(400).json({ error: pullRequestWorkProductsQueryError });
       return;
     }
-    const issueIds = [...new Set(query.data.issueIds.toLowerCase().split(","))];
-    const readableIds = await readAuthorizedIssueIds(req, companyId, issueIds);
-    const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, readableIds);
+    const issueIds = query.data.issueIds.toLowerCase().split(",");
+    const readableIds = await readableIssueIds(req, companyId, issueIds);
+    const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, [...readableIds]);
     res.set("Cache-Control", "private, no-store");
     res.json({ workProductsByIssueId: Object.fromEntries(workProducts) });
   });
@@ -11572,11 +11552,10 @@ export function issueRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
-      const requestedIssueIds = [...new Set(req.body.issueIds as string[])];
-      const readableIssueIds = await readAuthorizedIssueIds(req, companyId, requestedIssueIds);
+      const readableIds = await readableIssueIds(req, companyId, req.body.issueIds);
       const summaries = await externalObjectsSvc.getIssueSummaries(
         companyId,
-        readableIssueIds,
+        [...readableIds],
       );
       res.json({ summaries: Object.fromEntries(summaries) });
     },
