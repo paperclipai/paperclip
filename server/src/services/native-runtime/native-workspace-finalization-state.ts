@@ -132,7 +132,7 @@ export async function nativeWorkspaceExportPendingForResource(db: Db, lease: Wor
  * including the interval before physical copyback acquires its owner receipt.
  * The heartbeat's display phase and arbitrary profile JSON are not evidence.
  */
-export function pendingNativeWorkspaceFinalizationCondition(db: Db) {
+export function pendingNativeWorkspaceFinalizationCondition(db: Pick<Db, "select">) {
   return and(
     eq(heartbeatRuns.runtimeMode, "native"),
     exists(db.select({ runId: nativeRunFinalizations.runId })
