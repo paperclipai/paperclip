@@ -31,6 +31,7 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { PageTabBar } from "../components/PageTabBar";
 import { RoutineTableRow, nextRoutineStatus } from "../components/RoutineList";
+import { routineEditPath, routinePath } from "../components/routine-page/routine-routes";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
 import {
   RoutineRunVariablesDialog,
@@ -741,7 +742,8 @@ export function Routines() {
                           agentById={agentById}
                           runningRoutineId={runningRoutineId}
                           statusMutationRoutineId={statusMutationRoutineId}
-                          href={`/routines/${routine.id}`}
+                          href={routinePath(routine.id)}
+                          configureHref={routineEditPath(routine.id)}
                           runNowButton
                           divider={false}
                           onRunNow={handleRunNow}

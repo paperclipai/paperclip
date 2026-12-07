@@ -788,6 +788,7 @@ async function resolveQuestionResponseChain(
     return null;
   const boardRuntime = record(record(inbound.normalizedEvent).runtimeContext);
   const boardGeneration = record(endpoint.setup).runtimeGeneration;
+  const undelivered = !action && publication.state === "cancelled" && publication.publishedAt === null && publication.providerMessageId === null;
   if (!action) {
     const card = record(record(publication.payload).card);
     const links = Array.isArray(card.actions) ? card.actions.map(record) : [];
@@ -827,8 +828,7 @@ async function resolveQuestionResponseChain(
             supersededActionIds.has(link.actionId)
           ),
       ) ||
-      !publication.publishedAt ||
-      publication.publishedAt > interaction.resolvedAt ||
+      (!undelivered && (!publication.publishedAt || publication.publishedAt > interaction.resolvedAt)) ||
       (provider === "github" && (
         typeof boardGeneration !== "number" ||
         !Number.isSafeInteger(boardGeneration) ||
@@ -888,8 +888,7 @@ async function resolveQuestionResponseChain(
     endpoint.assignedAgentId !== binding.agentId ||
     (endpoint.status !== "active" &&
       !(provider === "imessage-photon" && endpoint.status === "verifying" && record(endpoint.setup).step === "test")) ||
-    publication.state !== "published" ||
-    !publication.providerMessageId ||
+    (!undelivered && (publication.state !== "published" || !publication.providerMessageId)) ||
     publication.issueId !== binding.issueId ||
     record(publication.payload).interactionId !== interaction.id ||
     identity.status !== "linked" ||

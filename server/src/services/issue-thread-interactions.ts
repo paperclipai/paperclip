@@ -62,7 +62,6 @@ import {
   toolOauthStates,
 } from "@paperclipai/db";
 import {
-  trackInteractionCreated,
   trackInteractionResolved,
 } from "@paperclipai/shared/telemetry";
 import type {
@@ -156,7 +155,8 @@ import {
   publishCommittedBoardEvent,
 } from "./headless-common.js";
 import type { BoardEventView } from "@paperclipai/shared";
-import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
+import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
+import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
@@ -1858,30 +1858,55 @@ async function emitInteractionResolvedTelemetry(
   }
 }
 
-function emitInteractionCreatedTelemetry({ companyId, ...args }: {
-  companyId: string;
-  interactionKind: IssueThreadInteractionKind;
-  usedDeprecatedResolverPolicyAlias: boolean;
-}) {
+function telemetryInteractionKind(kind: IssueThreadInteractionKind) {
+  return kind === "connection_intent" || kind === "suggest_routine"
+    || kind === "propose_responsibility_bar" || kind === "propose_automation"
+    || kind === "propose_dashboard_changes"
+    ? "other"
+    : kind;
+}
+
+export async function emitInteractionCreatedTelemetry(
+  db: Pick<Db, "transaction">,
+  { issue, ...args }: {
+    issue: { id: string; companyId: string };
+    interactionKind: IssueThreadInteractionKind;
+    usedDeprecatedResolverPolicyAlias: boolean;
+  },
+) {
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
+  // Only Cloud direct delivery attributes events to a person, so only it needs
+  // the task owner. Self-hosted installs make no extra read.
+  const task = telemetryClient.privateRefsHashed === false
+    ? await readTaskOwnerForTelemetry(db, issue)
+    : null;
+  emitInteractionCreatedAfterCommit({
+    companyId: issue.companyId,
+    taskId: issue.id,
+    task,
+    usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
+    interactionKind: telemetryInteractionKind(args.interactionKind),
+  });
+}
 
-  try {
-    withTelemetryCompany(companyId, () => trackInteractionCreated(telemetryClient, {
-      ...args,
-      interactionKind:
-        args.interactionKind === "connection_intent" || args.interactionKind === "suggest_routine"
-          || args.interactionKind === "propose_responsibility_bar" || args.interactionKind === "propose_automation"
-          || args.interactionKind === "propose_dashboard_changes"
-          ? "other"
-          : args.interactionKind,
-    }));
-  } catch (error) {
-    console.error(
-      "[paperclip] Failed to emit interaction.created telemetry",
-      error,
-    );
-  }
+// Callers may hand us an open transaction. Run this best-effort read in its
+// own (nested => savepoint) transaction so a failed telemetry read can never
+// abort the caller's transaction and roll back the interaction.
+function readTaskOwnerForTelemetry(
+  db: Pick<Db, "transaction">,
+  issue: { id: string; companyId: string },
+) {
+  return db
+    .transaction(async (read) => (await read
+      .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+      .from(issues)
+      .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+      .limit(1))[0] ?? null)
+    .catch((err: unknown) => {
+      logger.warn({ err, issueId: issue.id }, "failed to read task owner for interaction telemetry");
+      return null;
+    });
 }
 
 async function emitResolvedInteractionsTelemetry(
@@ -2906,6 +2931,7 @@ export function issueThreadInteractionService(
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
     const postCommitBoardEvents: BoardEventView[] = [];
+    let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
     const result = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -3105,6 +3131,16 @@ export function issueThreadInteractionService(
             assigneeUserId: completedIssue.assigneeUserId ?? null,
             status: completedIssue.status,
           };
+          if (issueContext.status !== "done" && completedIssue.status === "done" && args.actor.agentId) {
+            completedTask = {
+              companyId: args.issue.companyId,
+              agentId: args.actor.agentId,
+              issueId: args.issue.id,
+              taskCreatedByUserId: completedIssue.createdByUserId,
+              taskAssignedByUserId: completedIssue.responsibleUserId,
+              runOwnerUserId: null,
+            };
+          }
         }
       } else if (
         shouldReturnAcceptedConfirmationToCreatorAgent({
@@ -3221,6 +3257,7 @@ export function issueThreadInteractionService(
       for (const publication of postCommitActivityPublications) publishActivity(publication);
       for (const event of postCommitBoardEvents) publishCommittedBoardEvent(event);
       await emitInteractionResolvedTelemetry(committedDb, result.interaction);
+      if (completedTask) void emitAgentTaskCompleted(committedDb, completedTask);
     };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);
@@ -3643,8 +3680,8 @@ export function issueThreadInteractionService(
       });
 
       const interaction = hydrateInteraction(created) as ConnectionIntentInteraction;
-      if (inserted) emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      if (inserted) await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -3836,8 +3873,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return row!;
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "suggest_routine",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4163,8 +4200,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_responsibility_bar",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4339,8 +4376,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_dashboard_changes",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4515,8 +4552,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_automation",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -5776,8 +5813,8 @@ export function issueThreadInteractionService(
         );
       }
       const interaction = hydrateInteraction(created);
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });
