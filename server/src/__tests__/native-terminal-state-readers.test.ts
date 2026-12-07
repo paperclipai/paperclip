@@ -13,7 +13,7 @@ const sourceRoot = path.resolve(here, "..");
 const TERMINAL_STATE_READ = /runTerminalState|turnTerminalState|prp(Run|Turn)TerminalState|\{terminal,|->'terminal'/;
 
 const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: string]> = [
-  ["services/task-interruption-presentation.ts", "and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'", "runner session checkpoint, not a stored result"],
+  ["services/task-interruption-loaders.ts", "and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'", "runner session checkpoint, not a stored result"],
   ["services/chat-channels/failed-run-retry.ts", "terminal.turnTerminalState !== \"completed\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/chat-channels/failed-run-retry.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/chat-channels/failed-run-retry.ts", "nativeEffectiveTerminal(accepted?.resultJson, { ...(accepted?.resultJson.terminal as Record<string, unknown> | undefined) }).runTerminalState === \"failed\";", "reads the effective outcome (accepted outcome applied)"],

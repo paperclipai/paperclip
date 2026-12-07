@@ -168,6 +168,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
     if (client && !client.clientId)
       throw unprocessable(
         `OAuth client id is not configured for ${oauth.provider}`,
+        { code: "oauth_client_not_configured" },
       );
     const [refreshSecret] = refreshRef
       ? await db

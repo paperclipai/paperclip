@@ -26,7 +26,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useQueryView } from "@/components/QueryView";
 import { AlertTriangle, CheckCircle2, Copy, CircleHelp, ExternalLink, Eye, EyeOff, Hammer, Loader2, X } from "lucide-react";
-import { AgentAvatar } from "@/components/AgentAvatar";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { AgentSelect } from "@/components/AgentMultiSelect";
 import { Button } from "@/components/ui/button";
@@ -648,6 +648,7 @@ function ChatSdkEndpointSetup() {
                 setParams(resumed, { replace: true });
               }}
               agentName={selectedAgent?.name ?? endpoint.assignedAgentName}
+              agent={selectedAgent}
               endpoint={endpoint}
               onEndpointSaved={syncEndpointSnapshot}
               credentials={credentials}
@@ -751,6 +752,7 @@ function ProviderConnectStep({
   slackVerificationError,
   onSlackAppCreated,
   agentName,
+  agent,
   endpoint,
   credentials,
   setCredentials,
@@ -771,6 +773,7 @@ function ProviderConnectStep({
   slackVerificationError: boolean;
   onSlackAppCreated: () => void;
   agentName: string;
+  agent?: AvatarAgent | null;
   endpoint: ChatEndpoint;
   credentials: Record<string, string>;
   setCredentials: Dispatch<SetStateAction<Record<string, string>>>;
@@ -1705,6 +1708,7 @@ function ProviderConnectStep({
       </div>
       {automaticSlack && <SlackSetup
         key={endpoint.id}
+        agent={agent}
         autoStart={managedAutoStart}
         reconnect={repairing}
         endpoint={endpoint} stage={slackStage} disabled={!endpoint.setup?.webhookUrl || !endpoint.setup?.slackOAuthCallbackUri?.startsWith("https://") || !slackValidation.success}

@@ -470,7 +470,10 @@ export async function prepareRemoteWorkspace(input: {
   await input.assertOwned?.();
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
-  if (initial.location && !sameAllocation && initial.dirty) throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.");
+  if (initial.location && !sameAllocation && initial.dirty) {
+    throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
+      { code: "remote_workspace_prior_allocation_unsaved" });
+  }
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
