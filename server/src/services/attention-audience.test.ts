@@ -215,8 +215,7 @@ describe("resolveAttentionAudience — forbidden routing signals", () => {
   // `responsibleUserId`, the routine creator, the connected account, the agent
   // owner, and a manual routine starter are deliberately not inputs, so a card
   // whose only human signal would be one of them resolves to Unassigned, never
-  // to a person (PAP-749 plan §1, Rule 2). The empty-input pool contract itself
-  // is owned by the "(step 6)" case above.
+  // to a person (PAP-749 plan §1, Rule 2).
 
   it("ignores a falsy owner/addressee rather than inventing a user", () => {
     expect(resolveAttentionAudience(
