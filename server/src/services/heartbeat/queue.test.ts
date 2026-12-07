@@ -990,24 +990,44 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("writes one claim_declined warning per minute for a long-queued run even when the task stamp changes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const clockStart = new Date("2026-01-15T12:00:00.000Z");
+    vi.setSystemTime(clockStart);
     const { successor, agent, issue, deps } = await pendingPredecessorFixture();
-    await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - QUEUED_RUN_AGING_MS - 60_000) })
+    await db.update(heartbeatRuns).set({ createdAt: new Date(clockStart.getTime() - QUEUED_RUN_AGING_MS - 60_000) })
       .where(eq(heartbeatRuns.id, successor.id));
     const { logger } = await import("../../middleware/logger.js");
     const warn = vi.spyOn(logger, "warn");
     const queue = createHeartbeatQueue(db, deps);
     const claimDeclinedMessage = "long-queued heartbeat run was offered a free slot but could not be claimed; it stays queued and the next oldest run takes its turn";
+    const claimDeclinedForRun = () => warn.mock.calls.filter(([fields, message]) => message === claimDeclinedMessage
+      && typeof fields === "object" && fields !== null && "runId" in fields && fields.runId === successor.id);
+    let stampTick = 0;
+    const bumpIssueStamp = () => {
+      stampTick += 1;
+      return db.update(issues).set({ updatedAt: new Date(clockStart.getTime() + stampTick) }).where(eq(issues.id, issue.id));
+    };
     try {
       expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successor.id)))[0].status).toBe("queued");
-      await db.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issue.id));
+      expect(claimDeclinedForRun()).toHaveLength(1);
+      expect(claimDeclinedForRun()[0]![0]).toMatchObject({ runId: successor.id, reason: "claim_declined" });
+
+      await bumpIssueStamp();
       expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
-      const forRun = warn.mock.calls.filter(([fields, message]) => message === claimDeclinedMessage
-        && typeof fields === "object" && fields !== null && "runId" in fields && fields.runId === successor.id);
-      expect(forRun).toHaveLength(1);
-      expect(forRun[0]![0]).toMatchObject({ runId: successor.id, reason: "claim_declined" });
+      await bumpIssueStamp();
+      expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+      expect(claimDeclinedForRun()).toHaveLength(1);
+
+      vi.setSystemTime(new Date(clockStart.getTime() + 60_001));
+      expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+      const warnings = claimDeclinedForRun();
+      expect(warnings).toHaveLength(2);
+      expect(warnings[1]![0]).toMatchObject({ runId: successor.id, reason: "claim_declined",
+        suppressedClaimDeclinedWarnings: 2 });
     } finally {
       warn.mockRestore();
+      vi.useRealTimers();
     }
   });
 
