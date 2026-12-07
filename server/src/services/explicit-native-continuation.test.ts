@@ -2446,10 +2446,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
   });
   it("saves a user message instead of deadlocking with a coordinator-first writer of its source run", async () => {
-    // PAPERCLIP-BACKEND-A6: wake admission holds the task, then locks the
-    // source run's coordinator. Native finalization and recovery settlement
-    // lock the coordinator, then the task. Waiting closed the cycle (40P01).
     const f = await seed();
+    const [filler] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
     const lockWaits = () => db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
       where datname = current_database() and wait_event_type = 'Lock'
         and query like '%from "native_run_finalizations"%for update%'`).then(rows => rows[0]?.waiting ?? 0);
@@ -2460,8 +2458,6 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, f.sourceRunId)).for("update");
       coordinatorHeld();
-      // Let admission reach the coordinator: either it is waiting on it, or it
-      // finished without waiting.
       let done = false;
       void settled.then(() => { done = true; });
       for (let i = 0; i < 100 && !done && await lockWaits() === 0; i += 1) await new Promise(r => setTimeout(r, 50));
@@ -2481,13 +2477,13 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: "board", runId: null,
       payload: { executionWait: { reason: "controller_settling" } } });
-    // Once the writer released the coordinator, the saved message starts once.
     await db.update(agentWakeupRequests).set({ updatedAt: new Date(0) })
       .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
     await heartbeat.resumeExecutionWaitComments();
     const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
-      ne(heartbeatRuns.id, f.sourceRunId)));
+      ne(heartbeatRuns.id, f.sourceRunId), ne(heartbeatRuns.id, filler.id)));
     expect(successors).toHaveLength(1);
+    expect(successors[0].status).toBe("queued");
     expect(successors[0].contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId,
       explicitUserContinuation: { commentId: f.commentId, previousRunId: f.sourceRunId } });
   });

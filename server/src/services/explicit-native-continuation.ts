@@ -42,7 +42,7 @@ import { canResumePreservedResultFinalization } from "./preserved-result-finaliz
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
-import { postgresErrorCode } from "./transient-lock-contention.js";
+import { COORDINATOR_BUSY_MESSAGE, lockSourceCoordinator } from "./source-coordinator-lock.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -177,25 +177,6 @@ export async function pendingContinuationDecisionWaits(db: Db, companyId: string
       taskRetrySourceRunId: sql`held.source_run_id` })}`);
   return new Set(rows.map(row => row.id));
 }
-
-/** Admission holds the task lock, but native finalization and recovery
- * settlement lock a run's coordinator before its task. Waiting here for a
- * coordinator another transaction holds closes that cycle (40P01). A held
- * coordinator means its run is still settling, so the caller saves the input
- * and its deferred wake retries once the writer commits. NOWAIT runs in a
- * savepoint so contention leaves the admission transaction usable. */
-async function lockSourceCoordinator(db: Db, companyId: string, runId: string) {
-  try {
-    const [coordinator] = await db.transaction(savepoint => savepoint.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
-    )).for("update", { noWait: true }));
-    return { busy: false as const, coordinator };
-  } catch (error) {
-    if (postgresErrorCode(error) === "55P03") return { busy: true as const, coordinator: undefined };
-    throw error;
-  }
-}
-const COORDINATOR_BUSY_MESSAGE = "Waiting for the previous run to finish recovery. Your message will start automatically.";
 
 /** Called under the issue lock, in the transaction that creates the new turn.
  * A user request authorizes a new conversation, not replay of the failed run.
