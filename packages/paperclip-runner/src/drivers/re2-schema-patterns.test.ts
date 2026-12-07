@@ -203,6 +203,24 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");
   expect(JSON.stringify(liveHumanInput.inputSchema)).not.toContain('"allOf"');
 
+  // Full call validation still enforces legacy payload.questions item shape even though it is omitted from tools/list.
+  const rejectedMalformedLegacyQuestions = await rpc(liveBridge, {
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "request_human_input",
+      arguments: {
+        idempotencyKey: "bad-legacy-q-1",
+        interactionKind: "questions",
+        title: "Choose option",
+        prompt: "Pick one",
+        continuationPolicy: "wake_assignee",
+        payload: { questions: [{ id: "q1", prompt: "Missing required selectionMode and options" }] },
+      },
+    },
+  });
+  expect(rejectedMalformedLegacyQuestions.result.isError).toBe(true);
+
   // Legacy aliases omitted from advertised schemas are still admitted on tools/call.
   const acceptedLegacyFinish = await rpc(bridge, {
     id: 5,

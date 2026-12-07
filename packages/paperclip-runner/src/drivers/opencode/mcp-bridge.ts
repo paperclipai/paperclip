@@ -9,11 +9,10 @@ import { RepeatedToolInputRejectionGuard } from "../repeated-tool-input-rejectio
 import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
 
 import {
-  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
-  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_DESCRIPTION,
   PRP_COMPLETION_TOOL_NAME,
@@ -97,13 +96,8 @@ export async function startOpenCodeMcpBridge(
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
   const servedTools = tools.map((tool) => {
-    if (tool.name === PRP_COMPLETION_TOOL_NAME && tool.inputSchema === PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA) {
-      return { ...tool, inputSchema: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA };
-    }
-    if (tool.name === PRP_BLOCK_TOOL_NAME && tool.inputSchema === PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA) {
-      return { ...tool, inputSchema: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA };
-    }
-    return tool;
+    const inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
   });
   const rejections = new RepeatedToolInputRejectionGuard();
   const finishSchema = servedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
