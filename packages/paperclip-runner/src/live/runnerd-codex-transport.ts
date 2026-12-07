@@ -5932,8 +5932,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? Math.min(preparationDeadline, Date.now() + RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS) : preparationDeadline;
       if (!(await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe"))) {
         const stopStartedAt = Date.now();
+        const stopProvider = async () => {
+          try {
+            return await this.#stopProviderBeforeSuspend(preparationDeadline);
+          } catch (error) {
+            if (!preStartupConnectedFailure) throw error;
+            return false;
+          }
+        };
         if (this.options.recoveryPurpose === "stop_cleanup") {
-          cleanupProviderStopConfirmed = await this.#stopProviderBeforeSuspend(preparationDeadline);
+          cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
         // before turn.stop can retire that tool-call identity. This shares the
@@ -5953,11 +5961,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // slow-but-idle runner is not held to a tighter deadline than a
         // runner that just stopped a turn.
         if (this.options.recoveryPurpose !== "stop_cleanup") {
-          try {
-            await this.#stopProviderBeforeSuspend(preparationDeadline);
-          } catch (error) {
-            if (!preStartupConnectedFailure) throw error;
-          }
+          await stopProvider();
         }
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
