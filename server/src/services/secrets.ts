@@ -71,6 +71,7 @@ import type {
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
+import { removeSecretRuntimeBindings } from "./secret-runtime-binding-removal.js";
 import { logActivity } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
@@ -1008,6 +1009,7 @@ export type RemoveSecretOptions = {
   /** Runs after the secret is marked deleted and before its row is removed. */
   beforeDelete?: (secret: typeof companySecrets.$inferSelect) => Promise<void>;
   expectedVersion?: number;
+  protectConnectionSignIn?: boolean;
 };
 
 export function secretService(db: Db | DbTransaction) {
@@ -3479,6 +3481,9 @@ export function secretService(db: Db | DbTransaction) {
     const preCheckSecret = await getById(secretId);
     if (!preCheckSecret) return null;
     return withAccountHomeSecretMutationLock(undefined, preCheckSecret.companyId, async () => {
+      if (options.protectConnectionSignIn) {
+        await assertNoConnectionSignsInWith(preCheckSecret.companyId, { secretId }, "deleting");
+      }
       if (options.expectedVersion !== undefined) {
         const now = new Date();
         const claimed = await db
@@ -3556,23 +3561,29 @@ export function secretService(db: Db | DbTransaction) {
     }
     for (let attempt = 0; ; attempt++) {
       try {
-        await db.transaction(async tx => {
+        const removedRuntimeBindings = await db.transaction(async tx => {
           if (secret.scope !== "instance") {
             await tx.select({ id: agents.id }).from(agents)
               .where(eq(agents.companyId, secret.companyId)).orderBy(agents.id).for("no key update");
           }
           await tx.select({ id: companySecrets.id }).from(companySecrets)
             .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
+          const removed = secret.scope === "company"
+            ? await removeSecretRuntimeBindings(tx, secret.companyId, secretId)
+            : [];
+          // The foreign key removes the index entries in the same transaction
+          // as the runtime settings.
           await tx.delete(companySecrets).where(eq(companySecrets.id, secretId));
+          return removed;
         });
-        break;
+        return { ...secret, removedRuntimeBindings };
       } catch (error) {
         const failure = error as { code?: string; cause?: { code?: string } };
-        if ((failure?.cause?.code ?? failure?.code) !== "55P03") throw error;
+        const code = failure?.cause?.code ?? failure?.code;
+        if (code !== "55P03" && code !== "40P01") throw error;
         if (attempt >= 2) throw conflict("Secret changed during removal. Retry removal.", { retryable: true });
       }
     }
-    return secret;
   }
 
   async function assertNoConnectionSignsInWith(

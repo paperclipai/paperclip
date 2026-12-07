@@ -1,0 +1,64 @@
+import { and, eq, sql, type SQLWrapper } from "drizzle-orm";
+import { agents, companySecretBindings, environments, projects, routines, type Db } from "@paperclipai/db";
+import { ENV_VAR_NAME_RE, isUuidLike } from "@paperclipai/shared";
+import { reviseRoutineAfterSecretRemoval } from "./routine-revision-writes.js";
+
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export async function removeSecretRuntimeBindings(tx: DbTransaction, companyId: string, secretId: string) {
+  const bindings = await tx.select({
+    targetType: companySecretBindings.targetType,
+    targetId: companySecretBindings.targetId,
+    configPath: companySecretBindings.configPath,
+  }).from(companySecretBindings)
+    .where(and(eq(companySecretBindings.companyId, companyId), eq(companySecretBindings.secretId, secretId)))
+    .orderBy(companySecretBindings.targetType, companySecretBindings.targetId, companySecretBindings.configPath);
+
+  const removed: typeof bindings = [];
+  const changedRoutines = new Map<string, typeof routines.$inferSelect>();
+  const ref = JSON.stringify({ type: "secret_ref", secretId });
+  for (const binding of bindings) {
+    const { configPath, targetId, targetType } = binding;
+    if (!configPath.startsWith("env.") || !isUuidLike(targetId)) continue;
+    const envKey = configPath.slice("env.".length);
+    if (!ENV_VAR_NAME_RE.test(envKey)) continue;
+    // Match the saved ref in the UPDATE itself. The indexed binding can be
+    // stale if the variable was edited while deletion was in progress.
+    const matches = (env: SQLWrapper) =>
+      sql`(${env} -> ${envKey}::text) @> ${ref}::jsonb`;
+    const updatedAt = new Date();
+
+    if (targetType === "agent") {
+      const result = await tx.update(agents)
+        .set({ adapterConfig: sql`${agents.adapterConfig} #- array['env', ${envKey}::text]`, updatedAt })
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, targetId), matches(sql`(${agents.adapterConfig} -> 'env')`)))
+        .returning({ id: agents.id });
+      if (result.length) removed.push(binding);
+    } else if (targetType === "project") {
+      const result = await tx.update(projects)
+        .set({ env: sql`${projects.env} - ${envKey}::text`, updatedAt })
+        .where(and(eq(projects.companyId, companyId), eq(projects.id, targetId), matches(projects.env)))
+        .returning({ id: projects.id });
+      if (result.length) removed.push(binding);
+    } else if (targetType === "routine") {
+      const [updated] = await tx.update(routines)
+        .set({ env: sql`${routines.env} - ${envKey}::text`, updatedAt })
+        .where(and(eq(routines.companyId, companyId), eq(routines.id, targetId), matches(routines.env)))
+        .returning();
+      if (updated) {
+        changedRoutines.set(updated.id, updated);
+        removed.push(binding);
+      }
+    } else if (targetType === "environment") {
+      // Environments are instance-wide. The company-scoped index above
+      // establishes which environment refers to this company's secret.
+      const result = await tx.update(environments)
+        .set({ envVars: sql`${environments.envVars} - ${envKey}::text`, updatedAt })
+        .where(and(eq(environments.id, targetId), matches(environments.envVars)))
+        .returning({ id: environments.id });
+      if (result.length) removed.push(binding);
+    }
+  }
+  for (const routine of changedRoutines.values()) await reviseRoutineAfterSecretRemoval(tx, routine);
+  return removed;
+}

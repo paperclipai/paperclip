@@ -30,7 +30,8 @@ import {
   projects,
   routineDocuments,
   routineRuns,
-  routines,
+  routineRevisions,
+  routines as routinesTable,
   secretAccessEvents,
 } from "@paperclipai/db";
 import {
@@ -39,6 +40,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { routineService } from "../services/routines.ts";
 import { secretService } from "../services/secrets.ts";
+import { readRoutineExecutionEnvironment } from "../services/execution-environment-bindings.js";
 import { resolveExecutionRunAdapterConfig } from "../services/heartbeat.ts";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -65,7 +67,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
     await db.delete(companySecretBindings);
     await db.delete(routineRuns);
     await db.delete(routineDocuments);
-    await db.delete(routines);
+    await db.delete(routinesTable);
     await db.delete(documents);
     await db.delete(documentRevisions);
     await db.delete(companySecretVersions);
@@ -236,7 +238,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
     ).rejects.toThrow(/same company/i);
   });
 
-  it("surfaces a clear, value-free error when a routine secret is missing/deleted at resolution time", async () => {
+  it("publishes a clean routine revision and retires deleted secrets from pinned execution", async () => {
     const { companyId, executorAgentId } = await seed();
     const secrets = secretService(db);
     const routines = routineService(db, { heartbeat: { wakeup: async () => null } });
@@ -268,30 +270,38 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
       {},
     );
 
-    // Hard delete the secret out from under the routine; the routine env now
-    // points at a vanished id.
     await secrets.remove(secret.id);
+    const [updated] = await db.select().from(routinesTable).where(eq(routinesTable.id, routine.id));
+    expect(updated?.latestRevisionNumber).toBe(routine.latestRevisionNumber + 1);
+    const [savedRun] = await db.insert(routineRuns).values({
+      companyId, routineId: routine.id, routineRevisionId: updated.latestRevisionId, source: "manual",
+    }).returning();
+    const nextEnvironment = await readRoutineExecutionEnvironment(db, companyId, {
+      originKind: "routine_execution", originId: routine.id, originRunId: savedRun.id,
+    });
+    expect(nextEnvironment.env).toEqual({});
+    const [previous] = await db.select().from(routineRevisions).where(eq(routineRevisions.id, routine.latestRevisionId!));
+    expect(previous.snapshot.routine.env).toEqual(routine.env);
 
-    let caught: unknown = null;
-    try {
-      await resolveExecutionRunAdapterConfig({
-        companyId,
-        agentId: executorAgentId,
-        issueId: null,
-        heartbeatRunId: null,
-        projectId: null,
-        routineId: routine.id,
-        executionRunConfig: { env: {} },
-        projectEnv: null,
-        routineEnv: routine.env,
-        secretsSvc: secrets,
-      });
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeTruthy();
-    const message = String((caught as Error)?.message ?? caught);
-    expect(message).not.toContain("doomed-secret-value");
+    const [pinnedRun] = await db.insert(routineRuns).values({
+      companyId, routineId: routine.id, routineRevisionId: routine.latestRevisionId, source: "manual",
+    }).returning();
+    const pinnedOrigin = { originKind: "routine_execution", originId: routine.id, originRunId: pinnedRun.id };
+    await expect(readRoutineExecutionEnvironment(db, companyId, pinnedOrigin)).resolves.toMatchObject({ env: {} });
+
+    const replacement = await secrets.create(companyId, {
+      name: "Replacement credential", provider: "local_encrypted", value: "synthetic-replacement",
+    });
+    const repaired = await routines.update(routine.id, {
+      env: { DOOMED: { type: "secret_ref", secretId: replacement.id, version: "latest" } },
+    }, {});
+    expect(repaired?.env).toBeDefined();
+    const retryEnvironment = await readRoutineExecutionEnvironment(db, companyId, pinnedOrigin);
+    const runtime = await resolveExecutionRunAdapterConfig({
+      companyId, agentId: executorAgentId, routineId: routine.id, routineEnv: retryEnvironment.env,
+      executionRunConfig: { env: {} }, projectEnv: null, secretsSvc: secrets,
+    });
+    expect(runtime.resolvedConfig.env).toEqual({ DOOMED: "synthetic-replacement" });
   });
 
   it("restoring an older revision re-syncs company_secret_bindings to the snapshot env", async () => {

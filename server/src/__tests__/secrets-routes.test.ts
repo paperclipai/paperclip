@@ -1097,7 +1097,8 @@ describe("secret routes", () => {
       status: "deleted",
     };
     mockSecretService.getById.mockResolvedValue(secret);
-    mockSecretService.remove.mockResolvedValue(secret);
+    const removedRuntimeBindings = [{ configPath: "env.OPENAI_API_KEY", targetType: "agent", targetId: "agent-1" }];
+    mockSecretService.remove.mockResolvedValue({ ...secret, removedRuntimeBindings });
 
     const res = await request(createApp()).delete(
       "/api/secrets/33333333-3333-4333-8333-333333333333",
@@ -1107,7 +1108,7 @@ describe("secret routes", () => {
     expect(res.body).toEqual({ ok: true });
     expect(mockSecretService.remove).toHaveBeenCalledWith(
       "33333333-3333-4333-8333-333333333333",
-      { beforeDelete: expect.any(Function) },
+      { beforeDelete: expect.any(Function), protectConnectionSignIn: true },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -1115,6 +1116,7 @@ describe("secret routes", () => {
         action: "secret.deleted",
         companyId: "company-1",
         entityId: secret.id,
+        details: { name: secret.name, removedRuntimeBindings },
       }),
     );
   });

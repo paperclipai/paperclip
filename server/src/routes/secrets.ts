@@ -1129,6 +1129,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const resolvedByUserId = req.actor.userId ?? "board";
     const reason = "The referenced secret was deleted.";
     const removed = await svc.remove(id, {
+      protectConnectionSignIn: true,
       beforeDelete: async (secret) => {
         const rejected = await proposals.rejectPendingBindingsForSecret(secret.companyId, secret.id, { resolvedByUserId, reason });
         // Same signal as an ordinary rejection, so the proposing agent continues.
@@ -1149,7 +1150,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       action: "secret.deleted",
       entityType: "secret",
       entityId: removed.id,
-      details: { name: removed.name },
+      details: { name: removed.name, removedRuntimeBindings: removed.removedRuntimeBindings },
     });
 
     res.json({ ok: true });
