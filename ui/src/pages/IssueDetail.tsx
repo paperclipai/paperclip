@@ -4683,6 +4683,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           queryKey: queryKeys.issues.listUnreadTouchedByMe(selectedCompanyId),
         });
         queryClient.invalidateQueries({
+          queryKey: queryKeys.issues.coordinatorTable(selectedCompanyId),
+        });
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.issues.coordinatorAttentionIndex(selectedCompanyId),
+        });
+        queryClient.invalidateQueries({
           queryKey: queryKeys.sidebarBadges(selectedCompanyId),
         });
       }
