@@ -38,10 +38,6 @@ const ESCAPED_BLOCKQUOTE_RE = /^( {0,3})\\>/;
 
 type ContainerToken = { kind: "quote" } | { kind: "list"; width: number };
 
-// Parse the container prefix captured from an opening fence line into its
-// ordered blockquote/list tokens. A list token's width is its marker plus the
-// following spaces — the column at which its content starts, and therefore
-// the number of spaces a continuation line must carry in its place.
 function parseContainerPrefix(prefix: string): ContainerToken[] {
   const containers: ContainerToken[] = [];
   const initialIndent = prefix.length - prefix.trimStart().length;
@@ -57,14 +53,6 @@ function parseContainerPrefix(prefix: string): ContainerToken[] {
   return containers;
 }
 
-// A closing fence must reproduce the opening fence's containers, outermost
-// first: a list container is replaced by exactly its continuation width in
-// spaces, and a blockquote container by `>` (with at most the usual 0–3
-// spaces of indent before it and one optional space after it). This covers
-// both nesting orders — `10. >` closes with `    >`, while `> 10.` closes
-// with `>     ` — and rejects lines indented beyond the list continuation
-// plus 3 spaces, which are not inside the list/quote at all. After all
-// containers, the fence itself may carry a further 0–3 spaces of indent.
 function isClosingFence(
   line: string,
   containers: readonly ContainerToken[],
