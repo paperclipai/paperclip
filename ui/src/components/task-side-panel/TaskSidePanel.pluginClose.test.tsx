@@ -34,9 +34,12 @@ let root: Root, container: HTMLDivElement, client: QueryClient, post: MockInstan
 function seed(panels: TaskPluginPanel[], activeTabId: string) {
   writeTaskSidePanelState("account", issue.companyId, issue.id, { state: { tabs: panels.map(taskPanelPluginTab), activeTabId }, launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: Date.now() });
 }
-async function render(pluginPanels: TaskPluginPanel[]) {
+async function render(pluginPanels: TaskPluginPanel[], taskCount?: number) {
   await act(async () => root.render(<QueryClientProvider client={client}><TooltipProvider>
-    <TaskSidePanel issue={issue} accountScope="account" pluginPanels={pluginPanels} fileTabsEnabled={false} streamlinedTabs onUpdate={() => undefined} />
+    <TaskSidePanel issue={issue} accountScope="account" pluginPanels={pluginPanels} fileTabsEnabled={false}
+      showSubtasksTab={taskCount !== undefined}
+      tasksTab={taskCount === undefined ? undefined : { count: taskCount, content: <div>Child task content</div> }}
+      streamlinedTabs onUpdate={() => undefined} />
   </TooltipProvider></QueryClientProvider>));
 }
 function button(label: string) {
@@ -133,4 +136,22 @@ it("does not reopen a dismissed panel when the same run arrives after remount", 
   await render([{ ...automatic, runId: "new-run" }]);
   expect(container.querySelector("[data-testid=plugin-view]")?.textContent).toBe("Live view");
   expect(post).toHaveBeenCalledTimes(1);
+});
+
+it("keeps Tasks dismissed across an empty remount until reopened from the launcher", async () => {
+  await render([], 1);
+  await click("Close Tasks");
+  expect(container.querySelector('button[aria-label="Close Tasks"]')).toBeNull();
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render([], 0);
+  await render([], 1);
+  expect(container.querySelector('button[aria-label="Close Tasks"]')).toBeNull();
+  await click("Open a new tab");
+  const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+    .find(item => item.textContent?.includes("Tasks"));
+  expect(option).toBeDefined();
+  await act(async () => option!.click());
+  expect(button("Close Tasks")).toBeDefined();
+  expect(container.textContent).toContain("Child task content");
 });
