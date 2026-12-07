@@ -698,8 +698,6 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
         expect(new Set(initial.map(row => row.companyId)).size).toBe(2);
         first.requests.length = 0;
         second.requests.length = 0;
-        // Stay under GITHUB_RECOVERY_INTERVAL_MS (60s) after epoch_initialized sets nextScanAt,
-        // or shouldAdvanceTime + waitFor polls can fire a second scan and GET /app/hook/config.
         const maxAdvanceMs = 30_000;
         let advancedMs = 0;
         await vi.waitFor(async () => {
