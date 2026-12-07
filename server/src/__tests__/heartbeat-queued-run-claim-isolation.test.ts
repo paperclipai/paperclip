@@ -21,6 +21,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
+import { QUEUED_RUN_AGING_MS } from "../services/heartbeat/queued-run-dispatch-order.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -235,6 +236,39 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
     expect(await runStatus(deferredRunId)).toMatchObject({ status: "queued", errorCode: null });
     expect(mockAdapterExecute).toHaveBeenCalledOnce();
     expect(await runStatus(healthyRunId)).toMatchObject({ status: "succeeded" });
+  });
+
+  it("honors the claim backoff for an unchanged aged run during queue recovery", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { companyId, agentId } = await insertAgent();
+      const { runId } = await insertUnresolvableOwnerRun(
+        companyId, agentId, new Date(Date.now() - QUEUED_RUN_AGING_MS),
+      );
+      await heartbeat.resumeQueuedRuns();
+      expect(await runStatus(runId)).toMatchObject({ status: "queued" });
+
+      const userId = `recovery-owner-${randomUUID()}`;
+      await db.insert(authUsers).values({
+        id: userId, name: "Recovery owner", email: `${userId}@paperclip.test`,
+        createdAt: new Date(), updatedAt: new Date(),
+      });
+      await db.insert(companyMemberships).values({
+        companyId, principalType: "user", principalId: userId,
+        status: "active", membershipRole: "owner",
+      });
+      await heartbeat.resumeQueuedRuns();
+      expect(await runStatus(runId)).toMatchObject({ status: "queued" });
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+
+      vi.setSystemTime(new Date(Date.now() + 5_000));
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded" });
+      expect(mockAdapterExecute).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a routine run queued while another task holds the routine slot, then runs it once the slot is free", async () => {
