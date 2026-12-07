@@ -1,15 +1,16 @@
 import { lockCompanyLifecycle } from "../company-deletion.js";
+import { readConnectionGrantCredentialStates } from "../connection-credentials.js";
 import { randomUUID } from "node:crypto";
 import { notifyGitHubCredentialChange } from "../github-connection-notifications.js";
 import type { ActorInfo } from "./types.js";
 import { loadGitHubGrantMetadata } from "./github-access-discovery.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { measureRunTransaction } from "../execution-transaction-timing.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, or, isNull, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, connectionGrants, toolConnections, withDedicatedDbConnection } from "@paperclipai/db";
 import { conflict, HttpError, notFound, unprocessable } from "../../errors.js";
-import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../paperclip-cloud-connector.js";
 
 import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
 import type { OAuthCredentialStore } from "./oauth/credential-store.js";
@@ -20,6 +21,25 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 type RecordGitHubAttempt = (grant: typeof connectionGrants.$inferSelect) => void;
+
+/**
+ * "always" re-registers every installation's webhook binding (a person's health
+ * check, credential continuity). "changed", the default, skips it when the
+ * installation set is unchanged and no earlier binding sync is still owed.
+ * Repository catalog reads run during every agent run's workspace setup and
+ * scheduled health checks every 15 minutes; repeating unchanged registrations
+ * from many tenants at once saturates Cloud's connector capacity.
+ */
+export type GitHubBindingSyncPolicy = "always" | "changed";
+
+export function githubBindingSyncRequired(
+  previous: { installationIds?: string[]; bindingSync?: unknown } | undefined,
+  installationIds: string[],
+): boolean {
+  if (!previous?.installationIds || previous.bindingSync) return true;
+  const known = new Set(previous.installationIds);
+  return known.size !== new Set(installationIds).size || installationIds.some(id => !known.has(id));
+}
 
 type GitHubContinuityDependencies = {
   now: () => Date;
@@ -34,6 +54,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     initialGrant: typeof connectionGrants.$inferSelect,
     actor?: ActorInfo,
     recordAttempt?: RecordGitHubAttempt,
+    bindingSyncPolicy: GitHubBindingSyncPolicy = "changed",
   ) {
     await actor?.managementContext?.reauthorize();
     return measureRunPhase("connectors.github.refresh", async () => {
@@ -43,6 +64,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
           initialGrant,
           actor,
           recordAttempt,
+          bindingSyncPolicy,
         );
       } catch (error) {
         if (
@@ -61,7 +83,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
             ),
           ));
         if (!current || current.status !== "active") throw error;
-        return refreshManagedGitHubGrantAccessOnce(connection, current, actor, recordAttempt);
+        return refreshManagedGitHubGrantAccessOnce(connection, current, actor, recordAttempt, bindingSyncPolicy);
       }
     });
   }
@@ -71,6 +93,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     initialGrant: typeof connectionGrants.$inferSelect,
     actor?: ActorInfo,
     recordAttempt?: RecordGitHubAttempt,
+    bindingSyncPolicy: GitHubBindingSyncPolicy = "changed",
   ) {
     await actor?.managementContext?.reauthorize();
     let grant = await measureRunPhase("connectors.github.credentials", () => refreshOAuthGrantCredentials({
@@ -147,7 +170,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
         throw retryError;
       }
     }
-    const { updated } = await measureRunTransaction(db, "connectors.github.refresh", async (tx) => {
+    const { updated, syncBindings } = await measureRunTransaction(db, "connectors.github.refresh", async (tx) => {
       await notifyGitHubCredentialChange(tx, connection);
       const [currentGrant] = await measureRunPhase("connectors.github.grant_lock", () => tx
         .select()
@@ -164,11 +187,11 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
         throw notFound("GitHub authorization not found");
       const previousGitHub = currentGrant.providerTenant?.github;
       const initialGitHub = grant.providerTenant?.github;
-      // No lock is held during provider requests. Reject a snapshot if another
-      // refresh or webhook changed access while those requests were in flight.
+      // Access revisions fence installation changes, and refresh timestamps also
+      // protect legacy snapshots. Ordinary PR webhooks update delivery health
+      // without changing access; preserve that health when this refresh commits.
       if (
         previousGitHub?.accessRevision !== initialGitHub?.accessRevision ||
-        previousGitHub?.lastWebhookAt !== initialGitHub?.lastWebhookAt ||
         previousGitHub?.lastAccessRefreshAt !==
           initialGitHub?.lastAccessRefreshAt
       ) {
@@ -176,17 +199,21 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
           code: "github_access_changed",
         });
       }
+      // The row lock above makes this comparison authoritative: an unchanged,
+      // settled installation set already has its bindings registered.
+      const syncBindings = bindingSyncPolicy === "always"
+        || githubBindingSyncRequired(previousGitHub, metadata.installationIds);
       const providerTenant = {
         ...(currentGrant.providerTenant ?? {}),
         github: {
           ...metadata,
-          bindingSync: {
+          ...(syncBindings ? { bindingSync: {
             id: randomUUID(),
             removeInstallationIds: [...new Set([
               ...(previousGitHub?.bindingSync?.removeInstallationIds ?? []),
               ...(previousGitHub?.installationIds ?? []),
             ])].filter(id => !metadata.installationIds.includes(id)),
-          },
+          } } : {}),
           ...(previousGitHub?.lastWebhookAt
             ? { lastWebhookAt: previousGitHub.lastWebhookAt }
             : {}),
@@ -209,9 +236,10 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
         )
         .returning());
       if (!updated) throw notFound("GitHub authorization not found");
-      return { updated, previousGitHub };
+      return { updated, previousGitHub, syncBindings };
     });
 
+    if (!syncBindings) return updated;
     return measureRunPhase("connectors.github.webhooks", () => syncGitHubGrantBindings(connection, updated, actor, accessToken, recordAttempt));
   }
 
@@ -346,7 +374,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
         const actor: ActorInfo = { actorType: "system", actorId: "github-connection-continuity" };
         const updated = row.grant.providerTenant?.github?.bindingSync
           ? await syncGitHubGrantBindings(row.connection, row.grant, actor, undefined, recordAttempt)
-          : await refreshManagedGitHubGrantAccess(row.connection, row.grant, actor, recordAttempt);
+          : await refreshManagedGitHubGrantAccess(row.connection, row.grant, actor, recordAttempt, "always");
         // A successful provider response can still leave an unchanged/short-lived
         // credential due. Retain that obligation with bounded durable backoff.
         const next = githubGrantContinuityDeadline(row.connection, updated);
@@ -396,4 +424,64 @@ export function githubGrantContinuityDeadline(
 export function githubContinuityRevision(grant: Pick<typeof connectionGrants.$inferSelect, "providerTenant">): string {
   return JSON.stringify([grant.providerTenant?.oauth?.accessTokenExpiresAt, grant.providerTenant?.oauth?.refreshedAt,
     grant.providerTenant?.github?.lastAccessRefreshAt, grant.providerTenant?.github?.bindingSync?.id]);
+}
+
+export async function readIdleGitHubGrantContinuity(tx: Pick<Db, "select">, now: number,
+  checkBudget: () => void = () => {}) {
+  const rows = await tx.select({ grant: connectionGrants, connection: toolConnections, companyStatus: companies.status })
+    .from(connectionGrants).leftJoin(toolConnections, eq(toolConnections.id, connectionGrants.connectionId))
+    .leftJoin(companies, eq(companies.id, connectionGrants.companyId))
+    .where(and(eq(connectionGrants.status, "active"), sql`${connectionGrants.providerTenant}->'github' IS NOT NULL`,
+      or(isNull(toolConnections.id), ne(toolConnections.companyId, connectionGrants.companyId),
+        sql`${toolConnections.config}->>'sourceTemplateKey' = 'github'`)))
+    .orderBy(connectionGrants.id).limit(10_001);
+  const proof = projectIdleGitHubGrantContinuity(rows, now, checkBudget);
+  if (proof.blocked) return proof;
+  const eligible = new Set(proof.connectionIds);
+  const inputs = rows.flatMap(row => row.connection && eligible.has(row.connection.id)
+    && managedGitHubContinuityConnection(row.connection) === "managed" ? [{ connection: row.connection, grant: row.grant }] : []);
+  const credentials = await readConnectionGrantCredentialStates(tx, inputs, checkBudget);
+  if (!credentials) return { ...proof, blocked: true, connectionIds: [], deadlines: [] };
+  return { ...proof, state: [rows, [...credentials]] };
+}
+function managedGitHubContinuityConnection(connection: typeof toolConnections.$inferSelect): "managed" | "unrelated" | "invalid" {
+  const config = asRecord(connection.config), oauth = asRecord(config.oauth);
+  if (config.sourceTemplateKey !== "github" || connection.authKind !== "oauth"
+    || connection.credentialSource === "vercel_connect") return "unrelated";
+  if (typeof oauth.connectorProfile !== "string" || !oauth.connectorProfile) return "invalid";
+  if (oauth.connectorProfile !== "github.code") return "unrelated";
+  return isPaperclipCloudConnectorStrategy(oauth.strategy) ? "managed" : "invalid";
+}
+export function projectIdleGitHubGrantContinuity(rows: {
+  grant: typeof connectionGrants.$inferSelect;
+  connection: typeof toolConnections.$inferSelect | null;
+  companyStatus: string | null;
+}[], now: number, checkBudget: () => void = () => {}) {
+  const deadlines: number[] = [];
+  const connectionIds = new Set<string>();
+  const blocked = () => ({ blocked: true, state: rows, deadlines: [], connectionIds: [] as string[] });
+  if (rows.length > 10_000) return blocked();
+  for (const { grant, connection, companyStatus } of rows) {
+    checkBudget();
+    if (!connection || connection.companyId !== grant.companyId || !companyStatus
+      || !["active", "paused", "archived"].includes(companyStatus)
+      || !["draft", "active", "disabled", "archived"].includes(connection.status)
+      || !["oauth", "api_key", "none"].includes(connection.authKind)
+      || !["paperclip_vault", "vercel_connect"].includes(connection.credentialSource)) return blocked();
+    if (companyStatus !== "active" || connection.status !== "active" || !connection.enabled) continue;
+    const ownership = managedGitHubContinuityConnection(connection);
+    if (ownership === "invalid") return blocked();
+    if (ownership === "unrelated") continue;
+    if (grant.connectionId !== connection.id || (grant.kind === "user" ? !grant.subjectUserId
+      : grant.kind === "agent" ? !grant.subjectAgentId : true)) return blocked();
+    const oauth = asRecord(grant.providerTenant?.oauth);
+    const github = grant.providerTenant?.github;
+    if (!github || github.bindingSync || github.continuityRetry || oauth.refreshLease) return blocked();
+    const deadline = githubGrantContinuityDeadline(connection, grant);
+    if (deadline === null || !Number.isFinite(deadline) || deadline <= now) return blocked();
+    if (!grant.credentialSecretRefs.some(ref => ref.configPath === "oauth.access_token")) return blocked();
+    deadlines.push(deadline);
+    connectionIds.add(connection.id);
+  }
+  return { blocked: false, state: rows, deadlines, connectionIds: [...connectionIds].sort() };
 }

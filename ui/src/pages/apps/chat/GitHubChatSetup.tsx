@@ -1,7 +1,12 @@
+import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ExternalLink, Loader2 } from "lucide-react";
-import type { GitHubAppWizardState } from "@paperclipai/shared";
+import {
+  safeGitHubAppInstallUrl,
+  type GitHubAppWizardState,
+} from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { githubChatApi } from "@/api/githubChat";
@@ -23,7 +28,15 @@ import { useNavigate, useSearchParams, Link } from "@/lib/router";
 import { buildPermissionsForTrustPreset } from "@/lib/trust-policy-ui";
 import { queryKeys } from "@/lib/queryKeys";
 import { GITHUB_APP_CREDENTIAL_FIELDS, GitHubAppRecovery } from "./GitHubConnectionRecovery";
+import {
+  GitHubVerifyStatus,
+  deriveGitHubVerifyView,
+  shouldPollGitHubVerify,
+} from "./GitHubVerifyStatus";
 import type { GitHubConnectionCompleteLocationState } from "./GitHubConnectionComplete";
+import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 /** Restrict native manifest submission to GitHub registration endpoints. */
 export function gitHubAppManifestAction(
@@ -113,24 +126,22 @@ export function GitHubChatSetup() {
     enabled: !!resume,
     refetchInterval: 3000,
   });
+  const currentView = useQueryView(current);
   const bot = current.data;
   const progress = useQuery({
     queryKey: ["github-wizard", resume],
     queryFn: () => githubChatApi.advance(resume!),
     enabled: !!bot && !existing && !identityOnly,
     refetchInterval: (query) =>
-      ["connected", "create", "identity", "enrollment", "recovery"].includes(
-        query.state.data?.state ?? "",
-      )
-        ? false
-        : 5000,
-    retry: false,
+      shouldPollGitHubVerify(query.state.data) ? 5000 : false,
   });
+  const progressView = useQueryView(progress);
   const accounts = useQuery({
     queryKey: ["github-personal-connections", resume],
     queryFn: () => githubChatApi.personalConnections(resume!),
     enabled: !!bot && (identityOnly || progress.data?.state === "identity"),
   });
+  const accountsView = useQueryView(accounts);
   const selectedAgent = agents.data?.find(
     (agent) => agent.id === (bot?.assignedAgentId ?? agentId),
   );
@@ -142,12 +153,16 @@ export function GitHubChatSetup() {
     enabled: !!selectedCompanyId && choosingAccount,
     staleTime: 30_000,
   });
+  const repositoriesView = useQueryView(repositories);
   const connectedBots = useQuery({
     queryKey: queryKeys.chatEndpoints.list(selectedCompanyId!),
     queryFn: () => chatEndpointsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && choosingAccount,
     staleTime: 30_000,
   });
+  const connectedBotsView = useQueryView(connectedBots);
+  const setupReadFailure = accountsView.kind === "error" ? accountsView
+    : !identityOnly && progressView.kind === "error" ? progressView : null;
   const organizations = new Map<string, string>();
   for (const repository of repositories.data?.repositories ?? []) {
     if (repository.ownerType !== "organization") continue;
@@ -165,12 +180,11 @@ export function GitHubChatSetup() {
   const knownOwner = organizations.get(ownerLogin.toLowerCase());
   const accountChoice = ownerType === "personal" ? "personal"
     : !customOrganization && knownOwner ? `organization:${knownOwner}` : "organization";
-  const deliveryVerifiedWhileChecking =
-    state?.state === "verify" &&
-    !!bot?.setup?.webhookVerifiedAt &&
-    state.verification?.checks.some(
-      (check) => !check.ok && ["webhook", "delivery"].includes(check.key),
-    );
+  const installStateGitHubUrl = safeGitHubAppInstallUrl(state?.installationUrl);
+  const verifyView =
+    bot && state?.state === "verify"
+      ? deriveGitHubVerifyView(state, bot, progress.isFetching, busy)
+      : null;
   const existingIdentityMethod =
     identityOnly || state?.identityMethod === "existing_connection";
   const connected = state?.state === "connected" && !existing;
@@ -187,7 +201,7 @@ export function GitHubChatSetup() {
   }, [connected, bot, selectedAgent, state, queryClient, navigate]);
   useEffect(() => {
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
+      { label: "Plugins", href: "/apps" },
       { label: "GitHub Code Review Bot" },
     ]);
     return () => setBreadcrumbs([]);
@@ -207,16 +221,16 @@ export function GitHubChatSetup() {
     bot?.setup?.github?.ownerLogin,
     bot?.setup?.github?.appName,
   ]);
+  const authorization = useAuthorizationWindow();
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setError("");
     try {
       await action();
     } catch (error) {
+      authorization.cancel();
       setError(
-        error instanceof Error
-          ? error.message
-          : "Could not connect GitHub. Try again.",
+        describeError(error).body,
       );
     } finally {
       setBusy(false);
@@ -257,11 +271,12 @@ export function GitHubChatSetup() {
     label?: string,
     action?: () => Promise<void>,
     disabled = false,
+    loading = false,
   ) => (
     <SetupWizardFooter onSaveExit={exit} disabled={busy}>
       {label && action && (
-        <Button disabled={busy || disabled} onClick={() => void run(action)}>
-          {busy && <Loader2 className="mr-2 size-4 animate-spin" />}
+        <Button disabled={busy || disabled || loading} onClick={() => void run(action)}>
+          {(busy || loading) && <Loader2 className="mr-2 size-4 animate-spin" />}
           {label}
         </Button>
       )}
@@ -271,7 +286,7 @@ export function GitHubChatSetup() {
     return (
       <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-6">
         <h1 className="text-2xl font-semibold">Resume GitHub setup</h1>
-        {current.error ? (
+        {currentView.kind === "error" ? (
           <p role="alert" className="text-sm text-destructive">
             Could not load this connection. Try again to resume your draft.
           </p>
@@ -280,7 +295,7 @@ export function GitHubChatSetup() {
             Loading your draft…
           </p>
         )}
-        {footer(current.error ? "Try again" : undefined, async () => {
+        {footer(currentView.kind === "error" ? "Try again" : undefined, async () => {
           await current.refetch();
         })}
       </div>
@@ -288,6 +303,7 @@ export function GitHubChatSetup() {
   if (connected) return null;
   return (
     <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-6">
+      {authorization.fallback}
       {!identityOnly && (
         <SetupWizardNavigation
           labels={reconnect ? ["Reconnect GitHub"] : ["Choose agent", "Connect GitHub"]}
@@ -305,17 +321,20 @@ export function GitHubChatSetup() {
               ? "Connect your account"
               : reconnect && existing ? "Reconnect GitHub" : "Connect GitHub"}
       </h1>
-      {(error || (!identityOnly && !existing && progress.error) || accounts.error) && (
+      <div className={cn("space-y-6", ANALYTICS_MASK_CLASS)}>
+      {error ? (
         <p role="alert" className="text-sm text-destructive">
-          {error ||
-            (accounts.error instanceof Error
-              ? accounts.error.message
-              : undefined) ||
-            (progress.error instanceof Error
-              ? progress.error.message
-              : "Could not check GitHub setup. Try again.")}
+          {error}
         </p>
-      )}
+      ) : setupReadFailure ? (
+        <QueryErrorState
+          size="inline"
+          error={setupReadFailure.error}
+          action="check GitHub setup"
+          onRetry={setupReadFailure.retry}
+          retrying={setupReadFailure.isFetching}
+        />
+      ) : null}
       {!bot ? (
         <>
           <AgentSelect
@@ -370,7 +389,7 @@ export function GitHubChatSetup() {
             !agentId || !selectedCompanyId,
           )}
         </>
-      ) : !identityOnly && !existing && progress.isPending ? (
+      ) : !identityOnly && !existing && (progress.isPending || progressView.kind === "reconnecting") ? (
         <>
           <p role="status" className="text-sm text-muted-foreground">
             Checking your GitHub connection…
@@ -410,7 +429,7 @@ export function GitHubChatSetup() {
           {identityOnly && identityLinked ? (
             <>
               <p role="status" className="text-sm">
-                GitHub account <strong>{legacyIdentity?.login}</strong>{" "}
+                GitHub account <strong className={ANALYTICS_MASK_CLASS}>{legacyIdentity?.login}</strong>{" "}
                 connected. You can now mention this bot on GitHub.
               </p>
               {footer()}
@@ -418,7 +437,7 @@ export function GitHubChatSetup() {
           ) : state?.identity ? (
             <>
               <p className="text-sm">
-                Connect GitHub account <strong>{state.identity.login}</strong>{" "}
+                Connect GitHub account <strong className={ANALYTICS_MASK_CLASS}>{state.identity.login}</strong>{" "}
                 to your Paperclip account.
               </p>
               {footer("Confirm my account", async () => {
@@ -442,7 +461,7 @@ export function GitHubChatSetup() {
                   </Label>
                   <select
                     id="github-personal-account"
-                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                    className={cn("w-full rounded-md border border-input bg-background px-3 py-2 text-sm", ANALYTICS_MASK_CLASS)}
                     value={legacyAccount}
                     onChange={(event) => {
                       setLegacyAccount(event.target.value);
@@ -467,7 +486,7 @@ export function GitHubChatSetup() {
                   </select>
                   {legacyIdentity && (
                     <p className="text-sm">
-                      GitHub account: <strong>{legacyIdentity.login}</strong>
+                      GitHub account: <strong className={ANALYTICS_MASK_CLASS}>{legacyIdentity.login}</strong>
                     </p>
                   )}
                 </>
@@ -499,8 +518,9 @@ export function GitHubChatSetup() {
                       await refresh();
                     }
                   } else {
+                    authorization.reserve();
                     const result = await githubChatApi.startIdentity(bot.id);
-                    window.location.assign(result.authorizationUrl);
+                    await authorization.open(result.authorizationUrl);
                   }
                 },
                 existingIdentityMethod && !legacyAccount,
@@ -513,10 +533,10 @@ export function GitHubChatSetup() {
           <p role="status" className="text-sm text-muted-foreground">
             Waiting for GitHub installation or administrator approval…
           </p>
-          {state.installationUrl && (
+          {installStateGitHubUrl && (
             <a
               className="inline-flex items-center gap-1 text-sm underline"
-              href={state.installationUrl}
+              href={installStateGitHubUrl} target="_blank" rel="noopener noreferrer"
             >
               Continue installation on GitHub
               <ExternalLink className="size-3" />
@@ -531,6 +551,7 @@ export function GitHubChatSetup() {
             this instance.
           </p>
           {footer("Connect Paperclip Cloud", async () => {
+            authorization.reserve();
             const result = await toolsApi.startCloudConnectorEnrollment(
               selectedCompanyId!,
               undefined,
@@ -538,7 +559,7 @@ export function GitHubChatSetup() {
             );
             if (!result.verificationUrl)
               throw new Error("Cloud enrollment could not be started");
-            window.location.assign(result.verificationUrl);
+            await authorization.open(result.verificationUrl);
           })}
         </>
       ) : state?.state === "recovery" ? (
@@ -565,31 +586,15 @@ export function GitHubChatSetup() {
               }, !appNotCreated)
             : footer("Try again", refresh)}
         </>
-      ) : state?.state === "verify" ? (
+      ) : verifyView ? (
         <>
-          <p role="status" className="text-sm text-muted-foreground">
-            {deliveryVerifiedWhileChecking
-              ? "GitHub delivery verified. Checking App and repository access…"
-              : state.message ?? "Checking GitHub access…"}
-          </p>
-          {state.verification?.checks
-            .filter(
-              (check) =>
-                !check.ok &&
-                !(deliveryVerifiedWhileChecking && ["webhook", "delivery"].includes(check.key)),
-            )
-            .map((check) => (
-              <p key={check.key} className="text-sm">
-                {check.detail}
-              </p>
-            ))}
-          <Link
-            className="text-sm underline"
-            to={`/apps/chat/${bot.id}/settings`}
-          >
-            Connection settings
-          </Link>
-          {footer("Try again", refresh)}
+          <GitHubVerifyStatus view={verifyView} />
+          {footer(
+            verifyView.mode === "checking" ? "Checking…" : "Try again",
+            refresh,
+            false,
+            verifyView.mode === "checking",
+          )}
         </>
       ) : (
         <>
@@ -597,7 +602,7 @@ export function GitHubChatSetup() {
             <Label htmlFor="github-owner-type">GitHub account</Label>
             <select
               id="github-owner-type"
-              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className={cn("w-full rounded-md border border-input bg-background px-3 py-2 text-sm", ANALYTICS_MASK_CLASS)}
               value={accountChoice}
               disabled={busy || !!state?.registration}
               onChange={(event) => {
@@ -614,7 +619,7 @@ export function GitHubChatSetup() {
               ))}
               <option value="organization">Another organization</option>
             </select>
-            {(repositories.isError || connectedBots.isError) && (
+            {(repositoriesView.kind === "error" || connectedBotsView.kind === "error") && (
               <p role="alert" className="text-sm text-destructive">
                 Could not load some connected GitHub accounts. Choose Another organization to enter a name.
               </p>
@@ -667,6 +672,7 @@ export function GitHubChatSetup() {
           )}
         </>
       )}
+      </div>
     </div>
   );
 }

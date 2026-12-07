@@ -6,7 +6,6 @@ import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
 import { onboard } from "./commands/onboard.js";
 import { doctor } from "./commands/doctor.js";
 import { envCommand } from "./commands/env.js";
-import { channelsCommand } from "./commands/channels.js";
 import { configure } from "./commands/configure.js";
 import { addAllowedHostname } from "./commands/allowed-hostname.js";
 import { heartbeatRun } from "./commands/heartbeat-run.js";
@@ -59,6 +58,13 @@ import {
   registerTestDriveCommand,
   type TestDriveOptions,
 } from "./commands/test-drive.js";
+import {
+  prepareUpEnvironment,
+  registerUpCommand,
+  type UpOptions,
+} from "./commands/up.js";
+import { registerBoardCommands } from "./commands/board/index.js";
+import { isPcBinary } from "./commands/board/client.js";
 
 const program = new Command();
 const DATA_DIR_OPTION_HELP =
@@ -67,7 +73,7 @@ const DATA_DIR_OPTION_HELP =
 program.enablePositionalOptions();
 
 program
-  .name("paperclipai")
+  .name(isPcBinary() ? "pc" : "paperclipai")
   .description("Paperclip CLI — setup, diagnose, and configure your instance")
   .version(cliVersion);
 
@@ -91,6 +97,8 @@ program
   .alias("upgrade")
   .description("Check, update, or roll back the Paperclip CLI")
   .option("--latest", "Switch to the latest stable channel")
+  .option("--beta", "Switch to the beta channel")
+  .option("--nightly", "Switch to the nightly channel")
   .option("--canary", "Switch to the canary channel")
   .option("--version <version>", "Install an exact published version")
   .option("--rollback", "Flip back to the retained previous managed payload")
@@ -113,6 +121,14 @@ program.hook("preAction", async (_thisCommand, actionCommand) => {
     });
     dataDirOptions = { ...options, dataDir: prepared.dataDir };
   }
+  if (actionCommand.name() === "up") {
+    const prepared = await prepareUpEnvironment(options as UpOptions);
+    dataDirOptions = {
+      ...options,
+      dataDir: prepared.dataDir,
+      context: typeof options.context === "string" ? options.context : undefined,
+    };
+  }
   const optionNames = new Set(actionCommand.options.map((option) => option.attributeName()));
   applyDataDirOverride(dataDirOptions, {
     hasConfigOption: optionNames.has("config"),
@@ -125,6 +141,7 @@ program.hook("preAction", async (_thisCommand, actionCommand) => {
   initTelemetryFromConfigFile(options.config);
 });
 
+registerUpCommand(program);
 registerTestDriveCommand(program);
 registerRuntimeCommands(program);
 
@@ -158,14 +175,6 @@ program
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)
   .action(envCommand);
-
-program
-  .command("channels")
-  .description("Show the release channels and which one this install follows")
-  .option("--json", "Machine-readable output")
-  .action(async (opts) => {
-    await channelsCommand(opts);
-  });
 
 program
   .command("configure")
@@ -264,6 +273,7 @@ registerTeamCommands(program);
 registerWorktreeCommands(program);
 registerEnvLabCommands(program);
 registerPluginCommands(program);
+registerBoardCommands(program);
 
 const auth = program.command("auth").description("Authentication and bootstrap utilities");
 
