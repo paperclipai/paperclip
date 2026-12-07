@@ -50,6 +50,8 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import * as claudeCliCapabilities from "../../../packages/adapters/claude-local/src/server/cli-capabilities.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RECOVERY_ACTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -1102,6 +1104,65 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(enqueueWakeup).not.toHaveBeenCalled();
     },
   );
+
+  it("holds a task with an incompatible bundled Claude Code until its configuration is repaired", async () => {
+    const bundle = vi.spyOn(claudeCliCapabilities, "readBundledClaudeCodeVersion").mockResolvedValue("2.1.257");
+    try {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = randomUUID();
+      await db.update(agents).set({ adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } })
+        .where(eq(agents.id, coderId));
+      const startedAt = new Date(Date.now() - 120_000);
+      await db.update(issues).set({ updatedAt: startedAt }).where(eq(issues.id, sourceIssueId));
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId: coderId, issueId: sourceIssueId, invocationSource: "manual",
+        status: "failed", error: null, errorCode: "claude_cli_version_incompatible",
+        resultJson: { requiredClaudeCodeVersion: "2.1.284", detectedClaudeCodeVersion: "2.1.257" },
+        createdAt: startedAt, startedAt, finishedAt: new Date(Date.now() - 90_000),
+        contextSnapshot: { issueId: sourceIssueId },
+      });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+      expect(await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId }))
+        .toMatchObject({ escalated: 1, issueIds: [sourceIssueId] });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+      const getTask = async () => (await issueService(db).getById(sourceIssueId))!;
+      const task = await getTask();
+      expect(task).toMatchObject({ status: "blocked", monitorNextCheckAt: null });
+      const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+      expect(notice?.presentation?.title).toBe("Claude Code version is incompatible");
+      for (const detail of ["2.1.257", "2.1.284", "CLAUDE_CODE_EXECUTABLE", "engine: cli"]) {
+        expect(notice?.body).toContain(detail);
+      }
+      expect(notice?.body).not.toContain("Press Retry");
+      expect(await taskInterruptionPresentation(db, task)).toMatchObject({ canRetry: false });
+
+      const app = createApp();
+      const refused = await request(app).post(`/api/issues/${sourceIssueId}/retry`)
+        .send({ observedRunId: runId, idempotencyKey: randomUUID() }).expect(409);
+      expect(refused.body.error).toContain("This model requires Claude Code 2.1.284");
+      await request(app).post(`/api/issues/${sourceIssueId}/comments`)
+        .send({ body: "continue", resume: true }).expect(201);
+      await request(app).patch(`/api/issues/${sourceIssueId}`)
+        .send({ comment: "continue", resume: true }).expect(200);
+      expect((await getTask()).status).toBe("blocked");
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, coderId))).toHaveLength(0);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId))).toHaveLength(3);
+
+      await db.update(agents).set({ adapterConfig: { engine: "cli", model: "claude-sonnet-5-5" } })
+        .where(eq(agents.id, coderId));
+      expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      await db.update(agents).set({
+        adapterConfig: { model: "claude-sonnet-5-5", env: { CLAUDE_CODE_EXECUTABLE: "/usr/local/bin/claude" } },
+      }).where(eq(agents.id, coderId));
+      expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      bundle.mockResolvedValue("2.1.284");
+      await db.update(agents).set({ adapterConfig: { model: "claude-sonnet-5-5" } }).where(eq(agents.id, coderId));
+      expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+    } finally {
+      bundle.mockRestore();
+    }
+  });
 
   it("stands down while the latest run was cancelled by a board operator", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();

@@ -128,6 +128,9 @@ export async function loadLatestInterruptionRuns(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
+    "claudeCodeEngine" jsonb,
+    "requiredClaudeCodeVersion" jsonb,
+    "detectedClaudeCodeVersion" jsonb,
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
@@ -169,7 +172,10 @@ export async function loadLatestInterruptionRuns(
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
-        then ${heartbeatRuns.error} else null end`,
+        then ${heartbeatRuns.error}
+        when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+          and ${heartbeatRuns.error} like '% on the CLI lane;%' then ' on the CLI lane;'
+        else null end`,
       errorCode: heartbeatRuns.errorCode,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
@@ -214,6 +220,9 @@ export async function loadLatestInterruptionRuns(
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
+        'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
+        'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
+        'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),

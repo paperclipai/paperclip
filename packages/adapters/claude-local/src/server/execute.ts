@@ -1387,6 +1387,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           billingType,
           resultJson: {
             stopReason: "claude_cli_version_incompatible",
+            claudeCodeEngine: "cli",
             requiredClaudeCodeVersion: minimumCliVersion,
             detectedClaudeCodeVersion: detectedCliVersion,
           },
