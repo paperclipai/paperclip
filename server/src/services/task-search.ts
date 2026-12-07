@@ -11,14 +11,21 @@ export function escapeTaskSearchPattern(value: string) {
 }
 
 export function parseTaskSearch(text: string) {
-  const normalizedQuery = text.slice(0, COMPANY_SEARCH_MAX_QUERY_LENGTH).trim().replace(/\s+/g, " ").toLowerCase();
-  const parsed = Array.from(normalizedQuery.matchAll(/"([^"]+)"|([^\s"]+)/g), (match) => ({
-    text: match[1] ?? match[2]!, quoted: match[1] !== undefined,
-  }));
+  const originalQuery = text.slice(0, COMPANY_SEARCH_MAX_QUERY_LENGTH).trim().replace(/\s+/g, " ");
+  const normalizedQuery = originalQuery.toLowerCase();
+  const parsed = Array.from(originalQuery.matchAll(/"([^"]+)"|([^\s"]+)/g), (match) => {
+    const value = match[1] ?? match[2]!;
+    return { text: value.toLowerCase(), original: value, quoted: match[1] !== undefined };
+  });
   const meaningful = parsed.filter((term) => term.quoted || !FILLER.has(term.text));
-  const uniqueTerms = new Map<string, { text: string; quoted: boolean }>();
+  const uniqueTerms = new Map<string, { text: string; quoted: boolean; originals: string[] }>();
   for (const term of meaningful.length > 0 ? meaningful : parsed) {
-    uniqueTerms.set(term.text, { ...term, quoted: term.quoted || uniqueTerms.get(term.text)?.quoted === true });
+    const existing = uniqueTerms.get(term.text);
+    uniqueTerms.set(term.text, {
+      text: term.text,
+      quoted: term.quoted || existing?.quoted === true,
+      originals: [...(existing?.originals ?? []), term.original],
+    });
   }
   const terms = [...uniqueTerms.values()].slice(0, COMPANY_SEARCH_MAX_TOKENS);
   const tokens = terms.map((term) => term.text);
@@ -27,24 +34,39 @@ export function parseTaskSearch(text: string) {
   const identifier = /^([a-z][a-z0-9]*)[- ](\d+)$/i.exec(normalizedQuery) ?? /^([a-z]+)(\d+)$/i.exec(normalizedQuery);
   const identifierQuery = identifier ? `${identifier[1]}-${identifier[2]}` : normalizedQuery;
   const patterns = tokens.map((token) => `%${escapeTaskSearchPattern(token)}%`);
+  const caseVariants = tokens.map((token, index) =>
+    [...new Set([
+      token,
+      ...terms[index]!.originals.flatMap((original) => [
+        original,
+        original.toLowerCase(),
+        original.toUpperCase(),
+        original.charAt(0).toUpperCase() + original.slice(1).toLowerCase(),
+      ]),
+    ])]);
+  const caseVariantPatterns = caseVariants.map((variants) =>
+    variants.map((variant) => `%${escapeTaskSearchPattern(variant)}%`));
   const containsPattern = `%${escapeTaskSearchPattern(phrase)}%`;
   const startsWithPattern = `${escapeTaskSearchPattern(phrase)}%`;
-  return { normalizedQuery, terms, tokens, phrase, identifierQuery, patterns, containsPattern, startsWithPattern };
+  return { normalizedQuery, terms: terms.map(({ text, quoted }) => ({ text, quoted })), tokens, phrase, identifierQuery, patterns, caseVariants, caseVariantPatterns, containsPattern, startsWithPattern };
 }
 export type TaskSearch = ReturnType<typeof parseTaskSearch>;
 
 export function taskSearchAny(field: SQL, search: TaskSearch): SQL<boolean> {
-  return search.patterns.length === 0 ? sql`false`
-    : sql`(${sql.join(search.patterns.map((pattern) => sql`${field} ILIKE ${pattern}`), sql` OR `)})`;
+  return search.caseVariantPatterns.length === 0 ? sql`false`
+    : sql`(${sql.join(search.caseVariantPatterns.map((patterns) => sql`(${sql.join(patterns.map((pattern) => sql`${field} ILIKE ${pattern}`), sql` OR `)})`), sql` OR `)})`;
 }
 // Short typeahead terms must start a word: UI must not match "build", and
 // API must not match "Capistrano". Keep an indexable literal precondition.
 export function taskSearchTermMatch(field: SQL, search: TaskSearch, index: number): SQL<boolean> {
   const term = search.tokens[index]!;
-  const literal = sql<boolean>`${field} ILIKE ${search.patterns[index]!}`;
-  return /^[\p{L}]{1,3}$/u.test(term)
-    ? sql`(${literal} AND ${field} ~* ${`(^|[^[:alnum:]])${term}`})`
-    : literal;
+  const literal = sql<boolean>`(${sql.join(search.caseVariantPatterns[index]!.map((pattern) => sql`${field} ILIKE ${pattern}`), sql` OR `)})`;
+  if (!/^[\p{L}]{1,3}$/u.test(term)) {
+    return literal;
+  }
+  const variants = search.caseVariants[index]!.map((variant) =>
+    variant.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return sql`(${literal} AND ${field} ~ ${`(^|[^[:alnum:]])(?:${variants.join("|")})`})`;
 }
 export function taskSearchFieldMatch(field: SQL, search: TaskSearch): SQL<boolean> {
   return search.tokens.length === 0 ? sql`false`
