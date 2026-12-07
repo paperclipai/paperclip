@@ -4059,6 +4059,78 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         await expectOneRestartContinuation(fixture, 0);
       });
     });
+    describe("an agent child left behind in a replaced container", () => {
+      const oldBootId = randomUUID();
+      const oldContainer = "replaced-agent-container";
+      const oldServer = { bootId: oldBootId, pid: 7, hostHash: oldContainer,
+        processStartedAt: new Date(Date.now() - 60 * 60_000).toISOString() };
+
+      beforeEach(async () => {
+        await db.insert(controllerInstances).values({ bootId: oldBootId, processSpace: oldContainer, pid: oldServer.pid,
+          leaseExpiresAt: new Date(Date.now() - 60_000), stoppedAt: new Date() });
+        registerControllerInstanceDb(db);
+      });
+      afterEach(async () => {
+        vi.unstubAllEnvs();
+        resetControllerInstanceLeaseForTests();
+        await db.delete(controllerInstances);
+      });
+
+      async function seedChildInReplacedContainer(childContainer = oldContainer) {
+        const fixture = await seedInterruptibleRun({ alreadyRetried: false, owner: "replaced_server",
+          controllerBootId: oldBootId, controllerProcess: oldServer });
+        await db.update(heartbeatRuns).set({ processPid: 4242, processGroupId: 4242, processHostHash: childContainer,
+          processStartedAt: new Date(Date.now() - 30 * 60_000) }).where(eq(heartbeatRuns.id, fixture.runId));
+        return fixture;
+      }
+
+      async function reapAndRead(runId: string) {
+        await heartbeatService(db).reapOrphanedRuns();
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        return run!;
+      }
+
+      it("keeps the run detached by default, because its child cannot be proven stopped", async () => {
+        const fixture = await seedChildInReplacedContainer();
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+        expect(run.error).toContain("different_process_space");
+      });
+
+      it("releases the run once its server's boot stopped, when agent children end with the container", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer();
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "failed", errorCode: "process_lost" });
+        await expectOneRestartContinuation(fixture, 0);
+      });
+
+      it("keeps the run while its server's boot still holds a live lease", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        await db.update(controllerInstances).set({ stoppedAt: null, leaseExpiresAt: new Date(Date.now() + 60_000) })
+          .where(eq(controllerInstances.bootId, oldBootId));
+        const fixture = await seedChildInReplacedContainer();
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run.status).toBe("running");
+        expect(run.errorCode).not.toBe("process_lost");
+      });
+
+      it("keeps the run detached when the child ran outside its server's container", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer("another-container");
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+      });
+    });
+
 
     it("keeps the failure budget for a run that failed on its own", async () => {
       const fixture = await seedInterruptibleRun({ alreadyRetried: true, owner: "this_server" });

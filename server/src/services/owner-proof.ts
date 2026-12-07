@@ -262,7 +262,7 @@ async function proveLocalOwnerGone(stamp: LocalOwnerStamp, probe: ProcessProbe):
   return proof;
 }
 
-const CROSS_SPACE_REASONS = new Set<OwnerProofReason>(["different_process_space", "different_host", "unknown_process_space"]);
+export const CROSS_SPACE_REASONS: ReadonlySet<OwnerProofReason> = new Set<OwnerProofReason>(["different_process_space", "different_host", "unknown_process_space"]);
 
 async function proveLocalProcessGone(stamp: LocalOwnerStamp, probe: ProcessProbe): Promise<OwnerProof> {
   if (stamp.bootId && stamp.bootId === probe.bootId) return { verdict: "alive", reason: "current_process" };
