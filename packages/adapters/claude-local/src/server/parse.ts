@@ -259,8 +259,6 @@ export function detectClaudeLoginRequired(input: {
   const terminalText = terminalFailed
     ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
     : "";
-  // Plain startup output and failed-run stderr can carry a CLI login prompt.
-  // JSON transcript records and diagnostics after success are not auth evidence.
   const isPlainLine = (line: string) => {
     try {
       JSON.parse(line);
