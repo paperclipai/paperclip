@@ -69,6 +69,18 @@ function normalizeEnv(input: unknown): Record<string, string> {
 const GROK_AUTH_REQUIRED_RE =
   /(?:not\s+logged\s+in|login\s+required|run\s+`?grok\s+login`?|authentication\s+required|unauthorized|invalid\s+credentials)/i;
 
+const GROK_MODEL_REFUSAL_RE =
+  /\bmodel\b[^\n]*\b(?:not\s+found|not\s+available|unavailable|unknown|invalid|unsupported|not\s+supported|does\s+not\s+exist|no\s+access)\b|\b(?:unknown|invalid|unsupported)\s+model\b/i;
+
+/**
+ * True when the failed hello probe's own output refuses `model` by name. The
+ * absence of the model from `grok models` alone does not say why a probe
+ * failed: a dropped connection or exhausted quota must not read as a refusal.
+ */
+export function grokOutputRefusesModel(output: string, model: string): boolean {
+  return output.split(/\r?\n/).some((line) => line.includes(model) && GROK_MODEL_REFUSAL_RE.test(line));
+}
+
 export function parseGrokModelsOutput(stdout: string): GrokModelsProbe {
   const trimmedLines = stdout
     .split(/\r?\n/)
@@ -221,8 +233,8 @@ export async function testEnvironment(
 
   const configuredModel = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
   // Set when `grok models` lists models and the configured one is not among
-  // them. A failed hello probe is then a model refusal, which lets onboarding
-  // try its next preferred model instead of stopping.
+  // them. A failed hello probe that also refuses the model by name is then a
+  // model refusal, which lets onboarding try its next preferred model.
   let configuredModelUnlisted = false;
 
   if (canRunProbe) {
@@ -358,7 +370,8 @@ export async function testEnvironment(
         hint: "Retry the probe. If this persists, verify Grok can run a simple `--single` prompt manually.",
       });
     } else if ((helloProbe.exitCode ?? 1) !== 0) {
-      const modelUnavailable = !authRequired && configuredModelUnlisted;
+      const modelUnavailable = !authRequired && configuredModelUnlisted &&
+        grokOutputRefusesModel(`${helloProbe.stdout}\n${helloProbe.stderr}`, configuredModel);
       checks.push({
         code: authRequired
           ? "grok_hello_probe_auth_required"
