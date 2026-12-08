@@ -68,6 +68,14 @@ export function deterministicRunAttachFailure(
     return NATIVE_PROVIDER_STATE_INCOMPATIBLE;
   }
 
+  const sidecar = record(result.sidecarRejection);
+  if (sidecar.command === "session.open" && (
+    sidecar.code === "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" ||
+    // Older sidecars reported the admission stage for this exact refusal.
+    (sidecar.code === "ACPX_ADMISSION_IDENTITY" &&
+      sidecar.message === "ACPX recovery identity does not match the persisted runtime record")
+  )) return NATIVE_PROVIDER_STATE_INCOMPATIBLE;
+
   const detail = typeof result.message === "string" ? result.message : "";
   if (RUN_ATTACH_PENDING_WORK_DETAIL.test(detail)) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (RUN_ATTACH_INCOMPATIBLE_STATE_DETAIL.test(detail)) return NATIVE_PROVIDER_STATE_INCOMPATIBLE;

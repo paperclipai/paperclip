@@ -177,6 +177,12 @@ Command identity is idempotent. Reusing a command ID with the same canonical
 input returns the stored result. Reusing the ID with different input fails
 closed. A repeated semantic tool call cannot repeat an application effect.
 
+On ACPX recovery, the runner requests the backend session ID from the checkpoint.
+If the local ACPX record is missing, the provider must still load that exact
+conversation. A conflicting record or provider lifetime fence stops attachment
+with `native_provider_state_incompatible`. The next run can start a new
+conversation in the same workspace with the full task context.
+
 Recovery is bounded. Exhausted storage, reconnect, command, or time limits end
 the run with a classified failure instead of an unbounded loop.
 
