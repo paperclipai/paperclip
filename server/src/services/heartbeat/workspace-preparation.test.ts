@@ -2235,6 +2235,64 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await readFile(join(source, "README.md"), "utf8")).toBe("source content\n");
   });
 
+  it("starts a new task directory after the assignee changes plugin environments", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const [task] = await db.update(issues).set({ projectId: null, projectWorkspaceId: null })
+      .where(eq(issues.id, issue.id)).returning();
+    input.task.issueRef = task;
+    input.task.context = { issueId: task.id };
+    input.agent.adapterType = "paperclip_runner";
+    const environment = { ...input.environment.localEnvironment, driver: "plugin" as const,
+      config: { pluginKey: "test.sandbox", driverKey: "first" } };
+    input.environment.selectedEnvironmentForConfig = environment;
+    const stopped = new Error("Reached plugin acquisition");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(stopped);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+
+    const readWorkspace = async () => (await input.services.executionWorkspacesSvc.getStoredById(
+      task.companyId, (await readIssue(task.id)).executionWorkspaceId!))!;
+    const first = await readWorkspace();
+    expect(first.cwd).toBe(`/workspaces/${task.id}`);
+    await reuse(input, first);
+    const next = { ...environment, id: randomUUID(), config: { ...environment.config, driverKey: "second" } };
+    input.environment.selectedEnvironmentId = next.id;
+    input.environment.selectedEnvironmentForConfig = next;
+    input.task.workspaceSelection = { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: first.id } };
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect((await readWorkspace()).id).toBe(first.id);
+
+    input.task.workspaceSelection = null;
+    input.reuse.nativeRecoveryExecutionWorkspaceId = first.id;
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    expect((await readWorkspace()).id).toBe(first.id);
+    input.reuse.nativeRecoveryExecutionWorkspaceId = null;
+
+    // Fail the final issue update inside the binding transaction.
+    const bind = input.services.executionWorkspacesSvc.bindTaskWorkspace;
+    vi.spyOn(input.services.executionWorkspacesSvc, "bindTaskWorkspace").mockImplementationOnce(
+      (companyId, issueId, workspaceId, patch, detachedId) =>
+        bind(companyId, issueId, workspaceId, { ...patch, projectWorkspaceId: randomUUID() }, detachedId),
+    );
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow();
+    expect(await readWorkspace()).toMatchObject({ id: first.id, status: "active" });
+    await reuse(input, first);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    const second = await readWorkspace();
+    expect(second.id).not.toBe(first.id);
+    expect(acquire).toHaveBeenLastCalledWith(expect.objectContaining({
+      selectedEnvironmentId: next.id, persistedExecutionWorkspace: expect.objectContaining({ id: second.id }),
+    }));
+    expect(second.metadata?.runnerTaskWorkspaceOwner).toEqual({ agentId: input.agent.id, environmentId: next.id, ...next.config });
+    expect(await input.services.executionWorkspacesSvc.getStoredById(task.companyId, first.id)).toMatchObject({
+      status: "idle", metadata: { runnerTaskWorkspaceOwner: first.metadata?.runnerTaskWorkspaceOwner },
+    });
+    await reuse(input, second);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    expect((await readWorkspace()).id).toBe(second.id);
+    expect(acquire).toHaveBeenCalledTimes(3);
+  });
+
   it("provisions a separate plugin workspace when a task is reassigned or reviewed by another agent on the same plugin environment", async () => {
     const { input, issue, envOrchestrator } = await fixture();
     input.agent.adapterType = "paperclip_runner";
