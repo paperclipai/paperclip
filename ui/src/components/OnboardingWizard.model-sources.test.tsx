@@ -16,6 +16,7 @@ const mockAgentsUpdate = vi.fn();
 const mockAgentsHire = vi.fn();
 const mockTestEnvironment = vi.fn();
 const mockGetExperimental = vi.fn();
+const mockLocalLoginConnect = vi.fn();
 let disabledAdapterTypes = new Set<string>();
 
 vi.mock("@/api/auth", () => ({
@@ -97,6 +98,7 @@ vi.mock("./ai-connections/useLocalAiLogin", () => ({
       isolated: true, sessionId: undefined, command: undefined, authorizationUrl: null, code: null,
       accountLabel: "grok@example.com", status: intent.provider === "xai" ? "ready" : null,
       preparing: false, error: null, cancel: () => {}, retry: () => {}, submitCode: async () => {},
+      connect: (...args: unknown[]) => mockLocalLoginConnect(...args),
     };
   },
 }));
@@ -243,6 +245,7 @@ describe("OnboardingWizard model sources", () => {
       ["grok_local", "grok-first"],
       ["grok_local", "grok-second"],
     ]);
+    expect(mockLocalLoginConnect).not.toHaveBeenCalled();
     expect(mockAgentsHire).toHaveBeenCalledTimes(1);
     expect(mockAgentsHire).toHaveBeenCalledWith("company-1", expect.objectContaining({
       adapterType: "grok_local",
