@@ -1693,6 +1693,60 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
   });
 
+  it("waits for the Runner update when a native run fails pre-turn with runner_revision_mismatch", async () => {
+    const f = await fixture({
+      runtimeMode: "native",
+      contextSnapshot: {
+        interactionId: "interaction-1",
+        interactionStatus: "answered",
+        interactionKind: "ask_user_questions",
+        mutation: "interaction",
+        wakeReason: "issue_commented",
+      },
+    });
+    const mismatch = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: f.run,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    await f.completion.failRun(f.failure(mismatch));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      resultJson: expect.objectContaining({
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      }),
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "runner_revision_mismatch" }),
+      f.agent,
+      RUNNER_REVISION_MISMATCH_RETRY,
+    );
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
+  it("does not classify an untrusted plain runner_revision_mismatch message on a native run", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    await f.completion.failRun(f.failure(new Error("runner_revision_mismatch")));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
   it("saves a bounded cause and keeps the retryable generic code when accounting retries are exhausted", async () => {
     const f = await fixture();
     const logged = vi.spyOn(logger, "error");
