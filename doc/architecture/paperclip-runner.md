@@ -182,8 +182,10 @@ An unset XDG cache directory and the explicit default `$HOME/.cache` identify
 the same home. Recovery recognizes checkpoints written with either spelling.
 If the local ACPX record is missing, the provider must still load that exact
 conversation. A conflicting record or provider lifetime fence stops attachment
-with `native_provider_state_incompatible`. The next run can start a new
-conversation in the same workspace with the full task context.
+with `native_provider_state_incompatible`. When a follow-up's attachment is
+refused because the saved state is incompatible and the run has done no provider
+work, the server schedules one linked run in the same workspace with a fresh
+conversation and the task context. Pending side effects still require reconciliation.
 
 Recovery is bounded. Exhausted storage, reconnect, command, or time limits end
 the run with a classified failure instead of an unbounded loop.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deterministicRunAttachFailure } from "./native-run-attach-failure.js";
+import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import {
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
@@ -85,6 +85,15 @@ describe("deterministic run.attach failure classification", () => {
     expect(source).toBe(expected);
     expect(nativeSessionFailureDisposition(1, undefined, source).phase)
       .toBe(expected === NATIVE_PROVIDER_STATE_INCOMPATIBLE ? "terminal_failure" : "retryable_failure");
+  });
+
+  it("requires the incompatible attachment to be the failing command", () => {
+    const refusal = runAttachFailure("saved state is incompatible", "provider_state_incompatible").message;
+    expect(runAttachRefusedSavedSession(refusal)).toBe(true);
+    const pending = runAttachFailure("run.attach could not settle tool calls left by a closed turn", "provider_state_incompatible");
+    expect(runAttachRefusedSavedSession(pending.message)).toBe(false);
+    expect(deterministicRunAttachFailure(pending.message)).toBe(NATIVE_PROVIDER_SIDE_EFFECT_PENDING);
+    expect(runAttachRefusedSavedSession(`provider output quoted: ${refusal}`)).toBe(false);
   });
 
   it.each([

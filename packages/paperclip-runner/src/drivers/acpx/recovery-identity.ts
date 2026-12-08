@@ -272,9 +272,7 @@ export function verifyExpectedAcpxIdentity(
     expected.claudeEffort !== binding.claudeEffort ||
     expected.grokEffort !== binding.grokEffort || expected.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity conflicts with the immutable session configuration",
-    );
+    throw new AcpxRecoveryIdentityMismatch("immutable session configuration");
   }
   if (persisted === null) return;
 
