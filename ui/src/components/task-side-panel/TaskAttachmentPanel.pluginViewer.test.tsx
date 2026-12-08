@@ -1,0 +1,118 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { IssueAttachment } from "@paperclipai/shared";
+import type { PluginAttachmentViewerProps } from "@paperclipai/plugin-sdk/ui";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ResolvedPluginSlot } from "@/plugins/slots";
+import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const state = vi.hoisted(() => ({
+  slots: [] as unknown[],
+  isLoading: false,
+  fail: false,
+  received: null as PluginAttachmentViewerProps["attachment"] | null,
+  context: null as unknown,
+  attachments: [] as unknown[],
+}));
+
+vi.mock("@/api/issues", () => ({ issuesApi: { listAttachments: async () => state.attachments } }));
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({ slots: state.slots, isLoading: state.isLoading }),
+  PluginSlotMount: ({ slot, context, componentProps, fallback }: { slot: ResolvedPluginSlot; context: unknown; componentProps: { attachment: PluginAttachmentViewerProps["attachment"] }; fallback: ReactNode }) => {
+    if (state.fail) return fallback;
+    state.received = componentProps.attachment;
+    state.context = context;
+    return <div data-testid="plugin-viewer">{slot.displayName}: {componentProps.attachment.filename}</div>;
+  },
+}));
+
+const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const attachment = {
+  id: "att-1", companyId: "company-1", issueId: "issue-1", contentType: docx, byteSize: 2048, originalFilename: "plan.docx",
+  contentPath: "/api/attachments/att-1/content",
+} as IssueAttachment;
+const viewerSlot = {
+  type: "attachmentViewer", id: "word", displayName: "Word viewer", exportName: "WordViewer",
+  attachmentMatch: { extensions: [".docx"], maxBytes: 4096 },
+  pluginId: "plugin-1", pluginKey: "example.office", pluginDisplayName: "Office viewer", pluginVersion: "1.0.0",
+} as ResolvedPluginSlot;
+
+let root: Root;
+let container: HTMLDivElement;
+let client: QueryClient;
+const fetchMock = vi.fn();
+
+async function render(item: IssueAttachment = attachment) {
+  state.attachments = [item];
+  await act(async () => root.render(<QueryClientProvider client={client}><TaskAttachmentPanel issueId="issue-1" attachmentId={item.id} /></QueryClientProvider>));
+  await vi.waitFor(() => expect(container.textContent).not.toContain("Loading file"));
+}
+
+beforeEach(() => {
+  Object.assign(state, { slots: [viewerSlot], isLoading: false, fail: false, received: null, context: null });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValue(new Response("docx-bytes", { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  client.clear();
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+it("shows a matching plugin viewer with the host download control", async () => {
+  await render();
+  expect(container.querySelector("[data-testid=plugin-viewer]")?.textContent).toBe("Word viewer: plan.docx");
+  expect(container.querySelector("h2")?.textContent).toBe("plan.docx");
+  expect(container.textContent).toContain("Office viewer");
+  expect(container.querySelector<HTMLAnchorElement>("a[aria-label='Download plan.docx']")?.getAttribute("href")).toBe("/api/attachments/att-1/content?download=1");
+  expect(state.context).toEqual({ companyId: "company-1", entityId: "issue-1", entityType: "issue" });
+  expect(state.received).toMatchObject({ id: "att-1", issueId: "issue-1", filename: "plan.docx", contentType: docx, byteSize: 2048 });
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("reads the attachment bytes through the host when the viewer asks", async () => {
+  await render();
+  const blob = await state.received!.readContent();
+  expect(await blob.text()).toBe("docx-bytes");
+  expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/attachments/att-1/content", { signal: undefined, credentials: "same-origin" });
+  fetchMock.mockResolvedValueOnce(new Response("", { status: 403 }));
+  await expect(state.received!.readContent()).rejects.toThrow("Could not read plan.docx (HTTP 403)");
+});
+
+it("keeps the core message when no viewer matches", async () => {
+  state.slots = [{ ...viewerSlot, attachmentMatch: { extensions: [".pdf"] } }];
+  await render();
+  expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
+  expect(container.textContent).toContain("not supported for text preview");
+});
+
+it("keeps the core message for a file over the viewer limit", async () => {
+  await render({ ...attachment, byteSize: 5000 });
+  expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
+  expect(container.textContent).toContain("not supported for text preview");
+});
+
+it("keeps the core view while the viewer module loads", async () => {
+  state.isLoading = true;
+  await render();
+  expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
+  expect(container.textContent).toContain("Download file");
+});
+
+it("shows a readable message and keeps the download control when the viewer fails", async () => {
+  state.fail = true;
+  await render();
+  expect(container.querySelector("[role=alert]")?.textContent).toBe("Office viewer could not show this file. Download it instead.");
+  expect(container.querySelector("a[aria-label='Download plan.docx']")).not.toBeNull();
+});

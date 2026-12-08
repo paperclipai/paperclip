@@ -600,6 +600,33 @@ describe("plugin task side-panel declarations", () => {
 });
 
 
+describe("plugin attachment viewer declarations", () => {
+  const slot = { type: "attachmentViewer", id: "office", displayName: "Office viewer", exportName: "OfficeViewer", attachmentMatch: { contentTypes: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"], extensions: [".docx"], maxBytes: 20_000_000 } };
+  it("accepts a viewer that matches content types, extensions and a size limit", () => {
+    expect(pluginUiSlotDeclarationSchema.parse(slot).attachmentMatch).toEqual(slot.attachmentMatch);
+    expect(pluginUiSlotDeclarationSchema.parse({ ...slot, attachmentMatch: { extensions: [".pdf"] } }).attachmentMatch).toEqual({ extensions: [".pdf"] });
+  });
+  it.each([undefined, {}, { contentTypes: [], extensions: [] }, { maxBytes: 10 }])("requires at least one content type or extension %j", attachmentMatch => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, attachmentMatch }).success).toBe(false);
+  });
+  it.each([
+    { contentTypes: ["Application/PDF"] },
+    { contentTypes: ["application/pdf; charset=binary"] },
+    { contentTypes: ["pdf"] },
+    { extensions: ["docx"] },
+    { extensions: [".DOCX"] },
+    { extensions: [".tar/gz"] },
+    { extensions: [".docx"], maxBytes: 0 },
+    { extensions: [".docx"], maxBytes: 1.5 },
+    { extensions: [".docx"], unknown: true },
+  ])("rejects an unsupported match %j", attachmentMatch => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, attachmentMatch }).success).toBe(false);
+  });
+  it("rejects attachmentMatch on other slot types", () => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ type: "page", id: "page", displayName: "Page", exportName: "Page", attachmentMatch: slot.attachmentMatch }).success).toBe(false);
+  });
+});
+
 describe("agent environment slot requirements", () => {
   const slot = { type: "detailTab", id: "view", displayName: "View", exportName: "View", entityTypes: ["agent"], agentEnvironmentDriver: "tasks" };
   it("preserves the optional driver requirement", () => {

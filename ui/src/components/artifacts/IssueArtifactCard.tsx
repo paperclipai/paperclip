@@ -17,6 +17,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { isImageLikeOutput, isVideoLikeOutput } from "@/lib/issue-output";
 import { attachmentDownloadPath, isTextAttachment } from "@/lib/issue-attachments";
+import { useAttachmentViewerSlot } from "@/plugins/attachment-viewer";
 import { workProductHref } from "@/lib/issue-artifacts";
 import { formatDateTime } from "@/lib/utils";
 import {
@@ -58,10 +59,11 @@ export function IssueArtifactFile(props: IssueArtifactFileProps) {
   const { metadata = null, attachmentId } = props;
   const openGallery = useContext(IssueGalleryContext);
   const openTextAttachment = useContext(TextAttachmentContext);
-  const openTextAction = openTextAttachment && attachmentId && isTextAttachment({
-    contentType: props.contentType,
-    originalFilename: props.filename,
-  }) ? (
+  const textFile = isTextAttachment({ contentType: props.contentType, originalFilename: props.filename });
+  const viewer = useAttachmentViewerSlot(openTextAttachment && attachmentId && !textFile
+    ? { contentType: props.contentType, originalFilename: props.filename, byteSize: props.byteSize }
+    : null);
+  const openTextAction = openTextAttachment && attachmentId && (textFile || viewer.slot) ? (
     <Button
       variant="outline"
       size="sm"

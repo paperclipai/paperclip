@@ -542,6 +542,7 @@ Mount surfaces currently wired in the host include:
 - `contextMenuItem`
 - `commentAnnotation`
 - `commentContextMenuItem`
+- `attachmentViewer` (shows issue attachments in the task side panel)
 
 ### `routeSidebar` and the app sidebar
 

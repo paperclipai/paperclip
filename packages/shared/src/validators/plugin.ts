@@ -403,6 +403,14 @@ const runtimeActivityIdentifierSchema = z.string().min(1)
 
 const taskSidePanelPathSchema = z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*:entityId(?:\/[a-zA-Z0-9_-]+)*$/);
 
+const attachmentMatchContentTypeSchema = z.string().max(255).regex(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/, {
+  message: "attachmentMatch content types must be lowercase type/subtype values without parameters",
+});
+
+const attachmentMatchExtensionSchema = z.string().regex(/^\.[a-z0-9][a-z0-9_+-]{0,31}$/, {
+  message: "attachmentMatch extensions must be lowercase and start with a dot, for example \".docx\"",
+});
+
 export const pluginUiSlotDeclarationSchema = z.object({
   type: z.enum(PLUGIN_UI_SLOT_TYPES),
   id: z.string().min(1),
@@ -415,6 +423,11 @@ export const pluginUiSlotDeclarationSchema = z.object({
     closePath: taskSidePanelPathSchema.optional(),
     activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict().optional(),
   }).strict().optional(),
+  attachmentMatch: z.object({
+    contentTypes: z.array(attachmentMatchContentTypeSchema).max(50).optional(),
+    extensions: z.array(attachmentMatchExtensionSchema).max(50).optional(),
+    maxBytes: z.number().int().positive().optional(),
+  }).strict().optional(),
   routePath: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, {
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
   }).optional(),
@@ -425,6 +438,12 @@ export const pluginUiSlotDeclarationSchema = z.object({
   }
   if (value.taskSidePanel && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel requires an agent detailTab", path: ["taskSidePanel"] });
+  }
+  if (value.attachmentMatch && value.type !== "attachmentViewer") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "attachmentMatch is only supported for attachmentViewer slots", path: ["attachmentMatch"] });
+  }
+  if (value.type === "attachmentViewer" && !value.attachmentMatch?.contentTypes?.length && !value.attachmentMatch?.extensions?.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "attachmentViewer slots require attachmentMatch with at least one content type or extension", path: ["attachmentMatch"] });
   }
   // context-sensitive slots require explicit entity targeting.
   const entityScopedTypes = ["detailTab", "taskDetailView", "contextMenuItem", "commentAnnotation", "commentContextMenuItem", "projectSidebarItem"];
