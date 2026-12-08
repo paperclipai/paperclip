@@ -12,6 +12,7 @@ import { createDiscordQuestionForms } from "../discord/question-forms.js";
 
 import { createProviderEffects, type ProviderEffectPayload } from "../provider-effects.js";
 import { createTelegramCallbackNoticeAuthority } from "../telegram/callback-notices.js";
+import type { createTelegramInteractions } from "../telegram/interactions.js";
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
@@ -144,6 +145,7 @@ type InteractionCallbacksOptions = {
   questionResponses: Pick<ReturnType<typeof questionResponseDeliveryService>, "deliver">;
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
+  telegramInteractions?: ReturnType<typeof createTelegramInteractions>;
   confirmationResolutionPersistBarrier?: () => Promise<void>;
   questionFormOpenAuthorizationBarrier?: () => Promise<void>;
   questionResolutionPersistBarrier?: () => Promise<void>;
@@ -154,6 +156,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
   const { handleDiscordFormCorrection, acceptDiscordQuestionForm } = createDiscordQuestionForms(db, { requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, persistence });
   const { reconcileTerminalConfirmationActions, handleChatConfirmation, registerTerminalConfirmationWork } = createChatConfirmationActions(db, {
     heartbeat: options.heartbeat, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications,
+    sendTelegramCallbackAlert: options.telegramInteractions?.sendTelegramCallbackAlert,
     get confirmationResolutionPersistBarrier() { return options.confirmationResolutionPersistBarrier; },
   });
 
@@ -664,6 +667,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
             "question_answer",
             "question_form_open",
             "confirmation_response",
+            "telegram_card_control",
           ]),
           eq(chatActions.providerActionId, sourceActionId),
         ),
@@ -916,6 +920,8 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       !(payload.card?.actions?.some(
         (action) => action.type === "callback" && action.actionId === sourceActionId,
       ) || payload.card?.selection?.options.some(option => option.actionId === sourceActionId) ||
+        payload.card?.selection?.prevActionId === sourceActionId ||
+        payload.card?.selection?.nextActionId === sourceActionId ||
         payload.card?.selection?.multiple && payload.card.selection.actionId === sourceActionId)
     ) {
       return deny(safelyKnown);
@@ -973,8 +979,42 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       }
       return deny(safelyKnown);
     }
-    if (interaction.kind === "request_confirmation" || event.provider === "slack" && (interaction.kind === "request_checkbox_confirmation" || interaction.kind === "suggest_tasks" || interaction.kind === "connection_intent")) {
-      return handleChatConfirmation({ record, event, runtimeContext, conversation, principal: { ...principal, userId: principal.userId }, issued, interaction, deny, safelyKnown });
+    if (
+      event.provider === "telegram" &&
+      actionBinding.kind === "telegram_card_control" &&
+      options.telegramInteractions
+    ) {
+      return options.telegramInteractions.handleTelegramCardControl({
+        record,
+        event,
+        runtimeContext,
+        actionBinding,
+        conversation,
+        principal: { ...principal, userId: principal.userId },
+        publication: issued.publication,
+        interaction,
+        deny,
+        safelyKnown,
+      });
+    }
+    const resolvedEvent =
+      event.provider === "telegram" &&
+      payload.card?.selection?.multiple &&
+      payload.card.selection.actionId === sourceActionId &&
+      options.telegramInteractions
+        ? {
+            ...event,
+            selectionValues:
+              await options.telegramInteractions.resolveTelegramSelectionValues({
+                companyId: record.endpoint.companyId,
+                endpointId: record.endpoint.id,
+                publication: issued.publication,
+                principalId: principal.principal.id,
+              }),
+          }
+        : event;
+    if (interaction.kind === "request_confirmation" || (event.provider === "slack" || event.provider === "telegram") && (interaction.kind === "request_checkbox_confirmation" || interaction.kind === "suggest_tasks" || interaction.kind === "connection_intent")) {
+      return handleChatConfirmation({ record, event: resolvedEvent, runtimeContext, conversation, principal: { ...principal, userId: principal.userId }, issued, interaction, deny, safelyKnown });
     }
     const formInteraction = chatInteractionForm(interaction, event.provider);
     if (!formInteraction) return deny(safelyKnown);
@@ -1200,10 +1240,11 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     }
 
     if (interaction.kind !== "ask_user_questions") return deny(safelyKnown);
-    const multiple = event.provider === "slack" && Array.isArray(tokenPayload.selectionOptions);
-    const question = multiple ? nativeChatMultiQuestion(interaction) : nativeChatQuestion(interaction, event.provider === "slack" ? 100 : undefined) ?? (event.provider === "slack" ? nativeChatCustomQuestion(interaction) : null);
+    const isRichActionProvider = event.provider === "slack" || event.provider === "telegram";
+    const multiple = isRichActionProvider && Array.isArray(tokenPayload.selectionOptions);
+    const question = multiple ? nativeChatMultiQuestion(interaction) : nativeChatQuestion(interaction, isRichActionProvider ? 100 : undefined) ?? (isRichActionProvider ? nativeChatCustomQuestion(interaction) : null);
     if (!question || question.id !== tokenPayload.questionId) return deny(safelyKnown);
-    const selected = multiple ? event.selectionValues : undefined;
+    const selected = multiple ? resolvedEvent.selectionValues : undefined;
     if (multiple && (!selected || new Set(selected).size !== selected.length)) return deny(safelyKnown);
     const optionIds = multiple ? selected!.map(value => {
       const mapping = (tokenPayload.selectionOptions as Array<{ value?: unknown; optionId?: unknown }>).find(item => item.value === value);
@@ -1212,7 +1253,12 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     const selectedOptions = optionIds.map(id => question.options.find(option => option.id === id));
     if (selectedOptions.some(option => !option)) return deny(safelyKnown);
     if (multiple && !optionIds.length && question.required !== false) {
-      await event.event.thread?.postEphemeral(event.event.user, { markdown: "Choose at least one option, then select Submit answer." }, { fallbackToDM: false });
+      const notice = "Choose at least one option, then select Submit answer.";
+      if (event.provider === "telegram" && options.telegramInteractions) {
+        await options.telegramInteractions.sendTelegramCallbackAlert(record.endpoint, event, notice);
+      } else {
+        await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
+      }
       return;
     }
     const answerLabel = selectedOptions.map(option => option!.label).join("; ") || "No options selected";
@@ -1295,7 +1341,11 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                   eq(chatActions.companyId, issue.companyId),
                   eq(chatActions.endpointId, record.endpoint.id),
                   eq(chatActions.conversationId, conversation.id),
-                  eq(chatActions.kind, "question_answer"),
+                  inArray(chatActions.kind, [
+                    "question_answer",
+                    "telegram_card_control",
+                    "telegram_reply_question",
+                  ]),
                   eq(chatActions.status, "issued"),
                   ne(chatActions.id, action.id),
                   eq(

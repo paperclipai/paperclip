@@ -13,6 +13,8 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { SlackSetupAdvanced } from "./SlackAppDetails";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { SlackToolsSettings, SlackSearchAccess } from "./SlackToolSettings";
+import { TelegramAvatarSettings } from "./telegram/TelegramAvatarStep";
+import { telegramBotLink } from "./telegram/setup-state";
 import { ChatCommunicationInstructions } from "./ChatCommunicationInstructions";
 import { ChatExecutionDefaults } from "./ChatExecutionDefaults";
 import { agentsApi } from "@/api/agents";
@@ -365,6 +367,13 @@ export function ChatEndpointDetail() {
         <div className="flex flex-wrap items-center gap-2">
           {endpoint.provider === "speko" && <a href="https://platform.speko.ai/agents" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sm text-primary underline">Open Speko<ExternalLink className="size-3.5" aria-hidden="true" /></a>}
           {endpoint.provider === "slack" && !setupIncomplete && <Button asChild variant="outline"><a href={slackConversationUrl(endpoint, identitySettled ? userId : null)} target="_blank" rel="noopener noreferrer">Open Slack <ExternalLink className="size-4" /></a></Button>}
+          {endpoint.provider === "telegram" && !setupIncomplete && endpoint.botUsername && (
+            <Button asChild variant="outline">
+              <a href={telegramBotLink(endpoint.botUsername)} target="_blank" rel="noopener noreferrer">
+                Open Telegram <ExternalLink className="size-4" />
+              </a>
+            </Button>
+          )}
           {slackUrl && <Button asChild variant="outline"><a href={slackUrl} target="_blank" rel="noopener noreferrer">Open Slack configuration <ExternalLink className="size-4" /></a></Button>}
           {setupIncomplete ? (
             <Button
@@ -388,7 +397,22 @@ export function ChatEndpointDetail() {
       {endpoint.provider === "github" && <div hidden={activeTab !== "settings" && activeTab !== "access"}>
         <GitHubBotManagement key={endpoint.id} endpoint={endpoint} view={activeTab === "access" ? "access" : "settings"} />
       </div>}
-      {activeTab === "settings" && endpoint.provider !== "github" && <Settings endpointId={endpoint.id} endpoint={endpoint} />}
+      {activeTab === "settings" && endpoint.provider !== "github" && (
+        <Settings
+          endpointId={endpoint.id}
+          endpoint={endpoint}
+          avatarUrl={
+            endpoint.provider === "telegram" && agentQuery.data
+              ? agentAvatarUrl(
+                  resolveAgentAppearance(agentQuery.data.appearance, endpoint.assignedAgentId),
+                  512,
+                  1,
+                  "rest",
+                )
+              : undefined
+          }
+        />
+      )}
       {activeTab === "settings" && <EndpointExecutionDefaults endpoint={endpoint} />}
       {activeTab === "reviews" && endpoint.provider === "github" && <GitHubReviews endpointId={endpoint.id} reviewId={reviewId} />}
       {activeTab === "access" && endpoint.provider === "speko" && (
@@ -480,17 +504,21 @@ function EmailAccess({ endpoint }: { endpoint: ChatEndpoint }) {
 function Settings({
   endpointId,
   endpoint,
+  avatarUrl,
 }: {
   endpointId: string;
   endpoint: Awaited<ReturnType<typeof chatEndpointsApi.get>>;
+  avatarUrl?: string;
 }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
+  const [telegramLinkCopied, setTelegramLinkCopied] = useState(false);
+  const [telegramCommandCopied, setTelegramCommandCopied] = useState(false);
   const resourcesQuery = useQuery({
     queryKey: queryKeys.chatEndpoints.resources(endpointId),
     queryFn: () => chatEndpointsApi.listResources(endpointId),
     enabled: endpoint.provider !== "speko",
-    ...(endpoint.provider === "slack" ? liveChatQueryOptions : {}),
+    ...(endpoint.provider === "slack" || endpoint.provider === "telegram" ? liveChatQueryOptions : {}),
   });
   const resourcesView = useQueryView(resourcesQuery);
   const saveResources = useMutation({
@@ -533,30 +561,89 @@ function Settings({
   return (
     <section className="max-w-3xl space-y-7">
       {endpoint.provider === "imessage-photon" && <p className="text-sm text-muted-foreground">{endpoint.photonAllocation === "shared" ? "Shared Photon project · direct messages only. Enroll senders in Photon and link their Messages identities in Access. Groups cannot be enabled." : "Enable each group individually. Agent replies are visible to everyone in that group; only authorized senders can start work."}</p>}
-      {endpoint.provider === "telegram" && (
-        <div className="space-y-2">
-          <h2 className="text-lg font-semibold">Telegram group command</h2>
-          <div className="rounded-lg border border-border p-3 text-sm">
-            <code>
-              /task@
-              {endpoint.botUsername?.replace(/^@/, "") ?? "bot_username"}{" "}
-              &lt;request&gt;
-            </code>
-            <p className="mt-2 text-muted-foreground">
-              Telegram&apos;s default privacy mode does not deliver ordinary
-              mentions to bots. Use this command to start or continue group
-              work, or reply directly to a message from the bot.
-            </p>
+      {endpoint.provider === "telegram" && (() => {
+        const cleanUsername = endpoint.botUsername?.replace(/^@/, "") ?? "bot_username";
+        const dmUrl = telegramBotLink(endpoint.botUsername);
+        const groupCommand = `/task@${cleanUsername} <request>`;
+        return (
+          <div className="space-y-3">
+            <h2 className="text-lg font-semibold">Start a conversation in Telegram</h2>
+            <div className="space-y-3 rounded-lg border border-border p-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-muted-foreground">Direct message link</p>
+                  <a
+                    href={dmUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="break-all font-mono text-sm underline underline-offset-4"
+                  >
+                    {dmUrl}
+                  </a>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    void copyTextToClipboard(dmUrl).then(
+                      () => setTelegramLinkCopied(true),
+                      () => pushToast({ title: "Couldn't copy link", tone: "error" }),
+                    );
+                  }}
+                >
+                  {telegramLinkCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                  {telegramLinkCopied ? "Copied" : "Copy link"}
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-muted-foreground">Group or forum trigger</p>
+                  <code className="font-mono text-sm">{groupCommand}</code>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    void copyTextToClipboard(groupCommand).then(
+                      () => setTelegramCommandCopied(true),
+                      () => pushToast({ title: "Couldn't copy command", tone: "error" }),
+                    );
+                  }}
+                >
+                  {telegramCommandCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                  {telegramCommandCopied ? "Copied" : "Copy command"}
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Telegram&apos;s default privacy mode does not deliver ordinary
+                mentions in groups. Start or continue group work with{" "}
+                <code className="font-mono">/task@{cleanUsername}</code> or reply
+                directly to a bot message.
+                {endpoint.setup?.telegramTransport === "long_polling"
+                  ? " Connected via local long-polling."
+                  : ""}
+              </p>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
       <div className="space-y-2">
-        <h3 className="text-sm font-semibold">{endpoint.provider === "slack" ? "Allowed Channels" : "Destinations"}</h3>
-        {resourcesView.kind === "error" ? <QueryErrorState size="inline" error={resourcesQuery.error} action={endpoint.provider === "slack" ? "load the channels" : "load the destinations"} onRetry={resourcesView.retry} retrying={resourcesView.isFetching} /> : resourcesQuery.isLoading || resourcesView.kind === "reconnecting" ? (
-          <p className="text-sm text-muted-foreground">Loading destinations…</p>
+        <h3 className="text-sm font-semibold">
+          {endpoint.provider === "slack"
+            ? "Allowed Channels"
+            : endpoint.provider === "telegram"
+              ? "Allowed Chats & Groups"
+              : "Destinations"}
+        </h3>
+        {resourcesView.kind === "error" ? <QueryErrorState size="inline" error={resourcesQuery.error} action={endpoint.provider === "slack" ? "load the channels" : endpoint.provider === "telegram" ? "load the chats and groups" : "load the destinations"} onRetry={resourcesView.retry} retrying={resourcesView.isFetching} /> : resourcesQuery.isLoading || resourcesView.kind === "reconnecting" ? (
+          <p className="text-sm text-muted-foreground">
+            {endpoint.provider === "telegram" ? "Loading chats and groups…" : "Loading destinations…"}
+          </p>
         ) : destinationResources.length === 0 && endpoint.provider !== "slack" ? (
           <p className="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
-            No destinations yet.
+            {endpoint.provider === "telegram"
+              ? `Add @${endpoint.botUsername?.replace(/^@/, "") ?? "your_bot"} to a Telegram group or forum to enable it here.`
+              : "No destinations yet."}
           </p>
         ) : (
           <div className={endpoint.provider === "slack" ? "space-y-1" : "divide-y divide-border border-y border-border"}>
@@ -648,7 +735,7 @@ function Settings({
           )}
         </div>
       )}
-      {endpoint.provider === "slack" && <ChatCommunicationInstructions
+      {(endpoint.provider === "slack" || endpoint.provider === "telegram") && <ChatCommunicationInstructions
         key={endpoint.id}
         value={endpoint.communicationInstructions ?? ""}
         onSave={async (communicationInstructions) => {
@@ -656,6 +743,13 @@ function Settings({
           queryClient.setQueryData(queryKeys.chatEndpoints.detail(endpointId), next);
         }}
       />}
+      {endpoint.provider === "telegram" && avatarUrl && (
+        <TelegramAvatarSettings
+          agentName={endpoint.assignedAgentName}
+          botUsername={endpoint.botUsername}
+          avatarUrl={avatarUrl}
+        />
+      )}
       {endpoint.provider === "slack" && <SlackSetupAdvanced label="Slack tools"><SlackToolsSettings companyId={endpoint.companyId} endpointId={endpointId} /></SlackSetupAdvanced>}
     </section>
   );
@@ -749,6 +843,61 @@ function Access({
     <section className="max-w-3xl space-y-7">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-semibold">People</h2>
+        {endpoint.provider === "telegram" && (() => {
+          const cleanUsername = endpoint.botUsername?.replace(/^@/, "") ?? "your_bot";
+          const connectDeepLink = telegramBotLink(endpoint.botUsername, "connect");
+          const inviteText = `Talk to ${endpoint.assignedAgentName} in Telegram: ${connectDeepLink}\nTap Start (or send /connect in a direct message with @${cleanUsername}), then open the bot's private link and sign in to Paperclip to confirm your account. If you're new to the organization, request access for an admin to approve.`;
+          return (
+            <Dialog>
+              <DialogTrigger asChild><Button>Invite people</Button></DialogTrigger>
+              <DialogContent className={ANALYTICS_MASK_CLASS}>
+                <DialogHeader>
+                  <DialogTitle>Invite people to talk to {endpoint.assignedAgentName}</DialogTitle>
+                  <DialogDescription>Share these instructions with someone on Telegram.</DialogDescription>
+                </DialogHeader>
+                <div className="space-y-4 text-sm">
+                  <ol className="list-decimal space-y-3 pl-5">
+                    <li>
+                      Open{" "}
+                      <a
+                        href={connectDeepLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="break-all font-mono underline underline-offset-4"
+                      >
+                        {connectDeepLink}
+                      </a>{" "}
+                      and tap <strong>Start</strong> (or send <code className="font-mono">/connect</code> in a direct message with <code className="font-mono">@{cleanUsername}</code>).
+                    </li>
+                    <li>Open the bot&apos;s private link and sign in to Paperclip to confirm your Telegram account.</li>
+                    <li>If you&apos;re new to this organization, request access and wait for an admin to approve.</li>
+                  </ol>
+                  <p className="text-muted-foreground">The confirmation link is personal and expires after 15 minutes.</p>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <Button variant="ghost" onClick={() => {
+                      void copyTextToClipboard(connectDeepLink).then(
+                        () => setJoinCommandCopied(true),
+                        () => pushToast({ title: "Couldn't copy link", tone: "error" }),
+                      );
+                    }}>
+                      {joinCommandCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                      {joinCommandCopied ? "Copied" : "Copy link"}
+                    </Button>
+                    <Button onClick={() => {
+                      void copyTextToClipboard(inviteText).then(
+                        () => setInviteCopied(true),
+                        () => pushToast({ title: "Couldn't copy invitation", tone: "error" }),
+                      );
+                    }}>
+                      {inviteCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                      {inviteCopied ? "Invitation copied" : "Copy invitation"}
+                    </Button>
+                  </div>
+                </div>
+              </DialogContent>
+            </Dialog>
+          );
+        })()}
         {endpoint.provider === "slack" && <Dialog>
           <DialogTrigger asChild><Button>Invite people</Button></DialogTrigger>
           <DialogContent className={ANALYTICS_MASK_CLASS}>

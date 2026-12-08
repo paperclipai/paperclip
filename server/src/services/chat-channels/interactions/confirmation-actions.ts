@@ -47,9 +47,9 @@ import { projectSafeChatPublication } from "../../chat-publication-projection.js
 
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 
-import type { EndpointRecord } from "../runtime-types.js";
+import type { EndpointRecord, EndpointRow } from "../runtime-types.js";
 import type { ActionEvent } from "chat";
-import { nativeChatConfirmation, nativeChatCheckbox, nativeChatSuggestions } from "../../chat-interaction-publications.js";
+import { nativeChatConfirmation, nativeChatCheckbox, nativeChatSuggestions, publicChatInteractionTaskUrl } from "../../chat-interaction-publications.js";
 type ChatConfirmationInput = {
   record: EndpointRecord;
   event: ChatSdkCallbackEvent<ActionEvent>;
@@ -67,6 +67,7 @@ type ChatConfirmationOptions = {
   isExternalActionAuthorizationChange: (error: unknown) => boolean;
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
+  sendTelegramCallbackAlert?: (endpoint: EndpointRow, event: ChatSdkCallbackEvent<ActionEvent>, text: string) => Promise<void>;
   confirmationResolutionPersistBarrier?: () => Promise<void>;
 };
 export function createChatConfirmationActions(db: Db, options: ChatConfirmationOptions) {
@@ -76,7 +77,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
 
     if (
       (event.provider !== "telegram" && event.provider !== "slack") ||
-      !(nativeChatConfirmation(interaction) || event.provider === "slack" && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
+      !(nativeChatConfirmation(interaction) || (event.provider === "slack" || event.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
     ) {
       return deny(safelyKnown);
     }
@@ -158,7 +159,12 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       const minimum = interaction.payload.minSelected ?? 0;
       const maximum = interaction.payload.maxSelected ?? interaction.payload.options.length;
       if (values.length < minimum || values.length > maximum) {
-        await event.event.thread?.postEphemeral(event.event.user, { markdown: `That selection was not saved. ${minimum === maximum ? `Select exactly ${minimum}` : `Select between ${minimum} and ${maximum}`} checks, then save.` }, { fallbackToDM: false });
+        const notice = `That selection was not saved. ${minimum === maximum ? `Select exactly ${minimum}` : `Select between ${minimum} and ${maximum}`} checks, then save.`;
+        if (event.provider === "telegram" && options.sendTelegramCallbackAlert) {
+          await options.sendTelegramCallbackAlert(record.endpoint, event, notice);
+        } else {
+          await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
+        }
         return;
       }
     }
@@ -169,7 +175,12 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       const values = mappings.length === 1 ? [mappings[0].value] : event.selectionValues;
       if (!values || new Set(values).size !== values.length || values.some(value => !mappings.some(item => item.value === value))) return deny(safelyKnown);
       if (!values.length) {
-        await event.event.thread?.postEphemeral(event.event.user, { markdown: "No tasks were created. Select at least one task, then choose Create selected." }, { fallbackToDM: false });
+        const notice = "No tasks were created. Select at least one task, then choose Create selected.";
+        if (event.provider === "telegram" && options.sendTelegramCallbackAlert) {
+          await options.sendTelegramCallbackAlert(record.endpoint, event, notice);
+        } else {
+          await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
+        }
         return;
       }
       selectedClientKeys = values.map(value => mappings.find(item => item.value === value)!.optionId);
@@ -388,7 +399,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
     if (
       !interaction ||
       (interaction.kind !== "request_confirmation" && interaction.kind !== "request_checkbox_confirmation" && interaction.kind !== "suggest_tasks" && interaction.kind !== "connection_intent") ||
-      !(nativeChatConfirmation(interaction) || endpoint.provider === "slack" && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
+      !(nativeChatConfirmation(interaction) || (endpoint.provider === "slack" || endpoint.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
     ) {
       await db
         .update(chatActions)
@@ -543,7 +554,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
             eq(chatActions.companyId, issue.companyId),
             eq(chatActions.endpointId, action.endpointId),
             eq(chatActions.conversationId, conversation.id),
-            eq(chatActions.kind, "confirmation_response"),
+            inArray(chatActions.kind, ["confirmation_response", "telegram_card_control"]),
             inArray(chatActions.status, ["issued", "processing"]),
             ne(chatActions.id, action.id),
             eq(
@@ -572,7 +583,18 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
                 title: chatInteractionPresentation(interaction).title,
                 body: interaction.kind === "request_checkbox_confirmation" && interaction.status === "accepted"
                   ? `Saved checks: ${interaction.payload.options.filter(option => interaction.result?.selectedOptionIds?.includes(option.id)).map(option => option.label).join("; ") || "none selected"}`
-                  : resolutionLabel,
+                  : interaction.kind === "suggest_tasks"
+                    ? (interaction.status === "rejected"
+                        ? "Dismissed — no tasks created."
+                        : (interaction.result?.createdTasks ?? []).map((task) => {
+                            const url = publicChatInteractionTaskUrl(task.issueId);
+                            return `Created: ${task.identifier ?? "Task"} — ${task.title}${url ? `\n${url}` : ""}`;
+                          }).join("\n\n") || resolutionLabel)
+                    : interaction.kind === "connection_intent"
+                      ? (interaction.status === "accepted"
+                          ? `Connected: ${interaction.payload.serviceName}`
+                          : `Declined: ${interaction.payload.serviceName}. No access was granted.`)
+                      : resolutionLabel,
                 actions: [],
               },
             },

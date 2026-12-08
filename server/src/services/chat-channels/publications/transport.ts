@@ -1,4 +1,5 @@
 import { slackPublicationCard } from "../slack/cards.js";
+import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
 import { createOutboundAttachments } from "../outbound-attachments.js";
@@ -121,6 +122,7 @@ function safeCardForPublication(
   provider: ChatProvider,
 ) {
   if (provider === "slack") return slackPublicationCard(payload);
+  if (provider === "telegram") return telegramPublicationCard(payload);
   if (!payload.card) return null;
   const children = [];
   if (payload.card.body) children.push(CardText(payload.card.body));

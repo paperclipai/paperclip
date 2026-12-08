@@ -1,5 +1,6 @@
 import { slackMessageMeetsMentionRequirement } from "../slack/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
+import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
@@ -117,7 +118,11 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         !staleActivation;
       if (
         endpointAccepting &&
-        leasedChatProvider(endpoint.provider) &&
+        (leasedChatProvider(endpoint.provider) ||
+          isLeasedChatEndpoint({
+            provider: endpoint.provider,
+            setup: currentEndpoint.setup,
+          })) &&
         runtimeContext &&
         !admittedDeliveryId
       ) {

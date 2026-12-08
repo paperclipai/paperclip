@@ -1,7 +1,7 @@
-import { and, eq, gt, inArray, ne, or } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import { chatEndpoints, chatEndpointLeases, toolConnections, type Db } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
-import { RECEIVER_LEASE_KEYS, receiverLeaseKey } from "./receiver-policy.js";
+import { receiverLeaseKey } from "./receiver-policy.js";
 import type { ReceiverScope } from "./receiver-work-notifications.js";
 
 export type ReceiverDeadline = { id: string; companyId: string; connectionId: string; dueAt: number | null };
@@ -18,7 +18,13 @@ export function chatReceiverSchedule(db: Db, receiver: {
       const rows = await db.select({ id: chatEndpoints.id, companyId: chatEndpoints.companyId, connectionId: chatEndpoints.connectionId })
         .from(chatEndpoints).innerJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId), eq(toolConnections.companyId, chatEndpoints.companyId)))
         .where(and(
-          inArray(chatEndpoints.provider, Object.keys(RECEIVER_LEASE_KEYS) as ChatProvider[]),
+          or(
+            inArray(chatEndpoints.provider, ["discord", "imessage-photon"] as ChatProvider[]),
+            and(
+              eq(chatEndpoints.provider, "telegram"),
+              sql`${chatEndpoints.setup}->>'telegramTransport' = 'long_polling'`,
+            ),
+          ),
           inArray(chatEndpoints.status, ["verifying", "active", "attention"]),
           eq(toolConnections.status, "active"), eq(toolConnections.enabled, true),
           or(ne(chatEndpoints.status, "attention"), ne(toolConnections.healthStatus, "failed")),

@@ -7,7 +7,7 @@ import { currentSlackFormOwnerBinding, withSlackFormSubmissionEvidence } from ".
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
 import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
-import { leasedChatProvider } from "./chat-channels/runtime/receiver-policy.js";
+import { isLeasedChatEndpoint, leasedChatProvider } from "./chat-channels/runtime/receiver-policy.js";
 import { chatReceiverSchedule } from "./chat-channels/runtime/receiver-schedule.js";
 import { registerChatReceiverWork } from "./chat-channels/runtime/receiver-work.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -99,6 +99,7 @@ import { createChatActivity } from "./chat-channels/activity.js";
 
 import { createProviderEffects, type ProviderEffectTarget } from "./chat-channels/provider-effects.js";
 import { createTelegramCallbackNoticeAuthority } from "./chat-channels/telegram/callback-notices.js";
+import { createTelegramInteractions } from "./chat-channels/telegram/interactions.js";
 import { createOutboundAttachments } from "./chat-channels/outbound-attachments.js";
 export { hydrateOutboundAttachment } from "./chat-channels/outbound-attachments.js";
 
@@ -807,14 +808,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       )
       .then((rows) => rows[0]);
     if (
-      (leasedChatProvider(endpoint.provider) && endpoint.status === "attention" && connection?.healthStatus === "failed") ||
+      (isLeasedChatEndpoint(endpoint) && endpoint.status === "attention" && connection?.healthStatus === "failed") ||
       credentialFingerprint(connection?.refs ?? []) !== context.credentialFingerprint
     ) {
       return null;
     }
     const runtimeContext = context as RuntimeContext;
     if (
-      leasedChatProvider(endpoint.provider) &&
+      isLeasedChatEndpoint(endpoint) &&
       runtimeContext.discordGatewayOwned === true &&
       runtimeContext.endpointRuntime !== undefined &&
       !discordGatewayRuntimeIsCurrent(endpointId, runtimeContext)
@@ -831,19 +832,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   ) {
     const record = await endpointRecord(endpointId);
     if (
-      record && leasedChatProvider(record.endpoint.provider) &&
+      record && isLeasedChatEndpoint(record.endpoint) &&
       !(await ensureDiscordGatewayRuntimeIsCurrent(endpointId, context))
     ) {
       return null;
     }
     return record &&
-      !(leasedChatProvider(record.endpoint.provider) && record.endpoint.status === "attention" && record.connectionHealthStatus === "failed") &&
+      !(isLeasedChatEndpoint(record.endpoint) && record.endpoint.status === "attention" && record.connectionHealthStatus === "failed") &&
       allowedStatuses.includes(record.endpoint.status) &&
       runtimeGeneration(record.endpoint.setup) === context.generation &&
       credentialFingerprint(record.credentialSecretRefs) ===
         context.credentialFingerprint &&
       runtime.get(endpointId) === context.endpointRuntime &&
-      (!leasedChatProvider(record.endpoint.provider) ||
+      (!isLeasedChatEndpoint(record.endpoint) ||
         discordGatewayRuntimeIsCurrent(endpointId, context))
       ? record
       : null;
@@ -918,7 +919,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     sponsorAllowsGuest, latestSlackDmControlThreadId, scheduleMessageProcessing, processSlackTaskStart,
     get deferWebhookProcessing() { return options.deferWebhookProcessing; },
   });
-  const { handleTelegramSlashCommand } = createTelegramCommands({ runtime, runtimeFor, handleSdkMessage });
+  const { handleTelegramSlashCommand } = createTelegramCommands(db, {
+    runtime,
+    runtimeFor,
+    handleSdkMessage,
+    stageProviderEffect,
+    scheduleProviderEffect,
+    ensurePrincipal,
+    runtimeCallbackEndpoint,
+    getPublicBaseUrl,
+  });
   const { registerWebhookRecoveryWork, stageGitHubWebhookIngress, githubIngressAcceptedResponse, processGitHubWebhookIngress, processFailedGitHubWebhookDeliveries, processPendingGitHubWebhookIngress } = createGitHubWebhookIngress(db, { endpointRecord, runtimeContextForRecord, resolveCredentialRefs, runtimeGeneration, credentialFingerprint, getWebhookPublicBaseUrl, redactError, handleWebhook, runtimeCallbackEndpoint, fetchImpl, persistence, withCredentialMutationLease, isShuttingDown: () => shuttingDown, get githubWebhookReplayBarrier() { return options.githubWebhookReplayBarrier; }, supportedWebhookEvents: SUPPORTED_GITHUB_WEBHOOK_EVENTS });
   const { stageSlackSessionStop, processSlackSessionStop, processPendingSlackSessionStops, handleSlackSessionStopPayload } = createSlackSessionStop(db, { scheduleMessageProcessing, get deferWebhookProcessing() { return options.deferWebhookProcessing; }, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, nonDirectDestinationAllowed, stageAuthorizedTaskControlPublication, getPublicBaseUrl, get heartbeat() { return options.heartbeat; }, redactError });
   const { stageTelegramMaintenance, processTelegramMaintenance, processPendingTelegramMaintenance, processPendingTelegramActions, processTelegramSubscriptionDiscovery, scheduleTelegramSubscriptionDiscovery, hasPendingTelegramSubscriptionDiscovery, hasTelegramStopSubscription, recordTelegramStopSubscription } = createTelegramMaintenance(db, { endpointRecord, runtimeContextForRecord, withCredentialMutationLease, resolveCredentials, clearCredentials, runtimeCallbackEndpoint, getWebhookPublicBaseUrl, fetchImpl, runtimeGeneration, credentialFingerprint, redactError, credentialCheckTimeoutMs: PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS });
@@ -959,7 +969,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         record.endpoint.status === "archived" ||
         record.endpoint.status === "paused" ||
         record.endpoint.status === "draft" ||
-        (leasedChatProvider(record.endpoint.provider) && record.endpoint.status === "attention" && record.connectionHealthStatus === "failed")
+        (isLeasedChatEndpoint(record.endpoint) && record.endpoint.status === "attention" && record.connectionHealthStatus === "failed")
       ) {
         throw conflict("Chat endpoint runtime is not available in this state", {
           code: "chat_endpoint_runtime_unavailable",
@@ -977,7 +987,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       if (
         current &&
         runtimeVersions.get(endpoint.id) === context.version &&
-        (!leasedChatProvider(record.endpoint.provider) ||
+        (!isLeasedChatEndpoint(record.endpoint) ||
           optionsForRuntime.requireDiscordOwnership !== true ||
           currentOwnsDiscordGateway)
       )
@@ -1033,7 +1043,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       };
       const promise = (async () => {
         const discordOwnership =
-          leasedChatProvider(record.endpoint.provider)
+          isLeasedChatEndpoint(record.endpoint)
             ? await acquireDiscordGatewayOwnership(
                 record.endpoint,
                 context,
@@ -1041,7 +1051,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               )
             : null;
         if (
-          leasedChatProvider(record.endpoint.provider) &&
+          isLeasedChatEndpoint(record.endpoint) &&
           !discordOwnership &&
           optionsForRuntime.requireDiscordOwnership === true
         ) {
@@ -1104,6 +1114,58 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               onTelegramGenerationStopped:
                 record.endpoint.provider === "telegram"
                   ? (event) => handleTelegramGenerationStopped(event, context)
+                  : undefined,
+              onTelegramAssertOwned:
+                record.endpoint.provider === "telegram" &&
+                record.endpoint.setup.telegramTransport === "long_polling"
+                  ? () => ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context)
+                  : undefined,
+              onTelegramPolledUpdate:
+                record.endpoint.provider === "telegram" &&
+                record.endpoint.setup.telegramTransport === "long_polling"
+                  ? async (update) => {
+                      const currentRuntime = runtime.get(record.endpoint.id);
+                      if (!currentRuntime || currentRuntime !== context.endpointRuntime) return false;
+                      if (!(await ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context))) return false;
+                      const request = new Request(
+                        `https://telegram-polling.local/api/chat-webhooks/${encodeURIComponent(record.endpoint.publicId)}/telegram`,
+                        {
+                          method: "POST",
+                          headers: {
+                            "content-type": "application/json",
+                            "x-telegram-bot-api-secret-token": credentials.webhookSecret,
+                          },
+                          body: JSON.stringify(update),
+                        },
+                      );
+                      const response = await currentRuntime.handleWebhook(
+                        request,
+                        undefined,
+                        undefined,
+                        Date.now(),
+                      );
+                      if (!response.ok) return false;
+                      if (currentRuntime.acceptsProviderScope(update)) {
+                        const effects = parseChatProviderLifecycle({
+                          provider: "telegram",
+                          headers: request.headers,
+                          payload: update,
+                          botExternalId: record.endpoint.botExternalId,
+                        });
+                        await applyProviderLifecycleEffects(record.endpoint, effects, context);
+                      }
+                      const lifecycle = telegramLifecycleEventFromPayload(update);
+                      if (lifecycle) {
+                        await recordLifecycleDelivery(
+                          {
+                            endpointId: record.endpoint.id,
+                            ...lifecycle,
+                          },
+                          context,
+                        );
+                      }
+                      return true;
+                    }
                   : undefined,
               onReaction:
                 record.endpoint.capabilities.reactions === true
@@ -1226,7 +1288,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       )
       .where(
         and(
-          inArray(chatEndpoints.provider, ["discord", "imessage-photon"]),
+          or(
+            inArray(chatEndpoints.provider, ["discord", "imessage-photon"]),
+            and(
+              eq(chatEndpoints.provider, "telegram"),
+              sql`${chatEndpoints.setup}->>'telegramTransport' = 'long_polling'`,
+            ),
+          ),
           inArray(chatEndpoints.status, ["verifying", "active", "attention"]),
           eq(toolConnections.status, "active"),
           eq(toolConnections.enabled, true),
@@ -2718,6 +2786,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         messageAdmissionBarrier: () => options.discordGatewayMessageAdmissionBarrier?.(),
       },
     ))) return;
+    if (event.provider === "telegram" && runtimeContext) {
+      const record = await runtimeCallbackRecord(event.endpointId, runtimeContext, ["active"]);
+      if (
+        record &&
+        (await telegramInteractions.tryHandleTelegramReplyInteraction({
+          endpoint: record.endpoint,
+          event,
+          runtimeContext,
+        }))
+      ) {
+        return;
+      }
+    }
     return receiveSdkMessages(event, runtimeContext, messageOptions);
   }
   async function handleMessageUpdated(...args: Parameters<ReturnType<typeof createChatMessageLifecycle>["handleMessageUpdated"]>) {
@@ -3093,6 +3174,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     }
     if (slackCallbackInspection && response.ok) {
       await recordSlackWebhookCallback(endpoint, request, slackCallbackInspection, runtimeContext);
+    }
+    if (provider === "telegram" && response.ok && !endpoint.setup.webhookVerifiedAt) {
+      const verifiedAt = new Date();
+      await db
+        .update(chatEndpoints)
+        .set({
+          setup: {
+            ...endpoint.setup,
+            webhookVerifiedAt: verifiedAt.toISOString(),
+            telegramTransport: endpoint.setup.telegramTransport ?? "webhook",
+          } as InternalSetupState,
+          updatedAt: verifiedAt,
+        })
+        .where(
+          and(
+            eq(chatEndpoints.id, endpoint.id),
+            sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
+          ),
+        )
+        .catch(() => undefined);
     }
     if (response.ok) {
       const lifecycle = githubInspection
@@ -3549,9 +3650,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     preparePublications: (scope, canContinue) => processPendingPublications(25, { maintenance: false, scope, canContinue }),
     redactError, CONFIRMATION_WAKEUP_RETRY_BACKOFF_MS, get heartbeat() { return options.heartbeat; },
   });
+  const telegramInteractions = createTelegramInteractions(db, {
+    persistence,
+    runtimeFor,
+    ensurePrincipal,
+    nonDirectDestinationAllowed,
+    requireCurrentExternalActionAuthorization,
+    isExternalActionAuthorizationChange,
+    stageProviderEffect,
+    scheduleProviderEffect,
+    questionResponses,
+    scheduleMessageProcessing,
+    processPendingPublications,
+  });
   const { handleAction, handleModalSubmit, reconcileTerminalConfirmationActions, registerTerminalConfirmationWork } = createChatInteractionCallbacks(db, {
     withCredentialMutationLease,
     heartbeat: options.heartbeat,
+    telegramInteractions,
     CAPABILITIES, MAX_ERROR_TEXT, actionThreadMatchesConversation, nonDirectDestinationAllowed, sameTeamsThreadIdentity,
     ensurePrincipal, endpointRecord, runtimeCallbackRecord, runtimeCallbackEndpoint,
     requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange,

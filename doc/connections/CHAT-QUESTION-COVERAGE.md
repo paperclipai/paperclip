@@ -20,7 +20,7 @@ its existing implementation is broken.
 | GitHub | Not yet indexed | Audit all applicable question paths, including comment replies and authenticated handoffs; no qualification claim here. |
 | Discord | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
 | Microsoft Teams | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
-| Telegram | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
+| Telegram | [Local Postgres candidate (live Desktop E2E pending)](./telegram-setup.md#two-way-questions-and-approvals-q01q11) | Q01–Q11 implemented and verified against embedded PostgreSQL (`telegram-parity-and-questions.integration.test.ts`); live Telegram Desktop visual/experience campaign pending QA account sign-in. |
 | Speko | Not yet indexed | Establish applicable conversational paths and equivalents for controls; no qualification claim here. |
 | AgentMail | Not yet indexed | Include email reply and authenticated handoff behavior; no qualification claim here. |
 | iMessage Photon | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
