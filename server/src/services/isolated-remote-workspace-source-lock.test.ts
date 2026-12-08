@@ -73,7 +73,7 @@ describePostgres("workspace source ownership during preparation", () => {
         withIndependentWorkspaceSourceLocks(db, { companyId, issueIds: [issueId] }, async () =>
           withWorkspaceSourceLocks(db, { companyId, projectIds: [projectId] }, async () => "acquired"),
           false, { waitMs: 300 }).then(value => ({ value }), error => ({ error })),
-        delay(4000).then(() => ({ timedOut: true as const })),
+        delay(4000).then(() => ({ timedOut: true as const })), // test-budget:allow-sleep: failsafe deadline for the waitMs:300 bounded lock probe; resolves only if the call wedges
       ]);
       expect(outcome).toHaveProperty("error");
       expect((outcome as { error: unknown }).error).toBeInstanceOf(IsolatedRepositorySourceBusy);
