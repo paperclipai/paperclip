@@ -65,6 +65,20 @@ export function claudePaperclipPermissionRules(
   return [...new Set(names)].sort();
 }
 
+const CLAUDE_TASK_CONTROL_TOOLS = ["paperclip_finish", "paperclip_block", "read_current_wake_comments", "request_human_input"];
+
+export function claudePreconfiguredBridgeAllowedTools(
+  serverName: string,
+  tools: readonly string[],
+  mode: NativeAcpxPermissionMode,
+): string[] {
+  if (mode === "approve-all") return [`mcp__${serverName}__*`];
+  const modeRules = claudePaperclipPermissionRules(tools.map((name) => ({ name })), mode)
+    .map((rule) => rule.slice("mcp__paperclip__".length));
+  return [...new Set([...CLAUDE_TASK_CONTROL_TOOLS, ...modeRules])].sort()
+    .map((name) => `mcp__${serverName}__${name}`);
+}
+
 export interface AcpxPermissionRequestLike {
   inferredKind?: unknown;
   raw?: unknown;

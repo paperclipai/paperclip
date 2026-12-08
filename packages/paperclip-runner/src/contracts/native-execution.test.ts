@@ -116,10 +116,13 @@ describe("NativeExecutionInputV1", () => {
       expect(() => parseNativeExecutionInput({ ...preconfigured, executionMode: "plan",
         provider: { kind: "acpx", agent, permissionMode: "approve-all" } })).toThrow("preconfigured ACPX read-only execution is not supported");
     }
-    for (const permissionMode of ["approve-reads", "approve-paperclip", "deny-all"]) {
-      expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "acpx", agent: "codex", permissionMode } })).toThrow("requires ACPX approve-all");
+    const { permissionPolicy: _policy, qualificationStatus: _status, ...claudeProfile } = QUALIFIED_ACPX_PROFILES.claude;
+    for (const permissionMode of ["approve-all", "approve-reads", "approve-paperclip", "deny-all"]) {
+      const provider = { kind: "acpx", agent: "claude", model: "claude-sonnet-5", permissionMode, profile: claudeProfile };
+      expect(parseNativeExecutionInput({ ...preconfigured, session: { ...preconfigured.session, driverKind: "acpx_runtime" }, provider }))
+        .toMatchObject({ homeMode: "preconfigured", provider: { kind: "acpx", agent: "claude", permissionMode } });
+      expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "acpx", agent: "codex", permissionMode } })).toThrow("cannot protect Runner state");
     }
-    expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "acpx", agent: "codex", permissionMode: "approve-all" } })).toThrow("cannot protect Runner state");
     expect(buildNativeModelEnvelope(parseNativeExecutionInput(preconfigured)).schema).toBe("paperclip.native-model-envelope.v3");
     expect(() => parseNativeExecutionInput({ ...preconfigured, homeMode: "other" })).toThrow("homeMode");
     expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "opencode", model: "provider/model", permissionMode: "allow" } })).toThrow("supports native Codex");

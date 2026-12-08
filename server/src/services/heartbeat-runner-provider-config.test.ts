@@ -48,10 +48,13 @@ describe("Paperclip Runner native provider configuration", () => {
       adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-6.1-sol", homeMode: "preconfigured" },
     })).toThrow("cannot protect Runner state");
   });
-  it.each(["approve-reads", "approve-paperclip", "deny-all"])("rejects unqualified preconfigured Runner policy %s before launch", acpxPermissionMode => {
+  it.each(["approve-reads", "approve-paperclip", "deny-all"])("admits preconfigured ACPX Claude with Runner policy %s", acpxPermissionMode => {
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: "acpx_runtime",
+      adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5", homeMode: "preconfigured", acpxPermissionMode },
+    })).toMatchObject({ homeMode: "preconfigured", acpxPermissionMode });
     expect(() => resolvePaperclipRunnerNativeProviderInput({ backend: "acpx_runtime",
       adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-6.1-sol", homeMode: "preconfigured", acpxPermissionMode },
-    })).toThrow("currently requires ACPX approve-all");
+    })).toThrow("cannot protect Runner state");
   });
   it("limits the initial mode to qualified native Codex and ACPX Claude providers", () => {
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server",
