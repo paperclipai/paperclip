@@ -1510,6 +1510,7 @@ function OnboardingWizardInner({
         !disabledTypes.has(a.type) &&
         isVisualAdapterChoice(a.type)
       )
+      .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }))
       // The same creation policy the Add agent picker uses. Recommended
       // harnesses are what the step has always offered; the advanced ones must
       // not appear where the deployment policy would refuse the hire.
@@ -1517,8 +1518,7 @@ function OnboardingWizardInner({
         cloud: Boolean(cloudInstance),
         harnessPolicy,
         nativeRunnerEnabled: false,
-      }))
-      .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }));
+      }));
 
     return {
       recommendedAdapters: all.filter((a) => a.recommended),
