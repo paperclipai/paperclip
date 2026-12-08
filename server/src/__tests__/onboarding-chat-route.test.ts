@@ -1,3 +1,4 @@
+import { readOnboardingWelcomeAnswer } from "../services/onboarding-interview.js";
 import * as interviewSearch from "../services/work-interview-search.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import request from "supertest";
@@ -188,7 +189,10 @@ describeEmbeddedPostgres("onboarding chat", () => {
       await interactions.answerQuestions(chat, welcome!.id, { answers }, { userId });
       const delivery = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn().mockResolvedValue(null) } as never });
       await delivery.deliver(welcome!.id);
-      await delivery.deliver(welcome!.id);
+      expect(search).not.toHaveBeenCalled();
+      const scope = { companyId: chat.companyId, agentId: chat.conversationAgentId, issueId: chat.id, interactionId: welcome!.id };
+      await readOnboardingWelcomeAnswer(ctx.db, scope);
+      await readOnboardingWelcomeAnswer(ctx.db, scope);
       const cards = await interactions.listForIssue(chat.id);
       expect(cards).toHaveLength(1);
       expect(search).toHaveBeenCalledTimes(choice === "interview" ? 1 : 0);
@@ -217,6 +221,9 @@ describeEmbeddedPostgres("onboarding chat", () => {
       await interactions.answerQuestions(chat, card!.id, choice, { userId });
       const wakeup = vi.fn().mockResolvedValue(null);
       await questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup } as never }).deliver(card!.id);
+      expect(search).not.toHaveBeenCalled();
+      await readOnboardingWelcomeAnswer(ctx.db, { companyId: chat.companyId, agentId: chat.conversationAgentId,
+        issueId: chat.id, interactionId: card!.id });
       const [answered] = await interactions.listForIssue(chat.id);
       expect(answered).toMatchObject({ result: { workLookup: { sources: null, name: "Owner", domain: "example.test" } } });
       expect(wakeup).toHaveBeenCalledOnce();
