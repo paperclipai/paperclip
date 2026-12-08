@@ -165,7 +165,6 @@ describe("optimistic task Retry", () => {
     expect(container.querySelector('[data-testid="task-execution-waiting"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
 
-    // Once the question clears and the underlying failure surfaces, Retry renders normally.
     await act(async () => root.render(
       <ExecutionBlockerNotice
         presentation={{ ...questionWait, responsibility: "system", state: "failed", userAction: null, canRetry: true }}

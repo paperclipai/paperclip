@@ -60,7 +60,6 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
   const seconds = Math.max(0, Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000));
   const retryIn = `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…`;
-  // Pending questions already render their card directly above the composer.
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
     // Saved-work recovery is what the task waits for, so name it over the
@@ -113,9 +112,8 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
         resuming: "Starting your Retry…", confirm: "Confirm it stopped" }} />;
   }
   // Other person-owned decisions have their own card on the task (approval,
-  // question, project access, ...). A budget hold has none, so name it here and
-  // keep the failure visible. The saved attempt starts by itself once the
-  // budget allows.
+  // project access, ...). A budget hold has none, so name it here and keep the
+  // failure visible. The saved attempt starts by itself once the budget allows.
   if (!optimistic && presentation && isBudgetWait(presentation)) return (
     <div className={cn("pt-4", className)}>
       <div role="status" aria-label="Task status" data-testid="task-execution-waiting"
