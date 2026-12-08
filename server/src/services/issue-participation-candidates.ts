@@ -265,13 +265,15 @@ export async function selectParticipationCandidates(
           AND ${issues.assigneeUserId} = ${touchedByUserId}
         UNION ALL
         SELECT CASE
-          WHEN length(${activityLog.entityId}) = 36
-            AND lower(${activityLog.entityId}) = ${activityLog.entityId}
-            AND pg_input_is_valid(${activityLog.entityId}, 'uuid')
-          THEN ${activityLog.entityId}::uuid
+          WHEN length(al.entity_id) = 36
+            AND al.entity_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN al.entity_id::uuid
         END AS id
-        FROM ${activityLog}
-        WHERE ${userParticipationActivityCondition(companyId, touchedByUserId)}
+        FROM (
+          SELECT DISTINCT ${activityLog.entityId} AS entity_id
+          FROM ${activityLog}
+          WHERE ${userParticipationActivityCondition(companyId, touchedByUserId)}
+        ) al
         UNION ALL
         SELECT i.id AS id
         FROM ${issueThreadInteractions}
