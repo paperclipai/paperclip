@@ -50,3 +50,10 @@ it.each([false, true])("keeps certificate-trust names allowed before sandbox val
   ]));
   expect(names).not.toContain("OPENAI_API_KEY");
 });
+
+it.each([false, true])("keeps network proxy names allowed before sandbox values exist (identity %s)", (identity) => {
+  const names = codexShellEnvironmentKeys({}, {}, identity);
+  expect(names).toEqual(expect.arrayContaining([
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+  ]));
+});
