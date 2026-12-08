@@ -63,6 +63,7 @@ export function TrustPresetSection({
   layout = "select",
   aside,
   requireBoundaryBeforeCommit = false,
+  onLowTrustDraftChange,
 }: {
   permissions: Partial<AgentPermissions> | null | undefined;
   onChange: (permissions: Partial<AgentPermissions>) => void;
@@ -76,8 +77,8 @@ export function TrustPresetSection({
   /** "cards" shows the presets as selectable cards beside `aside` (the agent page). */
   layout?: "select" | "cards";
   aside?: ReactNode;
-  /** Hold unscoped low-trust selections locally until a concrete boundary is chosen. */
   requireBoundaryBeforeCommit?: boolean;
+  onLowTrustDraftChange?: (active: boolean) => void;
 }) {
   const [policyOpen, setPolicyOpen] = useState(false);
   const [pendingLowTrust, setPendingLowTrust] = useState(false);
@@ -105,16 +106,22 @@ export function TrustPresetSection({
   );
 
   useEffect(() => {
-    if (boundaryTarget) {
-      setTargetType(boundaryTarget.type);
-    } else if (projectCandidates.length === 0 && issueCandidates.length > 0 && targetType === "project") {
-      setTargetType("root_issue");
+    if (boundaryTarget) setTargetType(boundaryTarget.type);
+  }, [boundaryTarget?.type]);
+
+  useEffect(() => {
+    if (!boundaryTarget && projectCandidates.length === 0 && issueCandidates.length > 0) {
+      setTargetType((current) => (current === "project" ? "root_issue" : current));
     }
-  }, [boundaryTarget?.type, projectCandidates.length, issueCandidates.length, targetType]);
+  }, [boundaryTarget, projectCandidates.length, issueCandidates.length]);
 
   useEffect(() => {
     if (persistedPreset === "low_trust_review") setPendingLowTrust(false);
   }, [persistedPreset]);
+
+  useEffect(() => {
+    onLowTrustDraftChange?.(draftAwaitingBoundary);
+  }, [draftAwaitingBoundary, onLowTrustDraftChange]);
 
   function handlePresetChange(value: string) {
     const nextPreset: TrustPreset = value === "low_trust_review" ? "low_trust_review" : "standard";

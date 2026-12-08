@@ -789,4 +789,21 @@ describe("missing low-trust boundary setup failure", () => {
     expect(presentation?.retryWait?.message).toMatch(/low-trust review/i);
     expect(presentation?.retryWait?.message).toMatch(/boundary|Standard/i);
   });
+
+  it("preserves pending Retry working state after a missing-boundary failure", () => {
+    const now = Date.parse("2026-12-08T20:15:00Z");
+    const presentation = projectTaskInterruption(issue, {
+      run: {
+        ...run,
+        status: "failed",
+        errorCode: "missing_low_trust_boundary_scope",
+        error: "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+      },
+      agent,
+      wait: { id: "retry-1", requestedAt: new Date(now - 2_000), sourceRunId: run.id },
+      paused: false,
+      approval: false,
+    }, now);
+    expect(presentation).toMatchObject({ state: "working", canRetry: false });
+  });
 });

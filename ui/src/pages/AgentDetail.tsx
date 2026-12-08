@@ -1673,7 +1673,11 @@ export function ConfigurationTab({
     enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse"].includes(catalogProvider ?? ""),
   });
 
-  const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
+  const [lowTrustDraft, setLowTrustDraft] = useState(false);
+  useEffect(() => {
+    setLowTrustDraft(false);
+  }, [agent.id]);
+  const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review" || lowTrustDraft;
 
   const { data: boundaryProjects, isLoading: boundaryProjectsLoading } = useQuery({
     ...companyProjectsQuery(companyId ?? ""),
@@ -1780,6 +1784,7 @@ export function ConfigurationTab({
       {content === "permissions" ? <TrustPresetSection
         layout="cards"
         requireBoundaryBeforeCommit
+        onLowTrustDraftChange={setLowTrustDraft}
         aside={companyId ? <AgentAllowedConnectors agentId={agent.id} companyId={companyId} /> : null}
         projectAccessEditor={<AgentProjectAccessSettings agent={agent} />}
         permissions={agent.permissions}
