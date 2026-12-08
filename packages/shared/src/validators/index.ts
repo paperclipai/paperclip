@@ -659,6 +659,18 @@ export {
 } from "./goal.js";
 
 export {
+  AGENT_GROUP_DESCRIPTION_MAX_LENGTH,
+  AGENT_GROUP_MEMBER_LIMIT,
+  AGENT_GROUP_NAME_MAX_LENGTH,
+  createAgentGroupSchema,
+  replaceAgentGroupMembersSchema,
+  updateAgentGroupSchema,
+  type CreateAgentGroup,
+  type ReplaceAgentGroupMembers,
+  type UpdateAgentGroup,
+} from "./agent-group.js";
+
+export {
   createResponsibilitySchema,
   proposeResponsibilitySchema,
   updateResponsibilitySchema,

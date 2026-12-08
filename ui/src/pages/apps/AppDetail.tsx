@@ -63,6 +63,7 @@ import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import { IdentitiesSection } from "./app-detail/IdentitiesSection";
 import { PermissionsPanel } from "./app-detail/PermissionsPanel";
 import { AgentConnectionAccess } from "./app-detail/AgentConnectionAccess";
+import { AgentGroupsSection } from "./app-detail/AgentGroupsSection";
 import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
@@ -1233,6 +1234,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                   queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
                 }}
               />
+              {connection.connectionPurpose === "tool" && <AgentGroupsSection connection={connection} />}
               {managesRemoteMcpAccess && isRemoteMcpConnectorId(connection.config?.sourceTemplateKey) && <RemoteMcpManagement
                 providerName={baseAppName} canReconnect={canReconnect} canDisconnect={grantsQuery.data?.capabilities.canConfigure === true}
                 busy={disconnectRemote.isPending}

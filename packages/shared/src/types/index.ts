@@ -919,6 +919,8 @@ export type {
   IssueTreePreviewWarning,
 } from "./issue-tree-control.js";
 export type { Goal } from "./goal.js";
+export { AGENT_GROUP_CONNECTION_IDENTITIES } from "./agent-group.js";
+export type { AgentGroup, AgentGroupConnection, AgentGroupConnectionIdentity } from "./agent-group.js";
 export type {
   Responsibility,
   ResponsibilityLink,

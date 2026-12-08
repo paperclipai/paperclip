@@ -161,6 +161,9 @@ import {
   moveFolderSchema,
   updateFolderSchema,
   // Goal
+  createAgentGroupSchema,
+  replaceAgentGroupMembersSchema,
+  updateAgentGroupSchema,
   createGoalSchema,
   updateGoalSchema,
   // Secret
@@ -1705,6 +1708,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
 ]);
 
 const CREATED_OPERATIONS = new Set([
+  "POST /api/companies/{companyId}/agent-groups",
   "POST /api/companies/{companyId}/agent-setup-progress",
   "POST /api/adapters/install",
   "POST /api/companies/{companyId}/agent-hires",
@@ -5936,6 +5940,94 @@ registry.registerPath({
   summary: "Delete a goal",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+// ─── Agent groups ────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/agent-groups",
+  tags: ["agent-groups"],
+  summary: "List agent groups in a company",
+  description: "Board only. Each group lists its agents, the connections assigned to it, and the agents that do not have access yet.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/agent-groups",
+  tags: ["agent-groups"],
+  summary: "Create an agent group",
+  description: "Board only. A company owner or admin creates the group.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(createAgentGroupSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agent-groups/{groupId}",
+  tags: ["agent-groups"],
+  summary: "Get an agent group",
+  request: { params: z.object({ groupId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/agent-groups/{groupId}",
+  tags: ["agent-groups"],
+  summary: "Rename or describe an agent group",
+  request: {
+    params: z.object({ groupId: z.string() }),
+    body: jsonBody(updateAgentGroupSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agent-groups/{groupId}/members",
+  tags: ["agent-groups"],
+  summary: "Replace the agents of an agent group",
+  description: "An agent that joins the group gets the group's connections. An agent that leaves loses the access that the group gave it.",
+  request: {
+    params: z.object({ groupId: z.string() }),
+    body: jsonBody(replaceAgentGroupMembersSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agent-groups/{groupId}/connections/{connectionId}",
+  tags: ["agent-groups"],
+  summary: "Assign a connection to an agent group",
+  description: "Every agent of the group gets the connection. A connection with a dedicated account shares that account with the group. Other connections become available to the group's agents.",
+  request: { params: z.object({ groupId: z.string(), connectionId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/agent-groups/{groupId}/connections/{connectionId}",
+  tags: ["agent-groups"],
+  summary: "Remove a connection from an agent group",
+  description: "The group's agents lose the access that the group gave them. Access that a person gave to one agent stays.",
+  request: { params: z.object({ groupId: z.string(), connectionId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/agent-groups/{groupId}",
+  tags: ["agent-groups"],
+  summary: "Delete an agent group",
+  request: { params: z.object({ groupId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 // ─── Secrets ─────────────────────────────────────────────────────────────────

@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentGroup, ToolConnection } from "@paperclipai/shared";
+import { AgentGroupsSection } from "./AgentGroupsSection";
+
+const listGroupsMock = vi.hoisted(() => vi.fn());
+const assignConnectionMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@/api/agentGroups", () => ({
+  agentGroupsApi: {
+    list: (companyId: string) => listGroupsMock(companyId),
+    assignConnection: (groupId: string, connectionId: string) => assignConnectionMock(groupId, connectionId),
+    unassignConnection: vi.fn(),
+    remove: vi.fn(),
+  },
+}));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    getCurrentBoardAccess: async () => ({
+      source: "session",
+      isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "admin" }],
+    }),
+  },
+}));
+vi.mock("@/context/CompanyContext", () => ({ useOptionalCompany: () => ({ selectedCompanyId: "company-1" }) }));
+vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: vi.fn() }) }));
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+}));
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+const personalGitHub = {
+  id: "connection-1",
+  companyId: "company-1",
+  name: "GitHub",
+  credentialPolicy: "per_user",
+  connectionPurpose: "tool",
+  config: { sourceTemplateKey: "github" },
+} as unknown as ToolConnection;
+
+function group(id: string, name: string, connectionIds: string[]): AgentGroup {
+  return {
+    id,
+    companyId: "company-1",
+    name,
+    description: null,
+    agentIds: ["agent-1"],
+    connections: connectionIds.map((connectionId) => ({
+      connectionId,
+      connectionName: "GitHub",
+      appKey: "github",
+      identity: "personal",
+      accountLogin: null,
+      missingAgentIds: [],
+      assignedAt: new Date("2026-12-01T00:00:00Z"),
+    })),
+    createdAt: new Date("2026-12-01T00:00:00Z"),
+    updatedAt: new Date("2026-12-01T00:00:00Z"),
+  };
+}
+
+async function flushReact() {
+  await act(async () => {
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+  });
+}
+
+function buttonNamed(label: string) {
+  return Array.from(document.body.querySelectorAll("button")).find((button) => button.textContent?.trim() === label);
+}
+
+describe("AgentGroupsSection", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    listGroupsMock.mockResolvedValue([
+      group("group-1", "On-demand reviewers", ["connection-1"]),
+      group("group-2", "Support agents", []),
+    ]);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  async function renderSection() {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AgentGroupsSection connection={personalGitHub} />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+  }
+
+  it("lists only the groups that use this connection and explains the identity", async () => {
+    await renderSection();
+
+    expect(container.textContent).toContain("On-demand reviewers");
+    expect(container.textContent).not.toContain("Support agents");
+    expect(container.textContent).toContain("Pull requests open in that person's name.");
+  });
+
+  it("assigns the connection to the group that the admin picks", async () => {
+    assignConnectionMock.mockResolvedValue(group("group-2", "Support agents", ["connection-1"]));
+    await renderSection();
+
+    await act(async () => buttonNamed("Assign to group")?.click());
+    await flushReact();
+    expect(document.body.textContent).toContain("Support agents");
+
+    const dialogAssignButton = Array.from(document.body.querySelectorAll("[role='dialog'] button")).find(
+      (button) => button.textContent?.trim() === "Assign to group",
+    ) as HTMLButtonElement | undefined;
+    await act(async () => dialogAssignButton?.click());
+    await flushReact();
+
+    expect(assignConnectionMock).toHaveBeenCalledWith("group-2", "connection-1");
+  });
+});
