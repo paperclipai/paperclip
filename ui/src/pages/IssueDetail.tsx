@@ -6469,7 +6469,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       );
       return () => closePanel();
     }
-    if (!taskInterfaceSettingsLoaded || !panelIssue || suppressPanelUntilPlan || (conversation && !conversation.issue) || (taskChatShellEnabled && isMobile)) {
+    if (!taskInterfaceSettingsLoaded || !panelIssue || suppressPanelUntilPlan || (conversation && !conversation.issue) || ((taskChatShellEnabled || hasManualTaskPlugin) && isMobile)) {
       closePanel();
       return;
     }
