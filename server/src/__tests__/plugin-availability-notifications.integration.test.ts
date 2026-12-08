@@ -3,8 +3,8 @@ import { registerCloudPluginNotifications } from "../services/cloud-plugin-notif
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
-import { authUsers, companies, createDb, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
+import { expect, it, vi } from "vitest";
+import { issues, authUsers, companies, createDb, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -25,7 +25,8 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))));
     const email = process.env.PLUGIN_REQUEST_TEST_EMAIL ?? "requester@example.test";
-    await db.insert(authUsers).values({ id: "local-board", name: "QA", email, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_USER_ID", "local-board");
+    vi.stubEnv("PAPERCLIP_NOTIFICATION_VERIFIED_EMAIL", email);
     const pluginName = "Available Tomorrow QA";
     const body = { title: `Request plugin/tool: ${pluginName}`, status: "backlog", description: "Website: https://example.test", allowDuplicate: true };
     const path = `/api/companies/${company.id}/issues`;
@@ -33,8 +34,9 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     const optedIn = { ...body, idempotencyKey: crypto.randomUUID(), pluginAvailabilityNotification: { pluginName, email } };
     await request(app).post(path).send({ ...optedIn, pluginAvailabilityNotification: { pluginName, email: "another@example.test" } }).expect(403);
     const saved = await request(app).post(path).send(optedIn).expect(201);
-    await request(app).post(path).send({ ...optedIn, idempotencyKey: crypto.randomUUID() }).expect(201);
+    const duplicate = await request(app).post(path).send({ ...optedIn, idempotencyKey: crypto.randomUUID() }).expect(201);
     await request(app).post(path).send(optedIn).expect(200);
+    await db.delete(issues).where(eq(issues.id, saved.body.id));
     const inbox: PluginNotice[] = [];
     const check = () => deliverAvailablePluginNotifications(db, company.id, async notice => {
       const adapter = process.env.PLUGIN_REQUEST_TEST_CONSOLE_ADAPTER;
@@ -61,11 +63,12 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, plugin.id));
     await Promise.all([check(), check()]);
     await check();
-    expect(inbox).toEqual([{ issueId: saved.body.id, email, pluginName }]);
+    expect(inbox).toEqual([{ issueId: duplicate.body.id, email, pluginName }]);
     const rows = await db.select().from(pluginAvailabilityNotifications);
     expect(rows).toHaveLength(1);
     expect(rows[0].sentAt).toBeInstanceOf(Date);
   } finally {
+    vi.unstubAllEnvs();
     await db.$client.end();
     await database.cleanup();
   }

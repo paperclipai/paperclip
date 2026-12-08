@@ -1,4 +1,5 @@
-import { notifyPluginAvailability } from "../services/delivery-work-notifications.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { savePluginAvailabilityNotification } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -114,7 +115,6 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues as issueRows,
-  pluginAvailabilityNotifications,
   issueWorkProducts,
   instanceUserRoles,
   projectWorkspaces,
@@ -13647,7 +13647,11 @@ export function issueRoutes(
       if (pluginAvailabilityNotification) {
         const [account] = await db.select({ email: authUsers.email }).from(authUsers)
           .where(and(eq(authUsers.id, req.actor.userId ?? ""), eq(authUsers.emailVerified, true))).limit(1);
-        if (!account || account.email.toLowerCase() !== pluginAvailabilityNotification.email.toLowerCase()) {
+        // A standalone operator can attest an address for one explicit board identity.
+        const operatorEmail = !isCloudManagedInstance() && req.actor.userId
+          && req.actor.userId === process.env.PAPERCLIP_NOTIFICATION_VERIFIED_USER_ID
+          ? process.env.PAPERCLIP_NOTIFICATION_VERIFIED_EMAIL?.trim().toLowerCase() : undefined;
+        if (![account?.email.toLowerCase(), operatorEmail].includes(pluginAvailabilityNotification.email.toLowerCase())) {
           res.status(403).json({ error: "Use your verified Paperclip account email for notifications" });
           return;
         }
@@ -13972,16 +13976,7 @@ export function issueRoutes(
         const created = await svc.create(companyId, data, tx);
         if (!deduplicationReason && pluginAvailabilityNotification) {
           const { email, pluginName } = pluginAvailabilityNotification;
-          const key = JSON.stringify([companyId, email.toLowerCase(), pluginName.toLowerCase()]);
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
-          const [existing] = await tx.select({ id: pluginAvailabilityNotifications.issueId }).from(pluginAvailabilityNotifications)
-            .where(and(eq(pluginAvailabilityNotifications.companyId, companyId),
-              sql`lower(${pluginAvailabilityNotifications.email}) = ${email.toLowerCase()}`,
-              sql`lower(${pluginAvailabilityNotifications.pluginName}) = ${pluginName.toLowerCase()}`)).limit(1);
-          if (!existing) {
-            await notifyPluginAvailability(tx);
-            await tx.insert(pluginAvailabilityNotifications).values({ companyId, issueId: created.id, email, pluginName });
-          }
+          await savePluginAvailabilityNotification(tx, companyId, created.id, email, pluginName);
         }
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,

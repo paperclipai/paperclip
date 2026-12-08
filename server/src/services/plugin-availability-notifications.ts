@@ -1,3 +1,4 @@
+import { lockSubscription } from "./plugin-availability-subscriptions.js";
 import { and, eq, isNull } from "drizzle-orm";
 import { pluginAvailabilityNotifications as notices, type Db } from "@paperclipai/db";
 import { APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
@@ -30,7 +31,7 @@ export async function availablePluginNames(db: Db) {
 
 export async function deliverAvailablePluginNotifications(db: Db, companyId: string, send: (notice: PluginNotice) => Promise<void>) {
   const pending = and(eq(notices.companyId, companyId), isNull(notices.sentAt));
-  const rows = await db.select({ issueId: notices.issueId, pluginName: notices.pluginName }).from(notices).where(pending);
+  const rows = await db.select({ issueId: notices.issueId, pluginName: notices.pluginName, email: notices.email }).from(notices).where(pending);
   if (!rows.length) return;
   const names = await availablePluginNames(db);
   const errors: unknown[] = [];
@@ -39,11 +40,12 @@ export async function deliverAvailablePluginNotifications(db: Db, companyId: str
     if (!pluginName) continue;
     try {
       await db.transaction(async tx => {
+        const group = await lockSubscription(tx, companyId, row.email, row.pluginName);
         const condition = and(pending, eq(notices.issueId, row.issueId));
         const [notice] = await tx.select().from(notices).where(condition).for("update", { skipLocked: true });
         if (!notice) return;
         await send({ issueId: notice.issueId, email: notice.email, pluginName });
-        await tx.update(notices).set({ sentAt: new Date() }).where(condition);
+        await tx.update(notices).set({ sentAt: new Date() }).where(and(group, isNull(notices.sentAt)));
       });
     } catch (error) { errors.push(error); }
   }
