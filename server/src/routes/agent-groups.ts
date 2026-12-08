@@ -8,7 +8,7 @@ import {
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
-import { agentGroupService, type AgentGroupActor } from "../services/agent-groups.js";
+import { agentGroupService, type AgentGroupActor, type AuthorizeAccessChange } from "../services/agent-groups.js";
 import { assertAgentConnectionInstallAccess } from "../services/connection-management.js";
 import { logActivity } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
@@ -47,14 +47,17 @@ export function agentGroupRoutes(db: Db) {
   const svc = agentGroupService(db);
   const access = accessService(db);
 
-  async function assertConnectionAccessChange(req: Request, companyId: string, agentIds: string[]) {
-    const isInstanceManager = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin;
-    const managesConnections = isInstanceManager
-      || await access.hasPermission(companyId, "user", getActorInfo(req).actorId, "tools:manage_connections");
-    if (!managesConnections) {
-      throw forbidden("Only a connection manager can change which agents use a connection");
-    }
-    await assertAgentConnectionInstallAccess(db, req.actor, companyId, agentIds);
+  async function assertConnectionManager(req: Request, companyId: string) {
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+    if (await access.hasPermission(companyId, "user", getActorInfo(req).actorId, "tools:manage_connections")) return;
+    throw forbidden("Only a connection manager can change which agents use a connection");
+  }
+
+  function authorizeAccessChange(req: Request, companyId: string): AuthorizeAccessChange {
+    return async (agentIds) => {
+      await assertConnectionManager(req, companyId);
+      await assertAgentConnectionInstallAccess(db, req.actor, companyId, agentIds);
+    };
   }
 
   router.get("/companies/:companyId/agent-groups", async (req, res) => {
@@ -106,18 +109,7 @@ export function agentGroupRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.groupId as string), "Agent group not found");
     if (!existing) return;
     assertAgentGroupManager(req, existing.companyId);
-    const requested = new Set<string>(req.body.agentIds);
-    const current = new Set(existing.agentIds);
-    const changedAgentIds = [
-      ...[...requested].filter((agentId) => !current.has(agentId)),
-      ...[...current].filter((agentId) => !requested.has(agentId)),
-    ];
-    const changesConnectionAccess = existing.connections.length > 0 && changedAgentIds.length > 0;
-    if (changesConnectionAccess) {
-      await assertConnectionAccessChange(req, existing.companyId, changedAgentIds);
-    }
-    const authorizedAgentIds = new Set(changesConnectionAccess ? changedAgentIds : []);
-    const group = await svc.replaceMembers(existing.id, [...requested], groupActor(req), authorizedAgentIds);
+    const group = await svc.replaceMembers(existing.id, req.body.agentIds, groupActor(req), authorizeAccessChange(req, existing.companyId));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -133,9 +125,9 @@ export function agentGroupRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.groupId as string), "Agent group not found");
     if (!existing) return;
     assertAgentGroupManager(req, existing.companyId);
-    await assertConnectionAccessChange(req, existing.companyId, existing.agentIds);
+    await assertConnectionManager(req, existing.companyId);
     const connectionId = req.params.connectionId as string;
-    const group = await svc.assignConnection(existing.id, connectionId, groupActor(req), new Set(existing.agentIds));
+    const group = await svc.assignConnection(existing.id, connectionId, groupActor(req), authorizeAccessChange(req, existing.companyId));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -151,9 +143,9 @@ export function agentGroupRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.groupId as string), "Agent group not found");
     if (!existing) return;
     assertAgentGroupManager(req, existing.companyId);
-    await assertConnectionAccessChange(req, existing.companyId, existing.agentIds);
+    await assertConnectionManager(req, existing.companyId);
     const connectionId = req.params.connectionId as string;
-    const group = await svc.unassignConnection(existing.id, connectionId, groupActor(req), new Set(existing.agentIds));
+    const group = await svc.unassignConnection(existing.id, connectionId, groupActor(req), authorizeAccessChange(req, existing.companyId));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -169,11 +161,7 @@ export function agentGroupRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.groupId as string), "Agent group not found");
     if (!existing) return;
     assertAgentGroupManager(req, existing.companyId);
-    const changesConnectionAccess = existing.connections.length > 0;
-    if (changesConnectionAccess) {
-      await assertConnectionAccessChange(req, existing.companyId, existing.agentIds);
-    }
-    const group = await svc.remove(existing.id, groupActor(req), new Set(changesConnectionAccess ? existing.agentIds : []));
+    const group = await svc.remove(existing.id, groupActor(req), authorizeAccessChange(req, existing.companyId));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),

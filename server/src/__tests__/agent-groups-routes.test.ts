@@ -173,17 +173,20 @@ const support = await getEmbeddedPostgresTestSupport();
       connectionId: dedicated.connectionId, identity: "dedicated", accountLogin: "release-bot", appKey: "github", missingAgentIds: [],
     })]);
     expect(await sharedAgentIds(dedicated.grantId)).toEqual([company.firstAgent, company.secondAgent, company.thirdAgent].sort());
+    expect(await installedAgentIds(dedicated.connectionId)).toEqual([company.firstAgent, company.secondAgent, company.thirdAgent].sort());
 
     const shrunk = await request(app(company.companyId, "admin"))
       .put(`/api/agent-groups/${created.body.id}/members`).send({ agentIds: [company.firstAgent] });
     expect(shrunk.status).toBe(200);
     expect(await sharedAgentIds(dedicated.grantId)).toEqual([company.firstAgent, company.thirdAgent].sort());
+    expect(await installedAgentIds(dedicated.connectionId)).toEqual([company.firstAgent]);
 
     const unassigned = await request(app(company.companyId, "admin"))
       .delete(`/api/agent-groups/${created.body.id}/connections/${dedicated.connectionId}`);
     expect(unassigned.status).toBe(200);
     expect(unassigned.body.connections).toEqual([]);
     expect(await sharedAgentIds(dedicated.grantId)).toEqual([company.thirdAgent]);
+    expect(await installedAgentIds(dedicated.connectionId)).toEqual([]);
     expect(await db.select().from(agentGroupConnectionAccess).where(eq(agentGroupConnectionAccess.connectionId, dedicated.connectionId)))
       .toEqual([]);
   });
@@ -273,6 +276,52 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(assigned.status).toBe(403);
     expect(assigned.body.error).toBe(`You cannot edit agent ${company.firstAgent}, so you cannot change its connection installs`);
     expect(await installedAgentIds(personalConnectionId)).toEqual([]);
+    const read = await request(app(company.companyId, "owner")).get(`/api/agent-groups/${created.body.id}`);
+    expect(read.body.connections).toEqual([]);
+  });
+
+  it("rolls back a membership change or a deletion that the caller may not make", async () => {
+    const company = await seedCompany();
+    const personalConnectionId = await seedConnection(company.companyId, "per_user");
+    const created = await createGroup(company.companyId, "On demand", [company.firstAgent]);
+    await request(app(company.companyId, "admin")).put(`/api/agent-groups/${created.body.id}/connections/${personalConnectionId}`);
+
+    const shrunk = await request(app(company.companyId, "owner"))
+      .put(`/api/agent-groups/${created.body.id}/members`).send({ agentIds: [] });
+    const deleted = await request(app(company.companyId, "owner")).delete(`/api/agent-groups/${created.body.id}`);
+
+    expect(shrunk.status).toBe(403);
+    expect(deleted.status).toBe(403);
+    const read = await request(app(company.companyId, "owner")).get(`/api/agent-groups/${created.body.id}`);
+    expect(read.body.agentIds).toEqual([company.firstAgent]);
+    expect(await installedAgentIds(personalConnectionId)).toEqual([company.firstAgent]);
+  });
+
+  it("keeps both groups' access when they are assigned the same connection at once", async () => {
+    const company = await seedCompany();
+    const personalConnectionId = await seedConnection(company.companyId, "per_user");
+    const release = await createGroup(company.companyId, "Release", [company.firstAgent]);
+    const support = await createGroup(company.companyId, "Support", [company.secondAgent]);
+
+    await Promise.all([release, support].map((group) => request(app(company.companyId, "admin"))
+      .put(`/api/agent-groups/${group.body.id}/connections/${personalConnectionId}`)));
+
+    expect(await installedAgentIds(personalConnectionId)).toEqual([company.firstAgent, company.secondAgent].sort());
+  });
+
+  it("keeps access that a person gave again after removing the group's access", async () => {
+    const company = await seedCompany();
+    const personalConnectionId = await seedConnection(company.companyId, "per_user");
+    const created = await createGroup(company.companyId, "On demand", [company.firstAgent]);
+    await request(app(company.companyId, "admin")).put(`/api/agent-groups/${created.body.id}/connections/${personalConnectionId}`);
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, personalConnectionId));
+    await db.insert(toolConnectionInstalls).values({
+      companyId: company.companyId, connectionId: personalConnectionId, targetType: "agent", targetId: company.firstAgent,
+    });
+
+    await request(app(company.companyId, "admin")).delete(`/api/agent-groups/${created.body.id}/connections/${personalConnectionId}`);
+
+    expect(await installedAgentIds(personalConnectionId)).toEqual([company.firstAgent]);
   });
 
   it("refuses a dedicated connection that has no connected account", async () => {

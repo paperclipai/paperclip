@@ -10,7 +10,7 @@ A group does not add a new identity model. It applies the connection's own model
 
 | Connection | What the group's agents do |
 | --- | --- |
-| A dedicated account for an agent (`per_agent`) | They use the dedicated account for all their work, including routines. Pull requests open in that account's name. The group adds its agents to the account's share list. |
+| A dedicated account for an agent (`per_agent`) | They use the dedicated account for all their work, including routines. Pull requests open in that account's name. The group adds its agents to the account's share list and installs the connection for them. |
 | A personal account for each person (`per_user`, `per_user_with_fallback`) | They use the account of the person who gives the instructions. Pull requests open in that person's name. The group makes the connection available to its agents. |
 | A shared account (`shared`) | They use the connection's shared account. The group makes the connection available to its agents. |
 
@@ -20,14 +20,16 @@ A group does not add a new identity model. It applies the connection's own model
 
 An assignment is a row in `agent_group_connections`. Applying it writes the same records that a person writes by hand on the connection's permissions page:
 
-- Dedicated account: a share row for each agent (`connection_grant_delegations` on the agent grant), through `replaceSharedAgents`.
-- Other connections: an install for each agent (`tool_connection_installs`), through `putConnectionInstalls`. A connection that is available to any agent needs no install.
+- Every connection: an install for each agent (`tool_connection_installs`), through `putConnectionInstalls`. The token broker refuses an agent without an install. A connection that is installed for the whole company needs no agent install.
+- Dedicated account: also a share row for each agent (`connection_grant_delegations` on the agent grant), through `replaceSharedAgents`. The account's own agent needs no share.
 
 The resolvers for managed git, `gh`, and the connection's tools do not read groups. Access that an agent has always shows on the connection's permissions page.
 
-`agent_group_connection_access` records each agent that got access from a group. When an agent leaves a group, when a connection is removed from a group, or when a group is deleted, Paperclip removes only recorded access, and only when no other group of the agent still has the connection. Access that a person gave to one agent stays.
+`agent_group_connection_access` records each install row and share row that a group created. Each record points at its row and is deleted with it, so when a person removes that access on the permissions page, the record goes too. When an agent leaves a group, when a connection is removed from a group, or when a group is deleted, Paperclip removes only the recorded rows, and only when no other group of the agent still has the connection. Access that a person gave to one agent stays, also when the person gives it again after a group's access was removed.
 
-Each request changes access only for the agents that the request authorized: the members of the group that it changes, or the members that it adds or removes. A change to one group never gives or takes access for an agent that only another group holds.
+Each request runs in one transaction. It locks the group row, then each affected connection (the same lock that `putConnectionInstalls` takes) and its dedicated grants (the same lock that `replaceSharedAgents` takes). It reads the current access only after it holds these locks, so two requests for the same connection cannot overwrite each other. A request changes access only for the agents in its scope: the members that it adds or removes, or the members of the group that it assigns, unassigns, or deletes. A change to one group never gives or takes access for an agent that only another group holds.
+
+The route checks permissions inside that transaction, for exactly the agents whose access the request changes. If the check fails, nothing is written, including the membership change, the assignment, or the deletion.
 
 ## Access that is missing
 

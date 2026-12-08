@@ -1,7 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import type { AgentGroupConnection, ToolConnection } from "@paperclipai/shared";
 import { accessApi, type CurrentBoardAccess } from "@/api/access";
-import { useOptionalCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 
 type IdentitySource = Pick<ToolConnection, "credentialPolicy" | "config">;
@@ -42,14 +41,13 @@ export function canManageAgentGroups(companyId: string | null | undefined, board
   return membership?.membershipRole === "owner" || membership?.membershipRole === "admin";
 }
 
-export function useCanManageAgentGroups(): boolean {
-  const company = useOptionalCompany();
+export function useCanManageAgentGroups(companyId: string | null | undefined): boolean {
   const boardAccess = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
     staleTime: 30_000,
   });
-  return canManageAgentGroups(company?.selectedCompanyId, boardAccess.data);
+  return canManageAgentGroups(companyId, boardAccess.data);
 }
 
 export function agentCountLabel(count: number): string {

@@ -51,7 +51,7 @@ export function AgentGroups() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
-  const canManage = useCanManageAgentGroups();
+  const canManage = useCanManageAgentGroups(selectedCompanyId);
   const [editingGroup, setEditingGroup] = useState<AgentGroup | null>(null);
   const [creating, setCreating] = useState(false);
   const [assigningGroup, setAssigningGroup] = useState<AgentGroup | null>(null);
@@ -81,6 +81,8 @@ export function AgentGroups() {
     enabled: !!selectedCompanyId && assigningGroup !== null,
   });
   const groupsView = useQueryView(groupsQuery);
+  const agentsView = useQueryView(agentsQuery);
+  const connectionsView = useQueryView(connectionsQuery);
 
   const liveAgents = useMemo(
     () => (agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated"),
@@ -151,6 +153,13 @@ export function AgentGroups() {
           onRetry={groupsView.retry}
           retrying={groupsView.isFetching}
         />
+      ) : agentsView.kind === "error" ? (
+        <QueryErrorState
+          error={agentsQuery.error}
+          action="load the agents of these groups"
+          onRetry={agentsView.retry}
+          retrying={agentsView.isFetching}
+        />
       ) : groups.length === 0 ? (
         <EmptyState
           title="No agent groups yet"
@@ -200,7 +209,15 @@ export function AgentGroups() {
         description={assigningGroup ? `${assigningGroup.name} · ${agentCountLabel(assigningGroup.agentIds.length)}` : ""}
         choiceLabel="Connection"
         choices={connectionChoices}
-        emptyContent={connectionsQuery.isLoading ? "Loading connections…" : (
+        emptyContent={connectionsView.kind === "error" ? (
+          <QueryErrorState
+            size="inline"
+            error={connectionsQuery.error}
+            action="load connections"
+            onRetry={connectionsView.retry}
+            retrying={connectionsView.isFetching}
+          />
+        ) : connectionsQuery.isLoading ? "Loading connections…" : (
           <>
             Every app connection is already assigned to this group. <Link to="/apps" className="underline">Add a connection</Link>.
           </>

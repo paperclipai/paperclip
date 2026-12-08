@@ -10,6 +10,7 @@ import { AgentGroups } from "./AgentGroups";
 const listGroupsMock = vi.hoisted(() => vi.fn());
 const assignConnectionMock = vi.hoisted(() => vi.fn());
 const boardAccessMock = vi.hoisted(() => vi.fn());
+const listAgentsMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/agentGroups", () => ({
   agentGroupsApi: {
@@ -23,21 +24,13 @@ vi.mock("@/api/agentGroups", () => ({
   },
 }));
 
-vi.mock("@/api/agents", () => ({
-  agentsApi: {
-    list: async () => [
-      { id: "agent-1", name: "Review Bot", urlKey: "review-bot", status: "idle" },
-      { id: "agent-2", name: "Triage Bot", urlKey: "triage-bot", status: "idle" },
-    ],
-  },
-}));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: () => listAgentsMock() } }));
 
 vi.mock("@/api/tools", () => ({ toolsApi: { listConnections: async () => ({ connections: [] }) } }));
 vi.mock("@/api/access", () => ({ accessApi: { getCurrentBoardAccess: () => boardAccessMock() } }));
 vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
-  useOptionalCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
 vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: vi.fn() }) }));
@@ -96,6 +89,10 @@ describe("AgentGroups page", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     boardAccessMock.mockResolvedValue(ownerAccess());
+    listAgentsMock.mockResolvedValue([
+      { id: "agent-1", name: "Review Bot", urlKey: "review-bot", status: "idle" },
+      { id: "agent-2", name: "Triage Bot", urlKey: "triage-bot", status: "idle" },
+    ]);
   });
 
   afterEach(async () => {
@@ -148,6 +145,15 @@ describe("AgentGroups page", () => {
     expect(container.textContent).toContain("Routine bots");
     expect(buttonNamed(container, "Assign connection")).toBeUndefined();
     expect(buttonNamed(container, "Apply again")).toBeUndefined();
+  });
+
+  it("shows a retryable error instead of empty groups when the agents fail to load", async () => {
+    listGroupsMock.mockResolvedValue([routineGroup]);
+    listAgentsMock.mockRejectedValue(new Error("Agents are unavailable"));
+    await renderPage();
+
+    expect(container.textContent).not.toContain("Routine bots");
+    expect(buttonNamed(container, "Retry")).toBeDefined();
   });
 
   it("shows the empty state when the company has no groups", async () => {

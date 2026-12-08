@@ -1,7 +1,8 @@
-import { index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { check, index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
-import { toolConnections } from "./tool_access.js";
+import { connectionGrantDelegations, toolConnectionInstalls, toolConnections } from "./tool_access.js";
 
 export const agentGroups = pgTable(
   "agent_groups",
@@ -57,10 +58,15 @@ export const agentGroupConnectionAccess = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     connectionId: uuid("connection_id").notNull().references(() => toolConnections.id, { onDelete: "cascade" }),
     agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    installId: uuid("install_id").references(() => toolConnectionInstalls.id, { onDelete: "cascade" }),
+    delegationId: uuid("delegation_id").references(() => connectionGrantDelegations.id, { onDelete: "cascade" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex("agent_group_connection_access_connection_agent_uq").on(table.connectionId, table.agentId),
+    check("agent_group_connection_access_one_target_check", sql`num_nonnulls(${table.installId}, ${table.delegationId}) = 1`),
+    uniqueIndex("agent_group_connection_access_install_uq").on(table.installId),
+    uniqueIndex("agent_group_connection_access_delegation_uq").on(table.delegationId),
+    index("agent_group_connection_access_connection_agent_idx").on(table.connectionId, table.agentId),
     index("agent_group_connection_access_company_idx").on(table.companyId),
   ],
 );

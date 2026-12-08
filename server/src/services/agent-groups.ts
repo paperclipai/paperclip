@@ -8,6 +8,7 @@ import {
   agents,
   connectionGrantDelegations,
   connectionGrants,
+  toolAccessAuditEvents,
   toolConnectionInstalls,
   toolConnections,
 } from "@paperclipai/db";
@@ -19,7 +20,7 @@ import type {
   UpdateAgentGroup,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
-import { toolAccessService } from "./tool-access.js";
+import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-access.js";
 import { createAgentGrantStore } from "./tool-access/connections/agent-grant.js";
 import type { ActorInfo } from "./tool-access/types.js";
 
@@ -32,12 +33,23 @@ export interface AgentGroupActor {
   actorInfo: ActorInfo;
 }
 
+export type AuthorizeAccessChange = (agentIds: string[]) => Promise<void>;
+
 interface ConnectionAccess {
   connection: ConnectionRow;
   dedicatedGrant: GrantRow | null;
-  everyAgentHasAccess: boolean;
-  fixedAgentIds: Set<string>;
-  grantedAgentIds: Set<string>;
+  companyInstalled: boolean;
+  installedAgentIds: Set<string>;
+  sharedAgentIds: Set<string>;
+}
+
+interface AccessPlan {
+  access: ConnectionAccess;
+  installAgentIds: string[];
+  shareAgentIds: string[];
+  removedInstallIds: Set<string>;
+  removedDelegationIds: Set<string>;
+  changedAgentIds: Set<string>;
 }
 
 const GROUP_NAME_CONSTRAINT = "agent_groups_company_name_uq";
@@ -54,8 +66,18 @@ function connectionAppKey(connection: Pick<ConnectionRow, "config" | "transportC
   return typeof appKey === "string" ? appKey : null;
 }
 
+function needsInstall(access: ConnectionAccess, agentId: string): boolean {
+  return !access.companyInstalled && !access.installedAgentIds.has(agentId);
+}
+
+function needsShare(access: ConnectionAccess, agentId: string): boolean {
+  if (connectionIdentity(access.connection) !== "dedicated") return false;
+  const grant = access.dedicatedGrant;
+  return !grant || (grant.subjectAgentId !== agentId && !access.sharedAgentIds.has(agentId));
+}
+
 function agentHasAccess(access: ConnectionAccess, agentId: string): boolean {
-  return access.everyAgentHasAccess || access.fixedAgentIds.has(agentId) || access.grantedAgentIds.has(agentId);
+  return !needsInstall(access, agentId) && !needsShare(access, agentId);
 }
 
 function isNameConflict(error: unknown): boolean {
@@ -63,100 +85,227 @@ function isNameConflict(error: unknown): boolean {
   return candidates.some((candidate) => candidate?.constraint_name === GROUP_NAME_CONSTRAINT || candidate?.constraint === GROUP_NAME_CONSTRAINT);
 }
 
-export function agentGroupService(db: Db) {
-  const toolAccess = toolAccessService(db);
-  const agentGrants = createAgentGrantStore(db);
+async function liveAgentIds(db: Db, companyId: string, agentIds: Iterable<string>): Promise<Set<string>> {
+  const requested = [...new Set(agentIds)];
+  if (requested.length === 0) return new Set();
+  const rows = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.companyId, companyId), inArray(agents.id, requested), ne(agents.status, "terminated")));
+  return new Set(rows.map((row) => row.id));
+}
 
-  async function liveAgentIds(companyId: string, agentIds: Iterable<string>): Promise<Set<string>> {
-    const requested = [...new Set(agentIds)];
-    if (requested.length === 0) return new Set();
-    const rows = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), inArray(agents.id, requested), ne(agents.status, "terminated")));
-    return new Set(rows.map((row) => row.id));
+async function readConnectionAccess(db: Db, companyId: string, connectionIds: string[]): Promise<Map<string, ConnectionAccess>> {
+  const accessByConnectionId = new Map<string, ConnectionAccess>();
+  if (connectionIds.length === 0) return accessByConnectionId;
+  const connections = await db
+    .select()
+    .from(toolConnections)
+    .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, connectionIds)));
+  for (const connection of connections) {
+    accessByConnectionId.set(connection.id, {
+      connection,
+      dedicatedGrant: null,
+      companyInstalled: false,
+      installedAgentIds: new Set(),
+      sharedAgentIds: new Set(),
+    });
+  }
+  const installs = await db
+    .select({ connectionId: toolConnectionInstalls.connectionId, targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+    .from(toolConnectionInstalls)
+    .where(and(eq(toolConnectionInstalls.companyId, companyId), inArray(toolConnectionInstalls.connectionId, [...accessByConnectionId.keys()])));
+  for (const install of installs) {
+    const access = accessByConnectionId.get(install.connectionId)!;
+    if (install.targetType === "company") access.companyInstalled = true;
+    else access.installedAgentIds.add(install.targetId);
   }
 
+  const dedicatedConnectionIds = connections.filter((connection) => connection.credentialPolicy === "per_agent").map((connection) => connection.id);
+  if (dedicatedConnectionIds.length === 0) return accessByConnectionId;
+  const grants = await db
+    .select()
+    .from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.companyId, companyId),
+      inArray(connectionGrants.connectionId, dedicatedConnectionIds),
+      eq(connectionGrants.kind, "agent"),
+      eq(connectionGrants.status, "active"),
+    ));
+  const grantsByConnectionId = new Map<string, GrantRow[]>();
+  for (const grant of grants) {
+    grantsByConnectionId.set(grant.connectionId, [...(grantsByConnectionId.get(grant.connectionId) ?? []), grant]);
+  }
+  const singleGrants = [...grantsByConnectionId.values()].filter((rows) => rows.length === 1).map((rows) => rows[0]!);
+  const delegations = singleGrants.length === 0 ? [] : await db
+    .select({ grantId: connectionGrantDelegations.grantId, agentId: connectionGrantDelegations.agentId })
+    .from(connectionGrantDelegations)
+    .where(and(eq(connectionGrantDelegations.companyId, companyId), inArray(connectionGrantDelegations.grantId, singleGrants.map((grant) => grant.id))));
+  for (const grant of singleGrants) {
+    const access = accessByConnectionId.get(grant.connectionId)!;
+    access.dedicatedGrant = grant;
+    for (const delegation of delegations) {
+      if (delegation.grantId === grant.id) access.sharedAgentIds.add(delegation.agentId);
+    }
+  }
+  return accessByConnectionId;
+}
+
+function createAccessSync(tx: Db, actor: AgentGroupActor) {
+  const toolAccess = toolAccessService(tx);
+  const agentGrants = createAgentGrantStore(tx);
+
+  async function lockConnection(companyId: string, connectionId: string): Promise<ConnectionAccess | null> {
+    await lockToolConnectionRuntimeInputs(tx, companyId, connectionId);
+    await tx.select({ id: connectionGrants.id }).from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, companyId),
+      eq(connectionGrants.connectionId, connectionId),
+      eq(connectionGrants.kind, "agent"),
+    )).orderBy(connectionGrants.id).for("update");
+    return (await readConnectionAccess(tx, companyId, [connectionId])).get(connectionId) ?? null;
+  }
+
+  async function wantedAgentIds(companyId: string, connectionId: string): Promise<Set<string>> {
+    const rows = await tx
+      .selectDistinct({ agentId: agentGroupMembers.agentId })
+      .from(agentGroupConnections)
+      .innerJoin(agentGroupMembers, eq(agentGroupMembers.groupId, agentGroupConnections.groupId))
+      .innerJoin(agents, eq(agents.id, agentGroupMembers.agentId))
+      .where(and(
+        eq(agentGroupConnections.companyId, companyId),
+        eq(agentGroupConnections.connectionId, connectionId),
+        ne(agents.status, "terminated"),
+      ));
+    return new Set(rows.map((row) => row.agentId));
+  }
+
+  async function plan(companyId: string, connectionId: string, scopeAgentIds: ReadonlySet<string>): Promise<AccessPlan | null> {
+    const access = await lockConnection(companyId, connectionId);
+    if (!access || scopeAgentIds.size === 0) return null;
+    const wanted = await wantedAgentIds(companyId, connectionId);
+    const tracked = await tx
+      .select()
+      .from(agentGroupConnectionAccess)
+      .where(and(
+        eq(agentGroupConnectionAccess.companyId, companyId),
+        eq(agentGroupConnectionAccess.connectionId, connectionId),
+        inArray(agentGroupConnectionAccess.agentId, [...scopeAgentIds]),
+      ));
+    const stale = tracked.filter((row) => !wanted.has(row.agentId));
+    const canGrant = connectionIdentity(access.connection) !== "dedicated" || access.dedicatedGrant !== null;
+    const additions = canGrant ? [...scopeAgentIds].filter((agentId) => wanted.has(agentId) && !agentHasAccess(access, agentId)) : [];
+    const result: AccessPlan = {
+      access,
+      installAgentIds: additions.filter((agentId) => needsInstall(access, agentId)),
+      shareAgentIds: additions.filter((agentId) => needsShare(access, agentId)),
+      removedInstallIds: new Set(stale.flatMap((row) => (row.installId ? [row.installId] : []))),
+      removedDelegationIds: new Set(stale.flatMap((row) => (row.delegationId ? [row.delegationId] : []))),
+      changedAgentIds: new Set([...additions, ...stale.map((row) => row.agentId)]),
+    };
+    return result.changedAgentIds.size > 0 ? result : null;
+  }
+
+  async function writeInstalls(companyId: string, accessPlan: AccessPlan) {
+    const { access, installAgentIds, removedInstallIds } = accessPlan;
+    if (installAgentIds.length === 0 && removedInstallIds.size === 0) return;
+    const current = await tx
+      .select()
+      .from(toolConnectionInstalls)
+      .where(and(eq(toolConnectionInstalls.companyId, companyId), eq(toolConnectionInstalls.connectionId, access.connection.id)));
+    const kept = current.filter((install) => !removedInstallIds.has(install.id));
+    await toolAccess.putConnectionInstalls(access.connection.id, {
+      installs: [
+        ...kept.map((install) => ({ targetType: install.targetType as "company" | "agent", targetId: install.targetId })),
+        ...installAgentIds.map((agentId) => ({ targetType: "agent" as const, targetId: agentId })),
+      ],
+    }, actor.actorInfo);
+    if (installAgentIds.length === 0) return;
+    const added = await tx
+      .select({ id: toolConnectionInstalls.id, agentId: toolConnectionInstalls.targetId })
+      .from(toolConnectionInstalls)
+      .where(and(
+        eq(toolConnectionInstalls.companyId, companyId),
+        eq(toolConnectionInstalls.connectionId, access.connection.id),
+        eq(toolConnectionInstalls.targetType, "agent"),
+        inArray(toolConnectionInstalls.targetId, installAgentIds),
+      ));
+    await tx.insert(agentGroupConnectionAccess).values(added.map((install) => ({
+      companyId, connectionId: access.connection.id, agentId: install.agentId, installId: install.id,
+    })));
+  }
+
+  async function writeShares(companyId: string, accessPlan: AccessPlan) {
+    const { access, shareAgentIds, removedDelegationIds } = accessPlan;
+    if (shareAgentIds.length === 0 && removedDelegationIds.size === 0) return;
+    const grant = access.dedicatedGrant;
+    if (!grant) {
+      await tx.delete(connectionGrantDelegations).where(and(
+        eq(connectionGrantDelegations.companyId, companyId),
+        inArray(connectionGrantDelegations.id, [...removedDelegationIds]),
+      ));
+      await tx.insert(toolAccessAuditEvents).values({
+        companyId,
+        connectionId: access.connection.id,
+        actorType: actor.actorInfo.actorType,
+        actorId: actor.actorInfo.actorId,
+        action: "connection_grant.group_shares_removed",
+        outcome: "success",
+        reasonCode: "agent_group_access_removed",
+        details: { delegationIds: [...removedDelegationIds] },
+      });
+      return;
+    }
+    const current = await tx
+      .select({ id: connectionGrantDelegations.id, agentId: connectionGrantDelegations.agentId })
+      .from(connectionGrantDelegations)
+      .where(and(eq(connectionGrantDelegations.companyId, companyId), eq(connectionGrantDelegations.grantId, grant.id)));
+    const delegations = await agentGrants.replaceSharedAgents({
+      companyId,
+      connectionId: access.connection.id,
+      grantId: grant.id,
+      agentIds: [...current.filter((row) => !removedDelegationIds.has(row.id)).map((row) => row.agentId), ...shareAgentIds],
+      actorUserId: actor.userId,
+      actor: actor.actorInfo,
+      mayShare: () => true,
+    });
+    const added = delegations.filter((row) => shareAgentIds.includes(row.agentId));
+    if (added.length === 0) return;
+    await tx.insert(agentGroupConnectionAccess).values(added.map((delegation) => ({
+      companyId, connectionId: access.connection.id, agentId: delegation.agentId, delegationId: delegation.id,
+    })));
+  }
+
+  async function sync(
+    companyId: string,
+    connectionIds: string[],
+    scopeAgentIds: ReadonlySet<string>,
+    authorize: AuthorizeAccessChange,
+  ) {
+    const plans: AccessPlan[] = [];
+    for (const connectionId of [...new Set(connectionIds)].sort()) {
+      const accessPlan = await plan(companyId, connectionId, scopeAgentIds);
+      if (accessPlan) plans.push(accessPlan);
+    }
+    const changedAgentIds = new Set(plans.flatMap((accessPlan) => [...accessPlan.changedAgentIds]));
+    if (changedAgentIds.size === 0) return;
+    await authorize([...changedAgentIds]);
+    for (const accessPlan of plans) {
+      await writeInstalls(companyId, accessPlan);
+      await writeShares(companyId, accessPlan);
+    }
+  }
+
+  return { lockConnection, sync };
+}
+
+export function agentGroupService(db: Db) {
   async function assertGroupAgents(companyId: string, agentIds: string[]): Promise<string[]> {
     const requested = [...new Set(agentIds)];
-    const live = await liveAgentIds(companyId, requested);
+    const live = await liveAgentIds(db, companyId, requested);
     if (live.size !== requested.length) {
       throw unprocessable("Add only active agents of this company to a group", { code: "agent_group_agent_invalid" });
     }
     return requested;
-  }
-
-  async function readConnectionAccess(companyId: string, connectionIds: string[]): Promise<Map<string, ConnectionAccess>> {
-    const accessByConnectionId = new Map<string, ConnectionAccess>();
-    if (connectionIds.length === 0) return accessByConnectionId;
-    const connections = await db
-      .select()
-      .from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, connectionIds)));
-    for (const connection of connections) {
-      accessByConnectionId.set(connection.id, {
-        connection,
-        dedicatedGrant: null,
-        everyAgentHasAccess: false,
-        fixedAgentIds: new Set(),
-        grantedAgentIds: new Set(),
-      });
-    }
-
-    const dedicatedConnectionIds = connections
-      .filter((connection) => connection.credentialPolicy === "per_agent")
-      .map((connection) => connection.id);
-    const installedConnectionIds = connections
-      .filter((connection) => connection.credentialPolicy !== "per_agent")
-      .map((connection) => connection.id);
-
-    if (installedConnectionIds.length > 0) {
-      const installs = await db
-        .select()
-        .from(toolConnectionInstalls)
-        .where(and(
-          eq(toolConnectionInstalls.companyId, companyId),
-          inArray(toolConnectionInstalls.connectionId, installedConnectionIds),
-        ));
-      for (const install of installs) {
-        const access = accessByConnectionId.get(install.connectionId)!;
-        if (install.targetType === "company") access.everyAgentHasAccess = true;
-        else access.grantedAgentIds.add(install.targetId);
-      }
-    }
-
-    if (dedicatedConnectionIds.length > 0) {
-      const grants = await db
-        .select()
-        .from(connectionGrants)
-        .where(and(
-          eq(connectionGrants.companyId, companyId),
-          inArray(connectionGrants.connectionId, dedicatedConnectionIds),
-          eq(connectionGrants.kind, "agent"),
-          eq(connectionGrants.status, "active"),
-        ));
-      const grantsByConnectionId = new Map<string, GrantRow[]>();
-      for (const grant of grants) {
-        grantsByConnectionId.set(grant.connectionId, [...(grantsByConnectionId.get(grant.connectionId) ?? []), grant]);
-      }
-      const singleGrants = [...grantsByConnectionId.values()].filter((rows) => rows.length === 1).map((rows) => rows[0]!);
-      const delegations = singleGrants.length === 0 ? [] : await db
-        .select({ grantId: connectionGrantDelegations.grantId, agentId: connectionGrantDelegations.agentId })
-        .from(connectionGrantDelegations)
-        .where(and(
-          eq(connectionGrantDelegations.companyId, companyId),
-          inArray(connectionGrantDelegations.grantId, singleGrants.map((grant) => grant.id)),
-        ));
-      for (const grant of singleGrants) {
-        const access = accessByConnectionId.get(grant.connectionId)!;
-        access.dedicatedGrant = grant;
-        if (grant.subjectAgentId) access.fixedAgentIds.add(grant.subjectAgentId);
-        for (const delegation of delegations) {
-          if (delegation.grantId === grant.id) access.grantedAgentIds.add(delegation.agentId);
-        }
-      }
-    }
-    return accessByConnectionId;
   }
 
   async function hydrate(companyId: string, groups: GroupRow[]): Promise<AgentGroup[]> {
@@ -177,7 +326,7 @@ export function agentGroupService(db: Db) {
       .from(agentGroupConnections)
       .where(and(eq(agentGroupConnections.companyId, companyId), inArray(agentGroupConnections.groupId, groupIds)))
       .orderBy(asc(agentGroupConnections.createdAt), asc(agentGroupConnections.id));
-    const accessByConnectionId = await readConnectionAccess(companyId, [...new Set(bindings.map((binding) => binding.connectionId))]);
+    const accessByConnectionId = await readConnectionAccess(db, companyId, [...new Set(bindings.map((binding) => binding.connectionId))]);
 
     const agentIdsByGroupId = new Map<string, string[]>();
     for (const member of members) {
@@ -217,125 +366,32 @@ export function agentGroupService(db: Db) {
     return group ?? null;
   }
 
-  async function requireRow(groupId: string): Promise<GroupRow> {
+  async function hydrateOne(groupId: string): Promise<AgentGroup> {
     const group = await getRow(groupId);
     if (!group) throw notFound("Agent group not found");
-    return group;
-  }
-
-  async function hydrateOne(group: GroupRow): Promise<AgentGroup> {
     const [hydrated] = await hydrate(group.companyId, [group]);
     return hydrated!;
   }
 
-  async function groupConnectionIds(groupId: string): Promise<string[]> {
-    const rows = await db
-      .select({ connectionId: agentGroupConnections.connectionId })
-      .from(agentGroupConnections)
-      .where(eq(agentGroupConnections.groupId, groupId));
-    return rows.map((row) => row.connectionId);
-  }
-
-  async function groupAgentIds(groupId: string): Promise<string[]> {
-    const rows = await db
-      .select({ agentId: agentGroupMembers.agentId })
-      .from(agentGroupMembers)
-      .where(eq(agentGroupMembers.groupId, groupId));
-    return rows.map((row) => row.agentId);
-  }
-
-  async function agentIdsWantedByGroups(companyId: string, connectionId: string): Promise<Set<string>> {
-    const rows = await db
-      .selectDistinct({ agentId: agentGroupMembers.agentId })
-      .from(agentGroupConnections)
-      .innerJoin(agentGroupMembers, eq(agentGroupMembers.groupId, agentGroupConnections.groupId))
-      .innerJoin(agents, eq(agents.id, agentGroupMembers.agentId))
-      .where(and(
-        eq(agentGroupConnections.companyId, companyId),
-        eq(agentGroupConnections.connectionId, connectionId),
-        ne(agents.status, "terminated"),
-      ));
-    return new Set(rows.map((row) => row.agentId));
-  }
-
-  async function writeConnectionAccess(access: ConnectionAccess, nextGrantedAgentIds: string[], actor: AgentGroupActor) {
-    const { connection } = access;
-    if (connectionIdentity(connection) === "dedicated") {
-      if (!access.dedicatedGrant) return;
-      const live = await liveAgentIds(connection.companyId, nextGrantedAgentIds);
-      await agentGrants.replaceSharedAgents({
-        companyId: connection.companyId,
-        connectionId: connection.id,
-        grantId: access.dedicatedGrant.id,
-        agentIds: nextGrantedAgentIds.filter((agentId) => live.has(agentId)),
-        actorUserId: actor.userId,
-        actor: actor.actorInfo,
-        mayShare: () => true,
+  async function withLockedGroup<T>(
+    groupId: string,
+    actor: AgentGroupActor,
+    work: (context: { tx: Db; group: GroupRow; memberIds: string[]; connectionIds: string[]; access: ReturnType<typeof createAccessSync> }) => Promise<T>,
+  ): Promise<T> {
+    return db.transaction(async (transaction) => {
+      const tx = transaction as unknown as Db;
+      const [group] = await tx.select().from(agentGroups).where(eq(agentGroups.id, groupId)).for("update");
+      if (!group) throw notFound("Agent group not found");
+      const members = await tx.select({ agentId: agentGroupMembers.agentId }).from(agentGroupMembers).where(eq(agentGroupMembers.groupId, group.id));
+      const connections = await tx.select({ connectionId: agentGroupConnections.connectionId }).from(agentGroupConnections).where(eq(agentGroupConnections.groupId, group.id));
+      return work({
+        tx,
+        group,
+        memberIds: members.map((row) => row.agentId),
+        connectionIds: connections.map((row) => row.connectionId),
+        access: createAccessSync(tx, actor),
       });
-      return;
-    }
-    await toolAccess.putConnectionInstalls(connection.id, {
-      installs: [
-        ...(access.everyAgentHasAccess ? [{ targetType: "company" as const, targetId: connection.companyId }] : []),
-        ...nextGrantedAgentIds.map((agentId) => ({ targetType: "agent" as const, targetId: agentId })),
-      ],
-    }, actor.actorInfo);
-  }
-
-  async function syncConnectionAccess(
-    companyId: string,
-    connectionId: string,
-    actor: AgentGroupActor,
-    authorizedAgentIds: ReadonlySet<string>,
-  ) {
-    const access = (await readConnectionAccess(companyId, [connectionId])).get(connectionId);
-    if (!access) return;
-    const wanted = await agentIdsWantedByGroups(companyId, connectionId);
-    const recorded = await db
-      .select({ agentId: agentGroupConnectionAccess.agentId })
-      .from(agentGroupConnectionAccess)
-      .where(and(
-        eq(agentGroupConnectionAccess.companyId, companyId),
-        eq(agentGroupConnectionAccess.connectionId, connectionId),
-      ));
-    const staleAgentIds = recorded
-      .map((row) => row.agentId)
-      .filter((agentId) => !wanted.has(agentId) && authorizedAgentIds.has(agentId));
-    const canGrant = connectionIdentity(access.connection) !== "dedicated" || access.dedicatedGrant !== null;
-    const additions = canGrant
-      ? [...wanted].filter((agentId) => authorizedAgentIds.has(agentId) && !agentHasAccess(access, agentId))
-      : [];
-    const removals = staleAgentIds.filter((agentId) => access.grantedAgentIds.has(agentId));
-
-    if (additions.length > 0 || removals.length > 0) {
-      const removed = new Set(removals);
-      const kept = [...access.grantedAgentIds].filter((agentId) => !removed.has(agentId));
-      await writeConnectionAccess(access, [...kept, ...additions], actor);
-    }
-    if (staleAgentIds.length > 0) {
-      await db.delete(agentGroupConnectionAccess).where(and(
-        eq(agentGroupConnectionAccess.companyId, companyId),
-        eq(agentGroupConnectionAccess.connectionId, connectionId),
-        inArray(agentGroupConnectionAccess.agentId, staleAgentIds),
-      ));
-    }
-    if (additions.length > 0) {
-      await db
-        .insert(agentGroupConnectionAccess)
-        .values(additions.map((agentId) => ({ companyId, connectionId, agentId })))
-        .onConflictDoNothing();
-    }
-  }
-
-  async function syncConnections(
-    companyId: string,
-    connectionIds: string[],
-    actor: AgentGroupActor,
-    authorizedAgentIds: ReadonlySet<string>,
-  ) {
-    for (const connectionId of new Set(connectionIds)) {
-      await syncConnectionAccess(companyId, connectionId, actor, authorizedAgentIds);
-    }
+    });
   }
 
   async function saveGroup<T>(write: () => Promise<T>): Promise<T> {
@@ -361,34 +417,22 @@ export function agentGroupService(db: Db) {
 
     getById: async (groupId: string): Promise<AgentGroup | null> => {
       const group = await getRow(groupId);
-      return group ? hydrateOne(group) : null;
+      return group ? (await hydrate(group.companyId, [group]))[0]! : null;
     },
-
-    agentIdsAffectedByGroup: async (groupId: string): Promise<string[]> => {
-      const connectionIds = await groupConnectionIds(groupId);
-      return connectionIds.length === 0 ? [] : groupAgentIds(groupId);
-    },
-
-    memberAgentIds: groupAgentIds,
 
     create: async (companyId: string, input: CreateAgentGroup, actor: AgentGroupActor): Promise<AgentGroup> => {
       const agentIds = await assertGroupAgents(companyId, input.agentIds ?? []);
       const group = await saveGroup(() => db.transaction(async (tx) => {
         const [created] = await tx
           .insert(agentGroups)
-          .values({
-            companyId,
-            name: input.name,
-            description: input.description || null,
-            createdByUserId: actor.userId,
-          })
+          .values({ companyId, name: input.name, description: input.description || null, createdByUserId: actor.userId })
           .returning();
         if (agentIds.length > 0) {
           await tx.insert(agentGroupMembers).values(agentIds.map((agentId) => ({ companyId, groupId: created!.id, agentId })));
         }
         return created!;
       }));
-      return hydrateOne(group);
+      return hydrateOne(group.id);
     },
 
     update: async (groupId: string, patch: UpdateAgentGroup): Promise<AgentGroup> => {
@@ -402,85 +446,80 @@ export function agentGroupService(db: Db) {
         .where(eq(agentGroups.id, groupId))
         .returning());
       if (!group) throw notFound("Agent group not found");
-      return hydrateOne(group);
+      return hydrateOne(group.id);
     },
 
     replaceMembers: async (
       groupId: string,
       agentIds: string[],
       actor: AgentGroupActor,
-      authorizedAgentIds: ReadonlySet<string>,
+      authorize: AuthorizeAccessChange,
     ): Promise<AgentGroup> => {
-      const group = await requireRow(groupId);
-      const requested = await assertGroupAgents(group.companyId, agentIds);
-      await db.transaction(async (tx) => {
-        const existing = await tx
-          .select({ id: agentGroupMembers.id, agentId: agentGroupMembers.agentId })
-          .from(agentGroupMembers)
-          .where(eq(agentGroupMembers.groupId, group.id))
-          .for("update");
-        const existingAgentIds = new Set(existing.map((row) => row.agentId));
-        const removedIds = existing.filter((row) => !requested.includes(row.agentId)).map((row) => row.id);
-        const added = requested.filter((agentId) => !existingAgentIds.has(agentId));
-        if (removedIds.length > 0) {
-          await tx.delete(agentGroupMembers).where(inArray(agentGroupMembers.id, removedIds));
+      await withLockedGroup(groupId, actor, async ({ tx, group, memberIds, connectionIds, access }) => {
+        const requested = await assertGroupAgents(group.companyId, agentIds);
+        const added = requested.filter((agentId) => !memberIds.includes(agentId));
+        const removed = memberIds.filter((agentId) => !requested.includes(agentId));
+        if (removed.length > 0) {
+          await tx.delete(agentGroupMembers).where(and(eq(agentGroupMembers.groupId, group.id), inArray(agentGroupMembers.agentId, removed)));
         }
         if (added.length > 0) {
           await tx.insert(agentGroupMembers).values(added.map((agentId) => ({ companyId: group.companyId, groupId: group.id, agentId })));
         }
         await tx.update(agentGroups).set({ updatedAt: new Date() }).where(eq(agentGroups.id, group.id));
+        await access.sync(group.companyId, connectionIds, new Set([...added, ...removed]), authorize);
       });
-      await syncConnections(group.companyId, await groupConnectionIds(group.id), actor, authorizedAgentIds);
-      return hydrateOne(await requireRow(group.id));
+      return hydrateOne(groupId);
     },
 
     assignConnection: async (
       groupId: string,
       connectionId: string,
       actor: AgentGroupActor,
-      authorizedAgentIds: ReadonlySet<string>,
+      authorize: AuthorizeAccessChange,
     ): Promise<AgentGroup> => {
-      const group = await requireRow(groupId);
-      const access = (await readConnectionAccess(group.companyId, [connectionId])).get(connectionId);
-      if (!access) throw notFound("Tool connection not found");
-      if (access.connection.connectionPurpose !== "tool") {
-        throw unprocessable("Assign only app connections to an agent group", { code: "agent_group_connection_unsupported" });
-      }
-      if (connectionIdentity(access.connection) === "dedicated" && !access.dedicatedGrant) {
-        throw conflict("Connect the dedicated account before you assign this connection to a group", {
-          code: "agent_group_dedicated_account_missing",
-        });
-      }
-      await db
-        .insert(agentGroupConnections)
-        .values({ companyId: group.companyId, groupId: group.id, connectionId, createdByUserId: actor.userId })
-        .onConflictDoNothing();
-      await syncConnectionAccess(group.companyId, connectionId, actor, authorizedAgentIds);
-      return hydrateOne(group);
+      await withLockedGroup(groupId, actor, async ({ tx, group, memberIds, access }) => {
+        const connectionAccess = await access.lockConnection(group.companyId, connectionId);
+        if (!connectionAccess) throw notFound("Tool connection not found");
+        if (connectionAccess.connection.connectionPurpose !== "tool") {
+          throw unprocessable("Assign only app connections to an agent group", { code: "agent_group_connection_unsupported" });
+        }
+        if (connectionIdentity(connectionAccess.connection) === "dedicated" && !connectionAccess.dedicatedGrant) {
+          throw conflict("Connect the dedicated account before you assign this connection to a group", {
+            code: "agent_group_dedicated_account_missing",
+          });
+        }
+        await tx
+          .insert(agentGroupConnections)
+          .values({ companyId: group.companyId, groupId: group.id, connectionId, createdByUserId: actor.userId })
+          .onConflictDoNothing();
+        await access.sync(group.companyId, [connectionId], new Set(memberIds), authorize);
+      });
+      return hydrateOne(groupId);
     },
 
     unassignConnection: async (
       groupId: string,
       connectionId: string,
       actor: AgentGroupActor,
-      authorizedAgentIds: ReadonlySet<string>,
+      authorize: AuthorizeAccessChange,
     ): Promise<AgentGroup> => {
-      const group = await requireRow(groupId);
-      const removed = await db
-        .delete(agentGroupConnections)
-        .where(and(eq(agentGroupConnections.groupId, group.id), eq(agentGroupConnections.connectionId, connectionId)))
-        .returning({ id: agentGroupConnections.id });
-      if (removed.length === 0) throw notFound("This connection is not assigned to the group");
-      await syncConnectionAccess(group.companyId, connectionId, actor, authorizedAgentIds);
-      return hydrateOne(group);
+      await withLockedGroup(groupId, actor, async ({ tx, group, memberIds, access }) => {
+        const removed = await tx
+          .delete(agentGroupConnections)
+          .where(and(eq(agentGroupConnections.groupId, group.id), eq(agentGroupConnections.connectionId, connectionId)))
+          .returning({ id: agentGroupConnections.id });
+        if (removed.length === 0) throw notFound("This connection is not assigned to the group");
+        await access.sync(group.companyId, [connectionId], new Set(memberIds), authorize);
+      });
+      return hydrateOne(groupId);
     },
 
-    remove: async (groupId: string, actor: AgentGroupActor, authorizedAgentIds: ReadonlySet<string>): Promise<GroupRow> => {
-      const group = await requireRow(groupId);
-      const connectionIds = await groupConnectionIds(group.id);
-      await db.delete(agentGroups).where(eq(agentGroups.id, group.id));
-      await syncConnections(group.companyId, connectionIds, actor, authorizedAgentIds);
-      return group;
+    remove: async (groupId: string, actor: AgentGroupActor, authorize: AuthorizeAccessChange): Promise<GroupRow> => {
+      return withLockedGroup(groupId, actor, async ({ tx, group, memberIds, connectionIds, access }) => {
+        await tx.delete(agentGroups).where(eq(agentGroups.id, group.id));
+        await access.sync(group.companyId, connectionIds, new Set(memberIds), authorize);
+        return group;
+      });
     },
   };
 }

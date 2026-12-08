@@ -18,7 +18,7 @@ import {
 import { useAgentGroupMutations } from "../../agent-groups/useAgentGroupMutations";
 
 export function AgentGroupsSection({ connection }: { connection: ToolConnection }) {
-  const canManage = useCanManageAgentGroups();
+  const canManage = useCanManageAgentGroups(connection.companyId);
   const mutations = useAgentGroupMutations(connection.companyId);
   const [assigning, setAssigning] = useState(false);
   const [assignError, setAssignError] = useState<string | null>(null);
