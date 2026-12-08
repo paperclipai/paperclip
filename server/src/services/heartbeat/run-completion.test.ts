@@ -1,4 +1,4 @@
-import { buildLocalProcessSandboxSpawnTarget } from "@paperclipai/adapter-utils/local-process-sandbox";
+import { LocalProcessSandboxConfigurationError } from "@paperclipai/adapter-utils/local-process-sandbox";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -596,11 +596,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
 
   it.each(["execution", "setup"] as const)("preserves sandbox configuration classification during %s failure", async phase => {
     const f = await fixture();
-    const error = await buildLocalProcessSandboxSpawnTarget({
-      executable: process.execPath, args: [], cwd: "/workspace",
-      options: { workspaceDir: "/workspace", filesystemScope: "workspace",
-        extraPaths: [{ path: "/outside", access: "rw" }] },
-    }).catch(error => error);
+    const error = new LocalProcessSandboxConfigurationError("Writable sandbox path is outside synchronized workspace");
     if (phase === "setup") await f.completion.failRunSetup(f.setup(error));
     else await f.completion.failRun(f.failure(error));
     expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_configuration_invalid" });

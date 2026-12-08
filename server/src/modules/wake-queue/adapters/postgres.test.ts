@@ -1,4 +1,5 @@
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
+import { buildLocalProcessSandboxSpawnTarget, LocalProcessSandboxConfigurationError } from "@paperclipai/adapter-utils/local-process-sandbox";
 import { DELIVERY_QUEUES } from "../../../services/delivery-work-notifications.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import * as executionBlocker from "../../../services/execution-blocker.js";
@@ -63,6 +64,31 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
     resolveSessionBeforeForWakeup: async () => null,
   };
+
+  it("does not recover a failed run with invalid sandbox configuration during release", async () => {
+    const error = process.platform === "linux"
+      ? await buildLocalProcessSandboxSpawnTarget({ executable: process.execPath, args: [], cwd: "/workspace",
+        options: { workspaceDir: "/workspace", filesystemScope: "workspace", extraPaths: [{ path: "/outside", access: "rw" }] } })
+        .catch(error => error)
+      : new LocalProcessSandboxConfigurationError("Writable sandbox path is outside synchronized workspace");
+    expect(error).toBeInstanceOf(LocalProcessSandboxConfigurationError);
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+    const runId = await seedRun({ companyId, agentId, status: "failed",
+      errorCode: error.code, contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", finishedAt: new Date(),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+
+    await release({ companyId, runId, now: new Date() });
+
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ executionRunId: null, checkoutRunId: null });
+  });
 
   beforeAll(async () => {
     if (!external) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-wake-queue-postgres-adapter-");
