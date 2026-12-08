@@ -85,43 +85,50 @@ export async function discoverCopilotModels(
   throw new Error(detail ? `\`copilot --acp\` returned no models: ${detail}` : "`copilot --acp` returned no models.");
 }
 
-let cache: { expiresAt: number; models: AdapterModel[] } | null = null;
-let inFlight: Promise<AdapterModel[]> | null = null;
+export interface ModelsCache {
+  list(): Promise<AdapterModel[]>;
+  refresh(): Promise<AdapterModel[]>;
+}
 
-async function loadModels(): Promise<AdapterModel[]> {
-  try {
-    const models = await discoverCopilotModels();
-    cache = { expiresAt: Date.now() + MODELS_CACHE_TTL_MS, models };
-    return models;
-  } catch (err) {
-    const models = cache?.models ?? [...fallbackModels];
-    console.warn(
-      `[copilot-local] Model discovery failed (${err instanceof Error ? err.message : String(err)}); serving the ${
-        cache ? "last known" : "built-in"
-      } catalog.`,
-    );
-    cache = { expiresAt: Date.now() + FAILURE_CACHE_TTL_MS, models };
-    return models;
+export function createModelsCache(
+  discover: () => Promise<AdapterModel[]>,
+  fallback: readonly AdapterModel[],
+): ModelsCache {
+  let cache: { expiresAt: number; models: AdapterModel[] } | null = null;
+  let inFlight: Promise<AdapterModel[]> | null = null;
+
+  async function load(): Promise<AdapterModel[]> {
+    try {
+      const models = await discover();
+      cache = { expiresAt: Date.now() + MODELS_CACHE_TTL_MS, models };
+      return models;
+    } catch (err) {
+      const models = cache?.models ?? [...fallback];
+      console.warn(
+        `[copilot-local] Model discovery failed (${err instanceof Error ? err.message : String(err)}); serving the ${
+          cache ? "last known" : "built-in"
+        } catalog.`,
+      );
+      cache = { expiresAt: Date.now() + FAILURE_CACHE_TTL_MS, models };
+      return models;
+    }
   }
+
+  function loadOnce(): Promise<AdapterModel[]> {
+    inFlight ??= load().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  }
+
+  async function list(): Promise<AdapterModel[]> {
+    if (cache && cache.expiresAt > Date.now()) return cache.models;
+    return loadOnce();
+  }
+
+  return { list, refresh: loadOnce };
 }
 
-function loadModelsOnce(): Promise<AdapterModel[]> {
-  inFlight ??= loadModels().finally(() => {
-    inFlight = null;
-  });
-  return inFlight;
-}
-
-export async function listCopilotModels(): Promise<AdapterModel[]> {
-  if (cache && cache.expiresAt > Date.now()) return cache.models;
-  return loadModelsOnce();
-}
-
-export async function refreshCopilotModels(): Promise<AdapterModel[]> {
-  return loadModelsOnce();
-}
-
-export function resetCopilotModelsCacheForTests() {
-  cache = null;
-  inFlight = null;
-}
+const copilotModelsCache = createModelsCache(discoverCopilotModels, fallbackModels);
+export const listCopilotModels = copilotModelsCache.list;
+export const refreshCopilotModels = copilotModelsCache.refresh;

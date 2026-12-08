@@ -3,7 +3,6 @@ import { models as claudeFallbackModels } from "@paperclipai/adapter-claude-loca
 import { resetClaudeModelsCacheForTests } from "@paperclipai/adapter-claude-local/server";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
 import { models as copilotFallbackModels } from "@paperclipai/adapter-copilot-local";
-import { resetCopilotModelsCacheForTests } from "@paperclipai/adapter-copilot-local/server";
 import { models as cursorFallbackModels } from "@paperclipai/adapter-cursor-local";
 import { models as opencodeFallbackModels } from "@paperclipai/adapter-opencode-local";
 import { resetOpenCodeModelsCacheForTests } from "@paperclipai/adapter-opencode-local/server";
@@ -30,7 +29,6 @@ describe("adapter model listing", () => {
     delete process.env.PAPERCLIP_COPILOT_COMMAND;
     resetClaudeModelsCacheForTests();
     resetCodexModelsCacheForTests();
-    resetCopilotModelsCacheForTests();
     resetCursorModelsCacheForTests();
     setCursorModelsRunnerForTests(null);
     resetOpenCodeModelsCacheForTests();

@@ -1,15 +1,14 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { models as fallbackModels } from "../index.js";
 import {
+  createModelsCache,
   discoverCopilotModels,
-  listCopilotModels,
   parseCopilotAcpModels,
-  refreshCopilotModels,
-  resetCopilotModelsCacheForTests,
   toCopilotAdapterModels,
+  type ModelsCache,
 } from "./models.js";
 
 const acpModel = (modelId: string, name?: string, enablement?: string) => ({
@@ -72,10 +71,14 @@ describe("parseCopilotAcpModels", () => {
 
 describe("copilot model discovery through a fake CLI", () => {
   const directories: string[] = [];
+  let modelsCache: ModelsCache;
+
+  beforeEach(() => {
+    modelsCache = createModelsCache(discoverCopilotModels, fallbackModels);
+  });
 
   afterEach(async () => {
     delete process.env.PAPERCLIP_COPILOT_COMMAND;
-    resetCopilotModelsCacheForTests();
     await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
   });
 
@@ -153,19 +156,19 @@ describe("copilot model discovery through a fake CLI", () => {
   it("caches the catalog and only re-asks the CLI on refresh", async () => {
     const fake = await installFakeCopilot();
 
-    const first = await listCopilotModels();
-    const second = await listCopilotModels();
+    const first = await modelsCache.list();
+    const second = await modelsCache.list();
     expect(second).toEqual(first);
     expect(await fake.calls()).toBe(1);
 
-    await refreshCopilotModels();
+    await modelsCache.refresh();
     expect(await fake.calls()).toBe(2);
   });
 
   it("shares one CLI spawn between concurrent requests", async () => {
     const fake = await installFakeCopilot();
 
-    const [a, b, c] = await Promise.all([listCopilotModels(), listCopilotModels(), refreshCopilotModels()]);
+    const [a, b, c] = await Promise.all([modelsCache.list(), modelsCache.list(), modelsCache.refresh()]);
 
     expect(b).toBe(a);
     expect(c).toBe(a);
@@ -177,7 +180,7 @@ describe("copilot model discovery through a fake CLI", () => {
     process.env.PAPERCLIP_COPILOT_COMMAND = "__paperclip_missing_copilot_command__";
 
     try {
-      expect(await listCopilotModels()).toEqual(fallbackModels);
+      expect(await modelsCache.list()).toEqual(fallbackModels);
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/^\[copilot-local\] Model discovery failed \(.+\); serving the built-in catalog\.$/));
     } finally {
       warn.mockRestore();
@@ -187,11 +190,11 @@ describe("copilot model discovery through a fake CLI", () => {
   it("keeps serving the last good catalog when a refresh fails", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const fake = await installFakeCopilot();
-    const good = await listCopilotModels();
+    const good = await modelsCache.list();
     await fake.set("fail");
 
     try {
-      const afterFailure = await refreshCopilotModels();
+      const afterFailure = await modelsCache.refresh();
 
       expect(afterFailure).toEqual(good);
       expect(afterFailure).not.toEqual(fallbackModels);
@@ -201,7 +204,62 @@ describe("copilot model discovery through a fake CLI", () => {
       warn.mockRestore();
     }
     const callsAfterFailure = await fake.calls();
-    await listCopilotModels();
+    await modelsCache.list();
     expect(await fake.calls()).toBe(callsAfterFailure);
+  });
+});
+
+describe("createModelsCache expiry", () => {
+  const first = [{ id: "first", label: "First" }];
+  const second = [{ id: "second", label: "Second" }];
+  const MINUTE_MS = 60_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("asks discovery again only once the ten-minute catalog has expired", async () => {
+    const discover = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const cache = createModelsCache(discover, fallbackModels);
+
+    expect(await cache.list()).toEqual(first);
+    vi.advanceTimersByTime(9 * MINUTE_MS);
+    expect(await cache.list()).toEqual(first);
+    expect(discover).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(2 * MINUTE_MS);
+    expect(await cache.list()).toEqual(second);
+    expect(discover).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed discovery after fifteen seconds instead of on every request", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const discover = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(first);
+    const cache = createModelsCache(discover, fallbackModels);
+
+    try {
+      expect(await cache.list()).toEqual(fallbackModels);
+      vi.advanceTimersByTime(14_000);
+      expect(await cache.list()).toEqual(fallbackModels);
+      expect(discover).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(2_000);
+      expect(await cache.list()).toEqual(first);
+      expect(discover).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps separate state per cache", async () => {
+    const one = createModelsCache(vi.fn().mockResolvedValue(first), fallbackModels);
+    const other = createModelsCache(vi.fn().mockResolvedValue(second), fallbackModels);
+
+    expect(await one.list()).toEqual(first);
+    expect(await other.list()).toEqual(second);
   });
 });
