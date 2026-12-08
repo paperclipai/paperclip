@@ -17,7 +17,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { promises as fs } from "node:fs";
-import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
+import { chmod, mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -2703,6 +2703,105 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       reader.mockResolvedValue({ credential: "completed-before-restart", accountLabel: undefined });
       await expect(login.check(companyId, owner, { ...intent, agentIds: [] }, id)).resolves.toEqual({ status: "ready" });
     } finally { reader.mockRestore(); await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, id)); }
+  });
+  function signInRace(owner: string, abort?: (process: number) => void | Promise<void>) {
+    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: owner, allAgents: false, agentIds: [] as string[] } as const;
+    const running = new Set<number>();
+    let launched = 0;
+    browserLoginMock.startLocalBrowserLogin.mockImplementation(() => {
+      const process = ++launched;
+      running.add(process);
+      return { abort: () => abort ? abort(process) : void running.delete(process) } as never;
+    });
+    const login = localAiLoginService(db);
+    return {
+      login, owner, running, launched: () => launched,
+      start: () => login.start(companyId, owner, intent),
+      attempt: async () => (await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner)))[0]!,
+      expire: (ms: number) => db.update(adapterAuthSessions).set({ expiresAt: new Date(Date.now() + ms) }).where(eq(adapterAuthSessions.startedByUserId, owner)),
+      async beforeTransaction<T>(hook: (call: number) => Promise<unknown>, run: () => Promise<T>) {
+        const transaction = db.transaction.bind(db);
+        let call = 0;
+        const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof transaction>) => {
+          await hook(++call);
+          return transaction(...args);
+        }) as typeof db.transaction);
+        try { return await run(); } finally { spy.mockRestore(); }
+      },
+      async done() {
+        browserLoginMock.startLocalBrowserLogin.mockReset();
+        await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.startedByUserId, owner));
+      },
+    };
+  }
+  it.each([
+    { retire: "cancel", status: "cancelled" },
+    { retire: "reapExpired", status: "timed_out" },
+  ] as const)("stops a sign-in process that a reopen launched during $retire", async ({ retire, status }) => {
+    const race = signInRace(`reopen-during-${retire}`);
+    try {
+      const id = (await race.start()).sessionId;
+      const expire = async (ms: number) => { if (retire === "reapExpired") await race.expire(ms); };
+      await expire(-1000);
+      let reopened = false;
+      await race.beforeTransaction(async () => {
+        if (reopened || race.running.size) return;
+        reopened = true;
+        await expire(60_000);
+        expect((await race.start()).sessionId).toBe(id);
+        expect([...race.running]).toEqual([2]);
+        await expire(-1000);
+      }, async () => { await (retire === "cancel" ? race.login.cancel(companyId, race.owner, id) : race.login.reapExpired()); });
+      expect(reopened).toBe(true);
+      expect([...race.running]).toEqual([]);
+      expect(await race.attempt()).toMatchObject({ status, expiresAt: null });
+    } finally { await race.done(); }
+  });
+  it.each([
+    { owner: "launch-read-fails", error: "database unavailable" },
+    { owner: "expired-before-launch", error: "This sign-in attempt has expired or was cancelled" },
+  ])("launches no sign-in process when the read under the lock ends with: $error", async ({ owner, error }) => {
+    const race = signInRace(owner);
+    try {
+      await expect(race.beforeTransaction(async (call) => {
+        if (call !== 2) return;
+        if (owner === "launch-read-fails") throw new Error(error);
+        await race.expire(-1000);
+      }, race.start)).rejects.toThrow(error);
+      expect(race.launched()).toBe(0);
+    } finally { await race.done(); }
+  });
+  it("records a pending cancellation when a process that a reopen launched has not stopped, and finishes it once it has", async () => {
+    const stopped = deferredSignal();
+    const race = signInRace("slow-second-stop", (process) => process === 1 ? undefined : stopped.promise);
+    try {
+      const id = (await race.start()).sessionId;
+      await expect(race.beforeTransaction(async (call) => { if (call === 1) await race.start(); },
+        () => race.login.cancel(companyId, race.owner, id))).rejects.toThrow("still stopping");
+      const attempt = await race.attempt();
+      expect(attempt).toMatchObject({ status: "waiting_for_user", failureReason: "local_login_retirement_pending" });
+      expect(attempt.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      stopped.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      await race.login.reapExpired();
+      expect(await race.attempt()).toMatchObject({ status: "cancelled", expiresAt: null });
+    } finally { stopped.resolve(); await race.done(); }
+  });
+  it.skipIf(process.getuid?.() === 0)("makes a cancel due for the expiry worker when its login home cannot be removed", async () => {
+    const race = signInRace("unremovable-home");
+    const parent = path.join(home, "instances", "ai-connection-fixture", "ai-local-logins");
+    try {
+      const id = (await race.start()).sessionId;
+      await chmod(parent, 0o500);
+      await expect(race.login.cancel(companyId, race.owner, id)).rejects.toMatchObject({ code: "EACCES" });
+      const pending = await race.attempt();
+      expect(pending).toMatchObject({ status: "waiting_for_user", failureReason: "local_login_retirement_pending" });
+      expect(pending.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      await expect(race.start()).rejects.toThrow();
+      await chmod(parent, 0o700);
+      await race.login.reapExpired();
+      expect(await race.attempt()).toMatchObject({ status: "cancelled", expiresAt: null });
+    } finally { await chmod(parent, 0o700); await race.done(); }
   });
   it("requires an owned browser sign-in attempt for local subscriptions", async () => {
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({ credential: "fixture-local-token", accountLabel: undefined });
