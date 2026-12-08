@@ -430,7 +430,7 @@ function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: string, tok
     { field: "comment", label: "Comment", text: row.commentSnippet },
     { field: "document", label: row.documentTitle || "Document", text: [row.documentTitle, row.documentSnippet].filter(Boolean).join(" ") },
   ].filter((source) => matchedFields.has(source.field));
-  const coverage = (text: string | null) => tokens.filter((term) => (text ?? "").toLowerCase().includes(term)).length;
+  const coverage = (text: string | null) => tokens.filter((term) => (text ?? "").toLowerCase().includes(term.toLowerCase())).length;
   context.sort((left, right) => coverage(right.text) - coverage(left.text));
   const contextSnippets = context.map((source) => createSnippet(source.field, source.label, source.text, terms));
   // The title and identifier are already visible in the row. For thread-only
@@ -485,11 +485,12 @@ function issueResult(row: IssueSearchRow, prefix: string, normalizedQuery: strin
 
 function scoreSimpleRow(row: SimpleSearchRow, normalizedQuery: string, tokens: string[]) {
   const haystack = [row.title, row.description, row.role].filter(Boolean).join(" ").toLowerCase();
-  let score = haystack.includes(normalizedQuery) ? 90 : 0;
+  const foldedQuery = normalizedQuery.toLowerCase();
+  let score = haystack.includes(foldedQuery) ? 90 : 0;
   for (const token of tokens) {
-    if (haystack.includes(token)) score += 20;
+    if (haystack.includes(token.toLowerCase())) score += 20;
   }
-  if (row.title.toLowerCase().startsWith(normalizedQuery)) score += 80;
+  if (row.title.toLowerCase().startsWith(foldedQuery)) score += 80;
   // Keep other entity types on the same scale as the task relevance bands:
   // an exact agent/project name must still outrank a speculative task typo.
   return score * 10;

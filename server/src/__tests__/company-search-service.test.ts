@@ -1057,4 +1057,19 @@ describeEmbeddedPostgres("companySearchService", () => {
       else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
     }
   });
+
+  it("issue list search keeps non-ASCII term case on C-locale databases", async () => {
+    const companyId = await createCompany();
+    const cyrillicId = await createIssue(companyId, { title: "Баг: починить сборку" });
+    await createIssue(companyId, { title: "Bug: fix the build" });
+    const rows = await issueService(db).list(companyId, { q: "Баг:" });
+    expect(rows.map((row: { id: string }) => row.id)).toContain(cyrillicId);
+  });
+
+  it("issue list search still matches ASCII terms case-insensitively", async () => {
+    const companyId = await createCompany();
+    const asciiId = await createIssue(companyId, { title: "Bug: fix the build" });
+    const rows = await issueService(db).list(companyId, { q: "bug:" });
+    expect(rows.map((row: { id: string }) => row.id)).toContain(asciiId);
+  });
 });
