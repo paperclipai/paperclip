@@ -49,6 +49,19 @@ import {
   models as codexModels,
 } from "@paperclipai/adapter-codex-local";
 import {
+  execute as copilotExecute,
+  listCopilotModels,
+  listCopilotSkills,
+  refreshCopilotModels,
+  syncCopilotSkills,
+  testEnvironment as copilotTestEnvironment,
+  sessionCodec as copilotSessionCodec,
+} from "@paperclipai/adapter-copilot-local/server";
+import {
+  agentConfigurationDoc as copilotAgentConfigurationDoc,
+  models as copilotModels,
+} from "@paperclipai/adapter-copilot-local";
+import {
   execute as cursorExecute,
   listCursorSkills,
   syncCursorSkills,
@@ -393,6 +406,28 @@ const codexLocalAdapter: ServerAdapterModule = {
   getConfigSchema: getCodexConfigSchema,
   getQuotaWindows: codexGetQuotaWindows,
   loginCapability: codexLoginCapability,
+};
+
+const copilotLocalAdapter: ServerAdapterModule = {
+  type: "copilot_local",
+  runtimeToolDelivery: "environment",
+  execute: copilotExecute,
+  testEnvironment: copilotTestEnvironment,
+  listSkills: listCopilotSkills,
+  syncSkills: syncCopilotSkills,
+  sessionCodec: copilotSessionCodec,
+  sessionManagement: getAdapterSessionManagement("copilot_local") ?? undefined,
+  supportsToolRefreshOnResume: true,
+  models: copilotModels,
+  listModels: listCopilotModels,
+  refreshModels: refreshCopilotModels,
+  supportsLocalAgentJwt: true,
+  supportsInstructionsBundle: true,
+  instructionsPathKey: "instructionsFilePath",
+  requiresMaterializedRuntimeSkills: true,
+  getRuntimeCommandSpec: (config) =>
+    buildNpmRuntimeCommandSpec(config, "copilot", "@github/copilot"),
+  agentConfigurationDoc: copilotAgentConfigurationDoc,
 };
 
 const paperclipRunnerAdapter: ServerAdapterModule = {
@@ -1051,6 +1086,7 @@ function registerBuiltInAdapters() {
     acpxLocalAdapter,
     claudeLocalAdapter,
     codexLocalAdapter,
+    copilotLocalAdapter,
     paperclipRunnerAdapter,
     openCodeLocalAdapter,
     piLocalAdapter,

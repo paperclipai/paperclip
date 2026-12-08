@@ -49,7 +49,7 @@ interface Props {
 }
 
 const HARNESS_LABELS: Record<string, string> = {
-  claude_local: "Claude Code", codex_local: "Codex", opencode_local: "OpenCode",
+  claude_local: "Claude Code", codex_local: "Codex", copilot_local: "GitHub Copilot CLI", opencode_local: "OpenCode",
   pi_local: "Pi", kimi_local: "Kimi Code", gemini_local: "Gemini CLI",
   cursor: "Cursor", cursor_cloud: "Cursor Cloud", grok_local: "Grok CLI",
   hermes_local: "Hermes CLI", paperclip_runner: "Paperclip Runner",

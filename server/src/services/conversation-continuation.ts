@@ -10,7 +10,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 
 const LOCAL_CONVERSATION_ADAPTER_TYPES = [
-  "claude_local", "codex_local", "cursor", "gemini_local", "opencode_local",
+  "claude_local", "codex_local", "copilot_local", "cursor", "gemini_local", "opencode_local",
   "pi_local", "grok_local", "kimi_local", "hermes_local",
 ] as const;
 

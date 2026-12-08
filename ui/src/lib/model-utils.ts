@@ -17,7 +17,7 @@ export function extractModelName(modelId: string): string {
 
 /**
  * Built-in adapters whose model list arrives in a deliberate order: Claude and Codex by family
- * and version, the runner's Codex list, Gemini with `Auto` first, Grok, Kimi, OpenClaw, and the
+ * and version, the runner's Codex list, Gemini and Copilot with `Auto` first, Grok, Kimi, OpenClaw, and the
  * OpenCode and Pi lists, which the server sorts when discovered and which lead with the default
  * model when it falls back to the declared list. The model dropdown shows these lists as the
  * adapter advertises them. Cursor is left out because its list comes from `agent models`
@@ -27,6 +27,7 @@ export function extractModelName(modelId: string): string {
 const CURATED_MODEL_ORDER_ADAPTERS: ReadonlySet<string> = new Set([
   "claude_local",
   "codex_local",
+  "copilot_local",
   "paperclip_runner",
   "gemini_local",
   "grok_local",

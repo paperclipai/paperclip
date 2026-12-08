@@ -38,6 +38,7 @@ export const AGENT_ADAPTER_TYPES = [
   "http",
   "claude_local",
   "codex_local",
+  "copilot_local",
   "paperclip_runner",
   "cursor_cloud",
   "gemini_local",

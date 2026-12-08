@@ -80,6 +80,7 @@ export interface EnvironmentCapabilities {
 const REMOTE_MANAGED_ADAPTERS = new Set<AgentAdapterType>([
   "claude_local",
   "codex_local",
+  "copilot_local",
   "paperclip_runner",
   "cursor",
   "gemini_local",

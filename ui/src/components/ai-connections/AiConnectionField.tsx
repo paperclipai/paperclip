@@ -72,6 +72,7 @@ export function aiProviderForAdapter(
       opencode_local: "openrouter",
       pi_local: "openrouter",
       grok_local: "xai",
+      copilot_local: "github",
       copilot_runtime: "github",
       antigravity_runtime: "google",
       gemini_local: "google",

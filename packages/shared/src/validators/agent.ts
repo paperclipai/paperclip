@@ -301,6 +301,7 @@ export const testAdapterEnvironmentSchema = z.object({
     GROQ_API_KEY: z.string().max(16384),
     OPENCODE_API_KEY: z.string().max(16384),
     CURSOR_API_KEY: z.string().max(16384),
+    COPILOT_GITHUB_TOKEN: z.string().max(16384),
     KIMI_MODEL_API_KEY: z.string().max(16384),
     API_SERVER_KEY: z.string().max(16384),
     ZAI_API_KEY: z.string().max(16384),

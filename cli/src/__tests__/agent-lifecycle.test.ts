@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAgentCommands } from "../commands/client/agent.js";
@@ -191,6 +194,63 @@ describe("agent lifecycle commands", () => {
     );
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("local-cli skills install", () => {
+    const HOME_OVERRIDES = ["CODEX_HOME", "CLAUDE_HOME", "KIMI_CODE_HOME", "COPILOT_HOME"] as const;
+    const DEFAULT_HOME_DIRS = [".codex", ".claude", ".kimi-code", ".copilot"] as const;
+    let sandbox = "";
+
+    beforeEach(async () => {
+      sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-local-cli-"));
+      const checkout = path.join(sandbox, "checkout");
+      await fs.mkdir(path.join(checkout, "skills", "paperclip"), { recursive: true });
+      vi.spyOn(process, "cwd").mockReturnValue(checkout);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((_url: string, init?: RequestInit) =>
+          Promise.resolve(
+            jsonResponse(
+              init?.method === "POST"
+                ? { id: "key-1", name: "local-cli", token: "agent-key-token", createdAt: "2026-01-01T00:00:00.000Z" }
+                : { id: AGENT_ID, companyId: COMPANY_ID },
+            ),
+          ),
+        ),
+      );
+    });
+
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      await fs.rm(sandbox, { recursive: true, force: true });
+    });
+
+    async function installedSkills(skillsDir: string): Promise<string[]> {
+      return fs.readdir(skillsDir).catch(() => []);
+    }
+
+    it("installs into the home each local CLI points at", async () => {
+      const homes = HOME_OVERRIDES.map((name) => ({ name, dir: path.join(sandbox, name) }));
+      for (const { name, dir } of homes) vi.stubEnv(name, dir);
+
+      await run(["agent", "local-cli", AGENT_ID, "--company-id", COMPANY_ID]);
+
+      for (const { dir } of homes) {
+        expect(await installedSkills(path.join(dir, "skills"))).toContain("paperclip");
+      }
+    });
+
+    it("falls back to the default home directory of each local CLI", async () => {
+      for (const name of HOME_OVERRIDES) vi.stubEnv(name, "");
+      vi.stubEnv("HOME", sandbox);
+      vi.stubEnv("USERPROFILE", sandbox);
+
+      await run(["agent", "local-cli", AGENT_ID, "--company-id", COMPANY_ID]);
+
+      for (const dir of DEFAULT_HOME_DIRS) {
+        expect(await installedSkills(path.join(sandbox, dir, "skills"))).toContain("paperclip");
+      }
+    });
   });
 });
 

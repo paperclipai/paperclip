@@ -90,6 +90,7 @@
     "@opentelemetry/otlp-transformer": "0.221.0",
     "@opentelemetry/resources": "2.10.0",
     "@opentelemetry/sdk-trace-web": "2.10.0",
+    "@paperclipai/adapter-copilot-local": "workspace:*",
     "@paperclipai/plugin-sdk": "workspace:*",
     "@sentry/browser": "10.71.0",
     "@storybook/addon-a11y": "10.6.0",

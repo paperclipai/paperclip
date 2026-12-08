@@ -66,6 +66,7 @@ export const sshHeartbeatHarnesses = [
   { adapterType: "pi_local", provider: "openai", authEnv: "OPENAI_API_KEY", model: "openai/gpt-5.4-mini", engines: ["cli"] },
   { adapterType: "cursor", provider: null, authEnv: "PAPERCLIP_SSH_FIXTURE_AUTH", model: "auto", engines: ["cli"] },
   { adapterType: "kimi_local", provider: null, authEnv: "PAPERCLIP_SSH_FIXTURE_AUTH", model: "kimi-k2.5", engines: ["cli"] },
+  { adapterType: "copilot_local", provider: null, authEnv: "PAPERCLIP_SSH_FIXTURE_AUTH", model: "auto", engines: ["cli"] },
 ] as const;
 
 export const sshHeartbeatRuns = sshHeartbeatHarnesses.flatMap(harness =>
@@ -158,6 +159,12 @@ if (process.argv.includes('--acp-fixture')) {
   emit({type:'result',status:'success',session_id:id,stats:{input_tokens:1,output_tokens:1}});
  } else if (harness === 'kimi_local') {
   emit({role:'assistant',content:'Created hello_world.txt'}); emit({role:'meta',type:'session.resume_hint',session_id:id});
+ } else if (harness === 'copilot_local') {
+  const usageFile = process.argv[process.argv.indexOf('--usage-output-file') + 1];
+  fs.writeFileSync(usageFile, JSON.stringify({modelMetrics:{fixture:{usage:{inputTokens:3,outputTokens:1,cacheReadTokens:1,cacheWriteTokens:0}}}}));
+  emit({type:'session.start',data:{sessionId:id,selectedModel:'fixture-model'}});
+  emit({type:'assistant.message',data:{content:'Created hello_world.txt',toolRequests:[]}});
+  emit({type:'result',sessionId:id,exitCode:0,usage:{premiumRequests:1}});
  } else if (harness === 'opencode_local') {
   emit({type:'text',sessionID:id,part:{text:'Created hello_world.txt'}});
   emit({type:'step_finish',sessionID:id,part:{cost:0,tokens:{input:1,output:1,cache:{read:0,write:0}}}});

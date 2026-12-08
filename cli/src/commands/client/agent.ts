@@ -101,8 +101,17 @@ interface CreatedAgentKey {
   createdAt: string;
 }
 
+const SKILLS_INSTALL_TARGETS = {
+  codex: { envVar: "CODEX_HOME", defaultDir: ".codex" },
+  claude: { envVar: "CLAUDE_HOME", defaultDir: ".claude" },
+  kimi: { envVar: "KIMI_CODE_HOME", defaultDir: ".kimi-code" },
+  copilot: { envVar: "COPILOT_HOME", defaultDir: ".copilot" },
+} as const;
+
+type SkillsInstallTool = keyof typeof SKILLS_INSTALL_TARGETS;
+
 interface SkillsInstallSummary {
-  tool: "codex" | "claude" | "kimi";
+  tool: SkillsInstallTool;
   target: string;
   linked: string[];
   removed: string[];
@@ -112,28 +121,17 @@ interface SkillsInstallSummary {
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
-function codexSkillsHome(): string {
-  const fromEnv = process.env.CODEX_HOME?.trim();
-  const base = fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), ".codex");
-  return path.join(base, "skills");
-}
-
-function claudeSkillsHome(): string {
-  const fromEnv = process.env.CLAUDE_HOME?.trim();
-  const base = fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), ".claude");
-  return path.join(base, "skills");
-}
-
-function kimiSkillsHome(): string {
-  const fromEnv = process.env.KIMI_CODE_HOME?.trim();
-  const base = fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), ".kimi-code");
+function skillsHomeFor(tool: SkillsInstallTool): string {
+  const { envVar, defaultDir } = SKILLS_INSTALL_TARGETS[tool];
+  const fromEnv = process.env[envVar]?.trim();
+  const base = fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), defaultDir);
   return path.join(base, "skills");
 }
 
 async function installSkillsForTarget(
   sourceSkillsDir: string,
   targetSkillsDir: string,
-  tool: "codex" | "claude" | "kimi",
+  tool: SkillsInstallTool,
 ): Promise<SkillsInstallSummary> {
   const summary: SkillsInstallSummary = {
     tool,
@@ -856,14 +854,14 @@ export function registerAgentCommands(program: Command): void {
     agent
       .command("local-cli")
       .description(
-        "Create an agent API key, install local Paperclip skills for Codex/Claude, and print shell exports",
+        "Create an agent API key, install local Paperclip skills for Codex/Claude/Kimi/Copilot, and print shell exports",
       )
       .argument("<agentRef>", "Agent ID or shortname/url-key")
       .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .option("--key-name <name>", "API key label", "local-cli")
       .option(
         "--no-install-skills",
-        "Skip installing Paperclip skills into ~/.codex/skills, ~/.claude/skills, and ~/.kimi-code/skills",
+        "Skip installing Paperclip skills into ~/.codex/skills, ~/.claude/skills, ~/.kimi-code/skills, and ~/.copilot/skills",
       )
       .action(async (agentRef: string, opts: AgentLocalCliOptions) => {
         try {
@@ -892,11 +890,9 @@ export function registerAgentCommands(program: Command): void {
               );
             }
 
-            installSummaries.push(
-              await installSkillsForTarget(skillsDir, codexSkillsHome(), "codex"),
-              await installSkillsForTarget(skillsDir, claudeSkillsHome(), "claude"),
-              await installSkillsForTarget(skillsDir, kimiSkillsHome(), "kimi"),
-            );
+            for (const tool of Object.keys(SKILLS_INSTALL_TARGETS) as SkillsInstallTool[]) {
+              installSummaries.push(await installSkillsForTarget(skillsDir, skillsHomeFor(tool), tool));
+            }
           }
 
           const exportsText = buildAgentEnvExports({
@@ -942,7 +938,7 @@ export function registerAgentCommands(program: Command): void {
             }
           }
           console.log("");
-          console.log("# Run this in your shell before launching codex/claude:");
+          console.log("# Run this in your shell before launching codex/claude/kimi/copilot:");
           console.log(exportsText);
         } catch (err) {
           handleCommandError(err);

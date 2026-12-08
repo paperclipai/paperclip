@@ -622,10 +622,10 @@ revoking removes the key. Use `agent get <agent-id> --json` to inspect
 
 Agent config, instructions, skills, project env, environment, secret, and workspace edits affect the next run. Active runs finish with the config they started with. When a saved session, reused workspace, or sandbox lease no longer matches the effective next-run config, Paperclip may start fresh execution and records non-sensitive freshness categories in run result JSON and workspace operation logs.
 
-`agent local-cli` is the quickest way to run local Claude/Codex manually as a Paperclip agent:
+`agent local-cli` is the quickest way to run a local Claude/Codex/Kimi/Copilot CLI manually as a Paperclip agent:
 
 - creates a new long-lived agent API key
-- installs missing Paperclip skills into `~/.codex/skills` and `~/.claude/skills`
+- installs missing Paperclip skills into `~/.codex/skills`, `~/.claude/skills`, `~/.kimi-code/skills`, and `~/.copilot/skills` (each honors its CLI's home override: `CODEX_HOME`, `CLAUDE_HOME`, `KIMI_CODE_HOME`, `COPILOT_HOME`)
 - prints `export ...` lines for `PAPERCLIP_API_URL`, `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_AGENT_ID`, and `PAPERCLIP_API_KEY`
 
 Example for shortname-based local setup:

@@ -38,6 +38,7 @@ describe("adapter display registry", () => {
     expect(getAdapterLabel("acpx_local")).toBe("ACPX (retired)");
     expect(getAdapterLabel("cursor")).toBe("Cursor");
     expect(getAdapterLabel("gemini_local")).toBe("Gemini CLI");
+    expect(getAdapterLabel("copilot_local")).toBe("GitHub Copilot CLI");
     expect(getAdapterLabel("grok_local")).toBe("Grok Build");
     expect(getAdapterLabel("kimi_local")).toBe("Kimi Code");
     expect(getAdapterLabel("hermes_local")).toBe("Hermes");
@@ -52,6 +53,7 @@ describe("adapter display registry", () => {
       acpx_local: "ACPX (retired)",
       cursor: "Cursor",
       gemini_local: "Gemini CLI",
+      copilot_local: "GitHub Copilot CLI",
       grok_local: "Grok Build",
       kimi_local: "Kimi Code",
       hermes_local: "Hermes",

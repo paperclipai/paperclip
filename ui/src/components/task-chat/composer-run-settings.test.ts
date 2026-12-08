@@ -75,4 +75,16 @@ describe("composer run settings", () => {
     expect(grok).toEqual({ adapterConfig: { model: "grok-4.7", reasoningEffort: "xhigh" } });
     expect(readComposerRunSettings(grok, "grok_local").effort).toBe("xhigh");
   });
+  it("offers every Copilot effort level for catalog models and stores it under the effort key", () => {
+    expect(supportsComposerModel(agent("copilot_local"))).toBe(true);
+    const copilot = { ...agent("copilot_local"), adapterConfig: { model: "auto" } };
+    expect(composerDefaultModel(copilot)).toBe("auto");
+    expect(composerEfforts(copilot, "claude-sonnet-5.5", ["claude-sonnet-5.5"]))
+      .toEqual(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    expect(composerEfforts(copilot, "claude-sonnet-5.5", [])).toEqual([]);
+    expect(composerEfforts(agent("copilot_local"), "", ["auto"])).toEqual([]);
+    const merged = mergeComposerRunSettings({ adapterConfig: { reasoningEffort: "low" } }, "copilot_local", { model: "gpt-6.2-sol", effort: "xhigh", fast: false });
+    expect(merged).toEqual({ adapterConfig: { model: "gpt-6.2-sol", effort: "xhigh" } });
+    expect(readComposerRunSettings(merged, "copilot_local")).toEqual({ model: "gpt-6.2-sol", effort: "xhigh", fast: false });
+  });
 });

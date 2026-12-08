@@ -16,6 +16,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) =>
 });
 import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
 import { execute as gemini } from "@paperclipai/adapter-gemini-local/server";
+import { execute as copilot } from "@paperclipai/adapter-copilot-local/server";
 import { execute as kimi } from "@paperclipai/adapter-kimi-local/server";
 import { execute as cursor } from "@paperclipai/adapter-cursor-local/server";
 import { execute as opencode } from "@paperclipai/adapter-opencode-local/server";
@@ -26,7 +27,7 @@ afterEach(async () => { vi.clearAllMocks(); await Promise.all(roots.splice(0).ma
 
 describe("legacy environment tool access on resumed conversations", () => {
   it.each([
-    ["gemini_local", gemini, "--resume"], ["kimi_local", kimi, "-r"],
+    ["gemini_local", gemini, "--resume"], ["kimi_local", kimi, "-r"], ["copilot_local", copilot, "--resume"],
     ["cursor", cursor, "--resume"], ["opencode_local", opencode, "--session"], ["pi_local", pi, "--session"],
   ] as const)("refreshes %s without dropping its conversation", async (type, execute, resumeFlag) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-cli-tool-refresh-")); roots.push(root);
@@ -36,7 +37,9 @@ describe("legacy environment tool access on resumed conversations", () => {
     if (type === "pi_local") await fs.writeFile(sessionId, JSON.stringify({ type: "session", cwd: root }) + "\n");
     const stdout = type === "kimi_local"
       ? JSON.stringify({ role: "meta", type: "session.resume_hint", session_id: sessionId })
-      : type === "opencode_local"
+      : type === "copilot_local"
+        ? JSON.stringify({ type: "result", sessionId, exitCode: 0, usage: { premiumRequests: 1 } })
+        : type === "opencode_local"
         ? JSON.stringify({ type: "text", sessionID: sessionId, part: { text: "done" } })
         : type === "pi_local"
           ? JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: "done" }] })
