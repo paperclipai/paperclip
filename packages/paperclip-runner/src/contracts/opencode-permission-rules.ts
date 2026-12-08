@@ -1,7 +1,7 @@
 export const OPENCODE_PERMISSION_RULE_KEYS = [
   "bash", "edit", "read", "glob", "grep", "task", "skill", "lsp", "webfetch", "websearch",
 ] as const;
-export const OPENCODE_PERMISSION_RULE_PATTERN_LIMIT = 64;
+export const OPENCODE_PERMISSION_RULE_PATTERN_LIMIT = 256;
 export const OPENCODE_PERMISSION_RULES_ENV = "PAPERCLIP_OPENCODE_PERMISSION_RULES";
 
 export type OpenCodePermissionRuleKey = typeof OPENCODE_PERMISSION_RULE_KEYS[number];

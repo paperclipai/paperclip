@@ -102,7 +102,7 @@ export type PluginEnvironmentTaskCredential = z.infer<typeof environmentTaskCred
 const openCodePermissionAction = z.enum(["allow", "ask", "deny"]);
 const openCodePermissionRule = z.union([openCodePermissionAction,
   z.record(z.string().min(1).max(512).regex(/^(?!\d+$)[^\x00-\x1f\x7f]+$/), openCodePermissionAction)
-    .refine(rule => Object.keys(rule).length > 0 && Object.keys(rule).length <= 64, "Use 1 to 64 patterns")]);
+    .refine(rule => Object.keys(rule).length > 0 && Object.keys(rule).length <= 256, "Use 1 to 256 patterns")]);
 const openCodePermissionRules = z.object(Object.fromEntries(
   ["bash", "edit", "read", "glob", "grep", "task", "skill", "lsp", "webfetch", "websearch"]
     .map(key => [key, openCodePermissionRule.optional()]),

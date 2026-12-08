@@ -26,12 +26,12 @@ describe("OpenCode permission rules", () => {
     [{ doom_loop: "allow" }, "is not a supported OpenCode permission"],
     [{ bash: "yes" }, "must be allow, ask, or deny"],
     [{ bash: ["allow"] }, "must be allow, ask, or deny"],
-    [{ bash: {} }, "must contain 1 to 64 patterns"],
+    [{ bash: {} }, "must contain 1 to 256 patterns"],
     [{ bash: { "": "allow" } }, "printable characters"],
     [{ bash: { "git\nstatus": "allow" } }, "printable characters"],
     [{ bash: { "42": "allow" } }, "must not be only digits"],
     [{ bash: { "*": "always" } }, "must be allow, ask, or deny"],
-    [{ bash: Object.fromEntries(Array.from({ length: 65 }, (_, index) => [`cmd${index} *`, "allow"])) }, "must contain 1 to 64 patterns"],
+    [{ bash: Object.fromEntries(Array.from({ length: 257 }, (_, index) => [`cmd${index} *`, "allow"])) }, "must contain 1 to 256 patterns"],
   ])("rejects %j", (value, message) => {
     expect(() => parseOpenCodePermissionRules(value)).toThrow(message);
   });
