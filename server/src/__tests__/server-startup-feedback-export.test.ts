@@ -1007,11 +1007,11 @@ describe("startServer feedback export wiring", () => {
     if (enabled) expect(heartbeatServiceMock.registerNativeEnvironmentSettlementWork.mock.calls[0][1]()).toBe(true);
   });
 
-  it.each([false, true])("registers native result commit only when maintenance is enabled (%s)", async enabled => {
+  it.each([false, true])("registers native result commit independently of periodic maintenance (%s)", async enabled => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
     await startServer(); await settleStartupHousekeeping();
-    expect(heartbeatServiceMock.registerNativeResultCommitWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    if (enabled) expect(heartbeatServiceMock.registerNativeResultCommitWork.mock.calls[0][1]()).toBe(true);
+    expect(heartbeatServiceMock.registerNativeResultCommitWork).toHaveBeenCalledOnce();
+    expect(heartbeatServiceMock.registerNativeResultCommitWork.mock.calls[0][1]()).toBe(true);
   });
 
   it.each([false, true])("registers native reassessment only when maintenance is enabled (%s)", async enabled => {

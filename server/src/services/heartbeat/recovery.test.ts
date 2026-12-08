@@ -256,8 +256,15 @@ describePostgres("heartbeat recovery module ownership", () => {
       recovery.recoverActiveExecutions(scope, { suppressQueueDispatch }),
     ]);
     if (state === "unlaunched") {
-      if (suppressQueueDispatch) expect(deps.executeRun).not.toHaveBeenCalled();
-      else expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id, { portablePreparationLeaseId: leaseId });
+      if (suppressQueueDispatch) {
+        expect(deps.executeRun).not.toHaveBeenCalled();
+        const [fenced] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+        // Fencing leaves the expired prior boot intact so the residual owner
+        // can claim and resume the task after readiness.
+        expect(fenced).toMatchObject({ controllerBootId: oldBootId, controllerLeaseExpiresAt: new Date(0) });
+        await recovery.recoverActiveExecutions(scope);
+      }
+      expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id, { portablePreparationLeaseId: leaseId });
       expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       expect(current).toMatchObject({ status: "running", controllerBootId: legacyControllerBootId, executionStage: "preparing" });

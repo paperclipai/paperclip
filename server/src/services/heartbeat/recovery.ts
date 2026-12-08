@@ -2622,13 +2622,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       readNativeStartupContext(row.run, { leaseOwner: row.nativeLeaseOwner, controllerGeneration: row.nativeControllerGeneration ?? 0,
         attempt: row.nativeAttempt ?? 0, resultId: row.nativeResultId })).map(row => row.run.id);
     const remoteRecoveryRunIds = new Set([...earlyStartupRunIds, ...await listExpiredNativeRunnerAuthorities(db, now, expiredNativeRunIds)]);
-    if (remoteRecoveryRunIds.size) {
+    // Startup fencing establishes ownership but must not resume a provider
+    // turn before readiness. Residual recovery owns native restart dispatch
+    // once the server is ready.
+    if (remoteRecoveryRunIds.size && !options.suppressQueueDispatch) {
       const recovery = await recoverNativeRunsAfterRestart(now, [...remoteRecoveryRunIds]);
       for (const claim of recovery.claims) resumedRunIds.add(claim.runId);
       // An ownership wait without its own retry (the departing server is
       // still alive) is looked at again; the run stays listed until a claim.
       if (recovery.dispositions.some(entry => entry.kind === "awaiting_evidence" && !entry.retryAt))
         scope.onDeferredDeadline?.(Date.now() + 30_000);
+    } else if (remoteRecoveryRunIds.size) {
+      scope.onDeferredDeadline?.(Date.now() + 30_000);
     }
 
     const monitorIssueIds = [
@@ -2901,6 +2906,20 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         (!monitorNextCheckAt || monitorNextCheckAt.getTime() <= now.getTime());
       const reclaimPortablePreparation = priorBootSetupExpired && adapterType === "paperclip_runner" && run.scopeKind === "issue" && run.issueId
         ? portableTaskPreparationLeaseId(db, run) : undefined;
+      // Do not claim an unlaunched portable preparation during startup
+      // fencing. Claiming replaces its prior boot ID, while this pass is not
+      // allowed to dispatch it; that would make the residual owner unable to
+      // reclaim the preserved task after readiness.
+      if (options.suppressQueueDispatch && reclaimPortablePreparation) {
+        const [portablePreparation] = await db.select({ leaseId: reclaimPortablePreparation })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+          .limit(1);
+        if (portablePreparation?.leaseId) {
+          scope.onDeferredDeadline?.(Date.now() + 30_000);
+          continue;
+        }
+      }
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
       if (!revokedState) continue;
       if (revokedState.portablePreparationLeaseId) {

@@ -2183,6 +2183,13 @@ async function startServerWithDatabaseTeardown(
     server.on("close", nativeWorkspaceFinalization.stop);
     trackHeartbeatSchedulerWork(startupTimeline.background("native_workspace_finalization", () =>
       nativeWorkspaceFinalization.ready));
+    // Workspace finalization notifies the result-commit lane after a successful
+    // copy-back. Keep that consumer alive as well, without re-enabling periodic
+    // scheduling or queued-run dispatch.
+    const nativeResultCommit = accountingHeartbeat.registerNativeResultCommitWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+    trackHeartbeatSchedulerWork(startupTimeline.background("native_result_commit", () =>
+      nativeResultCommit.ready));
     // A failed acquire can also leak a paid provider sandbox, so keep the
     // pending_cleanup worker and its deadlines independent of the scheduler.
     trackHeartbeatSchedulerWork(startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup));
