@@ -481,6 +481,7 @@ test.describe("Chat launch after onboarding wizard", () => {
     expect(frames.filter(phase => phase === "choices").length).toBeGreaterThan(1);
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(1);
     const labels = ["Interview me about my goals", "Tell me what Paperclip can do", "Help me accomplish a task"];
+    await expect(choices.getByText(/goals interview.*signup name and email/i)).toBeVisible();
     const options = choices.getByRole("radio");
     await expect(options).toHaveCount(labels.length);
     for (const [index, label] of labels.entries()) {
