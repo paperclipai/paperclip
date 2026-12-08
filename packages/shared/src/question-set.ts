@@ -61,7 +61,7 @@ export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
       answerMode: "single_select",
       required: true,
       options: [
-        { id: "interview", label: "Interview me about my goals" },
+        { id: "interview", label: "Interview me about my goals", description: "I’ll use your signup email and name to look for public information about your work." },
         { id: "show_capabilities", label: "Tell me what Paperclip can do" },
         { id: "do_task", label: "Help me accomplish a task" },
       ],

@@ -299,7 +299,10 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       createdAreaIds: (result) => (result.newArea ? [result.newArea.id] : []),
     }, async ({ svc: scoped, areas }: ScopedServices) => {
       // The area by title is made in the same transaction, so a refused create leaves no area behind.
-      const area = areaTitle ? await areas.create(companyId, ownerUserId, { title: areaTitle }, areaActorFor(req, actsFor)) : null;
+      const area = areaTitle ? await areas.create(companyId, ownerUserId, {
+        title: areaTitle,
+        ...(body.status === "proposed" ? { status: "proposed" as const } : {}),
+      }, areaActorFor(req, actsFor)) : null;
       const result = await scoped.create(
         companyId,
         { ...body, ...(area ? { areaId: area.area.id } : {}) },

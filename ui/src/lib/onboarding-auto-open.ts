@@ -1,22 +1,37 @@
 import type { Agent } from "@paperclipai/shared";
+import { firstAgentResumeStep } from "./onboarding-state";
 import { ONBOARDING_AGENT_STEP } from "./onboarding-route";
 
-/** Resume only the draft this browser saved, while no completed agent exists. */
+type SetupAgent = Pick<Agent, "id" | "companyId" | "pauseReason" | "status"> & Partial<Pick<Agent, "metadata" | "createdByUserId">>;
+
+export function ownedFirstRunDraft<T extends SetupAgent>(companyId: string, agents: T[], userId?: string | null) {
+  const live = agents.filter(agent => agent.status !== "terminated");
+  if (!userId || live.length !== 1) return undefined;
+  const [agent] = live;
+  return agent.companyId === companyId && agent.createdByUserId === userId && agent.pauseReason === "setup"
+    && (agent.metadata?.firstRunStep === "name" || agent.metadata?.firstRunStep === "connect") ? agent : undefined;
+}
+
+/** A new browser enters at naming so the wizard can hydrate the server draft before advancing. */
 export function dashboardOnboardingOptions(
   companyId: string,
-  agents: Pick<Agent, "id" | "companyId" | "pauseReason" | "status">[] | undefined,
+  agents: SetupAgent[] | undefined,
   rawDraft: string | null,
+  userId?: string | null,
 ): { companyId: string; initialStep: 3 | 4 } | null {
   if (!agents) return null;
   if (agents.length === 0) return { companyId, initialStep: ONBOARDING_AGENT_STEP };
   if (agents.some(agent => agent.pauseReason !== "setup" || agent.status === "terminated")) return null;
+  const serverDraft = ownedFirstRunDraft(companyId, agents, userId);
+  const freshBrowser = serverDraft ? { companyId, initialStep: ONBOARDING_AGENT_STEP } : null;
   try {
     const draft = JSON.parse(rawDraft ?? "null");
-    if (draft?.createdCompanyId !== companyId || draft.createdAgentId
-      || !agents.some(agent => agent.id === draft.setupAgentId && agent.companyId === companyId)) return null;
-    return { companyId, initialStep: 4 };
+    if (draft?.createdCompanyId !== companyId
+      || !agents.some(agent => agent.id === draft.setupAgentId && agent.companyId === companyId)) return freshBrowser;
+    if (draft.createdAgentId) return null;
+    return { companyId, initialStep: firstAgentResumeStep(draft) };
   } catch {
-    return null;
+    return freshBrowser;
   }
 }
 

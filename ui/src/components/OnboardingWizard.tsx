@@ -169,6 +169,7 @@ import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { getAdapterDisplay } from "../adapters/adapter-display-registry";
 import { buildFixedClaudeOAuthBinding, CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./environment-variables-editor/model";
 import { defaultCreateValues } from "./agent-config-defaults";
+import { ownedFirstRunDraft } from "../lib/onboarding-auto-open";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
 import { buildNewAgentRuntimeConfig, buildOnboardingAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
@@ -994,6 +995,7 @@ function OnboardingWizardInner({
     queryFn: () => authApi.getSession(),
     enabled: effectiveOnboardingOpen,
   });
+  const setupOwnerId = onboardingSession?.user?.id ?? onboardingSession?.session?.userId;
   const sessionOnboardingVariant =
     (onboardingSession as { onboardingVariant?: string; browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.onboardingVariant ??
     (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
@@ -1545,27 +1547,42 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError || mobileDesktopHandoffAvailable
+      || onboardingSession === undefined || setupError || mobileDesktopHandoffAvailable
       || shouldSkipEarlyOnboardingSetupDraft({ isFreeInferenceOnboarding, onboardingVariantPending })) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
     preparingSetup.current.add(companyId);
     const id = crypto.randomUUID();
     void (async () => {
-      if ((await agentsApi.list(companyId)).some(agent => agent.status !== "terminated")) return null;
+      const agents = await agentsApi.list(companyId);
+      const previous = ownedFirstRunDraft(companyId, agents, setupOwnerId);
+      if (previous) return agentsApi.get(previous.id, companyId);
+      if (agents.some(agent => agent.status !== "terminated")) return null;
       const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
       if (!provisionalAdapter || !stillTheSameCompany(companyId) || mobileDesktopHandoffAvailableRef.current) return null;
       setSetupAgentId(id);
       return agentsApi.create(companyId, {
         setupId: id, name: AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
         role: agentRole, adapterType: provisionalAdapter, adapterConfig: {},
-        metadata: { setupAdapterPending: true },
+        metadata: { firstRunStep: "name", setupAdapterPending: true },
         onboardingFirstAgent: true, runtimeConfig: buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
       });
     })().then(agent => {
       if (!agent || !stillTheSameCompany(companyId)) return;
       setSetupAgentId(agent.id);
       if (agent.pauseReason !== "setup" && agent.status !== "pending_approval") setCreatedAgentId(agent.id);
+      if (agent.id !== id) {
+        setRestoredSetup(agent);
+        setAgentAppearance(resolveAgentAppearance(agent.appearance, agent.id));
+        setAgentRole(agent.role);
+        if (agent.metadata?.firstRunStep === "connect" || agent.name !== AGENT_ROLE_LABELS[agent.role]) {
+          setAgentName(current => current.trim() ? current : agent.name);
+        }
+        if (agent.metadata?.firstRunStep === "connect") {
+          setStep(4);
+          return; // Let the connect step restore the provider from this setup.
+        }
+      }
       setSetupPrepared(true);
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
     }).catch(() => {
@@ -1574,7 +1591,7 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending]);
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending, onboardingSession, setupOwnerId]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
@@ -1613,7 +1630,7 @@ function OnboardingWizardInner({
       // runner with the provisional process adapter is an invalid combination.
       ...(sourceSelected ? { runner } : {}),
       adapterConfig: {},
-      metadata: { setupAdapterPending: !sourceSelected },
+      metadata: { firstRunStep: "connect", setupAdapterPending: !sourceSelected },
       onboardingFirstAgent: true, runtimeConfig: buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
       });
     })().then(agent => {
@@ -1636,6 +1653,7 @@ function OnboardingWizardInner({
             setArgs("");
             setUrl("");
           } else {
+            setSourcePicked(true);
             setAdapterType(agentHarnessType(agent.adapterType, config));
             setModel(typeof config.model === "string" ? config.model : "");
             setCommand(typeof config.command === "string" ? config.command : "");
@@ -2575,11 +2593,12 @@ function OnboardingWizardInner({
 
   const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
     ? JSON.stringify({ name: agentName.trim() || AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
+      metadata: { ...restoredSetup?.metadata, firstRunStep: step === 3 ? "name" : "connect",
+        setupAdapterPending: !(sourceSelected && runnerDiscoveryReady) && restoredSetup?.metadata?.setupAdapterPending !== false },
       ...(sourceSelected && runnerDiscoveryReady ? {
         adapterType, runner,
         adapterConfig: buildAdapterConfig(Boolean(apiKeySecretRef.current?.binding)),
         defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(),
-        metadata: { ...restoredSetup?.metadata, setupAdapterPending: false },
       } : {}),
     })
     : null;

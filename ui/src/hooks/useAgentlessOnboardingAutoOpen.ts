@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "@/lib/router";
+import { authApi } from "@/api/auth";
 import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
@@ -17,8 +18,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 /**
  * Opens the onboarding wizard once for a company with no agent, from whichever
- * page is the company home (Dashboard, or Responsibilities when that
- * experiment is on).
+ * page is the company home (Chat, Dashboard, or Responsibilities).
  *
  * A company with no agent cannot do anything — no runs, no tasks. This also
  * closes the gap a Cloud-provisioned stack falls into: Cloud creates the
@@ -30,7 +30,7 @@ import { queryKeys } from "@/lib/queryKeys";
  * and step are both passed; opening with empty options would start at the
  * front door and the new-company path there would create a second company.
  * A saved agent still in setup is unfinished onboarding after reload; only
- * the matching browser draft may resume it.
+ * the authenticated owner can also resume a first-run draft in a fresh browser.
  *
  * Shares the agents list query with the page, so it adds no request.
  */
@@ -47,8 +47,9 @@ export function useAgentlessOnboardingAutoOpen() {
     enabled: !!selectedCompanyId,
   });
 
+  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const onboardingOptions = selectedCompanyId
-    ? dashboardOnboardingOptions(selectedCompanyId, agents, onboardingDraftStorage.read())
+    ? dashboardOnboardingOptions(selectedCompanyId, agents, onboardingDraftStorage.read(), session?.user?.id ?? session?.session?.userId)
     : null;
   const onboardingInitialStep = onboardingOptions?.initialStep;
   const shouldOpenOnboarding = shouldRouteAgentlessCompanyToOnboarding({

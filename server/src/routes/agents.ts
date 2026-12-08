@@ -5162,7 +5162,7 @@ export function agentRoutes(
         lastHeartbeatAt: null,
       },
       {
-        ...(setupId ? { setupOnly: true } : {}),
+        ...(setupId ? { setupOnly: true, resumeFirstAgent: createOnboardingFirstAgent === true } : {}),
         createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
         createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
         interactionTexts: [JSON.stringify(req.body)],

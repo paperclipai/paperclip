@@ -6,6 +6,7 @@ export const userCompanyPreferences = pgTable("user_company_preferences", {
   id: uuid("id").primaryKey().defaultRandom(),
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   userId: text("user_id").notNull(),
+  workProfile: text("work_profile"),
   primaryAgentId: uuid("primary_agent_id").references(() => agents.id, { onDelete: "set null" }),
   primaryAgentInitialized: boolean("primary_agent_initialized").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

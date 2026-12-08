@@ -1504,6 +1504,14 @@ export interface AskUserQuestionsAnswer {
 
 export interface AskUserQuestionsResult {
   version: 1;
+  /** Private interview evidence, separate from the person's answers and saved profile. */
+  workLookup?: {
+    kind: "sources" | "no_sources" | "signup_identity" | "unavailable";
+    text: string;
+    subject?: { name: string; email: string };
+    refinement?: { query: string; text?: string | null };
+    fallbackReason?: string;
+  };
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
   answers: AskUserQuestionsAnswer[];

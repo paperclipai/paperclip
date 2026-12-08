@@ -1,5 +1,7 @@
 # First agent chat: manual test drive
 
+For repeated email and lookup-method comparisons using a connected model, open the [onboarding interview lab](../../tools/onboarding-lab/README.md).
+
 Run this prototype from the first-chat greeting worktree, on a fresh loopback instance. Do not use your normal Paperclip database.
 
 ```sh
@@ -19,6 +21,17 @@ Open the `/onboarding` route in the local instance. If the local instance has no
 6. Repeat with the system's reduced-motion preference turned on. The greeting and card should appear in that order with motion disabled.
 
 To inspect timing, open DevTools → Network and filter for `onboarding/greeting`. The first POST should happen on Review, before you click **Get started**. A second POST after chat paints is an idempotent retry.
+
+## Live work interview
+
+Use a signed-in test account with a work email and a real model. Enable Areas & Responsibilities on the test instance to exercise dashboard writes. The credential-free fixture below has scripted replies.
+
+1. Select **Interview me about my goals**. Click **Continue**. The lookup should start from this answer, without a second lookup question. The other two welcome choices should start their own paths without a search. Check that the agent gives a source you can open and asks whether it found you.
+2. Confirm the match or supply a correction. Explain one goal, responsibility, app, and recurring task. Accept the first task while its dashboard suggestion is pending. Check the deliverable and exit criteria, then open Areas & Responsibilities and confirm, adjust or dismiss the suggested responsibility. Review the work profile when offered.
+3. Open a fresh chat with a different agent in the same company. Ask for a next task and check whether it uses your correction. Ask to change the profile again, or clear its editable text and save to remove it.
+4. Repeat the interview using **I’ll tell you about my work**, or reject a suggested identity. The agent should continue from your own answers. In the same welcome chat, type “Tell me what Paperclip can do for me” and then try “Help me accomplish a task” with a concrete request. Compare the optional next steps to those from the interview. They should reflect the information available on that path.
+
+Automatic lookup uses the catalog public-search endpoint after the user opts in. A credible sourced professional match goes straight to identity confirmation. The agent can refine an ambiguous result once, or request the finder and research skills if the search produces nothing useful. Research requires confirmation of the person found by the finder. A deployment can set `PAPERCLIP_INTERVIEW_SEARCH_MCP_URL` to an HTTPS MCP endpoint and `PAPERCLIP_INTERVIEW_SEARCH_TOOL` to a search tool accepting a `query` string. The welcome interview option explains which signup details will be shared with public search services. Setting the URL to `agent` routes an opted-in lookup to the agent's available search tools. With an unavailable provider the manual interview can continue. Research results remain unconfirmed in the personal chat. The submitted profile is scoped to the person and company.
 
 ## Credential-free interactive fixture
 

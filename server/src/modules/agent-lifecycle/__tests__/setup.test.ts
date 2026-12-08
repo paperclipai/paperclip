@@ -35,6 +35,17 @@ const support = await getEmbeddedPostgresTestSupport();
   }
   async function current(id: string) { return (await db.select().from(agents).where(eq(agents.id, id)))[0]!; }
 
+  it("resumes concurrent first-run requests with different browser IDs on one owned record", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const create = () => lifecycle.requestHire(companyId, {
+      id: randomUUID(), name: "General", adapterType: "process", metadata: { firstRunStep: "name" },
+    }, { setupOnly: true, createdByUserId: "owner", resumeFirstAgent: true });
+    const [first, second] = await Promise.all([create(), create()]);
+    expect(second.id).toBe(first.id);
+    await lifecycle.requestHire(companyId, { name: "Atlas", adapterType: "process" }, { setupAgentId: first.id, createdByUserId: "owner" });
+    expect(await db.select({ name: agents.name }).from(agents).where(eq(agents.companyId, companyId))).toEqual([{ name: "Atlas" }]);
+  });
+
   it("keeps early setup inactive and completes the same record without renaming it", async () => {
     const runHost = vi.fn(async () => "complete" as const);
     const work = worker(runHost);

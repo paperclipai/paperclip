@@ -3641,6 +3641,13 @@
       "when": 1796753799695,
       "tag": "0521_clear_gargoyle",
       "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1796756602352,
+      "tag": "0522_clear_sphinx",
+      "breakpoints": true
     }
   ]
 }

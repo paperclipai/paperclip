@@ -4,6 +4,11 @@ import { restoreOnboardingState } from "./onboarding-state";
 const companies = [{ id: "company-new" }];
 
 describe("restoreOnboardingState", () => {
+  it("recovers an unnamed setup agent saved on the connect step", () => {
+    const saved = { createdCompanyId: "company-new", setupAgentId: "draft-1", agentName: " ", step: 4 };
+    expect(restoreOnboardingState(saved, companies)).toEqual({ ...saved, step: 3 });
+  });
+
   it("returns null for unusable input", () => {
     expect(restoreOnboardingState(null, companies)).toBeNull();
     expect(restoreOnboardingState("nonsense", companies)).toBeNull();

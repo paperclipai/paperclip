@@ -17,6 +17,21 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       return effects.transaction(db, companyId, async (txDb, publications) => {
         const tx = txDb;
         const setupId = options?.setupAgentId ?? (options?.setupOnly ? data.id : undefined);
+        // The company accounting lock serializes two browsers entering first-run together.
+        // Keep ordinary agent drafts independent, including drafts made by this owner.
+        if (options?.setupOnly && options.resumeFirstAgent && options.createdByUserId) {
+          const [draft] = await tx.select({ id: agents.id }).from(agents).where(and(
+            eq(agents.companyId, companyId),
+            eq(agents.createdByUserId, options.createdByUserId),
+            eq(agents.pauseReason, "setup"),
+            sql`${agents.metadata}->>'firstRunStep' IN ('name', 'connect')`,
+          )).limit(1);
+          if (draft) {
+            const existing = await agentRecordQueries(txDb).getById(draft.id);
+            if (!existing) throw notFound("Agent setup not found");
+            return existing;
+          }
+        }
         const [setup] = setupId ? await tx.select().from(agents).where(eq(agents.id, setupId)).for("update") : [];
         if (setup && setup.companyId !== companyId) {
           throw conflict("Agent setup is no longer available");

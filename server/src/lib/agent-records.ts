@@ -97,6 +97,7 @@ export interface CreateAgentOptions {
   interactionTexts?: readonly string[];
   initialBudgetPolicyUserId?: string;
   setupOnly?: boolean;
+  resumeFirstAgent?: boolean;
   setupAgentId?: string;
   runnerResolved?: boolean;
   responsibleUserId?: string | null;
