@@ -58,10 +58,11 @@ export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
     questions: [{
       id: "what_next",
       prompt: "What would you like to do first?",
+      helpText: "If you choose the goals interview, I’ll use your signup name and email to look for public information about your work.",
       answerMode: "single_select",
       required: true,
       options: [
-        { id: "interview", label: "Interview me about my goals", description: "I’ll use your signup name and email to look for public information about your work." },
+        { id: "interview", label: "Interview me about my goals" },
         { id: "show_capabilities", label: "Tell me what Paperclip can do" },
         { id: "do_task", label: "Help me accomplish a task" },
       ],
