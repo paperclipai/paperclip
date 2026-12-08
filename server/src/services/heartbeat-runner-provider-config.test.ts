@@ -5,6 +5,7 @@ import {
   assertManagedProfileRecoveryBinding,
   projectPaperclipRunnerTaskConfig,
   resolvePaperclipRunnerNativeProviderInput,
+  resolvePaperclipRunnerProviderProfile,
 } from "./native-runtime/provider-profile.js";
 
 describe("native Codex hosted search policy", () => {
@@ -309,6 +310,33 @@ describe("Paperclip Runner native provider configuration", () => {
       });
     },
   );
+
+  it("passes validated OpenCode permission rules through in order", () => {
+    const opencodePermissionRules = { bash: { "*": "ask", "git status *": "allow" }, webfetch: "deny" };
+    const input = resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
+      adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionMode: "deny", opencodePermissionRules } });
+    expect(input).toEqual({ provider: "opencode", model: "openrouter/test-model", opencodePermissionMode: "deny", opencodePermissionRules });
+    expect(Object.keys((input as { opencodePermissionRules: { bash: object } }).opencodePermissionRules.bash)).toEqual(["*", "git status *"]);
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
+      adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionRules: {} } })).not.toHaveProperty("opencodePermissionRules");
+  });
+
+  it.each([
+    [{ external_directory: { "/**": "allow" } }, "set by Paperclip Runner"],
+    [{ "*": "allow" }, "set by Paperclip Runner"],
+    [{ shell: "allow" }, "not a supported OpenCode permission"],
+    [{ bash: { "*": "maybe" } }, "allow, ask, or deny"],
+    [["bash"], "must be an object"],
+  ])("rejects OpenCode permission rules %j with a profile error", (opencodePermissionRules, message) => {
+    for (const run of [
+      () => resolvePaperclipRunnerProviderProfile({ provider: "opencode", model: "openrouter/test-model", opencodePermissionRules }),
+      () => resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
+        adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionRules } }),
+    ]) {
+      expect(run).toThrow(message);
+      try { run(); } catch (error) { expect(error).toMatchObject({ code: "paperclip_runner_opencode_permission_rules_invalid" }); }
+    }
+  });
 
   it("applies the full-auto provider permission default from adapter config", () => {
     expect(

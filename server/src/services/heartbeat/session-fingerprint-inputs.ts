@@ -38,6 +38,7 @@ export const PAPERCLIP_RUNNER_ADAPTER_CONFIG_SESSION_INPUTS = {
   acpxSessionMode: kept("Cursor session mode."),
   codexPermissionMode: kept("Codex approval policy, when Codex is the provider; dropped for another provider."),
   opencodePermissionMode: kept("OpenCode tool permissions, when OpenCode is the provider; dropped for another provider."),
+  opencodePermissionRules: kept("OpenCode per-tool permission rules, when OpenCode is the provider; dropped for another provider."),
   acpxPermissionMode: kept("ACP tool permissions, when ACPX is the provider; dropped for another provider."),
   search: kept("Codex web search, when Codex is the provider; dropped for another provider."),
   lifecycleMode: kept(`${NATIVE_LIFECYCLE} An explicit switch to warm also deliberately starts a new session.`),
@@ -126,6 +127,7 @@ const RUNTIME_CONFIG_EXCLUDED_KEYS = excludedKeys(AGENT_RUNTIME_CONFIG_SESSION_I
 const SELECTED_ENVIRONMENT_EXCLUDED_KEYS = excludedKeys(SELECTED_ENVIRONMENT_SESSION_INPUTS);
 const ENVIRONMENT_SELECTION_EXCLUDED_KEYS = excludedKeys(ENVIRONMENT_SELECTION_SESSION_INPUTS);
 const CODEX_ONLY_KEYS = ["search"] as const;
+const OPENCODE_ONLY_KEYS = ["opencodePermissionRules"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -146,7 +148,7 @@ export function paperclipRunnerSessionAdapterConfig(config: Record<string, unkno
   const inactivePermissionKeys = Object.values(PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES)
     .flatMap(capability => capability.configurable ? [capability.configKey] : [])
     .filter(key => key !== activeKey);
-  return omitKeys(result, [...inactivePermissionKeys, ...(provider === "codex" ? [] : CODEX_ONLY_KEYS)]);
+  return omitKeys(result, [...inactivePermissionKeys, ...(provider === "codex" ? [] : CODEX_ONLY_KEYS), ...(provider === "opencode" ? [] : OPENCODE_ONLY_KEYS)]);
 }
 
 export function sessionAgentRuntimeConfig(runtimeConfig: unknown): unknown {

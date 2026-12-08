@@ -1,3 +1,5 @@
+import { hasOpenCodePermissionRules, parseOpenCodePermissionRules } from "../../vendor/paperclip-runner/index.js";
+
 /**
  * The small, non-sensitive portion of a native runner configuration that may
  * follow an agent when it hires a teammate. Keep this list closed: adapter
@@ -50,6 +52,16 @@ function inheritedScalar(key: string, value: unknown): unknown {
   return typeof value === "string" || typeof value === "boolean" ? value : undefined;
 }
 
+function inheritedOpenCodePermissionRules(value: unknown) {
+  if (value === undefined) return undefined;
+  try {
+    const rules = parseOpenCodePermissionRules(value);
+    return hasOpenCodePermissionRules(rules) ? rules : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function inheritNativeRunnerAdapterConfig(adapterConfig: unknown): Record<string, unknown> {
   const source = isRecord(adapterConfig) ? adapterConfig : {};
   const inherited = Object.fromEntries(
@@ -69,6 +81,9 @@ export function inheritNativeRunnerAdapterConfig(adapterConfig: unknown): Record
       )
     : undefined;
   if (limits && Object.keys(limits).length > 0) inherited.invocationLimits = limits;
+  const opencodePermissionRules = source.provider === "opencode"
+    ? inheritedOpenCodePermissionRules(source.opencodePermissionRules) : undefined;
+  if (opencodePermissionRules) inherited.opencodePermissionRules = opencodePermissionRules;
   // Copy only the selected provider's company profile reference, never a live
   // provider session or the profile contents. The route still checks company
   // ownership, enablement, retention, and current qualification before hiring.

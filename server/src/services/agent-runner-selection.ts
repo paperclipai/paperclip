@@ -245,6 +245,7 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     if (harness === "opencode_local") {
       if (!native) return { adapterType, adapterConfig: config };
       if (config.opencodePermissionMode !== undefined && config.opencodePermissionMode !== "allow") incompatible(["opencodePermissionMode"]);
+      if (config.opencodePermissionRules !== undefined) incompatible(["opencodePermissionRules"]);
       if (config.lifecycleMode !== undefined && config.lifecycleMode !== "per_turn") incompatible(["lifecycleMode"]);
       for (const key of ["provider", "opencodePermissionMode", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
       return { adapterType: "opencode_local", adapterConfig: { ...config, dangerouslySkipPermissions: true } };
@@ -263,7 +264,7 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     if (harness !== "codex_local") throw unprocessable("This native harness does not have a runner override in this release.", { code: "agent_runner_unavailable" });
     if (config.codexPermissionMode !== undefined && config.codexPermissionMode !== "never") incompatible(["codexPermissionMode"]);
     if (config.lifecycleMode !== undefined && config.lifecycleMode !== "per_turn") incompatible(["lifecycleMode"]);
-    for (const key of ["provider", "codexPermissionMode", "opencodePermissionMode", "acpxPermissionMode", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
+    for (const key of ["provider", "codexPermissionMode", "opencodePermissionMode", "opencodePermissionRules", "acpxPermissionMode", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
     return { adapterType: "codex_local", adapterConfig: { ...config, dangerouslyBypassApprovalsAndSandbox: config.dangerouslyBypassApprovalsAndSandbox ?? true } };
   }
   if (native && harness !== "codex_local" && choice === "paperclip") return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };

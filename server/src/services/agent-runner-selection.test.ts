@@ -281,6 +281,8 @@ describe("server-owned Codex runner selection", () => {
     const selected = resolveNewAgentRunner({ adapterType: "opencode_local", adapterConfig: { model: "custom/model", opencodePermissionMode: "ask" }, target });
     expect(selected.adapterConfig.opencodePermissionMode).toBe("ask");
     expect(() => resolveNewAgentRunner({ ...selected, runner: "legacy" })).toThrow("opencodePermissionMode");
+    expect(() => resolveNewAgentRunner({ ...selected, runner: "legacy",
+      adapterConfig: { ...selected.adapterConfig, opencodePermissionMode: "allow", opencodePermissionRules: { bash: "ask" } } })).toThrow("opencodePermissionRules");
   });
   it("resolves OpenCode against the company sandbox qualification and preserves disabled/overridden adapters", async () => {
     const input = { adapterType: "opencode_local", adapterConfig: { model: "custom/model" } };

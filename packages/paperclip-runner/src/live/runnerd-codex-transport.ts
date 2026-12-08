@@ -105,6 +105,7 @@ import type {
   NativeAcpxPermissionMode,
   NativeOpenCodePermissionMode,
 } from "../contracts/native-execution.js";
+import { OPENCODE_PERMISSION_RULES_ENV, hasOpenCodePermissionRules, parseOpenCodePermissionRules, type OpenCodePermissionRules } from "../contracts/opencode-permission-rules.js";
 import {
   prepareIsolatedCodexHome,
   prepareIsolatedCodexRecoveryHome,
@@ -1757,6 +1758,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Cacheless preparation requires an authenticated authorityRunId throughout this transport's lifetime. */
   recoveryLaunch?: { requirements: RunnerProviderLaunchRequirements };
   opencodePermissionMode?: NativeOpenCodePermissionMode;
+  opencodePermissionRules?: OpenCodePermissionRules;
   acpxAgent?: QualifiedAcpxAgent;
   providerStartedTurns?: boolean;
   /** Explicit evaluation-only candidate selection, never derived from persisted session input. */
@@ -3973,6 +3975,9 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       ...createSanitizedOpenCodeRunnerEnvironment(input.options.environment),
       PAPERCLIP_OPENCODE_PERMISSION_MODE:
         input.options.opencodePermissionMode ?? "allow",
+      ...(hasOpenCodePermissionRules(input.options.opencodePermissionRules)
+        ? { [OPENCODE_PERMISSION_RULES_ENV]: JSON.stringify(input.options.opencodePermissionRules) }
+        : {}),
       PAPERCLIP_OPENCODE_RUNTIME_DIR:
         input.options.opencodeRuntimeDirectory ??
         resolve(input.options.stateDirectory ?? tmpdir(), "opencode"),
@@ -4410,6 +4415,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     resolveGrokEffort(options.provider === "acpx" ? options.acpxAgent ?? "codex" : "", options.grokEffort);
     resolveGrokDisableWebSearch(options.provider === "acpx" ? options.acpxAgent ?? "codex" : "", options.grokDisableWebSearch);
     resolvePiThinkingLevel(options.provider === "acpx" ? options.acpxAgent ?? "codex" : "", options.piThinkingLevel);
+    if (options.opencodePermissionRules !== undefined) {
+      if (options.provider !== "opencode") throw new Error("opencodePermissionRules requires the OpenCode provider");
+      parseOpenCodePermissionRules(options.opencodePermissionRules);
+    }
     if (options.acpxMode !== undefined && options.provider !== "acpx") {
       throw new Error("acpxMode requires the ACPX provider");
     }
