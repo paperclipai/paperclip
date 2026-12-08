@@ -46,6 +46,7 @@ export interface RunTranscriptSource {
   logBytes?: number | null;
   lastOutputBytes?: number | null;
   logRef?: string | null;
+  usageJson?: Record<string, unknown> | null;
 }
 
 interface UseLiveRunTranscriptsOptions {

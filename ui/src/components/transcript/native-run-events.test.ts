@@ -36,7 +36,7 @@ function event(
         schemaVersion: 1,
         priority: 1,
         emittedAt: `2026-08-25T18:00:${String(seq).padStart(2, "0")}.000Z`,
-        payload,
+        payload: eventType === "usage.reported" ? { provider: "opencode", ...payload } : payload,
       },
     },
     createdAt: new Date("2026-08-25T18:00:00.000Z"),
@@ -72,6 +72,23 @@ function runResult(summary: string): Record<string, unknown> {
     artifacts: [],
   };
 }
+
+it.each(["codex", "acpx"])('does not present %s last values as a run total', provider => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider, runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+    event(2, "usage.reported", { provider, runDeltaAvailable: true, runDelta: { inputTokens: 150, outputTokens: 20 } }),
+  ]);
+  expect(transcript.some(entry => entry.kind === "result")).toBe(false);
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "provider_activity", title: "Token usage unknown" }));
+});
+
+it("preserves certified ACPX token usage while leaving an unavailable price unknown", () => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+  ], { accountingVersion: "per-run/v1", usageSource: "per_run", usageCompleteness: "complete", accountingReceiptReady: true,
+    inputTokens: 8, cachedInputTokens: 2, outputTokens: 3, costStatus: "unpriced", costUsd: null });
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "result", inputTokens: 8, cachedTokens: 2, outputTokens: 3, costUsd: null }));
+});
 
 describe("provider notice presentation", () => {
   it("omits unrelated information from saved chat without removing warnings or responses", () => {
