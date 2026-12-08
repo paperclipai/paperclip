@@ -292,6 +292,23 @@ describe("a source stopped with a pending side-effecting call", () => {
   });
 });
 
+describe("a source whose provider session failed terminally", () => {
+  it("does not rebind the permanently unusable session and starts a fresh one", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "native_provider_terminal_failed" };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(buildExecution).toHaveBeenLastCalledWith({ normalizedSessionId: result.normalizedSessionId, resumedSession: false });
+  });
+});
+
 describe("a source whose saved provider session the runner proved incompatible", () => {
   it("continues the task in a fresh provider session with the same workspace", () => {
     const current = execution(currentRunId);
