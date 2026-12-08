@@ -347,6 +347,15 @@ describePostgres("heartbeat retry module database wiring", () => {
     return { retries: extracted.createHeartbeatRetries(db, deps), deps };
   }
 
+  it("does not retry invalid sandbox configuration", async () => {
+    const { run, agent } = await fixture();
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "sandbox_configuration_invalid" })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    const { retries } = boundRetries();
+    expect(await retries.scheduleBoundedRetryForRun(failed!, agent)).toMatchObject({ outcome: "not_scheduled" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toHaveLength(0);
+  });
+
   async function fixture() {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Retries", issuePrefix: `R${companyId.slice(0, 8)}` });
