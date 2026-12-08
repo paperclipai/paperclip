@@ -13,6 +13,12 @@ export function preloadIssueDetail(): Plugin {
       const agentChat = Object.values(bundle ?? {}).find((chunk) =>
         chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/AgentChat.tsx")),
       );
+      const issuesCollection = Object.values(bundle ?? {}).find((chunk) =>
+        chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/Issues.tsx")),
+      );
+      const inboxCollection = Object.values(bundle ?? {}).find((chunk) =>
+        chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/Inbox.tsx")),
+      );
       const chunks = new Map(Object.values(bundle ?? {}).filter(chunk => chunk.type === "chunk").map(chunk => [chunk.fileName, chunk]));
       const collectDependencies = (rootFileName: string) => {
         const deps = new Set<string>();
@@ -28,6 +34,8 @@ export function preloadIssueDetail(): Plugin {
       const chatDependencies = agentChat
         ? [...new Set([...collectDependencies(agentChat.fileName), ...issueDependencies])]
         : issueDependencies;
+      const issuesCollectionDependencies = issuesCollection ? collectDependencies(issuesCollection.fileName) : [];
+      const inboxCollectionDependencies = inboxCollection ? collectDependencies(inboxCollection.fileName) : [];
       return [{
         tag: "script",
         injectTo: "head-prepend",
@@ -37,6 +45,15 @@ export function preloadIssueDetail(): Plugin {
             const route = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : null;
             if (route === "chats") return "chats";
             if (route === "issues" && !["all", "active", "backlog", "done", "recent"].includes(parts[parts.length - 1])) return "issues";
+            return null;
+          };
+          const collectionRoute = pathname => {
+            const parts = pathname.split("/").filter(Boolean);
+            const second = parts.length >= 2 ? parts[1] : null;
+            const first = parts[0] ?? null;
+            if (first === "inbox" || second === "inbox") return "inbox";
+            if ((parts.length === 1 && (first === "issues" || first === "tasks")) || (parts.length === 2 && (second === "issues" || second === "tasks"))) return "issues_collection";
+            if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
             return null;
           };
           const append = href => {
@@ -74,6 +91,13 @@ export function preloadIssueDetail(): Plugin {
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
+            }
+          } else {
+            const currentCollection = collectionRoute(location.pathname);
+            if (currentCollection === "inbox") {
+              for (const href of ${JSON.stringify(inboxCollectionDependencies)}) append(href);
+            } else if (currentCollection === "issues_collection") {
+              for (const href of ${JSON.stringify(issuesCollectionDependencies)}) append(href);
             }
           }
           window.addEventListener(${JSON.stringify(TASK_COLLECTION_PAINTED_EVENT)}, () => preload(true), { once: true });

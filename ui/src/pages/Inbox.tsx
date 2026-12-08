@@ -8,7 +8,7 @@ import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChat
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
@@ -111,10 +111,11 @@ import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
 import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import { Inbox as LegacyInbox } from "./LegacyInbox";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
 import { TaskListPagination } from "../components/TaskListPagination";
+
+const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
 import { cn } from "../lib/utils";
@@ -860,7 +861,13 @@ export interface InboxSurfaceProps {
 export function Inbox(props: InboxSurfaceProps = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? <StreamlinedInbox {...props} /> : <LegacyInbox />;
+  return streamlinedUiEnabled || coordinator ? (
+    <StreamlinedInbox {...props} />
+  ) : (
+    <Suspense fallback={<PageSkeleton variant="inbox" />}>
+      <LegacyInbox />
+    </Suspense>
+  );
 }
 
 function StreamlinedInbox({
@@ -1161,9 +1168,10 @@ function StreamlinedInbox({
     if (tab !== "mine" || !mineSnapshot) return issueContext?.issues ?? [];
     const sourceIds = new Set(mineIssuesRaw.map((issue) => issue.id));
     const parentIds = new Set(mineIssuesRaw.map((issue) => issue.parentId));
+    const failureIds = new Set(mineSnapshot.failureIssueIds);
     return [
       ...mineSnapshot.issues.filter((issue) => !sourceIds.has(issue.id) && parentIds.has(issue.id)),
-      ...mineSnapshot.contextIssues.filter((issue) => parentIds.has(issue.id) || mineSnapshot.failureIssueIds.includes(issue.id)),
+      ...mineSnapshot.contextIssues.filter((issue) => parentIds.has(issue.id) || failureIds.has(issue.id)),
       ...(issueContext?.issues ?? []),
     ] as Issue[];
   }, [tab, mineSnapshot, mineIssuesRaw, issueContext]);
@@ -1405,6 +1413,11 @@ function StreamlinedInbox({
   const agentById = useMemo(() => {
     const map = new Map<string, string>();
     for (const agent of agents ?? []) map.set(agent.id, agent.name);
+    return map;
+  }, [agents]);
+  const agentRecordById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof agents>[number]>();
+    for (const agent of agents ?? []) map.set(agent.id, agent);
     return map;
   }, [agents]);
 
@@ -3281,8 +3294,8 @@ function StreamlinedInbox({
                               defaultProjectWorkspaceIdByProjectId,
                             })}
                             assigneeName={agentName(issue.assigneeAgentId)}
-                            assigneeAgent={agents?.find((agent) => agent.id === issue.assigneeAgentId)}
-                            creatorAgent={agents?.find((agent) => agent.id === issue.createdByAgentId)}
+                            assigneeAgent={issue.assigneeAgentId ? agentRecordById.get(issue.assigneeAgentId) : undefined}
+                            creatorAgent={issue.createdByAgentId ? agentRecordById.get(issue.createdByAgentId) : undefined}
                             assigneeUserName={
                               formatAssigneeUserLabel(issue.assigneeUserId, currentUserId, companyUserLabelMap)
                               ?? assigneeUserProfile?.label

@@ -38,7 +38,7 @@ describe("pending question presentation", () => {
   });
   it("preserves live work and terminal task states", () => {
     expect(projectTaskInterruption(issue, { ...input, run: { ...run, status: "running", errorCode: null } }))
-      .toMatchObject({ state: "working" });
+      .toMatchObject({ state: "working", observedRunId: run.id, observedRunStatus: "running" });
     expect(projectTaskInterruption({ ...issue, status: "done" }, input)).toMatchObject({ state: "resolved" });
   });
 });

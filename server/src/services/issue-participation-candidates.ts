@@ -9,7 +9,8 @@ import {
 } from "@paperclipai/db";
 import {
   automaticReadRecoveryCleanupCondition,
-  directHumanCommentCondition,
+  directHumanCommentIndexPrefixCondition,
+  directHumanCommentPostIndexCondition,
   humanCreatedIssueCondition,
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
@@ -53,6 +54,53 @@ export function canonicalIssueActivityLogFilter(companyId: string): SQL {
  */
 const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
 
+function archiveReactivationInteractionPredicate(
+  companyId: string,
+  userId: string,
+  statusExpr: SQL,
+) {
+  return sql`(
+    ${issueThreadInteractions.kind} IN (
+      'suggest_tasks',
+      'ask_user_questions',
+      'request_confirmation'
+    )
+    OR (
+      ${statusExpr} NOT IN ('done', 'cancelled')
+      AND ${pendingUserRequestInteractionCondition(companyId, userId)}
+    )
+  )`;
+}
+
+function archiveReactivationStatusLogFilter(companyId: string) {
+  return sql`${activityLog.companyId} = ${companyId}
+    AND ${activityLog.entityType} = 'issue'
+    AND ${activityLog.action} = 'issue.updated'
+    AND (${activityLog.details}->>'status') IN ('in_review', 'blocked', 'done')
+    AND (${activityLog.details}->'_previous'->>'status')
+      IS DISTINCT FROM (${activityLog.details}->>'status')`;
+}
+
+function archiveReactivationDoneAllowedCondition(archivedAtExpr: SQL, completedAtExpr: SQL) {
+  return sql`(${completedAtExpr} IS NULL OR ${archivedAtExpr} < ${completedAtExpr})`;
+}
+
+function archiveReactivationOtherHumanCommentFilter(companyId: string, userId: string) {
+  return sql`${issueComments.companyId} = ${companyId}
+    AND ${issueComments.deletedAt} IS NULL
+    AND ${issueComments.authorUserId} IS NOT NULL
+    AND ${issueComments.authorUserId} <> ${userId}
+    AND ${issueComments.authorAgentId} IS NULL
+    AND ${issueComments.derivedAuthorAgentId} IS NULL`;
+}
+
+function archiveReactivationUserMentionFilter(companyId: string, userId: string) {
+  return sql`${issueComments.companyId} = ${companyId}
+    AND ${issueComments.deletedAt} IS NULL
+    AND POSITION('](user://' IN ${issueComments.body}) > 0
+    AND POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0`;
+}
+
 export function inboxArchiveReactivatedCondition(
   companyId: string,
   userId: string,
@@ -65,51 +113,32 @@ export function inboxArchiveReactivatedCondition(
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
         AND ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.createdAt} > ${ref.archivedAt}
-        AND (
-          ${issueThreadInteractions.kind} IN (
-            'suggest_tasks',
-            'ask_user_questions',
-            'request_confirmation'
-          )
-          OR (
-            ${ref.status} NOT IN ('done', 'cancelled')
-            AND ${pendingUserRequestInteractionCondition(companyId, userId)}
-          )
-        )
+        AND ${archiveReactivationInteractionPredicate(companyId, userId, ref.status)}
     )
     OR EXISTS (
       SELECT 1
       FROM ${activityLog}
-      WHERE ${activityLog.companyId} = ${companyId}
-        AND ${activityLog.entityType} = 'issue'
+      WHERE ${archiveReactivationStatusLogFilter(companyId)}
         AND ${activityLog.entityId} = ${ref.issueId}::text
-        AND ${activityLog.action} = 'issue.updated'
         AND ${activityLog.createdAt} > ${ref.archivedAt}
-        AND ${activityLog.details}->>'status' IN ('in_review', 'blocked', 'done')
-        AND ${activityLog.details}->'_previous'->>'status'
-          IS DISTINCT FROM ${activityLog.details}->>'status'
-        AND NOT (
-          ${activityLog.details}->>'status' = 'done'
-          AND ${ref.completedAt} IS NOT NULL
-          AND ${ref.archivedAt} >= ${ref.completedAt}
+        AND (
+          (${activityLog.details}->>'status') <> 'done'
+          OR ${archiveReactivationDoneAllowedCondition(ref.archivedAt, ref.completedAt)}
         )
     )
     OR EXISTS (
       SELECT 1
       FROM ${issueComments}
-      WHERE ${issueComments.issueId} = ${ref.issueId}
-        AND ${issueComments.companyId} = ${companyId}
+      WHERE ${archiveReactivationOtherHumanCommentFilter(companyId, userId)}
+        AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-        AND ${issueComments.deletedAt} IS NULL
-        AND (
-          (
-            ${issueComments.authorUserId} IS NOT NULL
-            AND ${issueComments.authorUserId} <> ${userId}
-            AND ${issueComments.authorAgentId} IS NULL
-            AND ${issueComments.derivedAuthorAgentId} IS NULL
-          )
-          OR POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0
-        )
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM ${issueComments}
+      WHERE ${archiveReactivationUserMentionFilter(companyId, userId)}
+        AND ${issueComments.issueId} = ${ref.issueId}
+        AND ${issueComments.createdAt} > ${ref.archivedAt}
     )
   )`;
 }
@@ -159,6 +188,7 @@ export type ParticipationCandidateLastActivity = {
 export type ParticipationCandidateSelection = {
   ids: string[];
   lastActivityByIssueId: Map<string, ParticipationCandidateLastActivity> | null;
+  archivedIssueIds: string[] | null;
 };
 
 /**
@@ -221,7 +251,7 @@ export async function selectParticipationCandidates(
   const limitOffsetClause = sql`${limit !== undefined ? sql`LIMIT ${limit}` : sql``} ${offset > 0 ? sql`OFFSET ${offset}` : sql``}`;
 
   const baseCtes = sql`
-    participant_ids AS MATERIALIZED (
+    fast_participant_ids AS MATERIALIZED (
       SELECT DISTINCT id FROM (
         SELECT ${issues.id} AS id
         FROM ${issues}
@@ -235,18 +265,15 @@ export async function selectParticipationCandidates(
           AND ${issues.assigneeUserId} = ${touchedByUserId}
         UNION ALL
         SELECT CASE
-          WHEN length(${activityLog.entityId}) = 36
-            AND ${activityLog.entityId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          THEN ${activityLog.entityId}::uuid
+          WHEN length(al.entity_id) = 36
+            AND al.entity_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN al.entity_id::uuid
         END AS id
-        FROM ${activityLog}
-        WHERE ${userParticipationActivityCondition(companyId, touchedByUserId)}
-        UNION ALL
-        SELECT ${issueComments.issueId} AS id
-        FROM ${issueComments}
-        WHERE ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.authorUserId} = ${touchedByUserId}
-          AND ${directHumanCommentCondition()}
+        FROM (
+          SELECT DISTINCT ${activityLog.entityId} AS entity_id
+          FROM ${activityLog}
+          WHERE ${userParticipationActivityCondition(companyId, touchedByUserId)}
+        ) al
         UNION ALL
         SELECT i.id AS id
         FROM ${issueThreadInteractions}
@@ -255,8 +282,30 @@ export async function selectParticipationCandidates(
           AND i.company_id = ${companyId}
         WHERE ${pendingUserRequestInteractionCondition(companyId, touchedByUserId)}
           AND i.status NOT IN ('done', 'cancelled')
-      ) raw_participants
+      ) raw_fast_participants
       WHERE id IS NOT NULL
+    ),
+    comment_candidate_rows AS MATERIALIZED (
+      SELECT ${issueComments.id} AS comment_id, ${issueComments.issueId} AS issue_id
+      FROM ${issueComments}
+      WHERE ${issueComments.companyId} = ${companyId}
+        AND ${issueComments.authorUserId} = ${touchedByUserId}
+        AND ${directHumanCommentIndexPrefixCondition()}
+        AND NOT EXISTS (
+          SELECT 1
+          FROM fast_participant_ids fp
+          WHERE fp.id = ${issueComments.issueId}
+        )
+    ),
+    participant_ids AS MATERIALIZED (
+      SELECT id FROM fast_participant_ids
+      UNION
+      SELECT ${issueComments.issueId} AS id
+      FROM comment_candidate_rows cc
+      INNER JOIN ${issueComments}
+        ON ${issueComments.companyId} = ${companyId}
+        AND ${issueComments.id} = cc.comment_id
+      WHERE ${directHumanCommentPostIndexCondition()}
     )${archiveCte},
     eligible AS MATERIALIZED (
       SELECT
@@ -267,15 +316,15 @@ export async function selectParticipationCandidates(
         ${issues.status} AS status,
         ${priorityOrder} AS priority_rank,
         ${inboxArchivedByUserId ? sql`_mine_arch.archived_at` : sql`NULL::timestamptz`} AS archived_at
-      FROM participant_ids p
-      INNER JOIN ${issues} ON ${issues.id} = p.id
+      FROM ${issues}
       ${inboxArchivedByUserId ? sql`LEFT JOIN user_archives _mine_arch ON _mine_arch.issue_id = ${issues.id}` : sql``}
-      WHERE ${and(...baseConditions)}
+      WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM participant_ids))
+        AND ${and(...baseConditions)}
     )
   `;
 
   if (!orderSpec.needsCanonicalActivity) {
-    const rows = await db.execute(sql<{ id: string }>`
+    const rows = await db.execute(sql<{ id: string; has_archive: boolean }>`
       WITH
         ${baseCtes},
         ranked AS MATERIALIZED (
@@ -283,9 +332,9 @@ export async function selectParticipationCandidates(
           FROM eligible e
           ORDER BY ${orderSpec.rankedOrderBy}
         )
-      SELECT page.id::text AS id
+      SELECT page.id::text AS id, page.has_archive
       FROM (
-        SELECT r.id, r.created_at
+        SELECT r.id, r.created_at, (r.archived_at IS NOT NULL) AS has_archive
         FROM ranked r
         ${archiveFilterClause}
         ${limitOffsetClause}
@@ -293,9 +342,13 @@ export async function selectParticipationCandidates(
       ORDER BY ${orderSpec.pageOrderBy}
     `);
     const resultRows = Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>);
+    const typedRows = resultRows as Array<{ id: string; has_archive: boolean }>;
     return {
-      ids: (resultRows as Array<{ id: string }>).map((row) => row.id),
+      ids: typedRows.map((row) => row.id),
       lastActivityByIssueId: null,
+      archivedIssueIds: inboxArchivedByUserId
+        ? typedRows.filter((row) => row.has_archive === true).map((row) => row.id)
+        : null,
     };
   }
 
@@ -375,13 +428,116 @@ export async function selectParticipationCandidates(
 
   // When `inboxArchivedByUserId` is active, evaluate archive reactivation in one
   // of two mutually exclusive stages so no archived row is ever checked twice:
-  // - Early (`remaining_eligible`): when `t_cutoff` is NULL or `archived_at >=
-  //   t_cutoff`, verify reactivation up front so non-reactivated rows are
-  //   dropped before probing comments/logs (`needs_archive_check = false`).
+  // - Early (`early_archived` -> `early_reactivated`): when `t_cutoff` is NULL
+  //   or `archived_at >= t_cutoff`, verify reactivation up front via set-based
+  //   semi-joins (avoiding per-row correlated OR-SubPlan loops) so non-reactivated
+  //   rows are dropped before probing comments/logs (`needs_archive_check = false`).
   // - Deferred (`finalArchiveFilterClause`): when `t_cutoff` is set and
   //   `archived_at < t_cutoff`, skip reactivation up front (`needs_archive_check
   //   = true`) so quiet old archives are pruned cheaply by `>= t_cutoff`, and
   //   only surviving rows pay the reactivation check behind `LIMIT`/`OFFSET`.
+  const earlyArchiveCtes = inboxArchivedByUserId
+    ? sql`,
+      early_archived AS MATERIALIZED (
+        SELECT e.id, e.status, e.completed_at, e.archived_at
+        FROM eligible e
+        WHERE e.archived_at IS NOT NULL
+          AND (
+            (SELECT t_cutoff FROM cutoff) IS NULL
+            OR e.archived_at >= (SELECT t_cutoff FROM cutoff)
+          )
+      ),
+      early_status_logs AS MATERIALIZED (
+        SELECT
+          ${activityLog.entityId} AS entity_id,
+          ${activityLog.createdAt} AS created_at,
+          (${activityLog.details}->>'status') AS status
+        FROM ${activityLog}
+        WHERE EXISTS (SELECT 1 FROM early_archived)
+          AND ${archiveReactivationStatusLogFilter(companyId)}
+          AND ${activityLog.entityId} = ANY(ARRAY(SELECT id::text FROM early_archived))
+      ),
+      early_other_human_comments AS MATERIALIZED (
+        SELECT
+          ${issueComments.issueId} AS issue_id,
+          ${issueComments.createdAt} AS created_at
+        FROM ${issueComments}
+        WHERE EXISTS (SELECT 1 FROM early_archived)
+          AND ${archiveReactivationOtherHumanCommentFilter(companyId, inboxArchivedByUserId)}
+          AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
+      ),
+      early_user_mentions AS MATERIALIZED (
+        SELECT ${issueComments.issueId} AS issue_id, ${issueComments.createdAt} AS created_at
+        FROM ${issueComments}
+        WHERE EXISTS (SELECT 1 FROM early_archived)
+          AND ${archiveReactivationUserMentionFilter(companyId, inboxArchivedByUserId)}
+          AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
+      ),
+      early_reactivated AS MATERIALIZED (
+        SELECT ea.id
+        FROM early_archived ea
+        WHERE EXISTS (
+          SELECT 1
+          FROM ${issueThreadInteractions}
+          WHERE ${issueThreadInteractions.companyId} = ${companyId}
+            AND ${issueThreadInteractions.issueId} = ea.id
+            AND ${issueThreadInteractions.createdAt} > ea.archived_at
+            AND ${archiveReactivationInteractionPredicate(companyId, inboxArchivedByUserId, sql`ea.status`)}
+        )
+        UNION
+        -- Combine archived rows with status logs, other-human comments, and user
+        -- mentions via HashAggregate (GROUP BY) so PostgreSQL always evaluates
+        -- early reactivation in linear O(N + M) time and cannot degrade into an
+        -- O(N * M) Nested Loop when CTE cardinality estimates are low.
+        SELECT
+          CASE
+            WHEN MAX(u.archived_at) IS NOT NULL THEN u.issue_id_text::uuid
+          END AS id
+        FROM (
+          SELECT
+            ea.id::text AS issue_id_text,
+            ea.archived_at,
+            ea.completed_at,
+            NULL::timestamptz AS event_at,
+            NULL::timestamptz AS done_log_at
+          FROM early_archived ea
+          UNION ALL
+          SELECT
+            al.entity_id AS issue_id_text,
+            NULL::timestamptz AS archived_at,
+            NULL::timestamptz AS completed_at,
+            CASE WHEN al.status <> 'done' THEN al.created_at END AS event_at,
+            CASE WHEN al.status = 'done' THEN al.created_at END AS done_log_at
+          FROM early_status_logs al
+          UNION ALL
+          SELECT
+            hc.issue_id::text AS issue_id_text,
+            NULL::timestamptz AS archived_at,
+            NULL::timestamptz AS completed_at,
+            hc.created_at AS event_at,
+            NULL::timestamptz AS done_log_at
+          FROM early_other_human_comments hc
+          UNION ALL
+          SELECT
+            um.issue_id::text AS issue_id_text,
+            NULL::timestamptz AS archived_at,
+            NULL::timestamptz AS completed_at,
+            um.created_at AS event_at,
+            NULL::timestamptz AS done_log_at
+          FROM early_user_mentions um
+        ) u
+        GROUP BY u.issue_id_text
+        HAVING MAX(u.archived_at) IS NOT NULL
+          AND (
+            MAX(u.event_at) > MAX(u.archived_at)
+            OR (
+              MAX(u.done_log_at) > MAX(u.archived_at)
+              AND ${archiveReactivationDoneAllowedCondition(sql`MAX(u.archived_at)`, sql`MAX(u.completed_at)`)}
+            )
+          )
+      )`
+    : sql``;
+
   const remainingVisibilityGuard = inboxArchivedByUserId
     ? sql`AND (
         e.archived_at IS NULL
@@ -389,12 +545,7 @@ export async function selectParticipationCandidates(
           (SELECT t_cutoff FROM cutoff) IS NOT NULL
           AND e.archived_at < (SELECT t_cutoff FROM cutoff)
         )
-        OR ${inboxArchiveReactivatedCondition(companyId, inboxArchivedByUserId, {
-          issueId: sql`e.id`,
-          status: sql`e.status`,
-          completedAt: sql`e.completed_at`,
-          archivedAt: sql`e.archived_at`,
-        })}
+        OR e.id IN (SELECT er.id FROM early_reactivated er)
       )`
     : sql``;
 
@@ -412,10 +563,15 @@ export async function selectParticipationCandidates(
         })}`
     : sql``;
 
-  const rows = await db.execute(sql<{ id: string }>`
+  const rows = await db.execute(sql<{
+    id: string;
+    latest_comment_at: Date | string | null;
+    latest_log_at: Date | string | null;
+    has_archive: boolean;
+  }>`
     WITH
       ${baseCtes},
-      ${cutoffCtes},
+      ${cutoffCtes}${earlyArchiveCtes},
       remaining_eligible AS MATERIALIZED (
         SELECT
           e.id,
@@ -565,7 +721,8 @@ export async function selectParticipationCandidates(
     SELECT
       page.id::text AS id,
       page.latest_comment_at,
-      page.latest_log_at
+      page.latest_log_at,
+      page.has_archive
     FROM (
       SELECT
         r.id,
@@ -573,7 +730,8 @@ export async function selectParticipationCandidates(
         r.canonical_at,
         r.updated_at,
         r.latest_comment_at,
-        r.latest_log_at
+        r.latest_log_at,
+        (r.archived_at IS NOT NULL) AS has_archive
       FROM ranked r
       ${finalArchiveFilterClause}
       ${limitOffsetClause}
@@ -585,6 +743,7 @@ export async function selectParticipationCandidates(
     id: string;
     latest_comment_at: Date | string | null;
     latest_log_at: Date | string | null;
+    has_archive: boolean;
   }>;
   const lastActivityByIssueId = new Map<string, ParticipationCandidateLastActivity>();
   for (const row of typedRows) {
@@ -596,6 +755,9 @@ export async function selectParticipationCandidates(
   return {
     ids: typedRows.map((row) => row.id),
     lastActivityByIssueId,
+    archivedIssueIds: inboxArchivedByUserId
+      ? typedRows.filter((row) => row.has_archive === true).map((row) => row.id)
+      : null,
   };
 }
 

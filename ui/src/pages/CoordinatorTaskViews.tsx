@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { TaskViewsMenu } from "@/components/TaskViewsMenu";
 import { Button } from "@/components/ui/button";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { prefetchInboxMineIssues } from "@/hooks/useInboxMineIssues";
 import { loadTaskListView, taskListViewStorageKey } from "@/lib/task-list-views";
 import { DEFAULT_TASK_VIEW, ORGANIZATION_SCOPED_PARAMS, normalizeTaskViewKey, resolveInitialTaskView, taskView, type TaskViewKey } from "@/lib/task-views";
 import { Navigate, useLocation, useNavigate, useSearchParams } from "@/lib/router";
@@ -23,12 +25,16 @@ function loadView(key: string, userId: string | null): TaskViewKey {
 }
 
 export function CoordinatorTaskViews() {
+  const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { userId, loaded } = useCoordinatorWorkspaceEnabled();
   const { openNewIssue } = useDialogActions();
   const navigate = useNavigate();
   const location = useLocation();
   const [params] = useSearchParams();
+  const prefetchView = useCallback((next: TaskViewKey) => {
+    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId);
+  }, [queryClient, selectedCompanyId, userId]);
   const key = JSON.stringify(["paperclip:coordinator-task-view:v2", selectedCompanyId, userId]);
   const [preference, setPreference] = useState(() => ({ key, view: loadView(key, userId) }));
   const savedView = preference.key === key ? preference.view : loadView(key, userId);
@@ -46,7 +52,7 @@ export function CoordinatorTaskViews() {
     next.set("view", view);
     return <Navigate to={`/issues?${next.toString()}${location.hash}`} replace />;
   }
-  const views = <TaskViewsMenu coordinator value={view} onChange={next => navigate(`/issues?view=${next}`)} />;
+  const views = <TaskViewsMenu coordinator value={view} onChange={next => navigate(`/issues?view=${next}`)} onPrefetchView={prefetchView} />;
   if (definition.surface === "issues") return <CoordinatorTasks viewControl={views} />;
   return <section className="coordinator-task-list" aria-label="Tasks"><Inbox
     tab={definition.inboxTab}
