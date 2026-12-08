@@ -82,7 +82,7 @@ export function importedSkill(source: SkillSource, entry: SkillSourceEntry): Com
     markdown: `---\nname: ${entry.name}\ndescription: ${entry.description}\n---\n\n# ${entry.name}\n\n${entry.description}\n\n## Workflow\n\n1. Read the task and the relevant project context.\n2. Follow the checklist in references/checklist.md.\n3. Report findings with evidence and clear next steps.\n`, sourceType: "github", sourceLocator: source.repositoryUrl, sourceRef: COMMIT,
     trustLevel: source.packageMode === "repository" || entry.inspection?.files.some(file => file.kind === "script" || file.executable) ? "scripts_executables" : "markdown_only", compatibility: "compatible", fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "references/checklist.md", kind: "reference" }],
     iconUrl: null, color: null, tagline: null, authorName: null, homepageUrl: null,
-    categories: [], sharingScope: "company", publicShareToken: null, forkedFromSkillId: null,
+    categories: [], sharingScope: "company", appliesToAllAgents: false, publicShareToken: null, forkedFromSkillId: null,
     forkedFromCompanyId: null, starCount: 0, installCount: 0, forkCount: 0,
     currentVersionId: `version-${entry.id}`, metadata: { skillSourceId: source.id, skillSourcePath: entry.path, skillSourceState: "synced" }, createdAt: new Date(), updatedAt: new Date(),
   };

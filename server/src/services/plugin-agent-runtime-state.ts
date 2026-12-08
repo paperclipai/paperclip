@@ -5,7 +5,8 @@ import { agentRecordQueries } from "../lib/agent-records.js";
 import { conflict, forbidden, unprocessable } from "../errors.js";
 import { agentInstructionsService } from "./agent-instructions.js";
 import { pluginAgentConnectionAssignments } from "./plugin-agent-connections.js";
-import { companySkillService } from "./company-skills.js";
+import { companySkillService, listAllAgentSkillKeys } from "./company-skills.js";
+import { applyRunScopedMentionedSkillKeys } from "./heartbeat/run-preparation.js";
 import { withSkillActor } from "./skill-access.js";
 import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { skillVersionSelectionMap } from "./runtime-skill-selections.js";
@@ -74,7 +75,8 @@ export async function pluginAgentRuntimeState(db: Db, pluginId: string, companyI
     const [environment] = effectiveEnvironmentId
       ? await db.select().from(environments).where(eq(environments.id, effectiveEnvironmentId)) : [];
     if (environmentId && !environment) throw unprocessable("The selected environment is unavailable");
-    const { config: selectionConfig, skillKeys: environmentSkills, shadowedSkills } = await environmentSkillConfig(db, companyId, environment, state.agent.adapterConfig, installEnvironmentSkills);
+    const { config: selectionConfig, skillKeys: environmentSkills, shadowedSkills } = await environmentSkillConfig(db, companyId, environment,
+      applyRunScopedMentionedSkillKeys(state.agent.adapterConfig, await listAllAgentSkillKeys(db, companyId, state.agent.adapterType, agentId)), installEnvironmentSkills);
     const preference = readPaperclipSkillSyncPreference(selectionConfig);
     const settings = instance.experimental;
     const skills = await withSkillActor({ type: "agent", agentId, companyId, source: "agent_key" }, () =>

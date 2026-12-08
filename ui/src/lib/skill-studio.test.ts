@@ -661,6 +661,7 @@ describe("studio landing recency helpers", () => {
       homepageUrl: null,
       categories: [],
       sharingScope: "private",
+      appliesToAllAgents: false,
       publicShareToken: null,
       forkedFromSkillId: null,
       forkedFromCompanyId: null,

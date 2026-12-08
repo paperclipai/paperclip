@@ -235,4 +235,33 @@ describeEmbeddedPostgres("companySkillService.detail", () => {
     ]);
     expect(tracked.implicitCompanySkillSelects).not.toHaveBeenCalled();
   });
+
+  it("counts an all-agents skill as used by every active agent and refuses to delete it", async () => {
+    const companyId = randomUUID();
+    const skillId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(companySkills).values({
+      id: skillId, companyId, key: `company/${companyId}/everyone`, slug: "everyone", name: "Everyone",
+      markdown: "# Everyone\n", sourceType: "local_path", sourceLocator: "/nonexistent", appliesToAllAgents: true,
+    });
+    await db.insert(agents).values([
+      { companyId, name: "Builder", role: "engineer", adapterType: "codex_local", adapterConfig: {} },
+      { companyId, name: "Gone", role: "engineer", adapterType: "codex_local", adapterConfig: {}, status: "terminated" },
+    ]);
+
+    expect((await svc.detail(companyId, skillId))?.usedByAgents).toEqual([expect.objectContaining({ name: "Builder" })]);
+    expect((await svc.list(companyId)).find((skill) => skill.id === skillId)?.attachedAgentCount).toBe(1);
+    await expect(svc.deleteSkill(companyId, skillId)).rejects.toThrow("still used by Builder. Turn off 'Applies to all agents' in the skill's settings first");
+
+    // Only a board user may change the flag, whichever service path an agent reaches.
+    const agentSvc = companySkillService(db, { actor: { type: "agent", agentId: randomUUID(), companyId, source: "agent_key" } });
+    await expect(agentSvc.updateSkill(companyId, skillId, { appliesToAllAgents: false })).rejects.toThrow("Only a board user");
+    await expect(agentSvc.updateSkill(companyId, skillId, { appliesToAllAgents: true })).resolves.toMatchObject({ appliesToAllAgents: true });
+    await expect(agentSvc.createLocalSkill(companyId, { name: "Everyone too", appliesToAllAgents: true })).rejects.toThrow("Only a board user");
+  });
 });

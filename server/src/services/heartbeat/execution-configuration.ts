@@ -20,7 +20,7 @@ import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiA
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import type { companySkillService } from "../company-skills.js";
+import { listAllAgentSkillKeys, type companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
   PLUGIN_RUNNER_AI_CONNECTION_REQUIRED,
@@ -327,7 +327,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }) : [];
   const selectedConfig = pinnedSkillTest
     ? writePaperclipSkillSyncPreference(resolvedConfig, [pinnedSkillTest])
-    : applyRunScopedMentionedSkillKeys(resolvedConfig, runScopedSkillKeys);
+    : applyRunScopedMentionedSkillKeys(resolvedConfig, [...runScopedSkillKeys, ...await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id)]);
   const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
     ? { config: selectedConfig, skillKeys: [], shadowedSkills: savedShadowedSkills }
     : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig);

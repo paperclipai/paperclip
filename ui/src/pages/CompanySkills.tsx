@@ -5,7 +5,7 @@ import { skillFileLinkHref } from "@/lib/skill-file-links";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -36,6 +36,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
+import { planAttachAgentsSave, runAttachAgentsSave } from "../lib/attach-agents-save-plan";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useCopyAction } from "../lib/use-copy-action";
 import { EmptyState } from "../components/EmptyState";
@@ -1605,6 +1606,19 @@ function NewSkillWizard({
               </button>
             </div>
           </div>
+          <div className="space-y-1.5">
+            <label htmlFor="skill-create-applies-to" className="block text-xs font-medium uppercase tracking-wide text-muted-foreground">Applies to</label>
+            <select
+              id="skill-create-applies-to"
+              value={draft.appliesToAllAgents ? "all" : "selected"}
+              onChange={(event) => patchDraft({ appliesToAllAgents: event.target.value === "all" })}
+              className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground"
+            >
+              <option value="selected">Selected agents</option>
+              <option value="all">All agents</option>
+            </select>
+            <p className="text-xs text-muted-foreground">All agents: every agent in this company uses this skill, including agents added later.</p>
+          </div>
         </div>
       )}
 
@@ -2195,6 +2209,8 @@ function AttachAgentsPopover({
   selectedVersionId,
   pending,
   onSubmit,
+  appliesToAllAgents = false,
+  onSubmitAppliesToAll,
   fullWidth = false,
 }: {
   agents: AttachAgentOption[];
@@ -2203,18 +2219,35 @@ function AttachAgentsPopover({
   selectedVersionId: string | null;
   pending: boolean;
   onSubmit: (nextIds: string[], versionId: string | null) => void;
+  appliesToAllAgents?: boolean;
+  /** Omit to hide the "All agents" row. */
+  /** Resolves true once the flag is saved. */
+  onSubmitAppliesToAll?: (value: boolean) => Promise<boolean>;
   fullWidth?: boolean;
 }) {
   const [draftVersionId, setDraftVersionId] = useState<string | null>(selectedVersionId);
+  const [draftAllAgents, setDraftAllAgents] = useState(appliesToAllAgents);
+  const allAgentsCheckboxId = useId();
   const attachedIds = useMemo(() => new Set(attachedAgentIds), [attachedAgentIds]);
+  const noAgentIds = useMemo(() => new Set<string>(), []);
   const eligible = agents.filter((agent) => agent.supportsSkills);
   const sortedVersions = [...versions].sort((a, b) => b.revisionNumber - a.revisionNumber);
 
   return (
     <AgentMultiSelect
       agents={agents}
-      selectedAgentIds={attachedIds}
-      onSave={(nextIds) => onSubmit(Array.from(nextIds), draftVersionId)}
+      // While a flagged skill is being unticked, usedByAgents lists every agent and does not say
+      // which are explicitly attached, so start from none rather than assigning everyone.
+      selectedAgentIds={appliesToAllAgents && !draftAllAgents ? noAgentIds : attachedIds}
+      onSave={(nextIds) => {
+        const plan = planAttachAgentsSave({
+          savedAllAgents: appliesToAllAgents,
+          draftAllAgents: onSubmitAppliesToAll ? draftAllAgents : appliesToAllAgents,
+          agentIds: Array.from(nextIds),
+          versionId: draftVersionId,
+        });
+        void runAttachAgentsSave(plan, { updateFlag: onSubmitAppliesToAll, attach: onSubmit });
+      }}
       pending={pending}
       triggerLabel="Add to agent"
       triggerIcon={<Plus className="mr-1.5 h-3.5 w-3.5" />}
@@ -2225,15 +2258,31 @@ function AttachAgentsPopover({
       contentAlign="end"
       showSelectionPreview={false}
       onOpenChange={(open) => {
-        if (open) setDraftVersionId(selectedVersionId);
+        if (open) {
+          setDraftVersionId(selectedVersionId);
+          setDraftAllAgents(appliesToAllAgents);
+        }
       }}
-      headerContent={sortedVersions.length > 0 ? (
+      headerContent={<>
+        {onSubmitAppliesToAll ? (
+          <label htmlFor={allAgentsCheckboxId} className="mt-2 flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-sm text-foreground hover:bg-accent/30">
+            <Checkbox
+              id={allAgentsCheckboxId}
+              checked={draftAllAgents}
+              onCheckedChange={(checked) => setDraftAllAgents(checked === true)}
+              disabled={pending}
+            />
+            All agents (including future agents)
+          </label>
+        ) : null}
+        {sortedVersions.length > 0 ? (
         <div className="mt-2 flex items-center gap-2 text-xs">
           <span className="shrink-0 text-muted-foreground">Version</span>
           <select
             value={draftVersionId ?? "__latest__"}
             onChange={(event) => setDraftVersionId(event.target.value === "__latest__" ? null : event.target.value)}
-            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+            disabled={draftAllAgents}
+            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground disabled:cursor-not-allowed disabled:opacity-50"
           >
             <option value="__latest__">Latest</option>
             {sortedVersions.map((version) => (
@@ -2243,11 +2292,12 @@ function AttachAgentsPopover({
             ))}
           </select>
         </div>
-      ) : null}
+        ) : null}
+      </>}
       emptyMessage={eligible.length === 0 ? "No agents in this organization support skills yet." : "No agents yet."}
       isAgentDisabled={(agent) => {
         const option = agent as AttachAgentOption;
-        return option.required || !option.supportsSkills;
+        return draftAllAgents || option.required || !option.supportsSkills;
       }}
       getDescription={(agent) => {
         const option = agent as AttachAgentOption;
@@ -2873,7 +2923,8 @@ export function SkillDetailPage({
   onToggleStar: () => void;
   starPending: boolean;
   onFork: () => void;
-  onUpdateSettings: (payload: Pick<CompanySkillUpdateRequest, "categories" | "sharingScope">) => void;
+  /** Resolves true when the update succeeds; failures are toasted by the mutation. */
+  onUpdateSettings: (payload: Pick<CompanySkillUpdateRequest, "categories" | "sharingScope" | "appliesToAllAgents">) => Promise<boolean>;
   updateSettingsPending: boolean;
   /** Open the rich move-to-folder dialog for this skill. */
   onMoveToFolder?: () => void;
@@ -3187,7 +3238,9 @@ export function SkillDetailPage({
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-3">
           <p className="text-sm text-muted-foreground">
-            {attached.length} {attached.length === 1 ? "agent" : "agents"} attached
+            {skill.appliesToAllAgents
+              ? `All agents (${attached.length})`
+              : `${attached.length} ${attached.length === 1 ? "agent" : "agents"} attached`}
             {selectedVersion ? ` · ${versionLabel(selectedVersion)}` : " · Latest"}
           </p>
           <AttachAgentsPopover
@@ -3195,8 +3248,10 @@ export function SkillDetailPage({
             attachedAgentIds={attached.map((agent) => agent.id)}
             versions={versions}
             selectedVersionId={currentVersionSelection(skill)}
-            pending={attachPending}
+            pending={attachPending || updateSettingsPending}
             onSubmit={onSubmitAttach}
+            appliesToAllAgents={skill.appliesToAllAgents}
+            onSubmitAppliesToAll={(appliesToAllAgents) => onUpdateSettings({ appliesToAllAgents })}
           />
         </div>
         {attached.length === 0 ? (
@@ -3401,11 +3456,17 @@ export function SkillDetailPage({
                 attachedAgentIds={detail.usedByAgents.map((agent) => agent.id)}
                 versions={versions}
                 selectedVersionId={currentVersionSelection(detail)}
-                pending={attachPending}
+                pending={attachPending || updateSettingsPending}
                 onSubmit={onSubmitAttach}
+                appliesToAllAgents={detail.appliesToAllAgents}
+                onSubmitAppliesToAll={(appliesToAllAgents) => onUpdateSettings({ appliesToAllAgents })}
                 fullWidth
               />
-              {detail.usedByAgents.length === 0 ? (
+              {detail.appliesToAllAgents ? (
+                <p className="px-1.5 text-sm text-foreground">
+                  All agents <span className="text-muted-foreground">({detail.usedByAgents.length})</span>
+                </p>
+              ) : detail.usedByAgents.length === 0 ? (
                 <p className="text-xs text-muted-foreground">No agents attached yet.</p>
               ) : (
                 <div className="space-y-0.5">
@@ -3630,7 +3691,11 @@ export function SkillDetailPage({
                     className="shrink-0"
                     onClick={onDelete}
                     disabled={deletePending}
-                    title={detail.usedByAgents.length > 0 ? "Detach this skill from all agents before removing it." : undefined}
+                    title={detail.usedByAgents.length > 0
+                      ? detail.appliesToAllAgents
+                        ? "Untick “All agents” in Add to agent before removing it."
+                        : "Detach this skill from all agents before removing it."
+                      : undefined}
                   >
                     <Trash2 className="mr-1.5 h-3.5 w-3.5" />
                     {deletePending ? "Removing…" : "Remove"}
@@ -3717,7 +3782,9 @@ function SkillPane({
   const displaySourcePath = detail.sourcePath ? middleTruncate(detail.sourcePath) : null;
   const removeBlocked = usedBy.length > 0;
   const removeDisabledReason = removeBlocked
-    ? "Detach this skill from all agents before removing it."
+    ? detail.appliesToAllAgents
+      ? "Untick “All agents” in Add to agent before removing it."
+      : "Detach this skill from all agents before removing it."
     : null;
 
   return (
@@ -4490,9 +4557,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   });
 
   const updateSkillSettings = useMutation({
-    mutationFn: (payload: { skillId: string; updates: Pick<CompanySkillUpdateRequest, "categories" | "sharingScope"> }) =>
+    mutationFn: (payload: { skillId: string; updates: Pick<CompanySkillUpdateRequest, "categories" | "sharingScope" | "appliesToAllAgents"> }) =>
       companySkillsApi.update(selectedCompanyId!, payload.skillId, payload.updates),
-    onSuccess: async (skill) => {
+    onSuccess: async (skill, { updates }) => {
       queryClient.setQueryData<CompanySkillDetail | undefined>(
         queryKeys.companySkills.detail(selectedCompanyId!, skill.id),
         (current) => current ? { ...current, ...skill } : current,
@@ -4504,8 +4571,13 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, skill.id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.versions(selectedCompanyId!, skill.id) }),
+        // An all-agents change alters every agent's effective skills.
+        queryClient.invalidateQueries({ queryKey: ["agents", "skills"] }),
       ]);
-      pushToast({ tone: "success", title: "Skill settings updated", body: skillSettingsToastBody(skill) });
+      pushToast(updates.appliesToAllAgents === undefined
+        ? { tone: "success", title: "Skill settings updated", body: skillSettingsToastBody(skill) }
+        : { tone: "success", title: skill.appliesToAllAgents ? "Skill now applies to all agents" : "Skill now applies to selected agents" });
     },
     onError: (error) => {
       pushToast({
@@ -5005,7 +5077,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     const currentVersionByAgent = new Map(
       (activeDetail.usedByAgents ?? []).map((entry) => [entry.id, entry.versionId ?? null]),
     );
-    const toAdd = nextAgentIds.filter((id) => !currentSet.has(id));
+    // A skill applied to all agents lists every agent in usedByAgents, so it can't tell which
+    // agents are explicitly attached: rewrite every selected agent.
+    const toAdd = activeDetail.appliesToAllAgents ? nextAgentIds : nextAgentIds.filter((id) => !currentSet.has(id));
     const toRemove = current.filter((id) => !targetSet.has(id));
     const toUpdateVersion = nextAgentIds.filter((id) =>
       currentSet.has(id) && (currentVersionByAgent.get(id) ?? null) !== versionId,
@@ -5192,7 +5266,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             ) : null}
             {(deleteTargetDetail?.usedByAgents.length ?? 0) > 0 ? (
               <p className="text-muted-foreground">
-                Detach this skill from all agents to enable removal.
+                {deleteTargetDetail?.appliesToAllAgents
+                  ? "Untick “All agents” in Add to agent to enable removal."
+                  : "Detach this skill from all agents to enable removal."}
               </p>
             ) : null}
           </div>
@@ -5579,7 +5655,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onToggleStar={() => toggleStar.mutate()}
           starPending={toggleStar.isPending}
           onFork={() => activeDetail && navigate(skillStudioNewRoute(activeDetail.id))}
-          onUpdateSettings={(updates) => activeDetail && updateSkillSettings.mutate({ skillId: activeDetail.id, updates })}
+          onUpdateSettings={(updates) => activeDetail
+            ? updateSkillSettings.mutateAsync({ skillId: activeDetail.id, updates }).then(() => true, () => false)
+            : Promise.resolve(false)}
           onMoveToFolder={activeDetail ? () => setMoveDialog({
             skillIds: [activeDetail.id],
             title: `Move "${activeDetail.name}"`,

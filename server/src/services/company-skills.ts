@@ -10,7 +10,7 @@ import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { verifyExistingBundledSkillRelease } from "./bundled-skill-release-validation.js";
-import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
+import { currentSkillActor, retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
 import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-boundary.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -46,7 +46,7 @@ import {
   issueWorkProducts,
 } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames,
-  resolveLegacyPaperclipDesiredSkillNames } from "@paperclipai/adapter-utils/server-utils";
+  resolveLegacyPaperclipDesiredSkillNames, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
 import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "./skill-repository-package.js";
 import type { PaperclipDesiredSkillEntry, PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import type {
@@ -173,6 +173,7 @@ type CompanySkillListDbRow = Pick<
   | "homepageUrl"
   | "categories"
   | "sharingScope"
+  | "appliesToAllAgents"
   | "publicShareToken"
   | "forkedFromSkillId"
   | "forkedFromCompanyId"
@@ -207,6 +208,7 @@ type CompanySkillListRow = Pick<
   | "homepageUrl"
   | "categories"
   | "sharingScope"
+  | "appliesToAllAgents"
   | "publicShareToken"
   | "forkedFromSkillId"
   | "forkedFromCompanyId"
@@ -490,6 +492,7 @@ function selectCompanySkillColumns() {
     categories: companySkills.categories,
     accessSourceId: companySkills.accessSourceId,
     sharingScope: companySkills.sharingScope,
+    appliesToAllAgents: companySkills.appliesToAllAgents,
     publicShareToken: companySkills.publicShareToken,
     forkedFromSkillId: companySkills.forkedFromSkillId,
     forkedFromCompanyId: companySkills.forkedFromCompanyId,
@@ -2941,6 +2944,7 @@ function toCompanySkillListItem(skill: CompanySkillListRow, attachedAgentCount: 
     homepageUrl: skill.homepageUrl,
     categories: skill.categories,
     sharingScope: skill.sharingScope,
+    appliesToAllAgents: skill.appliesToAllAgents,
     publicShareToken: skill.publicShareToken,
     forkedFromSkillId: skill.forkedFromSkillId,
     forkedFromCompanyId: skill.forkedFromCompanyId,
@@ -3021,6 +3025,25 @@ async function listLastEditorsBySkillId(
     editors.set(row.companySkillId, null);
   }
   return editors;
+}
+
+/** Skill keys a company applies to every agent; merged into desired skills at read and run time, never persisted per agent.
+ * With an agent id, only skills that agent may access (project-restricted sources included) are returned.
+ * With a caller, only skills the caller may also read are returned, so a response never names a skill the caller cannot see. */
+export async function listAllAgentSkillKeys(db: Pick<Db, "select">, companyId: string, adapterType?: string, agentId?: string, caller?: AuthorizationActor): Promise<string[]> {
+  const access = agentId
+    ? await skillAccessService(db as Db, { type: "agent", agentId, companyId, source: "agent_key" }).condition(companyId)
+    : undefined;
+  const callerAccess = caller ? await skillAccessService(db as Db, caller).condition(companyId) : undefined;
+  const rows = await db.select({ key: companySkills.key }).from(companySkills)
+    .where(and(eq(companySkills.companyId, companyId), eq(companySkills.appliesToAllAgents, true), access, callerAccess))
+    .orderBy(asc(companySkills.key));
+  return allAgentSkillKeysForAdapter(rows.map(row => row.key), adapterType);
+}
+
+// Runner agents never receive the legacy operational skill, matching explicit assignment.
+export function allAgentSkillKeysForAdapter(keys: string[], adapterType?: string) {
+  return keys.filter(key => adapterType !== "paperclip_runner" || key !== PAPERCLIP_OPERATIONAL_SKILL_KEY);
 }
 
 export function companySkillService(db: Db, options: { actor?: AuthorizationActor; packageDb?: Db } = {}) {
@@ -3360,6 +3383,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         categories: companySkills.categories,
         accessSourceId: companySkills.accessSourceId,
         sharingScope: companySkills.sharingScope,
+        appliesToAllAgents: companySkills.appliesToAllAgents,
         publicShareToken: companySkills.publicShareToken,
         forkedFromSkillId: companySkills.forkedFromSkillId,
         forkedFromCompanyId: companySkills.forkedFromCompanyId,
@@ -3390,11 +3414,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         : new Set([query.folderId]);
     }
     const agentRows = await db.select({
+      adapterType: agentsTable.adapterType,
       desiredSkills: sql<unknown>`${agentsTable.adapterConfig}->'paperclipSkillSync'->'desiredSkills'`,
     }).from(agentsTable).where(and(eq(agentsTable.companyId, companyId), ne(agentsTable.status, "terminated")));
+    const allAgentKeys = rows.filter((skill) => skill.appliesToAllAgents).map((skill) => skill.key);
     const attachedAgentCounts = new Map<string, number>();
     for (const agent of agentRows) {
-      for (const key of resolveDesiredSkillKeys(rows, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } })) {
+      for (const key of new Set([
+        ...resolveDesiredSkillKeys(rows, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } }),
+        ...allAgentSkillKeysForAdapter(allAgentKeys, agent.adapterType),
+      ])) {
         attachedAgentCounts.set(key, (attachedAgentCounts.get(key) ?? 0) + 1);
       }
     }
@@ -3677,9 +3706,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function usage(companyId: string, key: string, database: DbOrTransaction = db): Promise<CompanySkillUsageAgent[]> {
     const skills = await listReferenceTargets(companyId, database);
     const agentRows = await agentService(database as Db).list(companyId);
+    const allAgentKeys = await listAllAgentSkillKeys(database as Db, companyId);
     const desiredAgents = agentRows.flatMap((agent) => {
       const desiredEntries = resolveDesiredSkillEntries(skills, agent.adapterConfig as Record<string, unknown>);
-      const desiredEntry = desiredEntries.find((entry) => entry.key === key);
+      const desiredEntry = desiredEntries.find((entry) => entry.key === key)
+        ?? (allAgentSkillKeysForAdapter(allAgentKeys, agent.adapterType).includes(key) ? { key, versionId: null } : undefined);
       return desiredEntry ? [{ agent, desiredEntry }] : [];
     });
 
@@ -4612,6 +4643,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     };
   }
 
+  // Applying a skill to every agent pushes instructions into all of them, so only a board user may change it.
+  function assertMayChangeAppliesToAllAgents(skillActor?: SkillActor | null) {
+    const actor = options.actor ?? currentSkillActor();
+    if (skillActor?.type === "agent" || (actor && actor.type !== "board")) {
+      throw forbidden("Only a board user can change whether a skill applies to all agents.",
+        { code: "skill_applies_to_all_agents_board_only" });
+    }
+  }
+
   async function updateSkill(
     companyId: string,
     skillId: string,
@@ -4654,6 +4694,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       values.sharingScope = sharingScope;
       values.publicShareToken = null;
     }
+    if (typeof input.appliesToAllAgents === "boolean" && input.appliesToAllAgents !== skill.appliesToAllAgents) {
+      assertMayChangeAppliesToAllAgents();
+      values.appliesToAllAgents = input.appliesToAllAgents;
+    }
 
     const row = await db
       .update(companySkills)
@@ -4671,6 +4715,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     actor: SkillActor | null = null,
     publication: SkillContentPublication = {},
   ): Promise<CompanySkill> {
+    if (input.appliesToAllAgents) assertMayChangeAppliesToAllAgents(actor);
     if (input.folderId) await folderSvc.validateSkillFolder(companyId, input.folderId);
     const slug = normalizeSkillSlug(input.slug ?? input.name) ?? "skill";
     const key = `company/${companyId}/${slug}`;
@@ -4703,6 +4748,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       homepageUrl: normalizeStoreText(input.homepageUrl, 2000) ?? forkSource?.homepageUrl ?? store.homepageUrl,
       categories: input.categories ? normalizeCategoryList(input.categories) : forkSource?.categories ?? store.categories,
       folderId: input.folderId ?? null, sharingScope: normalizeMutableSharingScope(input.sharingScope) ?? "company",
+      appliesToAllAgents: input.appliesToAllAgents ?? false,
       forkedFromSkillId: forkSource?.id ?? null, forkedFromCompanyId: forkSource?.companyId ?? null,
       metadata: { sourceKind: "managed", ...(forkSource ? {
         forkedFromSkillId: forkSource.id, forkedFromCompanyId: forkSource.companyId,
@@ -5844,6 +5890,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       homepageUrl: null,
       categories: normalizeCategoryList([catalogSkill.category, ...catalogSkill.tags]),
       sharingScope: "company",
+      appliesToAllAgents: false,
       publicShareToken: null,
       forkedFromSkillId: null,
       forkedFromCompanyId: null,
@@ -7502,7 +7549,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
       if (usedByAgents.length === 0) return;
       throw unprocessable(
-        `Cannot delete skill "${skill.name}" while it is still used by ${usedByAgents.map(agent => agent.name).sort().join(", ")}. Detach it from those agents first.`,
+        `Cannot delete skill "${skill.name}" while it is still used by ${usedByAgents.map(agent => agent.name).sort().join(", ")}. ${skill.appliesToAllAgents
+          ? "Turn off 'Applies to all agents' in the skill's settings first, then detach it from any agents that selected it."
+          : "Detach it from those agents first."}`,
         { skillId: skill.id, skillKey: skill.key, usedByAgents: usedByAgents.map(({ id, name, urlKey, adapterType }) => ({ id, name, urlKey, adapterType })) },
       );
     }

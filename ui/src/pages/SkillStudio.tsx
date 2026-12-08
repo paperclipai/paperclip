@@ -694,6 +694,19 @@ function StudioNewSkillPanel({
             <span className="mt-1 block text-xs">Coming later.</span>
           </button>
         </div>
+        <div className="space-y-1.5">
+          <label htmlFor="skill-create-applies-to" className="block text-xs font-medium uppercase tracking-wide text-muted-foreground">Applies to</label>
+          <select
+            id="skill-create-applies-to"
+            value={draft.appliesToAllAgents ? "all" : "selected"}
+            onChange={(event) => patchDraft({ appliesToAllAgents: event.target.value === "all" })}
+            className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground"
+          >
+            <option value="selected">Selected agents</option>
+            <option value="all">All agents</option>
+          </select>
+          <p className="text-xs text-muted-foreground">All agents: every agent in this company uses this skill, including agents added later.</p>
+        </div>
       </section>
 
       <details className="rounded-md border border-border px-3 py-2">

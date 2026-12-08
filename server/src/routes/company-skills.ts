@@ -274,6 +274,20 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     }
   }
 
+  // Applying a skill to every agent pushes instructions into all of them, so only a board user may change it.
+  // An all-agents skill reaches every current and future agent, so this needs company-wide
+  // agent_config:update: an unscoped agents:configure grant, a local board, or an instance admin.
+  async function assertBoardMayApplyToAllAgents(req: Request, companyId: string) {
+    if (req.actor.type !== "board") {
+      throw forbidden("Only a board user can change whether a skill applies to all agents.",
+        { code: "skill_applies_to_all_agents_board_only" });
+    }
+    const decision = await access.decide({ actor: req.actor, action: "agent_config:update", resource: { type: "company", companyId } });
+    if (decision.allowed) return;
+    throw forbidden("Changing whether a skill applies to all agents requires permission to change every agent's settings (agents:configure for the whole company).",
+      { ...authorizationDeniedDetails(decision), code: "skill_applies_to_all_agents_forbidden" });
+  }
+
   function publishCommittedActivity(publication: ActivityPublication) {
     try { publishActivity(publication); }
     catch { logger.warn({ companyId: publication.companyId }, "Committed skill activity notification failed"); }
@@ -1285,6 +1299,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       await assertCanMutateCompanySkills(req, companyId, "skills.create", {
         sourceType: "generated",
       });
+      if (req.body.appliesToAllAgents) await assertBoardMayApplyToAllAgents(req, companyId);
       const { idempotencyKey, ...input } = req.body;
       const actor = getActorInfo(req);
       const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
@@ -1294,7 +1309,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, issueId: runContext?.issue.id,
         action: "company.skill_created", entityType: "company_skill", entityId: skill.id,
         details: { slug: skill.slug, name: skill.name, description: skill.description,
-          sourceIssueId: runContext?.issue.id ?? null, versionId: skill.currentVersionId },
+          sourceIssueId: runContext?.issue.id ?? null, versionId: skill.currentVersionId,
+          appliesToAllAgents: skill.appliesToAllAgents },
       });
       const receiptKey = idempotencyKey
         ? `skill:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
@@ -1370,6 +1386,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const companyId = req.params.companyId as string;
       const skillId = req.params.skillId as string;
       await assertCanMutateCompanySkills(req, companyId, "skills.edit", () => skillPolicyResource({ companyId, skillId }));
+      if (typeof req.body.appliesToAllAgents === "boolean") {
+        const current = await svc.getById(companyId, skillId);
+        if (current && current.appliesToAllAgents !== req.body.appliesToAllAgents) await assertBoardMayApplyToAllAgents(req, companyId);
+      }
       const result = await svc.updateSkill(companyId, skillId, req.body);
 
       const actor = getActorInfo(req);
@@ -1387,6 +1407,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           slug: result.slug,
           categories: result.categories,
           sharingScope: result.sharingScope,
+          appliesToAllAgents: result.appliesToAllAgents,
         },
       });
 

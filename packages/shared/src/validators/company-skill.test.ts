@@ -3,10 +3,12 @@ import {
   catalogSkillFileDetailSchema,
   catalogSkillListQuerySchema,
   companySkillAuditResultSchema,
+  companySkillCreateSchema,
   companySkillInstallCatalogResultSchema,
   companySkillInstallCatalogSchema,
   companySkillInstallUpdateSchema,
   companySkillResetSchema,
+  companySkillUpdateSchema,
   companySkillUpdateStatusSchema,
 } from "./company-skill.js";
 
@@ -61,6 +63,7 @@ const companySkill = {
   homepageUrl: null,
   categories: [],
   sharingScope: "private",
+  appliesToAllAgents: false,
   publicShareToken: null,
   forkedFromSkillId: null,
   forkedFromCompanyId: null,
@@ -179,5 +182,12 @@ describe("company skill catalog validators", () => {
     expect(companySkillInstallUpdateSchema.parse({ force: true })).toEqual({ force: true });
     expect(companySkillResetSchema.parse(undefined)).toEqual({});
     expect(companySkillResetSchema.parse({ force: true })).toEqual({ force: true });
+  });
+
+  it("accepts appliesToAllAgents on skill create and update", () => {
+    expect(companySkillCreateSchema.parse({ name: "Everyone", appliesToAllAgents: true }))
+      .toMatchObject({ appliesToAllAgents: true });
+    expect(companySkillUpdateSchema.parse({ appliesToAllAgents: false })).toEqual({ appliesToAllAgents: false });
+    expect(companySkillUpdateSchema.safeParse({ appliesToAllAgents: "yes" }).success).toBe(false);
   });
 });

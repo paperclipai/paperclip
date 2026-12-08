@@ -37,6 +37,7 @@ const MOCK_DETAIL: CompanySkillDetail = {
   homepageUrl: null,
   categories: ["research", "writing"],
   sharingScope: "company",
+  appliesToAllAgents: false,
   publicShareToken: null,
   forkedFromSkillId: null,
   forkedFromCompanyId: null,
@@ -191,7 +192,7 @@ function SkillDetailHarness({ initialTab = "overview" as DetailTab }: { initialT
       onToggleStar={() => {}}
       starPending={false}
       onFork={() => {}}
-      onUpdateSettings={() => {}}
+      onUpdateSettings={async () => true}
       updateSettingsPending={false}
       onDelete={() => {}}
       deletePending={false}

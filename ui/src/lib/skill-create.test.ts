@@ -31,6 +31,7 @@ function skill(overrides: Partial<CompanySkillDetail> = {}): CompanySkillDetail 
     homepageUrl: null,
     categories: ["engineering", "review"],
     sharingScope: "company",
+    appliesToAllAgents: false,
     publicShareToken: null,
     forkedFromSkillId: null,
     forkedFromCompanyId: null,
@@ -78,6 +79,7 @@ describe("skill create helpers", () => {
     expect(draft.name).toBe("");
     expect(draft.slug).toBe("");
     expect(draft.sharingScope).toBe("company");
+    expect(draft.appliesToAllAgents).toBe(false);
     expect(draft.markdown).toContain("name: New Skill");
     expect(draft.markdown).toContain("Describe when agents should use this skill.");
   });
@@ -103,6 +105,7 @@ describe("skill create helpers", () => {
       markdown: "",
       categories: ["review"],
       sharingScope: "private" as const,
+      appliesToAllAgents: true,
     };
 
     expect(skillCreateDraftToPayload(draft)).toMatchObject({
@@ -112,6 +115,7 @@ describe("skill create helpers", () => {
       tagline: "Review repository changes.",
       categories: ["review"],
       sharingScope: "private",
+      appliesToAllAgents: true,
       forkedFromSkillId: null,
       markdown: defaultSkillMarkdown("Code Review", "Review repository changes."),
     });

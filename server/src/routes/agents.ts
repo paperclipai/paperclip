@@ -149,7 +149,8 @@ import {
   workspaceOperationService,
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
-import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
+import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS, listAllAgentSkillKeys } from "../services/company-skills.js";
+import { applyRunScopedMentionedSkillKeys } from "../services/heartbeat/run-preparation.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
@@ -2991,6 +2992,7 @@ export function agentRoutes(
         desiredSkills: null as string[] | null,
         desiredSkillEntries: null as AgentDesiredSkillEntry[] | null,
         runtimeSkillEntries: null as Awaited<ReturnType<typeof companySkills.listRuntimeSkillEntries>> | null,
+        currentSkillKeys: [] as string[],
       };
     }
 
@@ -3056,6 +3058,7 @@ export function agentRoutes(
       desiredSkills,
       desiredSkillEntries,
       runtimeSkillEntries,
+      currentSkillKeys: currentSkillEntries.map((entry) => entry.key),
     };
   }
 
@@ -4028,16 +4031,17 @@ export function agentRoutes(
       return;
     }
     await assertCanReadAgent(req, agent);
+    const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id, req.actor);
 
     const adapter = findActiveServerAdapter(agent.adapterType);
     if (!adapter?.listSkills) {
       const preference = readPaperclipSkillSyncPreference(
-        agent.adapterConfig as Record<string, unknown>,
+        applyRunScopedMentionedSkillKeys(agent.adapterConfig as Record<string, unknown>, allAgentSkillKeys),
       );
       const desiredSkillEntries = preference.desiredSkillEntries.filter(
         (entry, index, entries) => entries.findIndex((candidate) => candidate.key === entry.key) === index,
       );
-      res.json(buildUnsupportedSkillSnapshot(agent.adapterType, desiredSkillEntries));
+      res.json({ ...buildUnsupportedSkillSnapshot(agent.adapterType, desiredSkillEntries), allAgentSkillKeys });
       return;
     }
 
@@ -4050,7 +4054,7 @@ export function agentRoutes(
     const runtimeSkillConfig = await buildRuntimeSkillConfig(
       agent.companyId,
       agent.adapterType,
-      runtimeConfig,
+      applyRunScopedMentionedSkillKeys(runtimeConfig, allAgentSkillKeys),
       { materializeMissing: false },
     );
     const connectorAssignments = await resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id });
@@ -4061,7 +4065,10 @@ export function agentRoutes(
       adapterType: agent.adapterType,
       config: connectorConfig,
     });
-    res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, agent.adapterConfig as Record<string, unknown>), connectorAssignments));
+    res.json({
+      ...annotateConnectorSkills(withAssignedSkillVersions(snapshot, agent.adapterConfig as Record<string, unknown>), connectorAssignments),
+      allAgentSkillKeys,
+    });
   });
 
   router.post(
@@ -4075,12 +4082,10 @@ export function agentRoutes(
       await assertCanUpdateAgent(req, agent);
 
       const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
-      const {
-        adapterConfig: nextAdapterConfig,
-        desiredSkills,
-        desiredSkillEntries,
-        runtimeSkillEntries,
-      } = await resolveDesiredSkillAssignment(
+      // Storage depends only on the target agent; the caller-filtered list only shapes the response.
+      const agentAllAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id);
+      const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id, req.actor);
+      const resolvedAssignment = await resolveDesiredSkillAssignment(
         agent.companyId,
         agent.adapterType,
         agent.adapterConfig as Record<string, unknown>,
@@ -4091,9 +4096,17 @@ export function agentRoutes(
         // library). Preserve those keys so they remain visible/removable.
         { tolerateUnknownDesiredSkills: true },
       );
-      if (!desiredSkills || !desiredSkillEntries || !runtimeSkillEntries) {
+      const { runtimeSkillEntries } = resolvedAssignment;
+      if (!resolvedAssignment.desiredSkillEntries || !runtimeSkillEntries) {
         throw unprocessable("Skill sync requires desiredSkills.");
       }
+      // All-agents skills are merged at read/run time; persist them only when already stored or pinned to a version.
+      const persistedSkillKeys = new Set(resolvedAssignment.currentSkillKeys);
+      const desiredSkillEntries = resolvedAssignment.desiredSkillEntries.filter(
+        (entry) => persistedSkillKeys.has(entry.key) || entry.versionId !== null || !agentAllAgentSkillKeys.includes(entry.key),
+      );
+      const desiredSkills = desiredSkillEntries.map((entry) => entry.key);
+      const nextAdapterConfig = writePaperclipSkillSyncPreference(resolvedAssignment.adapterConfig, desiredSkillEntries);
       const actor = getActorInfo(req);
       const updated = await svc.update(agent.id, {
         adapterConfig: nextAdapterConfig,
@@ -4110,12 +4123,13 @@ export function agentRoutes(
       }
 
       const adapter = findActiveServerAdapter(updated.adapterType);
-      const { config: runtimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
+      const { config: persistedRuntimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
         updated.companyId,
         updated.adapterConfig,
         buildActorSecretContext(req, { consumerType: "agent", consumerId: updated.id }),
         { adapterType: updated.adapterType, skipUserSecrets: true },
       );
+      const runtimeConfig = applyRunScopedMentionedSkillKeys(persistedRuntimeConfig, allAgentSkillKeys);
       const connectorAssignments = await resolveConnectorAssignments(db, { companyId: updated.companyId, agentId: updated.id });
       const runtimeSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, connectorAssignments);
       const manualSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, []);
@@ -4133,7 +4147,7 @@ export function agentRoutes(
               adapterType: updated.adapterType,
               config: runtimeSkillConfig,
             })
-          : buildUnsupportedSkillSnapshot(updated.adapterType, desiredSkillEntries);
+          : buildUnsupportedSkillSnapshot(updated.adapterType, readPaperclipSkillSyncPreference(runtimeConfig).desiredSkillEntries);
 
       if (connectorAssignments.length && adapter?.listSkills) {
         snapshot = await adapter.listSkills({ agentId: updated.id, companyId: updated.companyId,
@@ -4161,7 +4175,10 @@ export function agentRoutes(
         },
       });
 
-      res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, nextAdapterConfig), connectorAssignments));
+      res.json({
+        ...annotateConnectorSkills(withAssignedSkillVersions(snapshot, nextAdapterConfig), connectorAssignments),
+        allAgentSkillKeys,
+      });
     },
   );
 

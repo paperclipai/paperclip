@@ -11,6 +11,7 @@ import {
   agents,
   companies,
   companySkills,
+  companySkillSources,
   costEvents,
   createDb,
   documents,
@@ -22,6 +23,8 @@ import {
   issueComments,
   issueDocuments,
   issues,
+  projects,
+  projectSkillSources,
   toolApplications,
   toolConnections,
   toolInvocations,
@@ -71,7 +74,10 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
     await db.delete(companySkills);
+    await db.delete(projectSkillSources);
+    await db.delete(companySkillSources);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(agents);
     await db.delete(companies);
     for (const dir of tempDirs) {
@@ -705,6 +711,48 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     expect(runtime?.configuredInstructionsRootPath).toBeNull();
     expect(JSON.stringify(bundle)).not.toContain("secret-value");
     expect(JSON.stringify(bundle)).not.toContain("private-workspace");
+  });
+
+  it("attributes all-agents skills to the agent and counts an alias once", async () => {
+    const { companyId, issueId, targetCommentId } = await seedIssueWithRichAgentComment();
+    await db.insert(companySkills).values({
+      id: randomUUID(), companyId, key: "octo/research/everyone", slug: "everyone", name: "Everyone",
+      markdown: "# Everyone", sourceType: "catalog", fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      appliesToAllAgents: true,
+    });
+    await db.update(agents).set({
+      adapterConfig: writePaperclipSkillSyncPreference({}, ["octo/research/public-skill", "everyone"]),
+    }).where(eq(agents.companyId, companyId));
+
+    await svc.saveIssueVote({
+      issueId, targetType: "issue_comment", targetId: targetCommentId, vote: "up", authorUserId: "user-1", allowSharing: true,
+    });
+    const [trace] = await svc.listFeedbackTraces({ companyId, issueId, includePayload: true });
+    const bundle = trace?.payloadSnapshot?.bundle as Record<string, any> | null;
+    const skills = bundle?.agentContext?.skills;
+
+    expect(skills?.desiredRefs).toEqual(["octo/research/public-skill", "everyone"]);
+    expect(skills?.items.map((item: { key: string }) => item.key)).toContain("octo/research/everyone");
+  });
+
+  it("leaves out an all-agents skill the author agent cannot access", async () => {
+    const { companyId, issueId, targetCommentId } = await seedIssueWithRichAgentComment();
+    const [project] = await db.insert(projects).values({ companyId, name: "Private", visibility: "private" }).returning();
+    const [source] = await db.insert(companySkillSources).values({
+      companyId, repositoryUrl: "https://github.com/octo/private", fullName: "octo/private", trackingRef: "HEAD", accessScope: "projects",
+    }).returning();
+    await db.insert(projectSkillSources).values({ companyId, projectId: project.id, sourceId: source.id, repositoryUrl: source.repositoryUrl, trackingRef: "HEAD" });
+    await db.insert(companySkills).values({
+      id: randomUUID(), companyId, key: "octo/private/hidden", slug: "hidden", name: "Hidden",
+      markdown: "# Hidden", sourceType: "catalog", fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      appliesToAllAgents: true, accessSourceId: source.id,
+    });
+
+    await svc.saveIssueVote({
+      issueId, targetType: "issue_comment", targetId: targetCommentId, vote: "up", authorUserId: "user-1", allowSharing: true,
+    });
+    const [trace] = await svc.listFeedbackTraces({ companyId, issueId, includePayload: true });
+    expect(JSON.stringify(trace?.payloadSnapshot)).not.toContain("octo/private");
   });
 
   it("keeps earlier local votes local when a later vote enables sharing", async () => {

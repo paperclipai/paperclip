@@ -7,6 +7,7 @@ import {
   jsonb,
   index,
   integer,
+  boolean,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
@@ -40,6 +41,7 @@ export const companySkills = pgTable(
     homepageUrl: text("homepage_url"),
     categories: text("categories").array().notNull().default([]),
     sharingScope: text("sharing_scope").$type<CompanySkillSharingScope>().notNull().default("company"),
+    appliesToAllAgents: boolean("applies_to_all_agents").notNull().default(false),
     // Source access is inherited by editable copies too. Orphaned sources fail closed.
     accessSourceId: uuid("access_source_id"),
     publicShareToken: text("public_share_token"),
