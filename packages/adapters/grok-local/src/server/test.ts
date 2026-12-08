@@ -220,6 +220,10 @@ export async function testEnvironment(
       check.code !== "grok_environment_unprepared");
 
   const configuredModel = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
+  // Set when `grok models` lists models and the configured one is not among
+  // them. A failed hello probe is then a model refusal, which lets onboarding
+  // try its next preferred model instead of stopping.
+  let configuredModelUnlisted = false;
 
   if (canRunProbe) {
     const modelsProbe = await runAdapterExecutionTargetProcess(
@@ -300,6 +304,7 @@ export async function testEnvironment(
         // otherwise produced a spurious "not found" warning on every probe).
         const usesCliDefault = configuredModel === DEFAULT_GROK_LOCAL_MODEL;
         const available = usesCliDefault || parsedModels.models.includes(configuredModel);
+        configuredModelUnlisted = !available && parsedModels.models.length > 0;
         checks.push({
           code: available ? "grok_model_configured" : "grok_model_not_found",
           level: available ? "info" : "warn",
@@ -353,12 +358,17 @@ export async function testEnvironment(
         hint: "Retry the probe. If this persists, verify Grok can run a simple `--single` prompt manually.",
       });
     } else if ((helloProbe.exitCode ?? 1) !== 0) {
+      const modelUnavailable = !authRequired && configuredModelUnlisted;
       checks.push({
-        code: authRequired ? "grok_hello_probe_auth_required" : "grok_hello_probe_failed",
+        code: authRequired
+          ? "grok_hello_probe_auth_required"
+          : modelUnavailable ? "grok_hello_probe_model_unavailable" : "grok_hello_probe_failed",
         level: authRequired ? "warn" : "error",
         message: authRequired
           ? "Grok CLI could not answer the hello probe because authentication is missing."
-          : "Grok hello probe failed.",
+          : modelUnavailable
+            ? `Grok could not run the hello probe with model "${configuredModel}", which this account does not list.`
+            : "Grok hello probe failed.",
         ...(detail ? { detail } : {}),
         hint: authRequired ? "Run `grok login` on the target host, then retry." : undefined,
       });

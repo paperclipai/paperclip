@@ -192,6 +192,37 @@ describe("grok_local testEnvironment", () => {
     expect(result.checks.map((check: { code: string }) => check.code)).toContain("grok_model_not_found");
   });
 
+  it("reports a model refusal when an unlisted model fails the hello probe", async () => {
+    const models = {
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: ["You are logged in with grok.com.", "", "Available models:", "  * grok-4"].join("\n"),
+      stderr: "",
+    };
+    const failedProbe = { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "request failed" };
+    runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(failedProbe);
+
+    const unlisted = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "grok_local",
+      config: { command: "grok", cwd: "/tmp/project", model: "grok-nonexistent" },
+    });
+    const unlistedErrors = unlisted.checks.filter((check: { level: string }) => check.level === "error");
+    expect(unlistedErrors.map((check: { code: string }) => check.code)).toEqual(["grok_hello_probe_model_unavailable"]);
+
+    // A listed model that fails is an ordinary failure, not a model refusal.
+    runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(failedProbe);
+    const listed = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "grok_local",
+      config: { command: "grok", cwd: "/tmp/project", model: "grok-4" },
+    });
+    const listedCodes = listed.checks.map((check: { code: string }) => check.code);
+    expect(listedCodes).toContain("grok_hello_probe_failed");
+    expect(listedCodes).not.toContain("grok_hello_probe_model_unavailable");
+  });
+
   it("downgrades auth failures to warnings", async () => {
     runProcessMock
       .mockResolvedValueOnce({

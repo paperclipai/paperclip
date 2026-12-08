@@ -44,6 +44,37 @@ describe("OnboardingApiKeyField", () => {
     expect(onSwitchProvider).toHaveBeenCalledWith("claude_local");
   });
 
+  it("names but does not offer a provider this step does not offer", () => {
+    render({
+      adapterType: "claude_local",
+      value: "xai-abcdef1234567890",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider: () => {},
+      availableAdapterTypes: new Set(["claude_local", "codex_local"]),
+    });
+
+    expect(container!.textContent).toContain("That looks like an xAI API key. xAI is not available on this instance.");
+    expect(container!.querySelector("button")).toBeNull();
+  });
+
+  it("offers a switch to Grok when an xAI key is pasted and Grok is offered", () => {
+    const onSwitchProvider = vi.fn();
+    render({
+      adapterType: "claude_local",
+      value: "xai-abcdef1234567890",
+      rejected: false,
+      onChange: () => {},
+      onSubmit: () => {},
+      onSwitchProvider,
+      availableAdapterTypes: new Set(["claude_local", "codex_local", "grok_local"]),
+    });
+
+    flushSync(() => container!.querySelector("button")!.click());
+    expect(onSwitchProvider).toHaveBeenCalledWith("grok_local");
+  });
+
   it("shows provider API key recovery guidance and link when rejected", () => {
     render({
       adapterType: "codex_local",

@@ -1472,6 +1472,7 @@ function OnboardingWizardInner({
       isVisualAdapterChoice(a.type)
     )
     .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type })), [disabledTypes]);
+  const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
 
   /**
    * A source chosen from the visible row. Read off the row rather than off
@@ -3776,6 +3777,7 @@ function OnboardingWizardInner({
                               setApiKey(value);
                             }}
                             onSubmit={() => handleConnectStepPrimary()}
+                            availableAdapterTypes={offeredSourceTypes}
                             onSwitchProvider={(targetAdapterType) => {
                               setAdapterType(targetAdapterType);
                               setRunner("auto");
