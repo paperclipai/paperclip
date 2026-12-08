@@ -993,10 +993,11 @@ subscribeRunStartHandoverChanges(() => {
  * session still busy at the deadline is a real concurrent owner and fails as
  * before.
  */
-export const warmSessionReleaseWait = { timeoutMs: 30_000, pollMs: 25 };
+export const warmSessionReleaseWait = { timeoutMs: 30_000, closeTimeoutMs: 120_000, pollMs: 25 };
 
 async function waitForWarmNativeSessionSettled(scope: string): Promise<void> {
-  const deadline = Date.now() + warmSessionReleaseWait.timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + warmSessionReleaseWait.timeoutMs;
   // Wait while the owner's turn is over and it is releasing the session, until
   // it has handed every scope back (its execution's final cleanup), so the
   // follow-up's own admission does not meet the old owner's scopes either.
@@ -1005,10 +1006,11 @@ async function waitForWarmNativeSessionSettled(scope: string): Promise<void> {
   }
   const closing = closingWarmNativeSessions.get(scope);
   if (!closing) return;
+  const closeDeadline = startedAt + warmSessionReleaseWait.closeTimeoutMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     closing.catch(() => undefined),
-    new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); }),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, closeDeadline - Date.now())); }),
   ]).finally(() => clearTimeout(timer));
 }
 
@@ -1092,42 +1094,52 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   observabilityCompatibilityKey?: string;
   canReuse: () => Promise<boolean>;
 }): Promise<{ reuseRunId: string; adopt: (root: string, collectStopped: () => Promise<void>) => void; release: () => Promise<void> } | null> {
-  for (const [id, entry] of warmNativeSessions) {
-    if (entry.companyId !== input.companyId || entry.agentId !== input.agentId || entry.instructionCopy?.runId !== input.previousRunId) continue;
-    if (forgetUnretiredOwnerOnOtherSandbox(id, entry, input.target)) return null;
-    if (entry.busy || entry.preparingRunId) throw new Error("native_session_supervisor_busy");
-    if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    entry.idleTimer = null;
-    entry.preparingRunId = input.runId;
-    const retire = async (reason: string) => {
-      entry.closeOnReleaseReason = reason;
-      try {
-        await retireWarmPredecessor(entry, reason);
-        forgetWarmNativeSession(id, entry);
-      } finally {
-        // Failed containment remains registered and cannot be adopted. The next
-        // admission retries retirement instead of launching over a live owner.
-        entry.preparingRunId = undefined;
-      }
-    };
-    let reusable = false;
-    const targetProven = input.target?.kind !== "remote" || input.target.transport !== "sandbox" || Boolean(input.target.sandboxLeaseAcquisition?.providerLeaseId);
-    try { reusable = targetProven && entry.observabilityCompatibilityKey === input.observabilityCompatibilityKey && !entry.closeOnReleaseReason && entry.instructionCopy.targetIdentity === instructionTargetIdentity(input.target) && await input.canReuse(); }
-    finally {
-      if (!reusable) {
-        await retire("managed agent files changed or environment replaced");
-      }
-    }
-    if (!reusable) return null;
-    return { reuseRunId: input.previousRunId, adopt: (root, collectStopped) => {
-      entry.instructionCopy = { runId: input.runId, root, targetIdentity: instructionTargetIdentity(input.target), collectStopped };
-    }, release: async () => {
-      if (warmNativeSessions.get(id) === entry && entry.preparingRunId === input.runId) {
-        await retire("managed warm turn preparation ended without attachment");
-      }
-    } };
+  let id: string | null = null;
+  for (const [candidateId, candidate] of warmNativeSessions) {
+    if (candidate.companyId !== input.companyId || candidate.agentId !== input.agentId || candidate.instructionCopy?.runId !== input.previousRunId) continue;
+    id = candidateId;
+    break;
   }
-  return null;
+  if (id === null) return null;
+  const busyEntry = warmNativeSessions.get(id);
+  if (busyEntry?.busy || settlingNativeSessionScopes.has(id) || closingWarmNativeSessions.has(id)) {
+    await waitForWarmNativeSessionSettled(id);
+  }
+  // Re-read after the wait: the release or idle close may have retired or replaced the session.
+  const entry = warmNativeSessions.get(id);
+  if (!entry || entry.companyId !== input.companyId || entry.agentId !== input.agentId || entry.instructionCopy?.runId !== input.previousRunId) return null;
+  if (forgetUnretiredOwnerOnOtherSandbox(id, entry, input.target)) return null;
+  if (entry.busy || entry.preparingRunId) throw new Error("native_session_supervisor_busy");
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  entry.preparingRunId = input.runId;
+  const retire = async (reason: string) => {
+    entry.closeOnReleaseReason = reason;
+    try {
+      await retireWarmPredecessor(entry, reason);
+      forgetWarmNativeSession(id, entry);
+    } finally {
+      // Failed containment remains registered and cannot be adopted. The next
+      // admission retries retirement instead of launching over a live owner.
+      entry.preparingRunId = undefined;
+    }
+  };
+  let reusable = false;
+  const targetProven = input.target?.kind !== "remote" || input.target.transport !== "sandbox" || Boolean(input.target.sandboxLeaseAcquisition?.providerLeaseId);
+  try { reusable = targetProven && entry.observabilityCompatibilityKey === input.observabilityCompatibilityKey && !entry.closeOnReleaseReason && entry.instructionCopy.targetIdentity === instructionTargetIdentity(input.target) && await input.canReuse(); }
+  finally {
+    if (!reusable) {
+      await retire("managed agent files changed or environment replaced");
+    }
+  }
+  if (!reusable) return null;
+  return { reuseRunId: input.previousRunId, adopt: (root, collectStopped) => {
+    entry.instructionCopy = { runId: input.runId, root, targetIdentity: instructionTargetIdentity(input.target), collectStopped };
+  }, release: async () => {
+    if (warmNativeSessions.get(id) === entry && entry.preparingRunId === input.runId) {
+      await retire("managed warm turn preparation ended without attachment");
+    }
+  } };
 }
 
 /**
@@ -1139,6 +1151,8 @@ export async function reserveWarmNativeInstructionDirectory(input: {
  */
 export async function closeWarmNativeSessionsForEnvironment(input: {
   environmentId: string;
+  providerLeaseId?: string;
+  runId?: string;
   reason: string;
   forceStopUnsettled?: boolean;
   db?: Db;
@@ -1293,8 +1307,30 @@ export async function prepareIdleWarmNativeSessionsForSleep(input: {
   return closeIdleWarmNativeSessions({ reason: "tenant idle sleep", canRetire: input.canRetire });
 }
 
+function warmSessionMatchesCloseScope(
+  entry: Pick<WarmNativeSession, "environmentId" | "providerLeaseId" | "pluginTaskId" | "runId" | "preparingRunId">,
+  input: { environmentId?: string; providerLeaseId?: string; runId?: string },
+): boolean {
+  if (input.environmentId !== undefined && entry.environmentId !== input.environmentId) return false;
+  if (input.providerLeaseId !== undefined) {
+    const sameLease = entry.providerLeaseId === input.providerLeaseId
+      || entry.pluginTaskId === input.providerLeaseId;
+    const sameRunWithoutLease = input.runId !== undefined
+      && entry.providerLeaseId === undefined
+      && entry.pluginTaskId === undefined
+      && (entry.runId === input.runId || entry.preparingRunId === input.runId);
+    return sameLease || sameRunWithoutLease;
+  }
+  if (input.runId !== undefined) {
+    return entry.runId === input.runId || entry.preparingRunId === input.runId;
+  }
+  return true;
+}
+
 async function closeIdleWarmNativeSessions(input: {
   environmentId?: string;
+  providerLeaseId?: string;
+  runId?: string;
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
@@ -1327,48 +1363,48 @@ async function closeIdleWarmNativeSessions(input: {
     entry.busy = true;
     if (!detach) entry.closeOnReleaseReason = input.reason;
     let forcedStopFailure: unknown;
-    const closing = Promise.resolve().then(() =>
-      detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason, input.forceStopUnsettled ? {
-        discardUnsettledSession: true,
-        onForcedStopFailed: error => { forcedStopFailure = error; },
-      } : undefined),
-    );
-    closingWarmNativeSessions.set(sessionId, closing);
-    try {
-      await closing;
-      forgetWarmNativeSession(sessionId, entry);
-      closed += 1;
-    } catch (error) {
-      if (detach) entry.closeOnReleaseReason = "released Runner local detach is unconfirmed";
-      if (!detach && error instanceof AgentDirectoryOperationBusyError) {
-        busy += 1;
-        return;
-      }
-      if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb)) {
-        logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
-          providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, closeFailure: describeWarmCloseFailure(error) },
-        "warm native session's Runner or sandbox is gone; released its owner");
+    const closing: Promise<void> = Promise.resolve().then(async () => {
+      try {
+        await (detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason, input.forceStopUnsettled ? {
+          discardUnsettledSession: true,
+          onForcedStopFailed: error => { forcedStopFailure = error; },
+        } : undefined));
         forgetWarmNativeSession(sessionId, entry);
         closed += 1;
-        return;
+      } catch (error) {
+        if (detach) entry.closeOnReleaseReason = "released Runner local detach is unconfirmed";
+        if (!detach && error instanceof AgentDirectoryOperationBusyError) {
+          busy += 1;
+          return;
+        }
+        if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb)) {
+          logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+            providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, closeFailure: describeWarmCloseFailure(error) },
+          "warm native session's Runner or sandbox is gone; released its owner");
+          forgetWarmNativeSession(sessionId, entry);
+          closed += 1;
+          return;
+        }
+        failed += 1;
+        if (!detach && entry.idleCloseRetries !== undefined) retryIdleCloseAfterSweep.push([sessionId, entry]);
+        const forced = forcedStopFailure === undefined ? "" : `; forced Runner stop failed: ${describeWarmCloseFailure(forcedStopFailure)}`;
+        failures.push({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+          providerLeaseId: entry.providerLeaseId ?? null,
+          reason: `${detach ? "released Runner detach failed" : "close failed"}: ${describeWarmCloseFailure(error)}${forced}` });
+      } finally {
+        entry.busy = false;
+        if (closingWarmNativeSessions.get(sessionId) === closing) {
+          closingWarmNativeSessions.delete(sessionId);
+        }
+        releaseIdleSessionToolAuthority(sessionId);
       }
-      failed += 1;
-      if (!detach && entry.idleCloseRetries !== undefined) retryIdleCloseAfterSweep.push([sessionId, entry]);
-      const forced = forcedStopFailure === undefined ? "" : `; forced Runner stop failed: ${describeWarmCloseFailure(forcedStopFailure)}`;
-      failures.push({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
-        providerLeaseId: entry.providerLeaseId ?? null,
-        reason: `${detach ? "released Runner detach failed" : "close failed"}: ${describeWarmCloseFailure(error)}${forced}` });
-    } finally {
-      entry.busy = false;
-      if (closingWarmNativeSessions.get(sessionId) === closing) {
-        closingWarmNativeSessions.delete(sessionId);
-      }
-      releaseIdleSessionToolAuthority(sessionId);
-    }
+    });
+    closingWarmNativeSessions.set(sessionId, closing);
+    await closing;
   };
   const agentQueues = new Map<string, [string, WarmNativeSession][]>();
   for (const [sessionId, entry] of [...warmNativeSessions]) {
-    if (input.environmentId !== undefined && entry.environmentId !== input.environmentId) continue;
+    if (!warmSessionMatchesCloseScope(entry, input)) continue;
     const agentKey = `${entry.companyId}:${entry.agentId}`;
     const queue = agentQueues.get(agentKey);
     if (queue) queue.push([sessionId, entry]); else agentQueues.set(agentKey, [[sessionId, entry]]);
@@ -17100,6 +17136,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ...(nativeReview ? { nativeReview } : {}),
     connectorAssignments,
     assignedMcpTools,
+    assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
+      ? "claude" : undefined,
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     runId: input.execution.binding.runId,
@@ -17164,6 +17202,9 @@ async function createRunnerdBackendWithinSessionClaim(
         runId: input.execution.binding.runId,
         normalizedSessionId: nativeSessionKey(input.execution),
         runtimeContextDigest: input.execution.runtimeContext.aggregateDigest,
+        ...(input.toolRefreshOnResume === true
+          ? { runtimeContextMcp: input.execution.runtimeContext.mcp }
+          : {}),
       })
     : undefined;
   if (retainedSystemInstructions === null) throw new Error("native_runner_recovery_instructions_unavailable");

@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
+  registerPreparationAbortController,
   reportAdapterStopIfUnsettled,
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
@@ -32,6 +33,12 @@ import { nativeSha256 } from "../native-runtime/canonical.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 import { LEASE_RELEASE_FAST_ATTEMPTS, LEASE_RELEASE_SLOW_RETRY_MS } from "../environment-lease-release-deferral.js";
 import { agentExecutionStopBlocker } from "../agent-execution-stop.js";
+import { closeWarmNativeSessionsForEnvironment } from "../native-runtime/native-session-executor.js";
+
+vi.mock("../native-runtime/native-session-executor.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../native-runtime/native-session-executor.js")>();
+  return { ...actual, closeWarmNativeSessionsForEnvironment: vi.fn(actual.closeWarmNativeSessionsForEnvironment) };
+});
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../acknowledged-native-stop.js", async (importOriginal) => {
@@ -982,6 +989,117 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await deferral()).toMatchObject({ reason: "warm_session_busy", attempts: 1, providerResourceDisposition: "destroy" });
   });
 
+  it("scopes warm native session closing to the run's own providerLeaseId when destroying a lease", async () => {
+    const { company, agent } = await fixture();
+    const environmentId = randomUUID();
+    const runId = randomUUID();
+    const providerLeaseId = `task-${randomUUID()}`;
+    await db.insert(environments).values({
+      id: environmentId,
+      name: `Shared Plugin Environment ${environmentId}`,
+      driver: "plugin",
+      config: { pluginKey: "paperclip-computer", driverKey: "computer", driverConfig: {} },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: agent.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      finishedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId: company.id,
+      environmentId,
+      heartbeatRunId: runId,
+      provider: "plugin:paperclip-computer:computer",
+      providerLeaseId,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { driver: "plugin" },
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: company.id,
+      runId,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "native.process_start_requested",
+      stream: "system",
+      level: "info",
+      message: "Runner launch requested",
+    });
+
+    const closeSpy = vi.mocked(closeWarmNativeSessionsForEnvironment);
+    closeSpy.mockClear();
+    const deps = callbacks(db);
+    const control = createHeartbeatRunControl(db, { ...deps, options: {} });
+    await control.releaseEnvironmentLeasesForRun({
+      runId,
+      companyId: company.id,
+      agentId: agent.id,
+      status: "succeeded",
+      providerResourceDisposition: "destroy",
+    });
+
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      providerLeaseId,
+      runId,
+      reason: "terminal heartbeat run destroyed its environment lease",
+    });
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({
+      heartbeatRunId: runId,
+      providerResourceDisposition: "destroy",
+    }));
+
+    // An active lease without a providerLeaseId still passes runId so it cannot widen
+    // to another agent's warm session in the same environment.
+    const unleasedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unleasedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      finishedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId: company.id,
+      environmentId,
+      heartbeatRunId: unleasedRunId,
+      provider: "local",
+      providerLeaseId: null,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { driver: "local" },
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: company.id,
+      runId: unleasedRunId,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "native.process_start_requested",
+      stream: "system",
+      level: "info",
+      message: "Runner launch requested",
+    });
+    closeSpy.mockClear();
+    await control.releaseEnvironmentLeasesForRun({
+      runId: unleasedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      status: "succeeded",
+      providerResourceDisposition: "destroy",
+    });
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      runId: unleasedRunId,
+      reason: "terminal heartbeat run destroyed its environment lease",
+    });
+  });
+
   it("stops and retains a launched cancelled run's sandbox when no file retention is owed", async () => {
     const { company, agent } = await fixture();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Stopped task",
@@ -1158,6 +1276,32 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await createHeartbeatRunControl(db, deps).cancelInvocationsForAgentsInternal([agent.id, "", agent.id], "pause")).toEqual({ agentIds: [agent.id], runsCancelled: 0, wakeupsCancelled: 2 });
     const persisted = await db.select().from(agentWakeupRequests);
     expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "cancelled", "claimed", "queued", "queued"]);
+  });
+
+  it("aborts an in-flight preparation controller immediately when cancelling a preparing run", async () => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      status: "running",
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+    }).returning();
+    const prepController = new AbortController();
+    const unregister = registerPreparationAbortController(run.id, prepController);
+    try {
+      const deps = callbacks(db);
+      const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
+        run.id,
+        "Cancelled by a board operator",
+        { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" } },
+      );
+      expect(cancelled).toMatchObject({ id: run.id, status: "cancelled" });
+      expect(prepController.signal.aborted).toBe(true);
+      expect((prepController.signal.reason as Error).message).toBe("Cancelled by a board operator");
+    } finally {
+      unregister();
+    }
   });
 
 });

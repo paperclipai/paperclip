@@ -74,6 +74,7 @@ export async function createAcpxRecoveryBinding(input: {
   grokDisableWebSearch?: boolean;
   providerConfigurationDigest?: string;
   homeBinding?: Readonly<Record<string, string>>;
+  expectedRecordId?: string;
   providerPolicy?: { readOnly: boolean; readRoots?: readonly string[]; protectedPaths?: readonly string[] };
 }): Promise<AcpxRecoveryBinding> {
   validateIdentity(input.normalizedSessionId, "normalized session");
@@ -99,7 +100,7 @@ export async function createAcpxRecoveryBinding(input: {
   const harnessStateRoot = input.harnessStateDirectory === undefined
     ? undefined
     : await resolveAcpxHarnessStateRoot(input.harnessStateDirectory, input.normalizedSessionId);
-  const profileDigest = digest(
+  const digestProfile = (homeBinding: typeof input.homeBinding) => digest(
     canonicalJson({
       driverKind: input.profile.driverKind,
       protocolVersion: input.profile.protocolVersion,
@@ -112,7 +113,7 @@ export async function createAcpxRecoveryBinding(input: {
       agentRuntimeVersion: input.profile.agentRuntimeVersion,
       commandDigest: input.profile.commandDigest,
       qualificationModel: input.profile.qualificationModel,
-      ...(input.homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding: input.homeBinding }),
+      ...(homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding }),
       reportedModelId: input.profile.reportedModelId,
       permissionPolicy: input.profile.permissionPolicy,
       ...(input.providerConfigurationDigest === undefined ? {} : { providerConfigurationDigest: input.providerConfigurationDigest }),
@@ -123,7 +124,7 @@ export async function createAcpxRecoveryBinding(input: {
       } }),
     }),
   );
-  const profileSessionKey = digest(
+  const sessionKey = (profileDigest: string) => digest(
     canonicalJson({
       normalizedSessionId: input.normalizedSessionId,
       workspacePath,
@@ -138,6 +139,22 @@ export async function createAcpxRecoveryBinding(input: {
       ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
     }),
   ).replace("sha256:", "paperclip-");
+  const home = input.homeBinding;
+  const { XDG_CACHE_HOME: configuredCache, ...durableHome } = home ?? {};
+  let profileDigest = digestProfile(home === undefined ? undefined : durableHome);
+  let profileSessionKey = sessionKey(profileDigest);
+  if (home?.HOME && input.expectedRecordId && profileSessionKey !== input.expectedRecordId) {
+    // Old records hashed the cache path. Reopen one only when its entire key matches.
+    for (const cache of new Set([configuredCache, join(home.HOME, ".cache")])) {
+      if (cache === undefined) continue;
+      const legacyDigest = digestProfile({ ...durableHome, XDG_CACHE_HOME: cache });
+      if (sessionKey(legacyDigest) === input.expectedRecordId) {
+        profileDigest = legacyDigest;
+        profileSessionKey = input.expectedRecordId;
+        break;
+      }
+    }
+  }
   return {
     normalizedSessionId: input.normalizedSessionId,
     workspacePath,

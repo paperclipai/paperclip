@@ -76,9 +76,18 @@ export async function activityToastIdentity(
             eq(issueComments.id, details.commentId), isNull(issueComments.deletedAt))).limit(1);
         bodySnippet = comment?.body;
       }
+      // Task titles are checked for secrets when they are written (see
+      // task-title-secrets.ts), so only the comment body needs the task's run
+      // secret registry here. A failed body check never hides the task name.
+      const registeredSafe = bodySnippet
+        ? await createRunSecretRedactionRegistry(db).redactForIssueNotification(companyId, issueId, { bodySnippet })
+          .catch((err) => {
+            logger.warn({ err, companyId, issueId }, "task notification content redaction failed");
+            return {};
+          })
+        : {};
       if (issueTitle || bodySnippet) {
-        const registeredSafe = await createRunSecretRedactionRegistry(db).redactForIssueNotification(companyId, issueId, { issueTitle, bodySnippet });
-        const safe = await redactActivityDetails(db, registeredSafe);
+        const safe = await redactActivityDetails(db, { issueTitle, ...registeredSafe });
         issueTitle = typeof safe?.issueTitle === "string" ? safe.issueTitle : null;
         notificationDetails = activityToastDetails(payload.action, { ...details, bodySnippet: safe?.bodySnippet });
       }

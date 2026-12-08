@@ -9,6 +9,7 @@ import { RepeatedToolInputRejectionGuard } from "../repeated-tool-input-rejectio
 import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -94,8 +95,12 @@ export async function startOpenCodeMcpBridge(
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
+  const servedTools = tools.map((tool) => {
+    const inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+  });
   const rejections = new RepeatedToolInputRejectionGuard();
-  const finishSchema = admittedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
+  const finishSchema = servedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
   const finishSchemaSha256 = finishSchema && options.onDiagnostic
     ? createHash("sha256").update(JSON.stringify(finishSchema)).digest("hex") : undefined;
   let rejectionDiagnostics = 0;
@@ -167,7 +172,7 @@ export async function startOpenCodeMcpBridge(
       delivery,
       diagnoseToolDelivery,
       secret,
-      tools,
+      tools: servedTools,
       admittedTools,
       validators,
       rejections,
