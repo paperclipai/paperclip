@@ -17,6 +17,7 @@ export type IssueListCandidateLastActivity = {
 export type IssueListCandidateSelection = {
   ids: string[];
   lastActivityByIssueId: Map<string, IssueListCandidateLastActivity> | null;
+  archivedIssueIds?: string[] | null;
 };
 
 const MAX_TWO_PHASE_WINDOW = 5000;

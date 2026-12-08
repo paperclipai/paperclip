@@ -278,6 +278,12 @@ export const issues = pgTable(
       .on(table.companyId, table.createdByUserId, table.id)
       .where(sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL`)
       .concurrently(),
+    companyHumanOriginCreatorIdx: index("issues_company_human_origin_creator_idx")
+      .on(table.companyId, table.createdByUserId, table.id)
+      .where(
+        sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL AND ${table.originKind} IN ('manual', 'onboarding_first_task')`,
+      )
+      .concurrently(),
     companyProjectNonConvIdx: index("issues_company_project_non_conv_idx")
       .on(table.companyId, table.projectId)
       .where(sql`${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`)
