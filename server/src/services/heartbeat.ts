@@ -3966,7 +3966,7 @@ export function heartbeatService(
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
-            nativeDispatchMayHaveStarted() ? undefined : { nativeExitedBeforeDispatch: true },
+            { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() } },
           );
           return;
         }
