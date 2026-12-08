@@ -132,6 +132,23 @@ function checkModel(
   };
 }
 
+function isLoopbackBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname;
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]"
+  );
+}
+
 async function checkApiKeys(
   config: Record<string, unknown>,
   detectedConfig: Awaited<ReturnType<typeof detectModel>> | null,
@@ -234,6 +251,15 @@ async function checkApiKeys(
     };
   }
 
+  if (modelMatchesRequested && detectedConfig?.baseUrl && isLoopbackBaseUrl(detectedConfig.baseUrl)) {
+    return {
+      level: "info",
+      message: `Hermes config points the requested model at a local inference endpoint (${detectedConfig.baseUrl})`,
+      hint: "Skipping the missing API-key warning for a configured loopback inference endpoint.",
+      code: "hermes_local_endpoint_no_api_key",
+    };
+  }
+
   return {
     level: "warn",
     message: "No LLM API keys found in environment",
@@ -331,6 +357,34 @@ export async function testEnvironment(
   const config = (ctx.config ?? {}) as Record<string, unknown>;
   const command = resolveHermesCommand(config);
   const checks: AdapterEnvironmentCheck[] = [];
+
+  // Managed connections must prove the selected destination with the isolated
+  // runtime environment. Host credentials and ~/.hermes are not evidence.
+  if (config.managedAiRouting) {
+    const remote = ctx.executionTarget?.kind === "remote";
+    if (remote) {
+      checks.push({ level: "error", code: "hermes_remote_probe_unsupported", message: "Hermes connection testing requires a local execution environment." });
+    } else {
+      const env = { ...process.env };
+      for (const [key, value] of Object.entries((config.env ?? {}) as Record<string, unknown>)) {
+        if (typeof value === "string") env[key] = value;
+      }
+      const args = ["chat", "-Q", "-q", "Respond with hello. Do not use tools.", "--max-turns", "1"];
+      if (asString(config.model)) args.push("-m", asString(config.model)!);
+      const provider = asString(config.provider);
+      if (provider && provider !== "auto") args.push("--provider", provider);
+      try {
+        const { stdout } = await execFileAsync(command, args, {
+          env, cwd: asString(config.cwd), timeout: 45_000, maxBuffer: 1024 * 1024,
+        });
+        if (!/\bhello\b/i.test(stdout)) throw new Error("No hello response");
+        checks.push({ level: "info", code: "hermes_hello_probe_passed", message: "Hermes responded through the selected connection." });
+      } catch {
+        checks.push({ level: "error", code: "hermes_hello_probe_failed", message: "Hermes could not complete a request through this connection.", hint: "Check the Hermes installation, endpoint, credential, and model, then test again." });
+      }
+    }
+    return { adapterType: ADAPTER_TYPE, status: checks.some(check => check.level === "error") ? "fail" : "pass", checks, testedAt: new Date().toISOString() };
+  }
 
   // 1. CLI installed?
   const cliCheck = await checkCliInstalled(command);

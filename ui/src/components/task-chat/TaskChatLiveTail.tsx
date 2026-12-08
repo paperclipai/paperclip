@@ -1,5 +1,6 @@
+import { groupImageResources } from "./image-resources";
 import type { ReactElement } from "react";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMessageBody } from "./TaskChatBubble";
 import type { TaskChatItem, TaskChatRuntimeRequestDecision, TaskChatRuntimeRequestItem } from "./task-chat-model";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
@@ -7,6 +8,7 @@ import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { buildTurnTimelineRows } from "./transcript-adapter";
+import { visibleTranscriptPlaceholder } from "./TaskChatShimmer";
 
 /**
  * Live body for legacy runner transcripts. The adapter drops debug plumbing;
@@ -37,13 +39,14 @@ export function TaskChatLiveTail({
   const visibleItems = excludeFinal
     ? items.filter((item) => item.kind !== "message" || item.interstitial)
     : items;
-  const rows = buildTurnTimelineRows(visibleItems, true)
+  const rows = groupImageResources(buildTurnTimelineRows(visibleItems, true))
     .map((item) => renderTailRow(item, onRuntimeRequestDecision))
     .filter((row): row is ReactElement => row != null);
 
   if (rows.length === 0) {
-    return emptyMessage ? (
-      <div className="px-1 py-1 text-xs text-muted-foreground/70">{emptyMessage}</div>
+    const placeholder = visibleTranscriptPlaceholder(emptyMessage);
+    return placeholder ? (
+      <div className="px-1 py-1 text-xs text-muted-foreground/70">{placeholder}</div>
     ) : null;
   }
 
@@ -59,22 +62,8 @@ function renderTailRow(
 ): ReactElement | null {
   switch (item.kind) {
     case "message": {
-      // Streamed reply text (always interstitial from the transcript adapter).
-      // Rendered as plain markdown — the settled thread later replaces it with
-      // the posted comment bubble, so no author header/bubble chrome here.
-      const text = item.text.trim();
-      if (!text) return null;
-      return (
-        <div
-          key={item.id}
-          className="px-1 text-sm text-foreground/90"
-          data-testid="task-chat-live-text"
-        >
-          <MarkdownBody softBreaks linkIssueReferences>
-            {item.text}
-          </MarkdownBody>
-        </div>
-      );
+      if (!item.text.trim()) return null;
+      return <TaskChatMessageBody key={item.id} item={item} testId="task-chat-live-text" />;
     }
     case "tool":
       return (
