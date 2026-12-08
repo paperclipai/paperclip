@@ -36,6 +36,8 @@ const reportedBefore = {
   premiumRequestCost: 0.5,
 };
 const timedOut = { exitCode: null, signal: "SIGTERM", timedOut: true, stdout: "", stderr: "" } as const;
+const failedExit = { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "" } as const;
+const killed = { exitCode: null, signal: "SIGKILL", timedOut: false, stdout: "", stderr: "" } as const;
 
 describe("buildCopilotRunResult", () => {
   it("maps a successful fresh run to subscription-billed, per-run accounting", () => {
@@ -82,7 +84,6 @@ describe("buildCopilotRunResult", () => {
     );
 
     expect(result).not.toHaveProperty("usage");
-    expect(result.usageComplete).toBe(false);
     expect(result.sessionParams).toMatchObject({ usageTotals: reportedBefore });
   });
 
@@ -109,8 +110,18 @@ describe("buildCopilotRunResult", () => {
     expect(result.model).toBe("gpt-5.2");
     expect(result.provider).toBe("openai");
     expect(result).not.toHaveProperty("usage");
-    expect(result.usageComplete).toBe(false);
     expect(result.resultJson).toMatchObject({ aiCredits: null });
+  });
+
+  it.each([
+    { label: "a clean exit that reported usage", overrides: {}, complete: true },
+    { label: "a clean exit that reported no usage", overrides: { usage: null }, complete: true },
+    { label: "a failed exit that reported usage", overrides: { proc: failedExit }, complete: true },
+    { label: "a failed exit that reported no usage", overrides: { proc: failedExit, usage: null }, complete: false },
+    { label: "a signal kill that reported no usage", overrides: { proc: killed, usage: null }, complete: false },
+    { label: "a timeout that reported no usage", overrides: { proc: timedOut, usage: null }, complete: false },
+  ])("reports usageComplete=$complete after $label", ({ overrides, complete }) => {
+    expect(buildCopilotRunResult(input(overrides)).usageComplete).toBe(complete);
   });
 
   it("records the remote execution identity in the saved session", () => {
@@ -222,7 +233,6 @@ describe("buildCopilotRunResult", () => {
 
     expect(result).not.toHaveProperty("sessionParams");
     expect(result).not.toHaveProperty("usage");
-    expect(result.usageComplete).toBe(false);
   });
 
   it("clears the saved session only when a fresh retry produced none of its own", () => {

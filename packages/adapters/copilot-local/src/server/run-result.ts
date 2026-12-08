@@ -32,6 +32,10 @@ export interface CopilotRunResultInput {
   session: CopilotSessionScope;
 }
 
+function exitedCleanly(proc: CopilotProcessOutcome): boolean {
+  return !proc.timedOut && proc.exitCode === 0;
+}
+
 function accountingFields(input: CopilotRunResultInput, runUsage: CopilotUsageReport | null): Pick<
   AdapterExecutionResult,
   | "usage"
@@ -48,7 +52,7 @@ function accountingFields(input: CopilotRunResultInput, runUsage: CopilotUsageRe
   return {
     ...(runUsage ? { usage: runUsage.usage } : {}),
     usageBasis: "per_run",
-    usageComplete: runUsage !== null,
+    usageComplete: runUsage !== null || exitedCleanly(input.proc),
     costStatus: "unpriced",
     costUsd: null,
     billingType: input.billing.billingType,
@@ -94,7 +98,7 @@ export function buildCopilotRunResult(input: CopilotRunResultInput): AdapterExec
     };
   }
 
-  const failed = proc.exitCode === null || proc.exitCode !== 0;
+  const failed = !exitedCleanly(proc);
   const failureMessage =
     describeCopilotFailure({ errorMessage: parsed.errorMessage, stderr: proc.stderr }) ??
     (proc.signal
