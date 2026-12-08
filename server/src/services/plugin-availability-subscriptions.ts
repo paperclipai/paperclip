@@ -11,8 +11,7 @@ export async function lockSubscription(tx: SubscriptionDb, companyId: string, em
     sql`lower(${notices.pluginName}) = ${pluginName.toLowerCase()}`);
 }
 
-export async function savePluginAvailabilityNotification(tx: SubscriptionDb, companyId: string, issueId: string, email: string, pluginName: string) {
-  const group = await lockSubscription(tx, companyId, email, pluginName);
+export async function savePluginAvailabilityNotification(tx: SubscriptionDb, group: Awaited<ReturnType<typeof lockSubscription>>, companyId: string, issueId: string, email: string, pluginName: string) {
   const [delivered] = await tx.select({ sentAt: notices.sentAt }).from(notices).where(and(group, isNotNull(notices.sentAt))).limit(1);
   if (!delivered) await notifyPluginAvailability(tx);
   await tx.insert(notices).values({ companyId, issueId, email, pluginName, sentAt: delivered?.sentAt });

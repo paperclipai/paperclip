@@ -1,5 +1,5 @@
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
-import { savePluginAvailabilityNotification } from "../services/plugin-availability-subscriptions.js";
+import { lockSubscription, savePluginAvailabilityNotification } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -13973,10 +13973,14 @@ export function issueRoutes(
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
+        // Wait for any in-flight delivery before taking the company issue counter lock.
+        const group = pluginAvailabilityNotification
+          ? await lockSubscription(tx, companyId, pluginAvailabilityNotification.email, pluginAvailabilityNotification.pluginName)
+          : undefined;
         const created = await svc.create(companyId, data, tx);
-        if (!deduplicationReason && pluginAvailabilityNotification) {
+        if (!deduplicationReason && pluginAvailabilityNotification && group) {
           const { email, pluginName } = pluginAvailabilityNotification;
-          await savePluginAvailabilityNotification(tx, companyId, created.id, email, pluginName);
+          await savePluginAvailabilityNotification(tx, group, companyId, created.id, email, pluginName);
         }
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
