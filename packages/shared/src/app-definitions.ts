@@ -27,6 +27,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "posthog",
   "linear",
   "linkedin",
+  "buffer",
   "okara",
   "spreadjam",
   "google-sheets",
