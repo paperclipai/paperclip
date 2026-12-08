@@ -331,6 +331,21 @@ describe("AppDefinition catalog", () => {
     expect(bot.branding).toEqual(github.branding);
     expect(bot.urlPatterns).toEqual([]);
   });
+  it("separates Slack tools from Slackbot without changing the chat provider identity", () => {
+    const slack = getConnectableAppDefinition("slack")!;
+    const slackbot = getConnectableAppDefinition("slackbot")!;
+    expect(slack.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+    expect(slack.methods.every((method) => method.purpose === "tool")).toBe(true);
+    expect(slack.urlPatterns).toEqual([
+      "https://mcp.slack.com/*",
+      "https://app.slack.com/client/*",
+    ]);
+    expect(slackbot.name).toBe("Slackbot");
+    expect(slackbot.methods).toHaveLength(1);
+    expect(slackbot.methods[0]).toMatchObject({ provider: "slack", purpose: "channel", transport: "chat_sdk" });
+    expect(slackbot.branding).toEqual(slack.branding);
+    expect(slackbot.urlPatterns).toEqual([]);
+  });
   it("offers GitHub Copilot authentication as its own connector, separate from GitHub tools", () => {
     const github = getAppStoreDefinition("github")!;
     const copilot = getAppStoreDefinition("github-copilot")!;
@@ -375,11 +390,11 @@ describe("AppDefinition catalog", () => {
   });
   it("registers the five native chat providers with only required setup credentials", () => {
     const expected = {
-      slack: {
+      slackbot: {
         credentials: ["botToken", "signingSecret"],
         publicFields: [],
         resources: ["workspace", "channel"],
-        tool: true,
+        tool: false,
       },
       "github-code-review-bot": {
         credentials: ["appId", "privateKey"],
@@ -418,7 +433,7 @@ describe("AppDefinition catalog", () => {
         key: "chat-agent",
         label: "Chat with an agent",
         purpose: "channel",
-        provider: slug === "github-code-review-bot" ? "github" : slug,
+        provider: slug === "github-code-review-bot" ? "github" : slug === "slackbot" ? "slack" : slug,
         transport: "chat_sdk",
         auth: "api_key",
         ownershipModes: ["customer"],
@@ -500,8 +515,8 @@ describe("AppDefinition catalog", () => {
     expect(channel("telegram")?.guidanceMd).toContain(
       "public Paperclip webhook endpoint",
     );
-    expect(channel("slack")?.guidanceMd).toContain("reactions");
-    expect(channel("slack")?.guidanceMd).toContain("direct messages");
+    expect(channel("slackbot")?.guidanceMd).toContain("reactions");
+    expect(channel("slackbot")?.guidanceMd).toContain("direct messages");
   });
   it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
@@ -954,7 +969,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(96);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(97);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );

@@ -46,8 +46,8 @@ export type ProviderCase = {
 export const PROVIDERS: ProviderCase[] = [
   {
     provider: "slack",
-    slug: "slack",
-    name: "Slack",
+    slug: "slackbot",
+    name: "Slackbot",
     accountLabel: "Acme Workspace",
     botLabel: "Maya",
     botUsername: "maya-paperclip",
@@ -57,7 +57,7 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://app.slack.com/client/T-E2E/C-E2E/thread/C-E2E-1",
     setupHeading: /Create a Slack app/i,
     setupButton: "Connect Slack app",
-    chatAndTool: true,
+    chatAndTool: false,
   },
   {
     provider: "github",

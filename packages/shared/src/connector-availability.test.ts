@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getConnectableAppDefinition } from "./app-definitions.js";
-import { isConnectorFeatureEnabled, nativeConnectorRequiresCustomerOAuthApp } from "./connector-availability.js";
+import {
+  isConnectorFeatureEnabled,
+  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
+} from "./connector-availability.js";
 import { appDefinitionSchema } from "./validators/app-definition.js";
 import { instanceExperimentalSettingsSchema } from "./validators/instance.js";
 
@@ -49,10 +53,18 @@ describe("Slack tool connection guidance", () => {
 });
 
 describe("native connectors that need a customer-created OAuth app", () => {
-  it("flags Slack only while its chat setup is unavailable", () => {
+  it("flags customer-OAuth-only connectors while keeping Slack and Slackbot native-only", () => {
     const slack = getConnectableAppDefinition("slack")!;
+    const slackbot = getConnectableAppDefinition("slackbot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(slack, {})).toBe(true);
-    expect(nativeConnectorRequiresCustomerOAuthApp(slack, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(slack, { enableChatConnectors: true })).toBe(true);
+    expect(nativeConnectorYieldsToAggregators(slack, {})).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slack, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(slackbot, {})).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(slackbot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slackbot, {})).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(slackbot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators({ ...slack, slug: "custom-oauth-only" }, {})).toBe(true);
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);

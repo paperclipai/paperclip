@@ -49,7 +49,7 @@ import {
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   CONNECTABLE_APP_DEFINITIONS,
   normalizeConnectionQuery,
-  nativeConnectorRequiresCustomerOAuthApp,
+  nativeConnectorYieldsToAggregators,
 } from "@paperclipai/shared";
 import { useLocation, useNavigate, useParams } from "@/lib/router";
 import { PLUGIN_CATEGORIES, PLUGIN_CATEGORY_ORDER, PLUGIN_GRID, PluginCategories, PluginShelf, PluginTile, isPluginCategoryId, pluginCategoryId, pluginCategorySectionId, type PluginCategoryId, type PluginTileState } from "./PluginMarketplace";
@@ -845,9 +845,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
 
     // Native definitions take precedence even when temporarily hidden or unavailable.
     // Public metadata never creates an application, account, or installed status.
-    // On Cloud, a native connector whose every setup path needs a customer-created
-    // OAuth app (such as Slack without Chat connectors) yields new setup to the
-    // aggregators' managed sign-in. Saved native accounts keep their native row.
+    // On Cloud, eligible native connectors whose every setup path needs a
+    // customer-created OAuth app yield new setup to MCP aggregators. Slack and
+    // Slackbot always stay native, and saved native accounts keep their native row.
     // Rows hold their final connections and chat endpoints from here on, so each slug's
     // answer is fixed for this pass. Cache it: the checks below ask once per catalog app.
     const yieldDecisions = new Map<string, boolean>();
@@ -864,7 +864,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         const declaredMethods = getAppStoreDefinition(slug)?.methods ?? row?.entry?.methods;
         yields = cloudManaged && Boolean(row?.entry)
           && (managedCatalogIdentities.has(aggregatorAppIdentity(row!.slug)) || managedCatalogIdentities.has(aggregatorAppIdentity(row!.name)))
-          && nativeConnectorRequiresCustomerOAuthApp({ ...row!.entry!, methods: declaredMethods ?? [] }, {
+          && nativeConnectorYieldsToAggregators({ ...row!.entry!, methods: declaredMethods ?? [] }, {
             enableChatConnectors: chatConnectorsEnabled,
           });
       }
