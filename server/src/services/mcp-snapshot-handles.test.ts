@@ -215,4 +215,33 @@ describe("mcp-snapshot-handles", () => {
     store.mint("rev-fresh", scope);
     expect(store.sizeFor(scope.companyId)).toBe(1);
   });
+
+  it("reclaims expired entries of companies that stopped minting", () => {
+    let now = 1_000_000;
+    const store = new McpSnapshotHandleStore({ ttlMs: 1_000, sweepIntervalMs: 5_000, now: () => now });
+    for (let i = 0; i < 5; i += 1) store.mint(`idle-${i}`, { ...scope, companyId: "idle-co" });
+    const live = store.mint("busy-live", { ...scope, companyId: "busy-co" });
+    now += 2_000;
+    store.mint("busy-1", scope);
+    // Inside the sweep interval the idle company is left alone.
+    expect(store.sizeFor("idle-co")).toBe(5);
+    now += 4_000;
+    store.mint("busy-2", scope);
+    expect(store.sizeFor("idle-co")).toBe(0);
+    expect(store.sizeFor("busy-co")).toBe(0);
+    expect(store.companyCount()).toBe(1);
+    expect(() =>
+      resolveMcpArgumentSnapshotHandles(store, { token: live }, { ...scope, companyId: "busy-co" }),
+    ).toThrow(SnapshotReferenceExpiredError);
+  });
+
+  it("never sweeps another company's live entries", () => {
+    let now = 1_000_000;
+    const store = new McpSnapshotHandleStore({ ttlMs: 60_000, sweepIntervalMs: 1_000, now: () => now });
+    const other = { ...scope, companyId: "company-2" };
+    const kept = store.mint("rev-kept", other);
+    now += 2_000;
+    store.mint("rev-new", scope);
+    expect(resolveMcpArgumentSnapshotHandles(store, { token: kept }, other)).toEqual({ token: "rev-kept" });
+  });
 });
