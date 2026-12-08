@@ -169,6 +169,7 @@ import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { getAdapterDisplay } from "../adapters/adapter-display-registry";
 import { buildFixedClaudeOAuthBinding, CLAUDE_OAUTH_TOKEN_ENV_KEY } from "./environment-variables-editor/model";
 import { defaultCreateValues } from "./agent-config-defaults";
+import { setupSkipsPermissions } from "../lib/agent-setup-fields";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
 import { buildNewAgentRuntimeConfig, buildOnboardingAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
@@ -2499,10 +2500,7 @@ function OnboardingWizardInner({
       command,
       args,
       url,
-      dangerouslySkipPermissions:
-        adapterType === "claude_local" ||
-        adapterType === "opencode_local" ||
-        adapterType === "copilot_local",
+      dangerouslySkipPermissions: setupSkipsPermissions(adapterType, savedConfig.dangerouslySkipPermissions),
       dangerouslyBypassSandbox:
         adapterType === "codex_local"
           ? runner === "legacy" && DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX

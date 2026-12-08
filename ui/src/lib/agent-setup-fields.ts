@@ -47,6 +47,18 @@ export function setupEfforts(adapter: string, model = ""): string[] {
   }
 }
 
+const SETUP_SKIPS_PERMISSIONS = new Set(["claude_local", "opencode_local", "copilot_local"]);
+
+/**
+ * Setup runs unattended, so these adapters start with permission prompts skipped.
+ * Copilot also keeps a choice that was saved earlier. Rebuilding a saved agent
+ * then cannot turn `--allow-all` back on.
+ */
+export function setupSkipsPermissions(adapter: string, saved: unknown): boolean {
+  if (adapter === "copilot_local" && typeof saved === "boolean") return saved;
+  return SETUP_SKIPS_PERMISSIONS.has(adapter);
+}
+
 export const SETUP_LOGIN_HINTS: Record<string, string> = {
   copilot_local:
     "GitHub Copilot CLI uses its own sign-in. Run copilot login on the selected environment's host, or use a GitHub token below, then test the connection here.",
