@@ -653,9 +653,6 @@ export function rebindNativeSessionCheckpoint(input: {
   // Generic Retry is blocked until an operator reconciles that action; the
   // reconciled continuation then starts a fresh session in the same workspace.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING) return null;
-  // The source's provider session failed terminally and is permanently
-  // unusable; its finalization is terminal_failure, so per-turn retirement
-  // would refuse it on every follow-up. Start a fresh session instead.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
