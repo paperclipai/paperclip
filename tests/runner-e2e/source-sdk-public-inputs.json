@@ -413,7 +413,7 @@
     "packages/shared/src/telemetry/config.ts": "dfcd4d692cc06e71cb77f70b44fc05721eb330d1",
     "packages/shared/src/telemetry/connector-events.test.ts": "17509f4726c84589533a57afd58f3e81fc09f09f",
     "packages/shared/src/telemetry/events.ts": "0988441d90a9d4534a06b76af6545a80362511b0",
-    "packages/shared/src/telemetry/generated/paperclip-telemetry.ts": "2f20ab1b5eb429b50a5518250e565d69aebb7721",
+    "packages/shared/src/telemetry/generated/paperclip-telemetry.ts": "c1a5e4e7679d9a4a1d2e420a1c65be608874b518",
     "packages/shared/src/telemetry/index.ts": "6e609229bc9e37feb231fb13d8bc39fc3697d35f",
     "packages/shared/src/telemetry/product-events.test.ts": "d3182c7e18fbe9c2915497fc1e2048fb2a250a04",
     "packages/shared/src/telemetry/retention.test.ts": "9d54db1371bf20f22b8d2f8373f84433107a7408",
