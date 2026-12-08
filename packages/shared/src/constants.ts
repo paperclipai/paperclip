@@ -1922,6 +1922,7 @@ export const PLUGIN_EVENT_TYPES = [
   "agent.run.finished",
   "agent.run.failed",
   "agent.run.cancelled",
+  "agent.run.permission_requested",
   "goal.created",
   "goal.updated",
   "approval.created",

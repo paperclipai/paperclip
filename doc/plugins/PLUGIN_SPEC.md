@@ -1089,6 +1089,7 @@ Minimum event set:
 - `agent.run.finished`
 - `agent.run.failed`
 - `agent.run.cancelled`
+- `agent.run.permission_requested`
 - `approval.created`
 - `approval.decided`
 - `budget.incident.opened`
