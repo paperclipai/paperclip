@@ -721,6 +721,10 @@ pub enum CodexProviderEvent {
         request_id: String,
         params: Value,
     },
+    PermissionRequest {
+        request_id: String,
+        request: Value,
+    },
     Exited {
         exit_code: Option<i32>,
         success: bool,
@@ -1690,7 +1694,8 @@ impl CodexProvider {
                     }
                     Some(CodexProviderEvent::ToolCall { .. })
                     | Some(CodexProviderEvent::RuntimeRequest { .. })
-                    | Some(CodexProviderEvent::McpPermissionRequest { .. }) => {
+                    | Some(CodexProviderEvent::McpPermissionRequest { .. })
+                    | Some(CodexProviderEvent::PermissionRequest { .. }) => {
                         return Err(LocalRunnerError::invalid(
                             "Codex warm run attachment observed a post-terminal provider request",
                         ));
@@ -2726,6 +2731,10 @@ impl CodexProvider {
         }
         let result = if pending.method == "mcpServer/elicitation/request" {
             crate::stdio_mcp::tool_approval_response(response)?
+        } else if pending.method == OPENCODE_RUNTIME_REQUEST_METHOD
+            && is_opencode_permission_request(&pending.params)
+        {
+            opencode_permission_response(&pending.params, response)?
         } else {
             codex_question_response(&pending, response)?
         };
@@ -3298,26 +3307,33 @@ impl CodexProvider {
                         "Codex runtime request named another turn",
                     ));
                 }
-                let (provider_request_id, question_set, option_labels) =
-                    if method == OPENCODE_RUNTIME_REQUEST_METHOD {
-                        opencode_question_set(&params)?
-                    } else if method == "mcpServer/elicitation/request" {
-                        let servers = self
-                            ._stdio_mcp
-                            .as_ref()
-                            .map(|session| {
-                                session
-                                    .entries
-                                    .iter()
-                                    .map(|(name, _)| name.as_str())
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        crate::stdio_mcp::validate_tool_approval(&params, &servers)?;
-                        (rpc_id.to_string(), Value::Null, BTreeMap::new())
-                    } else {
-                        codex_question_set(&rpc_id, &params)?
-                    };
+                let opencode_permission = method == OPENCODE_RUNTIME_REQUEST_METHOD
+                    && is_opencode_permission_request(&params);
+                let (provider_request_id, question_set, option_labels) = if opencode_permission {
+                    (
+                        opencode_permission_request_id(&params)?,
+                        Value::Null,
+                        BTreeMap::new(),
+                    )
+                } else if method == OPENCODE_RUNTIME_REQUEST_METHOD {
+                    opencode_question_set(&params)?
+                } else if method == "mcpServer/elicitation/request" {
+                    let servers = self
+                        ._stdio_mcp
+                        .as_ref()
+                        .map(|session| {
+                            session
+                                .entries
+                                .iter()
+                                .map(|(name, _)| name.as_str())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    crate::stdio_mcp::validate_tool_approval(&params, &servers)?;
+                    (rpc_id.to_string(), Value::Null, BTreeMap::new())
+                } else {
+                    codex_question_set(&rpc_id, &params)?
+                };
                 let retained_bytes = pending_runtime_request_size(
                     &rpc_id,
                     &active_turn_id,
@@ -3328,6 +3344,7 @@ impl CodexProvider {
                 )?;
                 let mcp_params =
                     (method == "mcpServer/elicitation/request").then(|| params.clone());
+                let permission_request = opencode_permission.then(|| params["request"].clone());
                 let pending = PendingRuntimeRequest {
                     rpc_id: rpc_id.clone(),
                     turn_id: active_turn_id.clone(),
@@ -3392,6 +3409,12 @@ impl CodexProvider {
                     return Ok(Some(CodexProviderEvent::McpPermissionRequest {
                         request_id,
                         params,
+                    }));
+                }
+                if let Some(request) = permission_request {
+                    return Ok(Some(CodexProviderEvent::PermissionRequest {
+                        request_id,
+                        request,
                     }));
                 }
                 return Ok(Some(CodexProviderEvent::RuntimeRequest {
@@ -4792,6 +4815,168 @@ fn opencode_question_set(params: &Value) -> Result<QuestionSetMapping, LocalRunn
         .ok_or_else(|| LocalRunnerError::invalid("OpenCode runtime request input is required"))?;
     validate_opencode_question_set(&question_set)?;
     Ok((request_id, question_set, BTreeMap::new()))
+}
+
+fn is_opencode_permission_request(params: &Value) -> bool {
+    params
+        .pointer("/request/requestKind")
+        .and_then(Value::as_str)
+        == Some("permission_approval")
+}
+
+const OPENCODE_PERMISSION_ACTIONS: [&str; 4] =
+    ["accept", "accept_for_session", "decline", "cancel"];
+
+fn opencode_permission_request_id(params: &Value) -> Result<String, LocalRunnerError> {
+    let params = params.as_object().ok_or_else(|| {
+        LocalRunnerError::invalid("OpenCode permission request params are invalid")
+    })?;
+    if params.keys().any(|key| key != "request") {
+        return Err(LocalRunnerError::invalid(
+            "OpenCode permission request params contain an unknown field",
+        ));
+    }
+    let request = params
+        .get("request")
+        .and_then(Value::as_object)
+        .ok_or_else(|| LocalRunnerError::invalid("OpenCode permission request is required"))?;
+    if request.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "schema"
+                | "requestKind"
+                | "requestId"
+                | "type"
+                | "status"
+                | "prompt"
+                | "choices"
+                | "details"
+                | "origin"
+                | "turnId"
+                | "itemId"
+        )
+    }) {
+        return Err(LocalRunnerError::invalid(
+            "OpenCode permission request contains an unknown field",
+        ));
+    }
+    if request.get("schema").and_then(Value::as_str) != Some("paperclip.runtime_request.v2")
+        || request.get("requestKind").and_then(Value::as_str) != Some("permission_approval")
+        || request.get("type").and_then(Value::as_str) != Some("permission")
+        || request.get("status").and_then(Value::as_str) != Some("pending")
+    {
+        return Err(LocalRunnerError::invalid(
+            "OpenCode permission request discriminator is invalid",
+        ));
+    }
+    let request_id = request
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|request_id| {
+            !request_id.is_empty()
+                && request_id.chars().count() <= 160
+                && !request_id.chars().any(char::is_control)
+        })
+        .ok_or_else(|| LocalRunnerError::invalid("OpenCode permission requestId is invalid"))?
+        .to_owned();
+    bounded_provider_turn_id(request.get("turnId").and_then(Value::as_str))
+        .map_err(|_| LocalRunnerError::invalid("OpenCode permission request turnId is invalid"))?;
+    if let Some(item_id) = request.get("itemId") {
+        bounded_provider_turn_id(item_id.as_str()).map_err(|_| {
+            LocalRunnerError::invalid("OpenCode permission request itemId is invalid")
+        })?;
+    }
+    request
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|prompt| !prompt.is_empty() && prompt.chars().count() <= 4_000)
+        .ok_or_else(|| {
+            LocalRunnerError::invalid("OpenCode permission request prompt is invalid")
+        })?;
+    let choices = request
+        .get("choices")
+        .and_then(Value::as_array)
+        .filter(|choices| !choices.is_empty() && choices.len() <= OPENCODE_PERMISSION_ACTIONS.len())
+        .ok_or_else(|| {
+            LocalRunnerError::invalid("OpenCode permission request choices are invalid")
+        })?;
+    let mut seen = BTreeSet::new();
+    for choice in choices {
+        let valid = choice.as_object().is_some_and(|choice| {
+            choice
+                .keys()
+                .all(|key| matches!(key.as_str(), "key" | "label"))
+                && choice
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| {
+                        OPENCODE_PERMISSION_ACTIONS.contains(&key) && seen.insert(key.to_owned())
+                    })
+                && choice
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .is_some_and(|label| !label.is_empty() && label.chars().count() <= 500)
+        });
+        if !valid {
+            return Err(LocalRunnerError::invalid(
+                "OpenCode permission request choices are invalid",
+            ));
+        }
+    }
+    if request
+        .get("details")
+        .is_some_and(|details| !details.is_object())
+    {
+        return Err(LocalRunnerError::invalid(
+            "OpenCode permission request details are invalid",
+        ));
+    }
+    if let Some(origin) = request.get("origin") {
+        let origin = origin.as_object().ok_or_else(|| {
+            LocalRunnerError::invalid("OpenCode permission request origin is invalid")
+        })?;
+        if origin
+            .keys()
+            .any(|key| !matches!(key.as_str(), "adapter" | "provider" | "method"))
+            || origin.get("adapter").and_then(Value::as_str) != Some("opencode-server")
+            || origin.get("provider").and_then(Value::as_str) != Some("opencode")
+            || origin
+                .get("method")
+                .and_then(Value::as_str)
+                .is_none_or(|method| method.is_empty() || method.chars().count() > 500)
+        {
+            return Err(LocalRunnerError::invalid(
+                "OpenCode permission request origin is invalid",
+            ));
+        }
+    }
+    Ok(request_id)
+}
+
+fn opencode_permission_response(
+    params: &Value,
+    response: &Value,
+) -> Result<Value, LocalRunnerError> {
+    let action = response
+        .as_object()
+        .filter(|response| response.len() == 1)
+        .and_then(|response| response.get("action"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            LocalRunnerError::invalid("OpenCode permission response requires exactly one action")
+        })?;
+    let offered = params
+        .pointer("/request/choices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|choice| choice.get("key").and_then(Value::as_str) == Some(action));
+    if !offered {
+        return Err(LocalRunnerError::invalid(
+            "OpenCode permission response chose an action that was not offered",
+        ));
+    }
+    Ok(json!({"resolution": {"action": action}}))
 }
 
 fn validate_opencode_question_set(question_set: &Value) -> Result<(), LocalRunnerError> {
@@ -6710,6 +6895,65 @@ done
                 }
             })
         );
+    }
+
+    #[test]
+    fn accepts_opencode_permission_requests_and_returns_only_offered_actions() {
+        let params = json!({
+            "request": {
+                "schema": "paperclip.runtime_request.v2",
+                "requestKind": "permission_approval",
+                "requestId": "per_1",
+                "type": "permission",
+                "status": "pending",
+                "prompt": "OpenCode requests permission for psql --version.",
+                "choices": [
+                    {"key": "accept", "label": "Allow once"},
+                    {"key": "accept_for_session", "label": "Allow for session"},
+                    {"key": "decline", "label": "Deny"},
+                    {"key": "cancel", "label": "Cancel"}
+                ],
+                "details": {"permission": "bash", "patterns": ["psql --version"]},
+                "origin": {"adapter": "opencode-server", "provider": "opencode", "method": "permission.asked"},
+                "turnId": "turn-1",
+                "itemId": "per_1"
+            }
+        });
+        assert!(is_opencode_permission_request(&params));
+        assert_eq!(opencode_permission_request_id(&params).unwrap(), "per_1");
+        assert_eq!(
+            opencode_permission_response(&params, &json!({"action": "accept_for_session"}))
+                .unwrap(),
+            json!({"resolution": {"action": "accept_for_session"}})
+        );
+        assert!(opencode_permission_response(&params, &json!({"action": "submit"})).is_err());
+        assert!(
+            opencode_permission_response(&params, &json!({"action": "accept", "note": "x"}))
+                .is_err()
+        );
+
+        let mut once_only = params.clone();
+        once_only["request"]["choices"] = json!([{"key": "accept", "label": "Allow once"}]);
+        assert!(
+            opencode_permission_response(&once_only, &json!({"action": "accept_for_session"}))
+                .is_err()
+        );
+
+        let mut forged_choice = params.clone();
+        forged_choice["request"]["choices"][0]["key"] = json!("approve_all");
+        assert!(opencode_permission_request_id(&forged_choice).is_err());
+        let mut duplicate_choice = params.clone();
+        duplicate_choice["request"]["choices"][1]["key"] = json!("accept");
+        assert!(opencode_permission_request_id(&duplicate_choice).is_err());
+        let mut other_provider = params.clone();
+        other_provider["request"]["origin"]["provider"] = json!("codex");
+        assert!(opencode_permission_request_id(&other_provider).is_err());
+        let mut unknown_field = params.clone();
+        unknown_field["request"]["actions"] = json!([]);
+        assert!(opencode_permission_request_id(&unknown_field).is_err());
+        let mut runtime_kind = params.clone();
+        runtime_kind["request"]["requestKind"] = json!("runtime");
+        assert!(!is_opencode_permission_request(&runtime_kind));
     }
 
     #[test]

@@ -5917,6 +5917,32 @@ impl CodexCommandExecutor {
                     }
                     self.save_state()?;
                 }
+                CodexProviderEvent::PermissionRequest {
+                    request_id,
+                    mut request,
+                } => {
+                    let identity = self.event_identity()?;
+                    let state = self
+                        .state
+                        .as_mut()
+                        .expect("Codex state remains available while polling");
+                    if let Some(request) = request.as_object_mut() {
+                        request.insert("requestId".to_owned(), json!(request_id));
+                        request.insert("turnId".to_owned(), json!(identity.turn_id));
+                        request.insert("itemId".to_owned(), json!(identity.item_id));
+                    }
+                    let event = NormalizedProviderEvent {
+                        event_type: "runtime_request.created".to_owned(),
+                        priority: EventPriority::P0,
+                        payload: json!({"request": request}),
+                    };
+                    if receipt_limit_terminal_poll {
+                        state.push_receipt_limit_cleanup_event(event)?;
+                    } else {
+                        state.push_event(event)?;
+                    }
+                    self.save_state()?;
+                }
                 CodexProviderEvent::RuntimeRequest {
                     request_id,
                     question_set,
