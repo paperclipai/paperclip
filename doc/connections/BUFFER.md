@@ -1,0 +1,202 @@
+# Buffer
+
+Updated: 2026-12-08. Status: catalog definition reviewed against official
+documentation and live provider metadata; live account qualification pending
+(STOP GATE 3).
+
+Buffer (`buffer.com`) manages social media channels, post drafts, queues,
+schedules, content ideas, reusable post templates, and post analytics. It
+appears in Apps and uses Paperclip's shared remote-MCP connection, vault,
+catalog, grants, policies, gateway, agent instructions, and audit trail. It is
+a resource connection, not Paperclip sign-in. No plugin, database migration, or
+provider-specific server adapter is required.
+
+Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
+(Streamable HTTP) with two methods:
+
+- `mcp-oauth` (default): browser sign-in through Buffer's dynamic client
+  registration (`https://auth.buffer.com/reg`) with PKCE `S256`, or a
+  customer-registered Buffer App Client under **Advanced**.
+- `mcp-api-key`: a personal Buffer API key created in **Settings → API**
+  (`https://publish.buffer.com/settings/api`), sent in the
+  `Authorization: Bearer <key>` header. Works on plain HTTP local instances and
+  includes post metrics access.
+
+This curated connection is the preferred route for Buffer. Composio requires a
+custom Buffer OAuth app and cannot issue a hosted sign-in link; connection
+search and Browse prefer this built-in Buffer connector over Composio.
+
+## Service involvement
+
+Buffer hosts the MCP resource (`https://mcp.buffer.com/mcp`) and the
+authorization server (`https://auth.buffer.com`). Paperclip stores OAuth tokens
+or API keys as secret references in the instance vault, discovers tools with
+`tools/list`, and sends credentials only through the governed gateway. Neither
+Paperclip ID nor Paperclip Cloud broker participates: dynamic client
+registration is instance-local, and cloud and self-hosted instances use the
+same path.
+
+## Connection flow
+
+```mermaid
+sequenceDiagram
+  participant Op as Operator browser
+  participant PC as Paperclip instance
+  participant BM as mcp.buffer.com
+  participant BA as auth.buffer.com
+  Op->>PC: Apps, Buffer, Sign in with Buffer
+  PC->>BM: GET /.well-known/oauth-protected-resource/mcp
+  BM-->>PC: resource and authorization_servers
+  PC->>BA: GET /.well-known/oauth-authorization-server
+  BA-->>PC: authorize, token, registration endpoints
+  PC->>BA: POST /reg (public client, Paperclip callback)
+  BA-->>PC: client_id
+  PC-->>Op: Redirect to /auth (PKCE S256, prompt consent, reviewed scopes)
+  Op->>BA: Sign in and approve access
+  BA-->>Op: Redirect to /api/tools/oauth/callback with code
+  Op->>PC: Callback
+  PC->>BA: POST /token (code, verifier, resource)
+  BA-->>PC: Access token and rotating refresh token
+  PC->>BM: POST /mcp initialize and tools/list
+  PC-->>Op: Permissions screen (reads Allowed, writes and deletes Ask first)
+```
+
+## Endpoints
+
+| Purpose | URL |
+| --- | --- |
+| MCP resource | `https://mcp.buffer.com/mcp` |
+| Protected-resource metadata | `https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp` |
+| Authorization-server metadata | `https://auth.buffer.com/.well-known/oauth-authorization-server` |
+| Authorize | `https://auth.buffer.com/auth` |
+| Token | `https://auth.buffer.com/token` |
+| Dynamic client registration | `https://auth.buffer.com/reg` |
+| Paperclip callback | `/api/tools/oauth/callback` |
+
+Notes on Buffer's protocol behavior (verified 2026-12-08):
+
+- `GET https://mcp.buffer.com/mcp` returns HTTP `405` (POST-only Streamable
+  HTTP); unauthenticated `POST initialize` returns HTTP `401` with
+  `WWW-Authenticate: Bearer realm="buffer-mcp", resource_metadata="https://mcp.buffer.com/.well-known/oauth-protected-resource/mcp"`.
+- `auth.buffer.com` advertises `authorization_code` and `refresh_token`, PKCE
+  `S256`, public clients (`token_endpoint_auth_method: "none"`), and
+  `resource_parameter_supported: true`. CIMD is not advertised.
+- **Single-use rotating refresh tokens:** Access tokens live ~1 hour. With
+  `offline_access`, every refresh returns a new refresh token and invalidates
+  the prior one; reusing an old refresh token revokes the entire grant.
+  Paperclip serializes refreshes via `singleFlight` + database refresh leases
+  and rotates the stored refresh secret on each refresh.
+- **HTTPS redirect URI requirement:** Buffer's `building-apps.html` notes that
+  OAuth redirect URIs must use HTTPS (including on localhost). Cloud and HTTPS
+  deployments use `mcp-oauth` directly; plain HTTP local development instances
+  should use `mcp-api-key`.
+
+## Scopes
+
+Paperclip requests the reviewed minimum scope set for `mcp-oauth`:
+
+`account:read posts:read posts:write ideas:read ideas:write insights:read offline_access`
+
+Unrelated scopes advertised by `auth.buffer.com` (`account:write`,
+`channels:write`, `engagements:read`, `engagements:write`, `snippets:read`,
+`snippets:write`, `notes:read`, `notes:write`, `assets:read`, `assets:write`)
+are intentionally omitted. `prompt=consent` is passed alongside `offline_access`
+matching Buffer's OAuth documentation.
+
+Note: Buffer's `post-metrics.html` states that manually registered third-party
+App Clients cannot request `insightsRead` via OAuth, whereas personal API keys
+include post metrics access (`mcp.buffer.com`'s protected-resource metadata
+advertises `insights:read`). Operators using a custom OAuth app who need post
+analytics should use `mcp-api-key`.
+
+## Administrator setup
+
+Nothing needs to be registered in Buffer for automatic OAuth: Paperclip
+registers its own public client the first time someone connects over HTTPS.
+
+### Option 1: Sign in with Buffer (OAuth, recommended on HTTPS instances)
+
+1. In Paperclip, open **Apps → Browse → Buffer** and select **Sign in with Buffer**.
+2. Sign in to Buffer and approve the requested scopes.
+3. On the connection's **Permissions** screen, verify the discovered actions:
+   read actions start **Allowed**, and write/destructive actions start **Ask first**.
+4. Optionally adjust standing **Agent instructions** on the Permissions screen.
+
+### Option 2: Use a Buffer API key (recommended for local HTTP or guaranteed metrics)
+
+1. In Buffer, open **Settings → API** (`https://publish.buffer.com/settings/api`)
+   and create a personal API key.
+2. In Paperclip, open **Apps → Browse → Buffer**, choose **Use a Buffer API key**,
+   paste the key, and save.
+3. On the connection's **Permissions** screen, run `get_account` or
+   `list_channels` from its **Test** button to verify access.
+
+To disconnect, remove the connection in Paperclip (and optionally revoke the
+app or key in Buffer **Settings → API**).
+
+## Provider consent, rate-limit, and safety notes
+
+- **Whole-account reach:** Both OAuth and personal API keys reach every
+  organization and channel in the Buffer account (Buffer has no per-organization
+  scoping).
+- **Shared rate-limit bucket:** All API keys and MCP connections on a Buffer
+  account share one rate-limit bucket (Free: 150/15m, 600/24h; Essentials:
+  450/15m, 1,800/24h; Team: 1,500/15m, 6,000/24h). Tool responses carry
+  remaining quota and reset timers; `429` responses include `Retry-After`.
+- **Non-idempotent writes:** `create_post` has no idempotency key and can
+  publish immediately (`mode: "shareNow"`). `delete_post` and
+  `delete_post_template` cannot be undone.
+
+## Capabilities and policy
+
+Buffer documents 17 MCP tools at
+`https://developers.buffer.com/guides/integrations/mcp.html`:
+
+| Group | Tools | Risk | Default policy |
+| --- | --- | --- | --- |
+| Account & channels | `get_account`, `list_channels`, `get_channel` | read | Allowed |
+| Posts & metrics (read) | `list_posts`, `get_post`, `get_aggregated_post_metrics` | read | Allowed |
+| Ideas (read) | `list_ideas`, `list_idea_groups` | read | Allowed |
+| Post templates (read) | `list_post_templates`, `get_post_template` | read | Allowed |
+| Posts, ideas & templates (write) | `create_post`, `edit_post`, `create_idea`, `create_post_template`, `update_post_template` | write | Ask first |
+| Deletes | `delete_post`, `delete_post_template` | destructive | Ask first |
+
+All 17 tools are declared in `reviewedTools` on `buffer.json` with
+`unlisted: "write"` and `quarantineNewEntries: true`, so any newly added Buffer
+tool is quarantined on catalog refresh until reviewed.
+
+## Standing agent instructions
+
+`buffer.json` ships a reviewed `agentInstructions` template (`buffer-default-v1`,
+version 1) based on Buffer's official Efficient API Usage guide:
+
+- Fetch `get_account` and `list_channels` once per session and reuse IDs and
+  timezone.
+- Never invent Buffer IDs or confuse social-network post IDs with Buffer IDs.
+- Filter `list_posts` by status and date range one page at a time.
+- Default to drafts (`saveToDraft: true`) or the queue (`addToQueue`) unless
+  explicitly asked to publish immediately (`shareNow`).
+- Never blindly retry timed-out writes; check `list_posts` first.
+- Watch reported quota and stop/report `Retry-After` on `429`.
+
+Operators can edit, reset, or disable these instructions on the connection's
+Permissions screen.
+
+## Brand provenance
+
+Buffer's official vector icon from `https://buffer.com/icons/favicon.svg` uses
+a single `<path>` with a `<style>` media query switching between `#231F20`
+(light) and `#FFFFFF` (dark). Because Paperclip's brand asset validator rejects
+inline `@media` theme queries, the exact official path and `viewBox="0 0 512 512"`
+were split into separate light and dark SVG assets:
+
+| File | Source | SHA-256 |
+| --- | --- | --- |
+| `ui/public/brands/apps/buffer.svg` (light, `#231F20`) | `https://buffer.com/icons/favicon.svg` | `15fbce7b452bf7b16701d0312c9fdc505640fdba68b3e9163f92603d040baedf` |
+| `ui/public/brands/apps/buffer-dark.svg` (dark, `#FFFFFF`) | `https://buffer.com/icons/favicon.svg` | `8b1278c3f41f6c488c2c29cc5c40008e83527853a844d5381881b96812c7f9bf` |
+
+## Validation status
+
+- Public docs, live OAuth protected-resource and authorization-server metadata,
+  and deterministic shared/server/UI tests verified on 2026-12-08.
+- Account-bound live proof (STOP GATE 3) pending user sign-in or test API key.

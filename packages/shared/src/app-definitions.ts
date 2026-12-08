@@ -27,6 +27,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "posthog",
   "linear",
   "linkedin",
+  "buffer",
   "okara",
   "spreadjam",
   "google-sheets",
@@ -314,9 +315,10 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // workspace role (including publishing, credit-spending, billing allocation,
   // and delete actions), and Okara's mcp:write scope allows mutations across
   // all accessible projects, and Kitful's write_article spends account credits
-  // while publish_article puts a post live. Start write and destructive actions
+  // while publish_article puts a post live, and Buffer credentials reach every
+  // organization and channel in the account. Start write and destructive actions
   // on Ask first on new connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
+  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful" || app.slug === "buffer") {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
