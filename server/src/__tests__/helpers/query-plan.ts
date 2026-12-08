@@ -47,10 +47,10 @@ function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = [])
   return out;
 }
 
-export async function explainGenericPlan(
+export async function explainGenericPlanTree(
   planDb: ReturnType<typeof createDb>,
   captured: CapturedQuery,
-): Promise<GenericPlanNode[]> {
+): Promise<Record<string, unknown>> {
   const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
   try {
@@ -74,10 +74,16 @@ export async function explainGenericPlan(
       .join(", ");
     const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
     const [explained] = await planDb.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
-    const root = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
-    return flattenPlan(root);
+    return (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
   } finally {
     await planDb.$client.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
     await planDb.$client.unsafe("RESET plan_cache_mode").catch(() => {});
   }
+}
+
+export async function explainGenericPlan(
+  planDb: ReturnType<typeof createDb>,
+  captured: CapturedQuery,
+): Promise<GenericPlanNode[]> {
+  return flattenPlan(await explainGenericPlanTree(planDb, captured));
 }

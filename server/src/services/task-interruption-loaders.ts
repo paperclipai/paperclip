@@ -11,6 +11,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
@@ -128,6 +129,9 @@ export async function loadLatestInterruptionRuns(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
+    "claudeCodeEngine" jsonb,
+    "requiredClaudeCodeVersion" jsonb,
+    "detectedClaudeCodeVersion" jsonb,
     "stopReason" jsonb,
     "timeoutSource" jsonb,
     "timeoutFired" jsonb,
@@ -169,8 +173,14 @@ export async function loadLatestInterruptionRuns(
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
-        then ${heartbeatRuns.error} else null end`,
+        then ${heartbeatRuns.error}
+        when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+          and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
+          then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
+        else null end`,
       errorCode: heartbeatRuns.errorCode,
+      claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+        then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
       // The model this run asked the provider for; configuration, not provider text.
@@ -214,6 +224,9 @@ export async function loadLatestInterruptionRuns(
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
+        'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
+        'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
+        'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},
         'stopReason', ${boundedJsonString(rjCol("stopReason"), 80)},
         'timeoutSource', ${boundedJsonString(rjCol("timeoutSource"), 80)},
         'timeoutFired', coalesce(${rjCol("timeoutFired")} = 'true'::jsonb, false),

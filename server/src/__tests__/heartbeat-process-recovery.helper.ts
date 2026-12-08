@@ -1,3 +1,7 @@
+import express from "express";
+import request from "supertest";
+import { secretRoutes } from "../routes/secrets.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { persistHeartbeatRunProcessMetadata } from "../services/heartbeat/run-lifecycle.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "../services/execution-recovery-attempt.js";
@@ -1585,7 +1589,10 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       .then((rows) => rows.map((row) => row.blockerIssueId));
   }
 
-  async function seedQueuedIssueRunFixture(shared?: { companyId: string; issueNumber: number }) {
+  async function seedQueuedIssueRunFixture(
+    shared?: { companyId: string; issueNumber: number },
+    beforeQueue?: (companyId: string, agentId: string) => Promise<void>,
+  ) {
     const companyId = shared?.companyId ?? randomUUID();
     const agentId = randomUUID();
     const runId = randomUUID();
@@ -1612,6 +1619,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       },
       permissions: {},
     });
+
+    await beforeQueue?.(companyId, agentId);
 
     await db.insert(agentWakeupRequests).values({
       id: wakeupRequestId,
@@ -7680,6 +7689,56 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(JSON.stringify(report)).not.toContain(value);
     if (mode === "throw") expect(report.diagnostics.exceptions).toHaveLength(2);
     else expect(report.diagnostics.provider.category).toBe("service");
+  });
+
+  it("dispatches a new task after deleting a bound company secret through the API", async () => {
+    const app = express();
+    app.use(express.json());
+    const heartbeat = heartbeatService(db);
+    const { issueId, runId } = await seedQueuedIssueRunFixture(undefined, async (companyId, agentId) => {
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board", userId: "responsible-user", source: "local_implicit",
+          isInstanceAdmin: true, companyIds: [companyId],
+        };
+        next();
+      });
+      app.use("/api", secretRoutes(db, { heartbeat }));
+      app.use(errorHandler);
+
+      const createSecret = async (name: string, value: string) => {
+        const response = await request(app).post(`/api/companies/${companyId}/secrets`)
+          .send({ name, provider: "local_encrypted", value }).expect(201);
+        return response.body.id as string;
+      };
+      const deletedId = await createSecret("Billing API token", "synthetic-deleted-value");
+      const retainedId = await createSecret("Analytics API token", "synthetic-retained-value");
+      const env = {
+        BILLING_API_TOKEN: { type: "secret_ref", secretId: deletedId, version: "latest" },
+        BILLING_MODE: "sandbox",
+        ANALYTICS_API_TOKEN: { type: "secret_ref", secretId: retainedId, version: "latest" },
+      };
+      await db.update(agents).set({ adapterConfig: { env } }).where(eq(agents.id, agentId));
+      await secretService(db).syncEnvBindingsForTarget(companyId, { targetType: "agent", targetId: agentId }, env);
+      await request(app).delete(`/api/secrets/${deletedId}`).expect(200, { ok: true });
+    });
+
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      return { exitCode: 0, signal: null, timedOut: false };
+    });
+    await heartbeat.resumeQueuedRuns();
+    await waitForRunToSettle(heartbeat, runId, 10_000);
+    await heartbeat.waitForRunExecutionDrain(runId);
+    expect(await heartbeat.getRun(runId)).toMatchObject({ status: "succeeded" });
+    const adapterCalls = mockAdapterExecute.mock.calls.filter(([input]) => input.runId === runId);
+    expect(adapterCalls).toHaveLength(1);
+    const env = adapterCalls[0]?.[0].config.env;
+    expect(env).not.toHaveProperty("BILLING_API_TOKEN");
+    expect(env).toMatchObject({
+      BILLING_MODE: "sandbox",
+      ANALYTICS_API_TOKEN: "synthetic-retained-value",
+    });
   });
 
   it("blocks before dispatch when a declared secret ref has no binding instead of emitting an opaque setup failure", async () => {

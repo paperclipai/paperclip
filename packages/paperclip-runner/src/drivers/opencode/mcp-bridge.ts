@@ -10,6 +10,7 @@ import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
 import { geminiCompatibleToolInputSchema } from "./gemini-tool-schema.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -93,14 +94,18 @@ export async function startOpenCodeMcpBridge(
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
   const tools = normalizeTools(options.tools ?? []);
-  const advertisedTools = options.toolSchemaDialect === "gemini"
-    ? tools.map(tool => ({ ...tool, inputSchema: geminiCompatibleToolInputSchema(tool.inputSchema) }))
-    : tools;
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
+  const servedTools = tools.map((tool) => {
+    const inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+  });
+  const advertisedTools = options.toolSchemaDialect === "gemini"
+    ? servedTools.map(tool => ({ ...tool, inputSchema: geminiCompatibleToolInputSchema(tool.inputSchema) }))
+    : servedTools;
   const rejections = new RepeatedToolInputRejectionGuard();
-  const finishSchema = admittedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
+  const finishSchema = servedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
   const finishSchemaSha256 = finishSchema && options.onDiagnostic
     ? createHash("sha256").update(JSON.stringify(finishSchema)).digest("hex") : undefined;
   let rejectionDiagnostics = 0;

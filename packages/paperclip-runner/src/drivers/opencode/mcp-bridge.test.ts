@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
+  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_DESCRIPTION,
 } from "../../contracts/completion-result.js";
@@ -134,45 +136,73 @@ describe("OpenCode MCP bridge", () => {
     expect(await listed.json()).toMatchObject({
       result: { tools: [
         { name: "documents.read" },
-        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA },
-        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA },
+        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA },
+        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA },
       ] },
     });
   });
 
-  it("advertises Gemini-compatible schemas but validates calls against the original schema", async () => {
-    const inputSchema = {
-      type: "object", required: ["customAnswer"], additionalProperties: false,
-      properties: { customAnswer: { type: "object", required: ["enabled"], properties: { enabled: { const: true } } } },
-    };
-    const handler = vi.fn(async () => ({ ok: true }));
+  it("advertises slimmer schemas for caller-supplied terminal tools and request_human_input while preserving full call validation", async () => {
+    const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../../semantic-tools/catalog.js");
+    const rhi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "request_human_input")!;
     const bridge = await startOpenCodeMcpBridge({
-      tools: [{ name: "request_human_input", inputSchema }], handler, toolSchemaDialect: "gemini",
+      secret: "session-secret",
+      tools: [
+        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: structuredClone(PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA) },
+        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: structuredClone(PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA) },
+        { name: "request_human_input", description: rhi.description, inputSchema: structuredClone(rhi.inputSchema as Record<string, unknown>) },
+      ],
+      handler: async () => ({ ok: true }),
     });
     bridges.push(bridge);
     const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
       result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
     };
-    expect(listed.result.tools.find(tool => tool.name === "request_human_input")?.inputSchema).toMatchObject({
-      properties: { customAnswer: { properties: { enabled: { type: "boolean", description: "Must be true." } } } },
-    });
-    const call = (enabled: unknown, id: string) => rpc(bridge, {
-      id, method: "tools/call", params: { name: "request_human_input", arguments: { customAnswer: { enabled } } },
-    }).then(response => response.json()) as Promise<{ result: { isError?: boolean } }>;
-    expect((await call(false, "rejected")).result.isError).toBe(true);
-    expect(handler).not.toHaveBeenCalled();
-    expect((await call(true, "accepted")).result.isError).toBeFalsy();
-    expect(handler).toHaveBeenCalledOnce();
-  });
+    const byName = new Map(listed.result.tools.map(tool => [tool.name, tool.inputSchema]));
+    expect(byName.get("paperclip_finish")).toEqual(PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA);
+    expect(byName.get("paperclip_block")).toEqual(PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA);
+    expect(((byName.get("request_human_input")?.properties as Record<string, { properties?: Record<string, unknown> }>)?.payload?.properties)).not.toHaveProperty("questions");
 
-  it("advertises schemas unchanged without a schema dialect", async () => {
-    const inputSchema = { type: "object", properties: { enabled: { const: true } } };
-    const bridge = await startOpenCodeMcpBridge({ tools: [{ name: "tool", inputSchema }], handler: async () => ({ ok: true }) });
-    bridges.push(bridge);
-    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
-      result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
-    };
-    expect(listed.result.tools.find(tool => tool.name === "tool")?.inputSchema).toEqual(inputSchema);
+    // Supplied call validator still admits legacy aliases on paperclip_finish.
+    const legacyFinish = await (await rpc(bridge, {
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "paperclip_finish",
+        arguments: {
+          schema: "paperclip_finish",
+          reportedWorkDisposition: "completed",
+          summary: "Done.",
+          completionClaim: {
+            contractRevision: "rev-1",
+            objectiveSatisfied: true,
+            criteria: [{ criterionId: "c1", status: "passed", evidenceRefs: ["e1"] }],
+            remainingWork: [],
+          },
+          evidence: [{ ref: "e1" }],
+          verification: [{ command: "pnpm test", status: "pass" }],
+        },
+      },
+    })).json() as { result: { isError?: boolean } };
+    expect(legacyFinish.result.isError).not.toBe(true);
+
+    // Supplied call validator still rejects malformed legacy payload.questions shapes.
+    const malformedLegacyQuestions = await (await rpc(bridge, {
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "request_human_input",
+        arguments: {
+          idempotencyKey: "bad-legacy-q",
+          interactionKind: "questions",
+          title: "Pick one",
+          prompt: "Choose",
+          continuationPolicy: "wake_assignee",
+          payload: { questions: [{ id: "q1", prompt: "Missing selectionMode and options" }] },
+        },
+      },
+    })).json() as { result: { isError?: boolean } };
+    expect(malformedLegacyQuestions.result.isError).toBe(true);
   });
 
   it("delivers a complete large assigned-tool result and replays its receipt without repeating the action", async () => {
@@ -452,6 +482,31 @@ it("returns missing-field guidance before dispatch and accepts an explicit retry
   const accepted = await (await rpc(bridge, { ...request, params: { ...request.params, arguments: { key: "sentry-case", taskId } } })).json() as ScopeResponse;
   expect(accepted.result.isError).not.toBe(true);
   expect(handler).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ arguments: { key: "sentry-case", taskId } }));
+});
+
+it("advertises Gemini-compatible schemas but validates calls against the original schema", async () => {
+  const inputSchema = {
+    type: "object", required: ["customAnswer"], additionalProperties: false,
+    properties: { customAnswer: { type: "object", required: ["enabled"], properties: { enabled: { const: true } } } },
+  };
+  const handler = vi.fn(async () => ({ ok: true }));
+  const bridge = await startOpenCodeMcpBridge({
+    tools: [{ name: "request_human_input", inputSchema }], handler, toolSchemaDialect: "gemini",
+  });
+  bridges.push(bridge);
+  const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+    result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+  };
+  expect(listed.result.tools.find(tool => tool.name === "request_human_input")?.inputSchema).toMatchObject({
+    properties: { customAnswer: { properties: { enabled: { type: "boolean", description: "Must be true." } } } },
+  });
+  const call = (enabled: unknown, id: string) => rpc(bridge, {
+    id, method: "tools/call", params: { name: "request_human_input", arguments: { customAnswer: { enabled } } },
+  }).then(response => response.json()) as Promise<{ result: { isError?: boolean } }>;
+  expect((await call(false, "rejected")).result.isError).toBe(true);
+  expect(handler).not.toHaveBeenCalled();
+  expect((await call(true, "accepted")).result.isError).toBeFalsy();
+  expect(handler).toHaveBeenCalledOnce();
 });
 
 describe("repeated identical tool input rejections", () => {

@@ -16,7 +16,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
 import {
   applyPendingMigrations, approvals, issueApprovals, issueThreadInteractions, chatConversations, chatEndpoints, toolApplications, toolConnections,
@@ -2444,6 +2444,48 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: "board", runId: null });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+  });
+  it("saves a user message instead of deadlocking with a coordinator-first writer of its source run", async () => {
+    const f = await seed();
+    const [filler] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    const lockWaits = () => db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'
+        and query like '%from "native_run_finalizations"%for update%'`).then(rows => rows[0]?.waiting ?? 0);
+    let coordinatorHeld!: () => void, wakeSettled!: () => void;
+    const holding = new Promise<void>(resolve => { coordinatorHeld = resolve; });
+    const settled = new Promise<void>(resolve => { wakeSettled = resolve; });
+    const writer = db.transaction(async tx => {
+      await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.sourceRunId)).for("update");
+      coordinatorHeld();
+      let done = false;
+      void settled.then(() => { done = true; });
+      for (let i = 0; i < 100 && !done && await lockWaits() === 0; i += 1) await new Promise(r => setTimeout(r, 50));
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("no key update");
+    });
+    await holding;
+    const heartbeat = heartbeatService(db);
+    const wake = heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: "board",
+      payload: { issueId: f.issueId, commentId: f.commentId },
+      contextSnapshot: { issueId: f.issueId, wakeCommentId: f.commentId },
+    }).finally(wakeSettled);
+    const [admitted, written] = await Promise.allSettled([wake, writer]);
+    expect(written).toMatchObject({ status: "fulfilled" });
+    expect(admitted).toEqual({ status: "fulfilled", value: null });
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: "board", runId: null,
+      payload: { executionWait: { reason: "controller_settling" } } });
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(0) })
+      .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    await heartbeat.resumeExecutionWaitComments();
+    const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      ne(heartbeatRuns.id, f.sourceRunId), ne(heartbeatRuns.id, filler.id)));
+    expect(successors).toHaveLength(1);
+    expect(successors[0].status).toBe("queued");
+    expect(successors[0].contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId,
+      explicitUserContinuation: { commentId: f.commentId, previousRunId: f.sourceRunId } });
   });
   it("lets a new human message continue after exhausted recovery without certifying old actions", async () => {
     const f = await seed();
