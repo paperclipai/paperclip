@@ -84,12 +84,6 @@ function contextIssueIds(context: unknown): Set<string> {
   return new Set(ids);
 }
 
-/**
- * One run executes exactly one issue. When lock adoption left the issue's
- * execution holder pointing at a run that already works another issue, the
- * name-key match would otherwise merge this wake into that run and overwrite
- * its saved issue context; the wake stays behind the run instead.
- */
 function contextsDescribeDifferentIssues(activeRunContext: unknown, wakeContext: Record<string, unknown>): boolean {
   const active = contextIssueIds(activeRunContext);
   const incoming = contextIssueIds(wakeContext);
