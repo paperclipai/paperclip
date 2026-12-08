@@ -1835,6 +1835,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = readGitConnectionFailure(outerErr);
+    const pluginTaskError = readPluginTaskError(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(failureCause ? { failureCause } : {}),
@@ -1844,6 +1845,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(providerFailure ? { providerFailure: { ...providerFailure,
         message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
+      ...(pluginTaskError ? { pluginTaskError } : {}),
       ...(environmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: environmentProviderUnavailable.environmentId,
         environmentName: environmentProviderUnavailable.environmentName } } : {}),
