@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 import { getCACertificates } from "node:tls";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Ajv2020 } from "ajv/dist/2020.js";
 
 import {
   NATIVE_RUNTIME_ASSET_SCHEMA,
@@ -35,6 +36,8 @@ import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "..
 import { createSanitizedOpenCodeRunnerEnvironment } from "../../live/runnerd-codex-transport.js";
 import { localIntegrityBoundaryGolden } from "../../../test-support/local-integrity-boundary-golden.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
+import { questionSetSchema, requestSchema } from "../../protocol/generated/schema-bundle.js";
+import { parseHarnessRuntimeRequestResolution, type HarnessRuntimeRequestKind } from "../../contracts/harness-driver.js";
 import {
   OpenCodeServerDriver,
   openCodeServerDriverInternals,
@@ -3218,6 +3221,7 @@ describe("OpenCodeServerDriver", () => {
     { style: "legacy", action: "accept" as const, reply: "once" },
     { style: "v2", action: "accept_for_session" as const, reply: "always" },
     { style: "v2", action: "decline" as const, reply: "reject" },
+    { style: "legacy", action: "cancel" as const, reply: "reject" },
   ])(
     "normalizes $style permission events and maps $action to $reply",
     async ({ style, action, reply }) => {
@@ -3262,16 +3266,31 @@ describe("OpenCodeServerDriver", () => {
       expect(created).toMatchObject({
         payload: {
           request: {
+            requestKind: "permission_approval",
             requestId: "permission-native-1",
             type: "permission",
-            actions: ["accept", "accept_for_session", "decline", "cancel"],
+            choices: [
+              { key: "accept", label: "Allow once" },
+              { key: "accept_for_session", label: "Allow for session" },
+              { key: "decline", label: "Deny" },
+              { key: "cancel", label: "Cancel" },
+            ],
           },
         },
       });
+      const request = created?.payload.request as Record<string, unknown>;
+      const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
+      ajv.addSchema(questionSetSchema);
+      const validateRequest = ajv.compile(requestSchema);
+      expect(validateRequest(request), JSON.stringify(validateRequest.errors)).toBe(true);
+      const resolution = parseHarnessRuntimeRequestResolution(
+        request.requestKind as HarnessRuntimeRequestKind,
+        { action },
+      );
       await session.resolveRuntimeRequest?.({
         requestId: "permission-native-1",
         turnId,
-        resolution: { action },
+        resolution,
       });
       const persisted = JSON.parse(
         await readFile(

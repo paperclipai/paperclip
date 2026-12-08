@@ -1671,12 +1671,17 @@ class OpenCodeHarnessSession implements HarnessSession {
       {
         request: {
           schema: PAPERCLIP_RUNTIME_REQUEST_SCHEMA_V2,
-          requestKind: "runtime",
+          requestKind: "permission_approval",
           requestId,
           type: "permission",
           status: "pending",
           prompt: request.prompt,
-          actions: ["accept", "accept_for_session", "decline", "cancel"],
+          choices: [
+            { key: "accept", label: "Allow once" },
+            { key: "accept_for_session", label: "Allow for session" },
+            { key: "decline", label: "Deny" },
+            { key: "cancel", label: "Cancel" },
+          ],
           details: request.details,
           origin: request.origin,
           turnId,
