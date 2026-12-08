@@ -144,4 +144,32 @@ describe("AttentionInteractionResolver initialInteraction", () => {
     expect(container.querySelector('[data-testid="interaction-card"]')?.textContent).toBe("Choose rollout strategy:pending");
     expect(listInteractionsMock).not.toHaveBeenCalled();
   });
+
+  it("prefers refreshed initialInteraction over an invalidated stale cached interaction", async () => {
+    const staleCached: IssueThreadInteraction = {
+      ...QUESTION_INTERACTION,
+      title: "Stale pending approval",
+    };
+    queryClient.setQueryData(queryKeys.issues.interactions(QUESTION_INTERACTION.issueId), [staleCached]);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(QUESTION_INTERACTION.issueId) });
+
+    const refreshedInitial: IssueThreadInteraction = {
+      ...QUESTION_INTERACTION,
+      title: "Refreshed approved state",
+    };
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AttentionInteractionResolver
+            companyId={QUESTION_INTERACTION.companyId}
+            issueId={QUESTION_INTERACTION.issueId}
+            interactionId={QUESTION_INTERACTION.id}
+            initialInteraction={refreshedInitial}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="interaction-card"]')?.textContent).toBe("Refreshed approved state:pending");
+  });
 });

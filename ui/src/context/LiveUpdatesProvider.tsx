@@ -2127,6 +2127,9 @@ function invalidateActivityQueries(
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.comments(entityId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.issues(entityId) });
     }
+    invalidateInteractionRecordViews(queryClient, companyId, undefined, {
+      cancelAttention: !options?.calmAttention,
+    });
     return;
   }
 

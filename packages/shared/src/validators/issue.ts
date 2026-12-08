@@ -6,6 +6,7 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMA
 import { normalizeIssueIdentifier } from "../issue-references.js";
 
 import {
+  APPROVAL_STATUSES,
   ISSUE_EXECUTION_DECISION_OUTCOMES,
   ISSUE_EXECUTION_MONITOR_CLEAR_REASONS,
   ISSUE_EXECUTION_MONITOR_KINDS,
@@ -1819,6 +1820,8 @@ export const requestConfirmationToolActionPayloadSchema = z.object({
   argumentsSummaryJson: z.string().max(20000),
   argumentsHash: z.string().trim().min(1).max(255),
   expiresAt: z.string().datetime({ offset: true }).nullable(),
+  approvalId: z.string().guid().nullable().optional(),
+  formalApprovalStatus: z.enum(APPROVAL_STATUSES).nullable().optional(),
 });
 
 export const requestConfirmationSecretProposalPayloadSchema = z.object({

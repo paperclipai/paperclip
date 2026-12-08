@@ -3335,6 +3335,12 @@ export function createToolGatewayService(
             argumentsSummaryJson: input.argumentsSummary.summary,
             argumentsHash: canonicalArgumentsHash,
             expiresAt: expiresAt?.toISOString() ?? null,
+            ...(formalApprovalId
+              ? {
+                  approvalId: formalApprovalId,
+                  formalApprovalStatus: "pending" as const,
+                }
+              : {}),
           },
         },
       },
