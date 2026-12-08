@@ -177,7 +177,8 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       )}
     >
       <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks linkIssueReferences onImageClick={onImageClick}>
+        softBreaks linkIssueReferences onImageClick={onImageClick}
+        replayContent={item.sourceChannel ? "customer" : "work"}>
         {text}
       </MarkdownBody>
       {children}

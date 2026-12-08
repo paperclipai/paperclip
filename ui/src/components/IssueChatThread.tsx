@@ -1,5 +1,5 @@
 import { createUuid } from "@/lib/uuid";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -931,6 +931,7 @@ function IssueChatFallbackThread({
                     lines.map((line, index) => (
                       <MarkdownBody
                         key={`${message.id}:fallback:${index}`}
+                        replayContent="work"
                         externalReferences={externalReferences}
                       >
                         {line}
@@ -1064,6 +1065,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   }
   return (
     <WorkspaceFileMarkdownBody
+      replayContent="work"
       className={cn(
         "text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
@@ -6665,7 +6667,7 @@ export function IssueChatThread({
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <IssueChatCtx.Provider value={chatCtx}>
-        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4", ANALYTICS_MASK_CLASS)}>
+        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4", ANALYTICS_WORK_CONTENT_CLASS)}>
           {resolvedShowJumpToLatest ? (
             <div className="flex justify-end">
               <button

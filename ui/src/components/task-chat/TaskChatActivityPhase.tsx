@@ -86,7 +86,7 @@ export function TaskChatActivityPhase({
           data-reply-run={item.interstitial.channel === "final" ? item.interstitial.sourceRunId : undefined}
           data-conversation-text={item.interstitial.channel === "final" ? "final" : "progress"}
         >
-          <MarkdownBody softBreaks linkIssueReferences>
+          <MarkdownBody softBreaks linkIssueReferences replayContent="work">
             {item.interstitial.text}
           </MarkdownBody>
         </div>

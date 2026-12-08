@@ -15,7 +15,7 @@
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
 
 /**
- * Customer content: comments, chat messages, run output, connected-account
+ * Customer content: interaction cards, run diagnostics, connected-account
  * data and anything else that is not work content (see
  * `ANALYTICS_WORK_CONTENT_CLASS`). Session replay always masks its text, and
  * autocapture records nothing from inside it.
@@ -30,7 +30,8 @@ export const ANALYTICS_MASK_CLASS = "ph-mask ph-sensitive";
 export const ANALYTICS_NO_CAPTURE_CLASS = "ph-no-capture";
 
 /**
- * Work content: task descriptions, document bodies and artifact contents.
+ * Work content: task descriptions, document bodies, artifact contents, chat
+ * messages, comments and agent output.
  * Secrets inside it stay masked (`redactReplaySecrets`). Session replay masks
  * all of it unless the page says the active company holds no Google or Slack
  * data (`REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>`, set by

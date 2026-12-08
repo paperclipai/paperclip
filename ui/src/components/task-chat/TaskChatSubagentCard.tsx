@@ -101,7 +101,7 @@ function SubagentBody({ subagent }: { subagent: TaskChatSubagent }) {
       {subagent.activity.length > 0 ? <TaskChatRunnerActivityGroup item={phase} /> : null}
       {subagent.result ? (
         <div className="max-h-(--sz-subagent-result-max-h) min-w-0 overflow-y-auto border-t border-border pt-2 text-sm text-foreground/90" data-testid="task-chat-subagent-result">
-          <MarkdownBody softBreaks>{subagent.result}</MarkdownBody>
+          <MarkdownBody softBreaks replayContent="work">{subagent.result}</MarkdownBody>
         </div>
       ) : null}
     </div>

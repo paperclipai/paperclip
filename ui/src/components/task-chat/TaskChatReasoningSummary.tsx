@@ -21,7 +21,7 @@ export function TaskChatReasoningSummary({
   if (!hasReasoningHeadlines(sections)) {
     return (
       <div className={className} data-conversation-text="progress" data-testid="task-chat-reasoning-prose">
-        <MarkdownBody className="task-chat-reasoning-markdown" softBreaks linkIssueReferences>{text.trim()}</MarkdownBody>
+        <MarkdownBody replayContent="work" className="task-chat-reasoning-markdown" softBreaks linkIssueReferences>{text.trim()}</MarkdownBody>
       </div>
     );
   }
@@ -44,7 +44,7 @@ export function TaskChatReasoningSummary({
               ) : null}
               {section.body ? (
                 <div className="text-xs text-muted-foreground">
-                  <MarkdownBody className="task-chat-reasoning-markdown task-chat-reasoning-section-body" softBreaks linkIssueReferences>
+                  <MarkdownBody replayContent="work" className="task-chat-reasoning-markdown task-chat-reasoning-section-body" softBreaks linkIssueReferences>
                     {section.body}
                   </MarkdownBody>
                 </div>
