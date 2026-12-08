@@ -5,11 +5,15 @@ import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskViews } from "./CoordinatorTaskViews";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { DesignSandboxTasks } from "./DesignSandboxTasks";
-import { useEffect, useMemo, useCallback, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { prefetchInboxMineIssues } from "../hooks/useInboxMineIssues";
+
+const DesignSandboxTasks = lazy(() =>
+  import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
+);
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -108,10 +112,19 @@ export function Issues() {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   // The merged surface is Combined Inbox + Task List only. With the flag off, and always in
   // the legacy shell, Tasks is the plain task list and Inbox keeps its pages.
-  return designSandbox ? <DesignSandboxTasks /> : coordinatorEnabled ? <CoordinatorTaskViews /> : streamlinedUiEnabled && combinedInboxTasksEnabled ? <StreamlinedTasks /> : <OrganizationIssues />;
+  return designSandbox ? (
+    <Suspense fallback={null}><DesignSandboxTasks /></Suspense>
+  ) : coordinatorEnabled ? (
+    <CoordinatorTaskViews />
+  ) : streamlinedUiEnabled && combinedInboxTasksEnabled ? (
+    <StreamlinedTasks />
+  ) : (
+    <OrganizationIssues />
+  );
 }
 
 function StreamlinedTasks() {
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { selectedCompanyId } = useCompany();
@@ -147,8 +160,12 @@ function StreamlinedTasks() {
     navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
   }, [navigate]);
 
+  const prefetchView = useCallback((next: TaskViewKey) => {
+    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId);
+  }, [queryClient, selectedCompanyId]);
+
   const viewsMenu = (
-    <TaskViewsMenu value={view} onChange={selectView} badgeCount={inboxBadge.inbox} />
+    <TaskViewsMenu value={view} onChange={selectView} onPrefetchView={prefetchView} badgeCount={inboxBadge.inbox} />
   );
 
   if (definition.surface === "inbox") {
