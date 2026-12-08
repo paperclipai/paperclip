@@ -8,6 +8,7 @@ import {
   resolvePaperclipRunnerCursorMode,
   resolvePaperclipRunnerPiThinkingLevel,
   PAPERCLIP_RUNNER_ACPX_PROFILES,
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   type CreateConfigValues,
 } from "@paperclipai/adapter-utils";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "../index.js";
@@ -296,7 +297,7 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
           ...(configuredModel || schemaModel
             ? { model: configuredModel || schemaModel }
             : acpxAgent === "grok"
-              ? { model: "grok-4.7" }
+              ? { model: PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL }
               : acpxAgent === "claude"
                 ? { model: resolvePaperclipRunnerModel("acpx", undefined) }
                 : {}),

@@ -1,5 +1,5 @@
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup } from "@/lib/native-model-catalog";
-import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import { PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
 import { useConnectionModels } from "../ai-connections/useConnectionModels";
 import { AgentCharacter } from "../AgentCharacter";
@@ -471,13 +471,24 @@ function Setup({
   const ready = connectionReady && !preparingComputer;
   const busy = testState === "running" || saving || environmentSaving;
 
+  const resolveSetupModel = (currentModel: string, method?: string) => {
+    const cleaned = brandType === "antigravity_runtime" && currentModel === PAPERCLIP_RUNNER_DEFAULT_MODELS.acpx
+      ? ""
+      : currentModel;
+    if (cleaned) return cleaned;
+    if (brandType === "antigravity_runtime" && antigravityCandidate?.model) return antigravityCandidate.model;
+    return brandType === "antigravity_runtime" && method === "api_key"
+      ? ANTIGRAVITY_API_KEY_DEFAULT_MODEL
+      : "";
+  };
+
   function buildConfig(
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
-    options?: { allowIncompleteModel?: boolean; modelOverride?: string },
+    options?: { allowIncompleteModel?: boolean },
   ): Record<string, unknown> {
-    const effectiveModel = options?.modelOverride ?? model;
+    const effectiveModel = resolveSetupModel(model, (runtimeAiBinding ?? nextConnection?.aiConnection)?.method);
     const values = {
       ...defaultCreateValues,
       adapterType,
@@ -660,10 +671,7 @@ function Setup({
     const config = agent.adapterConfig;
     if (multiProvider || adapterType === "cursor_cloud") setRunner(agent.adapterType === "paperclip_runner" ? "paperclip" : "legacy");
     const binding = agent.runtimeConfig.aiConnection as AiConnectionBinding | undefined;
-    const defaultModel = brandType === "antigravity_runtime" && binding?.method === "api_key"
-      ? ANTIGRAVITY_API_KEY_DEFAULT_MODEL
-      : "";
-    setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? defaultModel);
+    setModel(resolveSetupModel(typeof config.model === "string" ? config.model : "", binding?.method));
     setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
     setEnvironmentOverride(agent.defaultEnvironmentId ?? "");
     setRepository(typeof config.repoUrl === "string" ? config.repoUrl : "");
@@ -685,14 +693,13 @@ function Setup({
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
   }, [savedAgent.data, companyId, connectionAdapter, brandType]);
 
-  async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride, modelOverride?: string) {
+  async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
     if (pendingAntigravity) return;
     if (!created || completed) return;
     const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
     const { aiConnection: _previousBinding, ...runtimeConfig } = created.runtimeConfig;
     const config = testedConfig ?? buildConfig(nextConnection, selectedBinding, undefined, {
       allowIncompleteModel: true,
-      modelOverride,
     });
     const staged: Array<{ remove: () => Promise<unknown> }> = [];
     let submitted = false;
@@ -1162,10 +1169,8 @@ function Setup({
                         )?.message
                       }
                       onConnected={(next) => {
-                        const nextModel = brandType === "antigravity_runtime" && next.aiConnection?.method === "api_key"
-                          ? (model || ANTIGRAVITY_API_KEY_DEFAULT_MODEL)
-                          : model;
-                        void saveDraft(next, false, undefined, environmentOverride, nextModel).then(() => {
+                        const nextModel = resolveSetupModel(model, next.aiConnection?.method);
+                        void saveDraft(next).then(() => {
                           if (nextModel !== model) setModel(nextModel);
                           setConnection(next);
                           setRuntimeAiBinding(undefined);

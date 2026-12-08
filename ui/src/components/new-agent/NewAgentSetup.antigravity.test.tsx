@@ -261,4 +261,58 @@ describe("NewAgentSetup Google Antigravity API key flow", () => {
       expect(trigger!.textContent).toContain("Select model (required)");
     });
   });
+
+  it("defaults model to ANTIGRAVITY_API_KEY_DEFAULT_MODEL when hydrating a returning API-key draft with no model", async () => {
+    renderAntigravitySetup({
+      adapterConfig: { provider: "acpx", acpxAgent: "antigravity" },
+      runtimeConfig: { aiConnection: { provider: "google", method: "api_key", mode: "responsible_user" } },
+    });
+
+    await vi.waitFor(() => {
+      const trigger = host.querySelector('button[aria-label="Model"]');
+      expect(trigger).not.toBeNull();
+      expect(trigger!.textContent).toContain("Gemini 3.1 Pro (Low)");
+    });
+  });
+
+  it("replaces a stale Claude default model on an older Antigravity draft with ANTIGRAVITY_API_KEY_DEFAULT_MODEL when connecting via API key", async () => {
+    renderAntigravitySetup({
+      adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "claude-opus-5-5" },
+      runtimeConfig: {},
+    });
+
+    const apiTile = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.getAttribute("role") === "radio" && btn.textContent?.includes("API key"),
+    )!;
+    flushSync(() => apiTile.click());
+
+    const input = host.querySelector<HTMLInputElement>('input[placeholder="Enter API key here"]')!;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "AIza-stale-draft-key");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const connectBtn = Array.from(host.querySelectorAll("button")).find((btn) => btn.textContent === "Connect")!;
+    flushSync(() => connectBtn.click());
+
+    await vi.waitFor(() => expect(agentsApi.update).toHaveBeenCalled());
+    expect(mocks.updateAgent).toHaveBeenCalledWith(
+      "draft-ag",
+      expect.objectContaining({
+        adapterConfig: expect.objectContaining({
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: ANTIGRAVITY_API_KEY_DEFAULT_MODEL,
+        }),
+      }),
+      "company-1",
+    );
+
+    await vi.waitFor(() => {
+      const trigger = host.querySelector('button[aria-label="Model"]');
+      expect(trigger).not.toBeNull();
+      expect(trigger!.textContent).toContain("Gemini 3.1 Pro (Low)");
+      expect(trigger!.textContent).not.toContain("claude-opus");
+    });
+  });
 });
