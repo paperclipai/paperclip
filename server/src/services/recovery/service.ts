@@ -216,6 +216,7 @@ import {
   readDispositionRepairDurableWaitingState,
   dispositionRepairIssueFields,
   dispositionRepairDelayMs,
+  hasUserCommentAfterRun,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
 } from "./disposition-repair.js";
 import {
@@ -3505,6 +3506,10 @@ export function recoveryService(
     const sourceRun = input.latestRun?.id ? await db.select()
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)))
       .limit(1).then(rows => rows[0]) : null;
+    // Keep the first successful source stable across all attempts in this episode.
+    const dispositionRepairSourceRunId =
+      readNonEmptyString(parseObject(input.latestRun?.contextSnapshot).dispositionRepairSourceRunId) ??
+      input.latestRun?.id ?? null;
     const timing = dispositionRepairDelayMs(input.attempt, input.fingerprint);
     const now = new Date();
     const retryAt = new Date(now.getTime() + timing.delayMs);
@@ -3524,7 +3529,7 @@ export function recoveryService(
         dispositionRepairMaxAttempts: input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS,
         ...(input.legacyEpisode ? {
           legacyDispositionEpisode: { ...input.legacyEpisode, attempt: input.attempt },
-          dispositionRepairSourceRunId: input.latestRun?.id ?? null,
+          dispositionRepairSourceRunId,
         } : {}),
         bypassContinuationSummaryPark: true,
         dispositionRepairInstruction:
@@ -4169,6 +4174,8 @@ export function recoveryService(
     if (!source || source.agentId !== run.agentId || legacyDispositionEpisode(source).id !== episode.id) return "invalid_repair_source";
     const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).limit(1);
     if (!issue) return "missing_issue";
+    if (await hasUserCommentAfterRun(db, { companyId: run.companyId, issueId, sourceRunId: source.id }))
+      return "newer_user_comment";
     const state = await collectDispositionRepairSourceState(db, { issue, excludeRunId: run.id, excludeWakeupRequestId: run.wakeupRequestId ?? undefined });
     // This slot has already been reserved. Check admission for that slot rather
     // than allocating or charging another repair attempt during dispatch.
@@ -4210,6 +4217,12 @@ export function recoveryService(
         ? legacyDispositionEpisode(latestRun) : undefined
     );
     const maxAttempts = episode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS;
+    if (episode && latestRun) {
+      const sourceRunId =
+        readNonEmptyString(parseObject(latestRun.contextSnapshot).dispositionRepairSourceRunId) ?? latestRun.id;
+      if (await hasUserCommentAfterRun(db, { companyId: current.companyId, issueId: current.id, sourceRunId }))
+        return "skipped";
+    }
     const dependencyWait = episode ? null : await resolveContinuationWaitingOnReview(current);
     if (dependencyWait) {
       await resolveDispositionRepairActionAsCovered(
