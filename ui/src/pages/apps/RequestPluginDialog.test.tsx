@@ -34,6 +34,7 @@ it("captures one plugin request after the issue is saved, with the submitted fla
     expect(createIssue).toHaveBeenCalledTimes(1);
     expect(createIssue).toHaveBeenCalledWith("local-qa", expect.objectContaining({
       allowDuplicate: true,
+      pluginAvailabilityNotification: { pluginName: "QA plugin", email: "qa@example.com" },
       idempotencyKey: expect.any(String),
       description: "Website: https://example.com\n\nEmail me when available: qa@example.com",
     }));

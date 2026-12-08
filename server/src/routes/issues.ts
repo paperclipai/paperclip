@@ -113,6 +113,7 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues as issueRows,
+  pluginAvailabilityNotifications,
   issueWorkProducts,
   instanceUserRoles,
   projectWorkspaces,
@@ -13635,8 +13636,13 @@ export function issueRoutes(
         watchdogDiscovery: rawWatchdogDiscovery,
         onboardingFirstTask: rawOnboardingFirstTask,
         channel: rawChannel,
+        pluginAvailabilityNotification,
         ...rawCreateBody
       } = sanitizedBody;
+      if (pluginAvailabilityNotification && req.actor.type !== "board") {
+        res.status(403).json({ error: "Only a board user can request a plugin availability email" });
+        return;
+      }
       if (rawChannel != null && rawCreateBody.scope === "chat") {
         throw unprocessable("Conversation issues cannot belong to a channel");
       }
@@ -13950,11 +13956,14 @@ export function issueRoutes(
         },
       };
       const createAcceptedIssue = (data: typeof createInput) => {
-        if (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? "")) {
+        if (!pluginAvailabilityNotification && (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? ""))) {
           return svc.create(companyId, data);
         }
         return db.transaction(async tx => {
         const created = await svc.create(companyId, data, tx);
+        if (!deduplicationReason && pluginAvailabilityNotification) {
+          await tx.insert(pluginAvailabilityNotifications).values({ companyId, issueId: created.id, ...pluginAvailabilityNotification });
+        }
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
             responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });

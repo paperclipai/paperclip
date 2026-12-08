@@ -1,0 +1,48 @@
+import { and, eq, isNull } from "drizzle-orm";
+import { pluginAvailabilityNotifications as notices, type Db } from "@paperclipai/db";
+import { APP_STORE_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
+import { AGGREGATOR_APP_CATALOG } from "@paperclipai/shared/aggregator-app-catalog";
+import { instanceSettingsService } from "./instance-settings.js";
+import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
+import { aiConnectionRouterService } from "./ai-connection-router.js";
+
+export interface PluginNotice { issueId: string; pluginName: string; email: string }
+
+export async function availablePluginNames(db: Db) {
+  const settings = await instanceSettingsService(db).getExperimental();
+  const native = APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
+    && (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug)));
+  const plugins = await loadPluginAppCatalog(db);
+  const routers = await aiConnectionRouterService(db).catalog();
+  const names = new Map<string, string>();
+  for (const entry of [...native, ...plugins.definitions, ...routers]) {
+    if (entry.availability?.available === false) continue;
+    for (const alias of [entry.name, entry.slug]) names.set(alias.toLowerCase(), entry.name);
+  }
+  for (const entry of AGGREGATOR_APP_CATALOG) {
+    for (const alias of [entry.name, entry.slug, ...entry.aliases]) names.set(alias.toLowerCase(), entry.name);
+  }
+  return names;
+}
+
+export async function deliverAvailablePluginNotifications(db: Db, companyId: string, send: (notice: PluginNotice) => Promise<void>) {
+  const pending = and(eq(notices.companyId, companyId), isNull(notices.sentAt));
+  const rows = await db.select({ issueId: notices.issueId, pluginName: notices.pluginName }).from(notices).where(pending);
+  if (!rows.length) return;
+  const names = await availablePluginNames(db);
+  const errors: unknown[] = [];
+  for (const row of rows) {
+    const pluginName = names.get(row.pluginName.trim().toLowerCase());
+    if (!pluginName) continue;
+    try {
+      await db.transaction(async tx => {
+        const condition = and(pending, eq(notices.issueId, row.issueId));
+        const [notice] = await tx.select().from(notices).where(condition).for("update", { skipLocked: true });
+        if (!notice) return;
+        await send({ issueId: notice.issueId, email: notice.email, pluginName });
+        await tx.update(notices).set({ sentAt: new Date() }).where(condition);
+      });
+    } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "Plugin availability delivery failed");
+}

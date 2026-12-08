@@ -1007,6 +1007,10 @@ function requireTitleOrDescription(
 export const createIssueSchema = withCreateIssueStatusDefault(
   createIssueBaseSchema.extend({
     title: z.string().optional(),
+    pluginAvailabilityNotification: z.object({
+      pluginName: z.string().trim().min(1).max(240),
+      email: z.string().trim().email().max(320),
+    }).optional(),
     ...createIssueDuplicateGuardSchema,
     ...onboardingFirstTaskMarkerSchema,
   }),

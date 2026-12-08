@@ -20,14 +20,15 @@ interface PluginRequestSubmission {
   description: string;
   hasWebsite: boolean;
   notificationOptIn: boolean;
+  pluginAvailabilityNotification?: { pluginName: string; email: string };
 }
 
 export function RequestPluginDialog({ searchedName }: { searchedName: string }) {
   const { selectedCompanyId } = useCompany();
   const queryClient = useQueryClient();
   const submission = useMutation({
-    mutationFn: ({ companyId, title, description, idempotencyKey }: PluginRequestSubmission) =>
-      issuesApi.create(companyId, { title, description, status: "backlog", allowDuplicate: true, idempotencyKey }),
+    mutationFn: ({ companyId, title, description, idempotencyKey, pluginAvailabilityNotification }: PluginRequestSubmission) =>
+      issuesApi.create(companyId, { title, description, status: "backlog", allowDuplicate: true, idempotencyKey, pluginAvailabilityNotification }),
     onSuccess: (_, { companyId, hasWebsite, notificationOptIn }) => {
       captureProductAnalyticsEvent("plugin_request_submitted", {
         source: "plugins_empty_search",
@@ -84,11 +85,12 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
             description,
             hasWebsite: Boolean(url),
             notificationOptIn: notify,
+            pluginAvailabilityNotification: notify ? { pluginName: name, email: String(data.get("email")).trim() } : undefined,
           });
         }}>
           <div className="grid gap-2">
             <Label htmlFor="requested-plugin-name">Plugin or tool name</Label>
-            <Input id="requested-plugin-name" name="name" defaultValue={searchedName.trim()} />
+            <Input id="requested-plugin-name" name="name" required={notify} maxLength={240} defaultValue={searchedName.trim()} />
           </div>
           <div className="grid gap-2">
             <Label htmlFor="requested-plugin-url">Website (optional)</Label>
