@@ -23,7 +23,7 @@ const recoveryStepText: Record<NonNullable<TaskInterruptionPresentation["recover
 function budgetWaitText(presentation: TaskInterruptionPresentation) {
   const wait = "It is waiting for the budget to allow new work. Raise the budget in Costs.";
   return presentation.observedRunId || presentation.sourceRunIds.length
-    ? `Couldn’t finish this attempt. Your message is saved. ${wait}`
+    ? `Couldn’t finish this attempt. ${presentation.hasSavedInput ? "Your message is saved. " : ""}${wait}`
     : `This task has not started. ${wait}`;
 }
 const isBudgetWait = (presentation: TaskInterruptionPresentation | null | undefined) =>
@@ -113,7 +113,7 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
     const runId = presentation.observedRunId;
     return <PreviousServerStopConfirmation key={`${issueId}:${runId}`} runId={runId} formId={runId} issueId={issueId} companyId={companyId}
       className={className} confirmStop={stopEvidence => issuesApi.confirmRunStopped(issueId, { runId, stopEvidence })}
-      copy={{ waiting: presentation.retryWait?.message ?? "Paperclip can't confirm that the previous run stopped. Your message is saved.",
+      copy={{ waiting: presentation.retryWait?.message ?? `Paperclip can't confirm that the previous run stopped.${presentation.hasSavedInput ? " Your message is saved." : ""}`,
         question: "How did you confirm that no agent is still working on this task?",
         placeholder: "For example: no codex or claude process for this task is running on the server host.",
         resuming: "Starting your Retry…", confirm: "Confirm it stopped" }} />;
@@ -149,7 +149,8 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
             ? <>Couldn’t prepare the task folders. {presentation.workspaceFailure.message}</>
           : presentation.setupFailure
             ? <>Couldn’t set up the task workspace. {presentation.setupFailure.message}. Fix the command in the project’s workspace settings, then retry.</>
-            : "Couldn’t finish this attempt. Your message is saved."}</span>
+            : presentation.hasSavedInput ? "Couldn’t finish this attempt. Your message is saved."
+            : "Couldn’t finish this attempt."}</span>
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>

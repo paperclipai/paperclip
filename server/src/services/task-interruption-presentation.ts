@@ -24,6 +24,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { hasSavedRetryInput, hasSavedWakeInput, savedInputCopy } from "./task-saved-input.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
@@ -88,6 +89,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   Partial<Pick<typeof heartbeatRuns.$inferSelect, "agentId" | "error" | "companyId" | "nativeIssueId" | "runtimeMode" | "startedAt"
     | "scheduledRetryReason" | "createdAt" | "finishedAt" | "processPid" | "processGroupId">> & {
   environmentProviderWaitName?: string | null;
+  hasSavedInput?: boolean;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -107,7 +109,7 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
   /** When the user pressed Interrupt to deliver this queued message now. */
   queuedInterruptRequestedAt?: string | null;
-  queuedComment?: boolean };
+  queuedComment?: boolean; hasSavedInput?: boolean };
 type ProjectionState = {
   run?: ProjectionRun;
   claudeCodeRetryBlock?: string;
@@ -281,7 +283,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const system = readSystemRecovery(action?.evidence);
   const base: TaskInterruptionPresentation = { intentId: wait?.id ?? null, responsibility: "system",
     state: "resolved", nextRetryAt: null, canRetry: false, userAction: null,
-    sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status };
+    sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status,
+    ...(run.hasSavedInput || wait?.hasSavedInput || retryWait?.hasSavedInput ? { hasSavedInput: true } : {}) };
   if (["done", "cancelled"].includes(issue.status)) return base;
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
@@ -425,13 +428,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (retryWait?.sourceRunId === run.id && retryWait.executionWaitReason === "process_identity_missing"
       && input.unidentifiedLaunchConfirmable)
     return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: false, userAction: "confirm_run_stopped",
-      retryWait: { reason: "process_identity_missing", message: UNIDENTIFIED_RUNNER_STOP_MESSAGE } };
+      retryWait: { reason: "process_identity_missing", message: savedInputCopy(UNIDENTIFIED_RUNNER_STOP_MESSAGE, base.hasSavedInput) } };
   if (retryWait?.sourceRunId === run.id && retryWait.executionWaitReason) {
     const reason = Object.hasOwn(retryWaitMessages, retryWait.executionWaitReason) ? retryWait.executionWaitReason : "execution_recovery";
     // Keep the latest input receipt so message submission can settle independently.
     return { ...base, state: "failed",
       canRetry: heldRetryOffersRetry(reason, input.cleanupSettling), retryWait: { reason,
-      message: retryWaitMessages[reason] ?? "Retry is waiting for execution checks. Your message is saved." } };
+      message: savedInputCopy(taskRetryWaitMessage(reason), base.hasSavedInput) } };
   }
   const queuedDuringRun = Boolean(wait && run.status === "succeeded" && (["todo", "in_progress", "in_review"].includes(issue.status)
       || (issue.status === "blocked" && input.waitingOnOpenSubtasks && !wait.sourceRunId && wait.queuedComment)) && run.finishedAt && wait.requestedAt.getTime() <= run.finishedAt.getTime()
@@ -631,6 +634,7 @@ export async function taskInterruptionPresentations(
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
       preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
       preparationUpdatedAt: chatActions.updatedAt,
+      hasSavedInput: hasSavedWakeInput(wakeIssue),
       queuedComment: sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}->'commentId') = 'string'
         or jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
           then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)` })
@@ -989,12 +993,13 @@ export async function taskRetryRefusal(db: Pick<Db, "select">, companyId: string
   presentation?: Pick<TaskInterruptionPresentation, "canRetry" | "retryWait"> | null):
   Promise<{ reason: string; message: string } | null> {
   const [wake] = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
-    reason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'` })
+    reason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
+    hasSavedInput: hasSavedRetryInput() })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId)));
   if (!wake || wake.status !== "deferred_issue_execution" || wake.runId || !wake.reason) return null;
   const shown = presentation?.retryWait?.reason === wake.reason ? presentation : null;
   // A quarantined session that is still cleaning up is a refusal only while
   // the task view hides Retry for it; every other reason has a fixed verdict.
   if (heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
-  return { reason: wake.reason, message: shown?.retryWait?.message ?? taskRetryWaitMessage(wake.reason) };
+  return { reason: wake.reason, message: shown?.retryWait?.message ?? savedInputCopy(taskRetryWaitMessage(wake.reason), wake.hasSavedInput) };
 }

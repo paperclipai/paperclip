@@ -268,7 +268,7 @@ it("shows a pending native same-run resume instead of a competing Retry", () => 
 it("explains a persisted Retry wait without exposing the saved payload", () => {
   const failed = { ...run, errorCode: "native_provider_terminal_failed", resultJson: null };
   const wait = { id: "retry", requestedAt: new Date(), sourceRunId: failed.id,
-    executionWaitReason: "workspace_repair_required" };
+    executionWaitReason: "workspace_repair_required", hasSavedInput: true };
   const presentation = projectTaskInterruption(issue, { run: failed, agent, wait, paused: false, approval: false });
   expect(presentation).toMatchObject({ state: "failed", canRetry: true,
     retryWait: { reason: "workspace_repair_required", message: "Retry is waiting for Paperclip to recover the saved files. Your message is saved." } });
@@ -765,5 +765,35 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
     expect(projectTaskInterruption(inProgress, { run: { ...failed, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+describe("saved message copy", () => {
+  const failed = { ...run, errorCode: "native_provider_terminal_failed", resultJson: null };
+  const retry = { id: "retry", requestedAt: new Date(Date.now() - 60_000), sourceRunId: failed.id };
+  it("does not claim a saved message for a failed attempt that carried none", () => {
+    const presentation = projectTaskInterruption(issue, { run: failed, agent, paused: false, approval: false });
+    expect(presentation).toMatchObject({ state: "failed", canRetry: true });
+    expect(presentation).not.toHaveProperty("hasSavedInput");
+    for (const reason of ["remote_cleanup", "decision_pending", "unknown-reason"]) {
+      const shown = projectTaskInterruption(issue, { run: failed, agent, wait: { ...retry, executionWaitReason: reason },
+        paused: false, approval: false });
+      expect(shown?.retryWait?.message).toMatch(/^Retry is waiting /);
+      expect(shown?.retryWait?.message).not.toContain("Your message is saved.");
+    }
+    const unidentified = projectTaskInterruption(issue, { run: failed, agent, unidentifiedLaunchConfirmable: true,
+      wait: { ...retry, executionWaitReason: "process_identity_missing" }, paused: false, approval: false });
+    expect(unidentified).toMatchObject({ userAction: "confirm_run_stopped" });
+    expect(unidentified?.retryWait?.message).not.toContain("Your message is saved.");
+  });
+  it("keeps the sentence when the run, a queued message or the Retry carried saved input", () => {
+    for (const input of [{ run: { ...failed, hasSavedInput: true } }, { run: failed, wait: { ...retry, hasSavedInput: true } },
+      { run: failed, retryWait: { ...retry, hasSavedInput: true }, wait: { id: "message", requestedAt: new Date(Date.now() - 60_000) } }]) {
+      expect(projectTaskInterruption(issue, { agent, paused: false, approval: false, ...input }))
+        .toMatchObject({ state: "failed", hasSavedInput: true });
+    }
+    expect(projectTaskInterruption(issue, { run: { ...failed, hasSavedInput: true }, agent,
+      wait: { ...retry, executionWaitReason: "remote_cleanup" }, paused: false, approval: false })?.retryWait)
+      .toEqual({ reason: "remote_cleanup", message: "Retry is waiting for the previous environment to stop. Your message is saved." });
   });
 });

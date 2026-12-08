@@ -175,6 +175,7 @@ export interface TaskInterruptionPresentation {
   projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
   sourceRunIds: string[];
   observedRunId: string | null;
+  hasSavedInput?: boolean;
   /** Run status when this interruption was projected. Run history can refresh independently. */
   observedRunStatus?: string;
   /** The saved-work recovery step that must finish before the task continues. */
