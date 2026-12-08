@@ -136,7 +136,8 @@ function TypewrittenWelcome({ item, historyVisible, onComplete }: {
     className={playing ? "tc-onboarding-welcome" : "invisible"}
     onAnimationStart={event => { if (event.target === event.currentTarget) setEntranceStarted(true); }}
     onAnimationEnd={event => { if (event.target === event.currentTarget) setEntranceFinished(true); }}>
-    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false} />
+    <TaskChatBubble item={{ ...item, text, timestamp: undefined, createdAtIso: undefined }} animateEntry={false}
+      replayPartial={!reducedMotion && !finished} />
   </div>;
 }
 
@@ -425,7 +426,7 @@ export function TaskChatThreadView({
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
-      ? (item.kind === "interaction" ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS)
+      ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
       : undefined;
     const renderedItems = streamlined
       ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
@@ -506,7 +507,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, replayMask && ANALYTICS_WORK_CONTENT_CLASS)}>{tail}</div> : null}
+      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 

@@ -1,6 +1,6 @@
 // Decides whether session replay may show work content (task descriptions,
 // document bodies, artifact contents, chat messages, comments and agent
-// output) for the active company.
+// replies) for the active company.
 //
 // Work content stays masked unless the company holds no Google or Slack data:
 // agents copy connected-account content into tasks and artifacts, and our

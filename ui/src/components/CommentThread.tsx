@@ -1,5 +1,5 @@
 import { AgentIdentity } from "./AgentIdentity";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
@@ -422,7 +422,8 @@ function CommentCard({
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
         <>
-          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences} replayContent="work">{comment.body}</MarkdownBody>
+          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}
+            replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
           <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={comment.kvLabels} />
         </>
@@ -994,7 +995,7 @@ export function CommentThread({
   const canSubmit = !submitting && !!body.trim();
 
   return (
-    <div className={cn("space-y-4", ANALYTICS_WORK_CONTENT_CLASS)}>
+    <div className={cn("space-y-4", ANALYTICS_MASK_CLASS)}>
       <h3 className="text-sm font-semibold">Timeline ({timeline.length + queuedComments.length})</h3>
 
       <TimelineList
