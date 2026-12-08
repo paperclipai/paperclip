@@ -10,10 +10,11 @@ import { pendingSendKeyFor } from "../lib/pending-send";
 import { queryKeys } from "../lib/queryKeys";
 import { NewIssueDialog } from "./NewIssueDialog";
 
-const { closeDialog, enqueue, launch } = vi.hoisted(() => ({
+const { closeDialog, enqueue, launch, sessionRead } = vi.hoisted(() => ({
   closeDialog: vi.fn(),
   enqueue: vi.fn(),
   launch: { defaults: {} as { assigneeAgentId?: string } },
+  sessionRead: vi.fn(),
 }));
 
 vi.mock("../context/DialogContext", () => ({
@@ -49,7 +50,7 @@ vi.mock("@paperclipai/shared", async () => ({
 }));
 vi.mock("../api/agents", () => ({ agentsApi: {} }));
 vi.mock("../api/access", () => ({ accessApi: {} }));
-vi.mock("../api/auth", () => ({ authApi: {} }));
+vi.mock("../api/auth", () => ({ authApi: { getSession: sessionRead } }));
 vi.mock("../api/execution-workspaces", () => ({ executionWorkspacesApi: {} }));
 vi.mock("../api/issues", () => ({ issuesApi: {} }));
 vi.mock("../api/projects", () => ({ projectsApi: {} }));
@@ -73,10 +74,14 @@ vi.mock("./task-chat/TaskChatComposer", () => ({
   TaskChatComposer: ({ currentAssigneeValue, onPendingAssigneeChange, creation }: {
     currentAssigneeValue: string;
     onPendingAssigneeChange: (value: string) => void;
-    creation: { onSubmit: (body: string, mode: string, settings: null) => Promise<void> };
+    creation: {
+      onChange: (value: string) => void;
+      onSubmit: (body: string, mode: string, settings: null) => Promise<void>;
+    };
   }) => (
     <div>
       <output>{currentAssigneeValue}</output>
+      <button onClick={() => creation.onChange("Draft body")}>Type draft</button>
       <button onClick={() => onPendingAssigneeChange("")}>Choose unassigned</button>
       <button onClick={() => void creation.onSubmit("Task body", "standard", null)}>Create task</button>
     </div>
@@ -101,6 +106,8 @@ describe("new task default assignee", () => {
     client.setQueryData(queryKeys.projects.list("company", { includeArchived: true }), []);
     client.setQueryData(queryKeys.issues.mentionPool("company"), []);
     settingsRead.mockReset();
+    sessionRead.mockReset();
+    sessionRead.mockResolvedValue({ user: { id: "operator" } });
     enqueue.mockReset();
     closeDialog.mockReset();
     container = document.createElement("div");
@@ -150,6 +157,33 @@ describe("new task default assignee", () => {
     expect(enqueue).toHaveBeenCalledOnce();
     expect(enqueue.mock.calls[0]?.[0].data).not.toHaveProperty("assigneeAgentId");
     expect(enqueue.mock.calls[0]?.[0].data).not.toHaveProperty("assigneeUserId");
+  });
+
+  it("leaves a new task unassigned when automatic default assignment is disabled", async () => {
+    settingsRead.mockResolvedValue({ automaticDefaultAssignee: false } as Awaited<ReturnType<typeof settingsRead>>);
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("output")?.textContent).toBe(""));
+
+    await click("Create task");
+
+    expect(enqueue).toHaveBeenCalledOnce();
+    expect(enqueue.mock.calls[0]?.[0].data).not.toHaveProperty("assigneeAgentId");
+    expect(enqueue.mock.calls[0]?.[0].data).not.toHaveProperty("assigneeUserId");
+  });
+
+  it("rekeys a pending default when an unbound draft receives its session owner", async () => {
+    client.removeQueries({ queryKey: queryKeys.auth.session });
+    let resolveSession!: (session: { user: { id: string } }) => void;
+    sessionRead.mockReturnValue(new Promise((resolve) => { resolveSession = resolve; }));
+    settingsRead.mockResolvedValue({ automaticDefaultAssignee: true } as Awaited<ReturnType<typeof settingsRead>>);
+    await render();
+
+    await click("Type draft");
+    expect(container.querySelector("output")?.textContent).toBe("");
+    await act(async () => resolveSession({ user: { id: "operator" } }));
+
+    await vi.waitFor(() => expect(container.querySelector("output")?.textContent).toBe("agent:agent-1"));
+    expect(settingsRead).toHaveBeenCalledOnce();
   });
 
   it("keeps an authorization failure quiet", async () => {

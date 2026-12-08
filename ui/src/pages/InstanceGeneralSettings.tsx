@@ -91,8 +91,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
-    ...(showAutomaticDefaultAssignee ? ["task creation"] : []),
     ...(showCensorUsernameInLogs ? ["log display"] : []),
+    ...(showAutomaticDefaultAssignee ? ["task creation"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
   ];
