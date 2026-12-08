@@ -2905,6 +2905,76 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(acquire.mock.calls[0]![0]).not.toHaveProperty("reattachRemoteLease");
   });
 
+  // A server restart can interrupt a run after it prepared its remote task
+  // workspace on one sandbox but before its runner finished starting. The
+  // same-run bootstrap restart must return to that sandbox: preparing on a
+  // new one refuses because the run's own copy there is still unsaved.
+  async function ownUnsavedRemoteAllocation(dirty = true) {
+    const { input, issue, envOrchestrator } = await fixture();
+    configureRemotePersistence();
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = { ...input.environment.localEnvironment,
+      driver: "sandbox", config: { provider: "daytona" } };
+    input.policy.requestedExecutionWorkspaceMode = "agent_default";
+    input.policy.useIsolatedTaskDirectory = true;
+    const reserved = new Error("Reached the first sandbox");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(reserved);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reserved);
+    const bound = await readIssue(issue.id);
+    const [original] = await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, bound.executionWorkspaceId!));
+    const location = { environmentId: input.environment.selectedEnvironmentId!, leaseId: randomUUID(),
+      providerLeaseId: randomUUID(), remoteCwd: original.cwd! };
+    const authority = readRemoteWorkspaceAuthority(original.metadata)!;
+    const [prepared] = await db.update(executionWorkspaces).set({ metadata: { ...original.metadata,
+      remoteWorkspace: { ...authority, location, writerRunId: input.run.id, dirty } } })
+      .where(eq(executionWorkspaces.id, original.id)).returning();
+    await persistRecoveryInput(input, prepared.id, location.remoteCwd);
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(prepared);
+    input.reuse.reusableExistingExecutionWorkspace = toExecutionWorkspace(prepared);
+    input.reuse.nativeRecoveryExecutionWorkspaceId = prepared.id;
+    input.reuse.requestedShouldReuseExisting = true;
+    input.task.issueRef = bound;
+    input.reuse.runOptions.nativeRestartRecovery = { kind: "bootstrap_incomplete", runId: input.run.id,
+      leaseOwner: "restarted-controller", controllerGeneration: 2, providerAttempt: 1,
+      restartKind: "hard", recoveryRequestId: null };
+    const controller = await currentNativeControllerIdentity();
+    await db.insert(nativeRunFinalizations).values({ runId: input.run.id, companyId: issue.companyId,
+      issueId: issue.id, phase: "preparing", attempt: 1, controllerGeneration: 2,
+      leaseOwner: "restarted-controller", leaseExpiresAt: new Date(Date.now() + 300_000),
+      controllerBootId: controller.bootId, controllerPid: controller.pid,
+      controllerProcessStartedAt: controller.processStartedAt });
+    acquire.mockReset();
+    const { environmentId: _environmentId, ...sandbox } = location;
+    return { input, acquire, sandbox };
+  }
+
+  it("restarts an incomplete bootstrap in the sandbox holding the run's own unsaved workspace", async () => {
+    const { input, acquire, sandbox } = await ownUnsavedRemoteAllocation();
+    const reached = new Error("Reached the run's own sandbox");
+    acquire.mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reattachRemoteLease: sandbox }));
+  });
+
+  it("acquires another sandbox for an incomplete bootstrap only when its own sandbox is gone", async () => {
+    const { input, acquire } = await ownUnsavedRemoteAllocation();
+    const reached = new Error("Reached ordinary acquisition");
+    acquire.mockRejectedValueOnce(new Error("native_remote_recovery_lease_mismatch: stage=environment_resume field=lease_expired"))
+      .mockRejectedValueOnce(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(acquire.mock.calls[1]![0]).not.toHaveProperty("reattachRemoteLease");
+  });
+
+  it("does not pin an incomplete bootstrap to a sandbox whose workspace copy is saved", async () => {
+    const { input, acquire } = await ownUnsavedRemoteAllocation(false);
+    const reached = new Error("Reached ordinary acquisition");
+    acquire.mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire.mock.calls[0]![0]).not.toHaveProperty("reattachRemoteLease");
+  });
+
   it("enables recoverPluginTask for same-run native resume with nativeLeaseOwner", async () => {
     const { input, envOrchestrator } = await fixture();
     input.reuse.runOptions = { nativeLeaseOwner: "resume-owner" };
