@@ -1,6 +1,8 @@
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -17,6 +19,7 @@ import {
   connectionGrantDelegations,
   connectionGrants,
   createDb,
+  databaseStatementCount,
   goals,
   heartbeatRuns,
   issueThreadInteractions,
@@ -32,8 +35,8 @@ import {
   toolProfileEntries,
   userSecretDefinitions,
 } from "@paperclipai/db";
-import type { RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
-import { wakeConnectionIntentAfterResolution } from "../routes/connection-intents.js";
+import { createRuntimeToolsToken, type RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
+import { runtimeConnectionIntentRoutes, wakeConnectionIntentAfterResolution } from "../routes/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -813,6 +816,69 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const repeated = await service.request({ ...claims, run_id: laterRunId }, "zapier");
     expect(repeated.interactionId).toBe(first.interactionId);
     expect((await service.loadIntent(first.interactionId!)).interaction).toMatchObject({ status: "pending", payload: { phase: "authorizing" } });
+  });
+
+  it("keeps ranked MCP discovery reads bounded as visible and private inventory grows", async () => {
+    const companyId = claims.company_id;
+    const [app] = await db.insert(toolApplications).values({
+      companyId, applicationKey: randomUUID(), name: "Search fixture", type: "mcp_http", status: "active",
+    }).returning();
+    async function addConnection(name: string, description: string, visible: boolean, active = true) {
+      const [connection] = await db.insert(toolConnections).values({
+        companyId, applicationId: app!.id, uid: randomUUID(), name,
+        transport: "mcp_remote", authKind: "none", enabled: true, status: "active",
+      }).returning();
+      const [grant] = await db.insert(connectionGrants).values({
+        companyId, connectionId: connection!.id, kind: "user",
+        subjectUserId: visible ? claims.responsible_user_id : "someone-else", status: "active",
+      }).returning();
+      await db.insert(toolCatalogEntries).values({
+        companyId, connectionId: connection!.id, toolName: "archive_read", name: "Archive read",
+        description, versionHash: "fixture-v1", status: active ? "active" : "removed", entryKind: "tool",
+      });
+      return { service: `connection:${connection!.id}`, grantId: grant!.id };
+    }
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
+    try {
+      const { token } = createRuntimeToolsToken({
+        companyId, agentId: claims.sub, runId, responsibleUserId: claims.responsible_user_id,
+      })!;
+      const http = express();
+      http.use(express.json());
+      http.use(runtimeConnectionIntentRoutes(db));
+      async function search(query: string) {
+        const before = databaseStatementCount();
+        const response = await request(http).post("/mcp/runtime-tools").set("Authorization", `Bearer ${token}`).send({
+          jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "connections_search", arguments: { query } },
+        }).expect(200);
+        const statements = databaseStatementCount() - before;
+        const result = response.body.result.structuredContent;
+        return { statements, result };
+      }
+
+      const direct = await addConnection("Quartz ledger", "Read the archive", true);
+      const indexed = await addConnection("Archive account", "Read decisions from the Quartz ledger", true);
+      const query = "Find Quartz ledger decisions";
+      const initial = await search(query);
+      expect(initial.result.results).toEqual([
+        expect.objectContaining({ service: direct.service, state: "needs_user_action" }),
+        expect.objectContaining({ service: indexed.service, state: "needs_user_action" }),
+      ]);
+      for (let index = 0; index < 6; index += 1) {
+        await addConnection(`Unrelated account ${index}`, "Read archived accounting records", true);
+        await addConnection(`Private account ${index}`, "Read decisions from the Quartz ledger", false);
+      }
+      await addConnection("Historical account", "Read decisions from the Quartz ledger", true, false);
+      const populated = await search(query);
+      expect(populated.result).toEqual(initial.result);
+      await db.delete(connectionGrants).where(eq(connectionGrants.id, indexed.grantId));
+      expect((await search(query)).result.results.map((item: { service: string }) => item.service)).toEqual([direct.service]);
+      expect(populated.statements).toBeLessThanOrEqual(initial.statements + 2);
+    } finally {
+      vi.unstubAllEnvs();
+      await db.delete(toolConnections).where(eq(toolConnections.applicationId, app!.id));
+      await db.delete(toolApplications).where(eq(toolApplications.id, app!.id));
+    }
   });
 
   it("discovers only authorized custom connections and searches indexed capabilities", async () => {

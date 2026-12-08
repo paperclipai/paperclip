@@ -1016,6 +1016,7 @@ fn terminal_events(
             "ownerClass": "human",
         })] },
         "artifacts": [],
+        "runnerFallback": true,
     });
     let turn_terminal_state = if succeeded
         || (state.config.provider == "cursor_cloud" && event_type == "turn.completed")
