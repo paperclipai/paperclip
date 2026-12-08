@@ -90,9 +90,69 @@ export const reportProgressAction = {
           },
           "body": {
             "type": "string",
-            "description": "Multiline progress update.",
+            "description": "Multiline progress update. Fenced ```json schema=<name>@<version> blocks in body are automatically extracted and validated against company and built-in JSON schemas.",
             "minLength": 1,
             "maxLength": 20000
+          },
+          "kvLabels": {
+            "type": "array",
+            "description": "Optional key-value metadata attached to the progress comment (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "key",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "schemaBlocks": {
+            "type": "array",
+            "description": "Optional structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "properties": {
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "Schema name without @version (for example 'test-report')."
+                },
+                "version": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Positive integer schema version (for example 1)."
+                },
+                "dataJson": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 65536,
+                  "description": "JSON-encoded object matching the schema."
+                }
+              },
+              "required": [
+                "schema",
+                "version",
+                "dataJson"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
@@ -180,6 +240,61 @@ export const reportProgressAction = {
           "body": {
             "type": "string",
             "minLength": 1
+          },
+          "kvLabels": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "key",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "schemaBlocks": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "properties": {
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "version": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "dataJson": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 65536
+                }
+              },
+              "required": [
+                "schema",
+                "version",
+                "dataJson"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [

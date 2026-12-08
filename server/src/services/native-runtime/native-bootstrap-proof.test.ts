@@ -1,0 +1,53 @@
+import { describe, expect, it } from "vitest";
+import {
+  attemptLaunchesFreshBootstrap,
+  runnerdStateHasNoProviderTurn,
+  runnerdStateIsIncompleteBootstrap,
+  runnerdStateIsOpenedSessionBeforeTurn,
+  runnerdStateIsUnconnectedBootstrap,
+} from "./native-bootstrap-proof.js";
+
+describe("attemptLaunchesFreshBootstrap", () => {
+  it("accepts a first attempt", () => {
+    expect(attemptLaunchesFreshBootstrap(undefined)).toBe(true);
+    expect(attemptLaunchesFreshBootstrap(null)).toBe(true);
+  });
+
+  // The restart stops and quarantines the unfinished bootstrap, then launches a
+  // new one on the same run. A transient endpoint failure of that new bootstrap
+  // is as retryable as one on a first attempt.
+  it("accepts a same-run restart of an incomplete bootstrap", () => {
+    expect(attemptLaunchesFreshBootstrap({ kind: "bootstrap_incomplete" })).toBe(true);
+  });
+
+  it.each(["reattach_existing_runner", "reattach_remote_runner", "resume_dead_runner"])(
+    "refuses a %s recovery, which continues an existing Runner or provider session",
+    kind => { expect(attemptLaunchesFreshBootstrap({ kind })).toBe(false); },
+  );
+});
+
+describe("compacted command journal fail-closed proofs", () => {
+  it("refuses bootstrap and no-provider-turn proofs when command history has been compacted", () => {
+    const compactedState = {
+      schema: "paperclip.runner.durable.control-plane-state.v2",
+      compactedThroughControllerSeq: 12,
+      connectionCount: 0,
+      ackedSourceSeq: 0,
+      committedEvents: [],
+      commands: [
+        { type: "run.prepare", status: "completed" },
+        { type: "session.open", status: "completed", result: { result: { status: "started", processId: 4242 } } },
+      ],
+    };
+    expect(runnerdStateIsUnconnectedBootstrap({ ...compactedState, commands: [{ type: "run.prepare", status: "pending" }] })).toBe(false);
+    expect(runnerdStateIsIncompleteBootstrap(compactedState)).toBe(false);
+    expect(runnerdStateHasNoProviderTurn(compactedState)).toBe(false);
+    expect(
+      runnerdStateIsOpenedSessionBeforeTurn(
+        compactedState,
+        { outbox: [], processedCommands: {} },
+        { localProcesses: true, processGone: () => true },
+      ),
+    ).toBe(false);
+  });
+});

@@ -1,4 +1,5 @@
 import type { ToolRiskLevel } from "@paperclipai/shared";
+import { LINKEDIN_TOOLS, isLinkedInConnection, isCurrentLinkedInCatalogEntry, linkedInClient, linkedInRisk } from "./linkedin/index.js";
 import { SUPABASE_TOOLS, isSupabaseConnection, isCurrentSupabaseCatalogEntry, supabaseClient, supabaseRisk } from "./supabase/index.js";
 import { VERCEL_TOOLS, isVercelConnection, isCurrentVercelCatalogEntry, vercelClient, vercelRisk } from "./vercel/index.js";
 
@@ -39,6 +40,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: vercelRisk, isCurrent: isCurrentVercelCatalogEntry,
     client: (connection, headers, request, signal, deadlineAt) =>
       vercelClient(headers, request, settings(connection).teamId, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "linkedin", name: "LinkedIn",
+    matches: isLinkedInConnection, tools: LINKEDIN_TOOLS,
+    risk: linkedInRisk, isCurrent: isCurrentLinkedInCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      linkedInClient(headers, request, signal, deadlineAt),
   },
 ];
 

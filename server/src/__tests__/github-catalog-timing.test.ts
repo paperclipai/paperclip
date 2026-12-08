@@ -1,9 +1,10 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import {
-  authUsers, companies, companyMemberships, connectionGrants, createDb,
+  applyPendingMigrations, authUsers, companies, companySecrets, companyMemberships, connectionGrants, createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
@@ -15,15 +16,18 @@ import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connec
 import { toolAccessService } from "../services/tool-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-const support = await getEmbeddedPostgresTestSupport();
+const databaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_GITHUB_CATALOG_TEST_DATABASE_URL");
+const support = databaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("GitHub repository catalog execution timing", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  const ownedCompanies: string[] = [];
   let exporter: InMemorySpanExporter, provider: TracerProvider, manager: AsyncLocalStorageContextManager;
 
   beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("paperclip-github-catalog-timing-");
-    db = createDb(temporary.connectionString, { maxConnections: 3 });
+    if (databaseUrl) await applyPendingMigrations(databaseUrl);
+    else temporary = await startEmbeddedPostgresTestDatabase("paperclip-github-catalog-timing-");
+    db = createDb(databaseUrl ?? temporary.connectionString, { maxConnections: 3 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   beforeEach(() => {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "01234567890123456789012345678901");
@@ -38,6 +42,7 @@ const support = await getEmbeddedPostgresTestSupport();
     vi.restoreAllMocks(); vi.unstubAllEnvs();
     trace.disable(); context.disable(); manager.disable();
     await provider.shutdown();
+    for (const id of ownedCompanies.splice(0)) { await db.delete(companyMemberships).where(eq(companyMemberships.companyId, id)); await db.delete(companySecrets).where(eq(companySecrets.companyId, id)); await db.delete(companies).where(eq(companies.id, id)); }
   });
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
@@ -47,6 +52,7 @@ const support = await getEmbeddedPostgresTestSupport();
   async function fixture() {
     const userId = `catalog-user-${randomUUID()}`;
     const [company] = await db.insert(companies).values({ name: "Catalog timing", issuePrefix: `GH${randomUUID().slice(0, 6)}` }).returning();
+    ownedCompanies.push(company.id);
     await db.insert(authUsers).values({ id: userId, name: "Catalog owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     const [application] = await db.insert(toolApplications).values({ companyId: company.id, name: "GitHub catalog", type: "mcp_http" }).returning();
@@ -65,7 +71,7 @@ const support = await getEmbeddedPostgresTestSupport();
       credentialSecretRefs: [{ configPath: "oauth.access_token", secretId: secret.id, versionSelector: "latest" }],
     }).returning();
     await syncConnectionCredentialBindings(db, connection);
-    const webhook = vi.fn(async () => trace.getTracer("catalog-fixture").startActiveSpan("fixture.webhook", async span => {
+    const webhook = vi.fn(async (_binding: { installationId: string; active: boolean }) => trace.getTracer("catalog-fixture").startActiveSpan("fixture.webhook", async span => {
       await Promise.resolve(); span.end();
     }));
     const connector = { setWebhookBinding: webhook } as unknown as PaperclipCloudConnector;
@@ -177,6 +183,52 @@ const support = await getEmbeddedPostgresTestSupport();
     const retryRead = exporter.getFinishedSpans().find(candidate => candidate.name === "connectors.github.grants"
       && candidate.parentSpanContext?.spanId === span("connectors.github.refresh").spanContext().spanId);
     expect(retryRead).toBeDefined();
+  });
+
+  it("re-registers webhook bindings from catalog reads and scheduled health only after access changes", async () => {
+    const f = await fixture();
+    const sweep = { actorType: "system" as const, actorId: "tool_health_sweep" };
+    const user = { actorType: "user" as const, actorId: f.userId };
+    await f.service.listGitHubRepositories(f.companyId, f.userId);
+    expect(f.webhook).toHaveBeenCalledTimes(1);
+    const [settled] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, f.grant.id));
+    expect(settled.providerTenant?.github?.bindingSync).toBeUndefined();
+
+    // Unchanged installations: repeated catalog reads and background health
+    // checks refresh the repository snapshot without contacting Cloud.
+    const result = await f.service.listGitHubRepositories(f.companyId, f.userId);
+    expect(result).toMatchObject({ connectionCount: 1, failedConnectionCount: 0, repositories: [{ id: "201" }] });
+    await f.service.checkHealth(f.connection.id, sweep);
+    expect(f.webhook).toHaveBeenCalledTimes(1);
+    const [refreshed] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, f.grant.id));
+    expect(refreshed.providerTenant?.github?.accessRevision).not.toBe(settled.providerTenant?.github?.accessRevision);
+    expect(refreshed.providerTenant?.github?.bindingSync).toBeUndefined();
+
+    // A person's health check still repairs every binding.
+    await f.service.checkHealth(f.connection.id, user);
+    expect(f.webhook).toHaveBeenCalledTimes(2);
+
+    // Saved binding debt is still paid by the next catalog read.
+    await db.update(connectionGrants).set({
+      providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github,bindingSync}', ${JSON.stringify({ id: randomUUID(), removeInstallationIds: [] })}::jsonb)`,
+    }).where(eq(connectionGrants.id, f.grant.id));
+    await f.service.listGitHubRepositories(f.companyId, f.userId);
+    expect(f.webhook).toHaveBeenCalledTimes(3);
+
+    // A new installation registers every current installation; a removed one is deactivated.
+    const request = f.fetchMock.getMockImplementation()!;
+    f.fetchMock.mockImplementation(async (...args) => {
+      const path = new URL(String(args[0])).pathname;
+      if (path === "/user/installations") return Response.json({ installations: [{ id: 102, repository_selection: "selected", account: { login: "private-fixture-org" } }] });
+      if (path === "/user/installations/102/repositories") return Response.json({ repositories: [{ id: 202, full_name: "private-fixture-org/other", private: true }] });
+      return request(...args);
+    });
+    f.webhook.mockClear();
+    await f.service.listGitHubRepositories(f.companyId, f.userId);
+    expect(f.webhook.mock.calls.map(([binding]) => [binding.installationId, binding.active])).toEqual([["102", true], ["101", false]]);
+    const [moved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, f.grant.id));
+    expect(moved.providerTenant?.github).toMatchObject({ installationIds: ["102"] });
+    expect(moved.providerTenant?.github?.bindingSync).toBeUndefined();
   });
 
   it("keeps the same catalog outputs with endpoint disabled and emits no owned-run spans outside an attempt", async () => {
