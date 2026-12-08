@@ -4158,6 +4158,33 @@ export function recoveryService(
     });
   }
 
+  async function resolveLegacyDispositionSourceRun(
+    companyId: string,
+    agentId: string,
+    issueId: string,
+    episodeId: string,
+    sourceRunId: string,
+  ) {
+    const visited = new Set<string>();
+    let currentRunId: string | null = sourceRunId;
+    for (let depth = 0; currentRunId && depth < 16; depth += 1) {
+      if (visited.has(currentRunId)) return null;
+      visited.add(currentRunId);
+      const [candidate] = await db.select(recoveryRunFields).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.companyId, companyId),
+      )).limit(1);
+      if (!candidate || candidate.agentId !== agentId ||
+        legacyDispositionEpisode(candidate).id !== episodeId) return null;
+      const candidateContext = parseObject(candidate.contextSnapshot);
+      const candidateIssueId = readNonEmptyString(candidateContext.issueId) ??
+        readNonEmptyString(candidateContext.taskId);
+      if (candidateIssueId !== issueId) return null;
+      const previousSourceRunId = readNonEmptyString(candidateContext.dispositionRepairSourceRunId);
+      if (!previousSourceRunId) return candidate;
+      currentRunId = previousSourceRunId;
+    }
+    return null;
+  }
   async function legacyRepairDispatchBlock(runId: string): Promise<string | null> {
     const [run] = await db.select(recoveryRunFields).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
     const context = parseObject(run?.contextSnapshot);
@@ -4169,8 +4196,10 @@ export function recoveryService(
     const sourceId = readNonEmptyString(context.dispositionRepairSourceRunId) ?? readNonEmptyString(context.retryOfRunId);
     const issueId = readNonEmptyString(context.issueId);
     if (!sourceId || !issueId || episode.attempt < 1 || episode.attempt > episode.maxAttempts) return "invalid_repair_binding";
-    const [source] = await db.select(recoveryRunFields).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, sourceId), eq(heartbeatRuns.companyId, run.companyId))).limit(1);
-    if (!source || source.agentId !== run.agentId || legacyDispositionEpisode(source).id !== episode.id) return "invalid_repair_source";
+    const source = await resolveLegacyDispositionSourceRun(
+      run.companyId, run.agentId, issueId, episode.id, sourceId,
+    );
+    if (!source) return "invalid_repair_source";
     const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).limit(1);
     if (!issue) return "missing_issue";
     if (await hasUserCommentAfterRun(db, { companyId: run.companyId, issueId, sourceRunId: source.id }))
@@ -4219,8 +4248,12 @@ export function recoveryService(
     if (episode && latestRun) {
       const sourceRunId =
         readNonEmptyString(parseObject(latestRun.contextSnapshot).dispositionRepairSourceRunId) ?? latestRun.id;
-      if (await hasUserCommentAfterRun(db, { companyId: current.companyId, issueId: current.id, sourceRunId }))
-        return "skipped";
+      const sourceRun = await resolveLegacyDispositionSourceRun(
+        current.companyId, latestRun.agentId, current.id, episode.id, sourceRunId,
+      );
+      if (!sourceRun || await hasUserCommentAfterRun(db, {
+        companyId: current.companyId, issueId: current.id, sourceRunId: sourceRun.id,
+      })) return "skipped";
     }
     const dependencyWait = episode ? null : await resolveContinuationWaitingOnReview(current);
     if (dependencyWait) {

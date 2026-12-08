@@ -344,7 +344,53 @@ describe("legacy continuation persisted authority", () => {
 
     expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBe("newer_user_comment");
     expect((await f.actions())[0]).toMatchObject({ attemptCount: 1 });
-  });  it("rechecks a newly pending approval at dispatch without spending another attempt", async () => {
+  });  it("blocks a previous-release queued repair when a comment arrived during the preceding repair", async () => {
+    const f = await fixture();
+    const sourceFinishedAt = new Date(Date.now() - 60_000);
+    await db.update(heartbeatRuns).set({ finishedAt: sourceFinishedAt }).where(eq(heartbeatRuns.id, f.runId));
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const first = (await f.runs()).find(run => run.id !== f.runId)!;
+
+    await db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      authorType: "user",
+      authorUserId: "fixture-user",
+      body: "Change Blue to Green.",
+      createdAt: new Date(sourceFinishedAt.getTime() + 30_000),
+    });
+    await f.finish(first);
+
+    const firstContext = first.contextSnapshot as Record<string, unknown>;
+    const firstEpisode = firstContext.legacyDispositionEpisode as Record<string, unknown>;
+    const [wakeup] = await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId,
+      agentId: f.agentId,
+      source: "automation",
+      reason: "issue_disposition_repair",
+      payload: { issueId: f.issueId },
+      idempotencyKey: `previous-release-repair:${randomUUID()}`,
+      status: "queued",
+    }).returning();
+    const [second] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId,
+      agentId: f.agentId,
+      invocationSource: "automation",
+      status: "queued",
+      runtimeMode: "legacy",
+      wakeupRequestId: wakeup.id,
+      contextSnapshot: {
+        issueId: f.issueId,
+        legacyDispositionEpisode: { ...firstEpisode, attempt: 2 },
+        dispositionRepairAttempt: 2,
+        dispositionRepairSourceRunId: first.id,
+      },
+    }).returning();
+    await db.update(agentWakeupRequests).set({ runId: second.id }).where(eq(agentWakeupRequests.id, wakeup.id));
+
+    expect(await f.createRecovery().legacyRepairDispatchBlock(second.id)).toBe("newer_user_comment");
+  });
+  it("rechecks a newly pending approval at dispatch without spending another attempt", async () => {
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
