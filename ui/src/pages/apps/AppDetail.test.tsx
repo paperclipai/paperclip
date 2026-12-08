@@ -261,7 +261,7 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
 
     expect(setBreadcrumbsMock).toHaveBeenLastCalledWith([
       { label: "Plugins", href: "/apps" },
-      { label: "PostHog", href: "/apps/plugin/posthog" },
+      { label: "PostHog", href: "/apps/plugin/gallery%3Aposthog" },
       { label: "Dotta’s PostHog" },
     ]);
   });

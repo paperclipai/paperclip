@@ -4,13 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { APP_STORE_DEFINITIONS, getConnectableAppDefinition, type ToolConnection } from "@paperclipai/shared";
+import { APP_STORE_DEFINITIONS, appearanceForPalette, getConnectableAppDefinition, type ToolConnection } from "@paperclipai/shared";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
+import { agentsApi } from "@/api/agents";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Browse } from "./Browse";
-import { chatPluginSlug } from "./chat/chat-plugin";
+import { chatPluginDefinition } from "./chat/chat-plugin";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -20,6 +21,7 @@ const fixtures = vi.hoisted(() => ({
   chatEnabled: false,
   fullGallery: false,
   tailscaleConnections: { canManage: false, data: [] },
+  connectorEnabled: () => true,
 }));
 
 vi.mock("./chat/chat-plugin", { spy: true });
@@ -45,7 +47,7 @@ vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
 }));
 
 vi.mock("@/hooks/useConnectorAvailability", () => ({
-  useConnectorAvailability: () => ({ enabled: () => true }),
+  useConnectorAvailability: () => ({ enabled: fixtures.connectorEnabled }),
 }));
 
 vi.mock("@/api/companies-query", () => ({
@@ -200,9 +202,12 @@ describe("Browse aggregator connect dialog navigation", () => {
     }));
 
     const activeCount = fixtures.chatEndpoints.length - 1;
+    type ListedAgent = Awaited<ReturnType<typeof agentsApi.list>>[number];
+    let resolveAgents!: (agents: ListedAgent[]) => void;
+    vi.mocked(agentsApi.list).mockReturnValueOnce(new Promise((resolve) => { resolveAgents = resolve; }));
     let lookups = 0;
-    const { chatPluginSlug: original } = await vi.importActual<typeof import("./chat/chat-plugin")>("./chat/chat-plugin");
-    vi.mocked(chatPluginSlug).mockImplementation((provider) => {
+    const { chatPluginDefinition: original } = await vi.importActual<typeof import("./chat/chat-plugin")>("./chat/chat-plugin");
+    vi.mocked(chatPluginDefinition).mockImplementation((provider) => {
       if (++lookups > activeCount) throw new Error("Chat plugin grouping repeated a lookup");
       return original(provider);
     });
@@ -217,20 +222,58 @@ describe("Browse aggregator connect dialog navigation", () => {
       expect(accountButtons[0]?.textContent).toBe("Connector agent 2 · Code review bot");
       expect(findButton("Connector agent 1 · Chat", host)).toBeUndefined();
     });
+    await act(async () => {
+      resolveAgents([{
+        id: "agent-2",
+        appearance: appearanceForPalette("deep-tide"),
+      } as ListedAgent]);
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[aria-label="Connector agent 2 avatar"] img')?.getAttribute("src")).toContain("/deep-tide/");
+    });
     expect(lookups).toBe(activeCount);
   });
 
+  it("keeps a saved chat endpoint accessible when its provider has no catalog entry", async () => {
+    fixtures.chatEnabled = true;
+    fixtures.chatEndpoints = [{
+      id: "endpoint-1",
+      companyId: "company-1",
+      provider: "new-provider" as ChatEndpoint["provider"],
+      assignedAgentId: "agent-1",
+      assignedAgentName: "Saved agent",
+      allowUnlinkedPeople: false,
+      status: "active",
+      setup: { step: "complete" },
+    }];
+
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Anew-provider");
+
+    await vi.waitFor(() => expect(findButton("Saved agent · Chat", host)).toBeDefined());
+  });
+
   it.each([
-    ["agentmail", "AgentMail"],
-    ["github-code-review-bot", "GitHub Code Review Bot"],
-  ])("opens the %s gallery link when the connector is supplied by the native catalog", async (slug, name) => {
-    await renderBrowseAt(`/PAP/apps/plugin/gallery%3A${slug}`);
+    ["gallery%3Aagentmail", "AgentMail"],
+    ["gallery%3Agithub-code-review-bot", "GitHub Code Review Bot"],
+    ["native-chat%3Aagentmail", "AgentMail"],
+  ])("opens %s when the connector is supplied by the native catalog", async (key, name) => {
+    const href = `/PAP/apps/plugin/${key}`;
+    await renderBrowseAt(href);
 
     await vi.waitFor(() => {
       expect(host.querySelector("header")?.textContent).toContain(name);
       expect(host.querySelector("header")?.textContent).toContain("Connector ·");
     });
-    expect(window.location.pathname).toBe(`/PAP/apps/plugin/gallery%3A${slug}`);
+    expect(window.location.pathname).toBe(href);
+  });
+
+  it("opens Slack from a gallery link when Cloud offers managed sign-in", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Aslack");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain("Slack");
+      expect(findButton("Connect Slack", host)).toBeDefined();
+    });
   });
 
   it("navigates to Composio setup when clicking Composio from Plugins -> Slack -> Connect with no saved Composio gateway", async () => {

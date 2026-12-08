@@ -22,6 +22,7 @@ import {
 import { connectionAddress } from "./AppDetail";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { appApplicationTabHref, appTabHref, appTabLabel, isAppTabKey, type AppTabKey } from "./app-tabs";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 
 export function AppNotConnected() {
   const { applicationId = "", tab } = useParams<{ applicationId: string; tab?: string }>();
@@ -88,7 +89,7 @@ export function AppNotConnected() {
   }, [appSourceSlug, application?.name, galleryQuery.data]);
   const pluginName = logoEntry ? appDefinitionName(logoEntry) : application?.name;
   const pluginKey = logoEntry
-    ? `gallery:${appDefinitionSlug(logoEntry)}`
+    ? appGalleryPluginKey(appDefinitionSlug(logoEntry))
     : application?.status === "archived" ? null : `application:${applicationId}`;
   useEffect(() => {
     if (!activeTab || !pluginName) return;
@@ -96,7 +97,7 @@ export function AppNotConnected() {
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
       ...(pluginKey
-        ? [{ label: pluginName, href: `/apps/plugin/${encodeURIComponent(pluginKey)}` }, { label: tabLabel }]
+        ? [{ label: pluginName, href: appPluginHref(pluginKey) }, { label: tabLabel }]
         : [{ label: `${pluginName} ${tabLabel}` }]),
     ]);
     return () => setBreadcrumbs([]);

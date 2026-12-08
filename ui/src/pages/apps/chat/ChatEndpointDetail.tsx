@@ -5,7 +5,7 @@ import { SpekoPhoneCallback } from "@/components/voice/SpekoPhoneCallback";
 import { deriveInitials } from "@/components/Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
-import { getAppStoreDefinition, resolveAgentAppearance } from "@paperclipai/shared";
+import { resolveAgentAppearance } from "@paperclipai/shared";
 import { SlackTestMessageButton } from "./SlackTestMessageButton";
 import { slackConversationUrl } from "./slack/conversation-url";
 import { useAccountIdentity } from "@/api/companies-query";
@@ -74,7 +74,8 @@ import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/route
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { chatPluginSlug } from "./chat-plugin";
+import { appGalleryPluginKey, appPluginHref } from "../app-plugin-routes";
+import { chatPluginDefinition } from "./chat-plugin";
 
 const tabs = ["settings", "access", "reviews", "conversations", "activity"] as const;
 type ChatTab = (typeof tabs)[number];
@@ -288,13 +289,14 @@ export function ChatEndpointDetail() {
 
   useEffect(() => {
     if (!endpoint || !activeTab) return;
-    const slug = chatPluginSlug(endpoint.provider);
-    const pluginName = getAppStoreDefinition(slug)?.name ?? providerNames[endpoint.provider];
+    const definition = chatPluginDefinition(endpoint.provider);
+    const slug = definition?.slug ?? endpoint.provider;
+    const pluginName = definition?.name ?? providerNames[endpoint.provider] ?? slug;
     const tabLabel = activeTab[0].toUpperCase() + activeTab.slice(1);
     const label = `${endpointName} ${tabLabel}`;
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
-      { label: pluginName, href: `/apps/plugin/${encodeURIComponent(`gallery:${slug}`)}` },
+      { label: pluginName, href: appPluginHref(appGalleryPluginKey(slug)) },
       ...(reviewId
         ? [{ label, href: `/apps/chat/${endpoint.id}/reviews` }, { label: "Review" }]
         : [{ label }]),
