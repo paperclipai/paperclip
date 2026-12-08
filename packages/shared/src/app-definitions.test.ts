@@ -1904,7 +1904,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(oauth).toMatchObject({
       transport: "mcp_remote",
       auth: "oauth",
-      ownershipModes: ["dcr", "customer"],
+      ownershipModes: ["dcr"],
       capabilityProfile: {
         key: "write",
         label: "Read, draft, and schedule",

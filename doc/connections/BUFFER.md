@@ -15,8 +15,10 @@ Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
 (Streamable HTTP) with two methods:
 
 - `mcp-oauth` (default): browser sign-in through Buffer's dynamic client
-  registration (`https://auth.buffer.com/reg`) with PKCE `S256`, or a
-  customer-registered Buffer App Client under **Advanced**.
+  registration (`https://auth.buffer.com/reg`) with PKCE `S256`. Manually
+  registered third-party Buffer App Clients are intentionally not offered on
+  this method because Buffer's `post-metrics.html` notes custom OAuth apps
+  cannot request `insightsRead` and require HTTPS redirect URIs.
 - `mcp-api-key`: a personal Buffer API key created in **Settings → API**
   (`https://publish.buffer.com/settings/api`), sent in the
   `Authorization: Bearer <key>` header. Works without OAuth app registration

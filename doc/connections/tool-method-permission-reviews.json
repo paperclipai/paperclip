@@ -3155,7 +3155,7 @@
       ],
       "reviewedAt": "2026-12-08",
       "liveProof": "2026-12-08: DCR OAuth completed in isolated local instance (http://localhost:3101/api/tools/oauth/callback), discovering 24 live MCP tools. Verified 8 live reads (get_account, list_channels, list_posts, list_ideas, list_idea_groups, list_post_templates, list_tags, get_aggregated_post_metrics confirming insights:read via DCR), temporary Ask-first park check, disposable create_post_template/get_post_template/delete_post_template and create_tag/delete_tag write+cleanup cycles, run-scoped agent gateway delivery (24 tools + standing instructions snapshot), fail-closed denials (cross-company, ungranted agent, quarantined tool, disabled connection, revoked grant), catalog refresh, forced live rotating refresh-token rotation + subsequent get_account read, and 0 secret leaks across 4 live token canaries in connection/grants/catalog/activity/server logs.",
-      "evidenceLimit": "Live DCR OAuth proof ran on a test Buffer account with zero connected social channels, so disposable write+cleanup exercised post templates and tags rather than create_post/delete_post. Customer-owned OAuth app registration and mcp-api-key live proof remain untested."
+      "evidenceLimit": "Live DCR OAuth proof ran on a test Buffer account with zero connected social channels, so disposable write+cleanup exercised post templates and tags rather than create_post/delete_post. Customer-owned OAuth apps are intentionally not offered on mcp-oauth (Buffer docs note custom OAuth apps cannot request insightsRead); mcp-api-key live proof remains untested."
     },
     {
       "app": "buffer",
