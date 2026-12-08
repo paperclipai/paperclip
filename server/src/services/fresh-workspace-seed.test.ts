@@ -1,5 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -45,5 +45,40 @@ describe("materializeFreshWorkspaceSeed", () => {
 
     expect(await git(destination, "rev-parse", "HEAD")).toBe(remoteCommit);
     expect(await readFile(path.join(destination, "file.txt"), "utf8")).toBe("two\n");
+  });
+
+  it("seeds the same folder when the source is a subdirectory of a repository", async () => {
+    scratch = await mkdtemp(path.join(os.tmpdir(), "fresh-seed-"));
+    vi.stubEnv("PAPERCLIP_HOME", path.join(scratch, "home"));
+    const repo = path.join(scratch, "repo");
+    const subdirectory = path.join(repo, "org", "output");
+    await execFile("git", ["init", "--initial-branch=main", repo]);
+    await mkdir(subdirectory, { recursive: true });
+    await writeFile(path.join(subdirectory, "file.txt"), "one\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-m", "one");
+    const input = { companyId: "company-1", issueId: "issue-1", runId: "run-1", sourceCwd: subdirectory };
+
+    const destination = await materializeFreshWorkspaceSeed(input);
+
+    expect(destination.endsWith(path.join("workspace", "org", "output"))).toBe(true);
+    expect(await readFile(path.join(destination, "file.txt"), "utf8")).toBe("one\n");
+    expect(await materializeFreshWorkspaceSeed(input)).toBe(destination);
+  });
+
+  it("creates an empty folder for a subdirectory that has no committed files", async () => {
+    scratch = await mkdtemp(path.join(os.tmpdir(), "fresh-seed-"));
+    vi.stubEnv("PAPERCLIP_HOME", path.join(scratch, "home"));
+    const repo = path.join(scratch, "repo");
+    const subdirectory = path.join(repo, "output");
+    await execFile("git", ["init", "--initial-branch=main", repo]);
+    await git(repo, "commit", "--allow-empty", "-m", "one");
+    await mkdir(subdirectory);
+
+    const destination = await materializeFreshWorkspaceSeed({
+      companyId: "company-1", issueId: "issue-1", runId: "run-1", sourceCwd: subdirectory,
+    });
+
+    expect(await readdir(destination)).toEqual([]);
   });
 });
