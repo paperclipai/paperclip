@@ -15,7 +15,7 @@ import { selectPriorityCandidatePage } from "../services/issue-updated-candidate
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
 import { parseTaskSearch } from "../services/task-search.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 // The Mine list ranks candidates from the participation UNION
@@ -1147,6 +1147,177 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         `taskCountNodes: ${JSON.stringify(taskCountNodes)}`,
       ).toBe(true);
       expect(taskCountNodes.some((n) => n.type === "Seq Scan" && n.relation === "issues")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("matches the touched scan across the 300-3000 bounded-cutoff branch and prunes company scans when the gate is false", async () => {
+    const companyId = randomUUID();
+    const userId = `bounded-${randomUUID()}`;
+    const otherUserId = `bounded-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Bounded Cutoff Mine",
+      issuePrefix: `B${companyId.slice(0, 6).toUpperCase()}`,
+    });
+
+    // Seed 430 participating issues so `seed_top` takes 100 (`limit = 100`, `t_cutoff` set)
+    // and `remaining_eligible` has 330 rows — squarely inside the (300, 3000] bounded-cutoff window.
+    const issueRows = Array.from({ length: 430 }, (_, index) => ({
+      id: randomUUID(),
+      companyId,
+      title: `bounded-${index}`,
+      status: index % 5 === 0 ? "done" : "in_progress",
+      createdByUserId: userId,
+      createdAt: at(0),
+      updatedAt: at(100 + index),
+    }));
+    await ctx.db.insert(issues).values(issueRows);
+
+    // Some old issues in `remaining_eligible` receive comments or canonical activity logs
+    // AFTER `t_cutoff` (around at(430)), so they must jump into the top 100 with exact
+    // canonical timestamps and unread/touched values.
+    const boostedByComment = [issueRows[0]!, issueRows[5]!, issueRows[12]!];
+    const boostedByLog = [issueRows[2]!, issueRows[9]!, issueRows[18]!];
+    const boostedByBoth = issueRows[3]!;
+    const belowCutoffOnly = issueRows[25]!;
+    const archivedReactivated = issueRows[30]!;
+    const archivedQuiet = issueRows[420]!;
+
+    await ctx.db.insert(issueInboxArchives).values([
+      { companyId, issueId: archivedReactivated.id, userId, archivedAt: at(500) },
+      { companyId, issueId: archivedQuiet.id, userId, archivedAt: at(900) },
+    ]);
+    await ctx.db.insert(issueComments).values([
+      ...boostedByComment.map((issue, idx) => ({
+        companyId,
+        issueId: issue.id,
+        authorUserId: otherUserId,
+        body: `recent comment ${idx}`,
+        createdAt: at(700 + idx * 5),
+      })),
+      {
+        companyId,
+        issueId: boostedByBoth.id,
+        authorUserId: otherUserId,
+        body: "recent comment on both",
+        createdAt: at(750),
+      },
+      {
+        companyId,
+        issueId: belowCutoffOnly.id,
+        authorUserId: otherUserId,
+        body: "old comment before cutoff",
+        createdAt: at(150),
+      },
+      {
+        companyId,
+        issueId: archivedReactivated.id,
+        authorUserId: otherUserId,
+        body: "reactivates archived remaining issue",
+        createdAt: at(760),
+      },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      ...boostedByLog.map((issue, idx) => ({
+        companyId,
+        entityType: "issue",
+        entityId: issue.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.updated",
+        createdAt: at(720 + idx * 5),
+      })),
+      {
+        companyId,
+        entityType: "issue",
+        entityId: boostedByBoth.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.updated",
+        createdAt: at(755),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: belowCutoffOnly.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.read_marked",
+        createdAt: at(800),
+      },
+    ]);
+    await ctx.db.insert(issueReadStates).values([
+      { companyId, issueId: boostedByComment[0]!.id, userId, lastReadAt: at(650) },
+      { companyId, issueId: boostedByBoth.id, userId, lastReadAt: at(752) },
+    ]);
+
+    const filters = await mineFilters(userId, { limit: 100 });
+    const topIds = await compare(companyId, filters);
+    expect(topIds).toHaveLength(100);
+    for (const issue of [...boostedByComment, ...boostedByLog, boostedByBoth, archivedReactivated]) {
+      expect(topIds).toContain(issue.id);
+    }
+    expect(topIds).not.toContain(archivedQuiet.id);
+    expect(topIds).not.toContain(belowCutoffOnly.id);
+
+    // Offset page also matches the untouched scan identically.
+    await compare(companyId, await mineFilters(userId, { offset: 20, limit: 50 }));
+
+    // Verify with EXPLAIN (ANALYZE) that:
+    // 1. In the (300, 3000] branch, `recent_company_comments` & `recent_company_logs` execute.
+    // 2. When `remaining_eligible <= 300` (false gate), PostgreSQL prunes both company-wide scans.
+    const findSubplan = (node: Record<string, unknown>, name: string): Record<string, unknown> | null => {
+      if (node["Subplan Name"] === name) return node;
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) {
+          const found = findSubplan(child as Record<string, unknown>, name);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const maxRelationScanLoops = (node: Record<string, unknown>): number => {
+      let max = typeof node["Relation Name"] === "string" ? Number(node["Actual Loops"] ?? 0) : 0;
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) {
+          max = Math.max(max, maxRelationScanLoops(child as Record<string, unknown>));
+        }
+      }
+      return max;
+    };
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const issuesSvc = issueService(planDb);
+      const activeRun = await captureClientQueries(planDb, () =>
+        issuesSvc.list(companyId, { ...filters, touchedCandidates: "participation" }),
+      );
+      const activeQuery = activeRun.queries.find((q) => q.query.includes("recent_company_comments AS MATERIALIZED"));
+      expect(activeQuery).toBeDefined();
+      const activeTree = await explainGenericPlanTree(planDb, activeQuery!);
+      const activeCommentsCte = findSubplan(activeTree, "CTE recent_company_comments");
+      const activeLogsCte = findSubplan(activeTree, "CTE recent_company_logs");
+      expect(activeCommentsCte).not.toBeNull();
+      expect(activeLogsCte).not.toBeNull();
+      expect(Number(activeCommentsCte!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+      expect(Number(activeLogsCte!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+
+      // False-gate case: limit = 200 leaves only ~230 remaining_eligible (<= 300),
+      // so One-Time Filter must prune the underlying table/index scans (`Actual Loops === 0`).
+      const prunedRun = await captureClientQueries(planDb, () =>
+        issuesSvc.list(companyId, { ...filters, limit: 200, touchedCandidates: "participation" }),
+      );
+      const prunedQuery = prunedRun.queries.find((q) => q.query.includes("recent_company_comments AS MATERIALIZED"));
+      expect(prunedQuery).toBeDefined();
+      const prunedTree = await explainGenericPlanTree(planDb, prunedQuery!);
+      const prunedCommentsCte = findSubplan(prunedTree, "CTE recent_company_comments");
+      const prunedLogsCte = findSubplan(prunedTree, "CTE recent_company_logs");
+      expect(prunedCommentsCte).not.toBeNull();
+      expect(prunedLogsCte).not.toBeNull();
+      expect(maxRelationScanLoops(prunedCommentsCte!)).toBe(0);
+      expect(maxRelationScanLoops(prunedLogsCte!)).toBe(0);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

@@ -1,5 +1,7 @@
 import { useContext } from "react";
-import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
+import { QueryClient, QueryClientContext } from "@tanstack/react-query";
+import type { BoardBootstrapSession, WorkspacePreference } from "@paperclipai/shared";
+import { useBootstrapQuery } from "@/api/bootstrap-query";
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { useResolvedViewerId } from "./useResolvedViewerId";
 import { workspacePreferencesApi } from "@/api/workspacePreferences";
@@ -13,11 +15,23 @@ export function useCoordinatorWorkspaceEnabled() {
   const client = contextClient ?? getDetachedClient();
   const viewer = useResolvedViewerId({ client, enabled: contextClient != null });
   const { userId } = viewer;
-  const preference = useQuery({
+  const sessionState = contextClient ? client.getQueryState<BoardBootstrapSession | null>(queryKeys.auth.session) : undefined;
+  const sessionBootstrap = sessionState?.status === "success" ? sessionState.data?.boardBootstrap : undefined;
+  const bootstrapPreference: WorkspacePreference | undefined =
+    userId &&
+    sessionBootstrap?.userId === userId &&
+    sessionBootstrap.workspacePreference?.userId === userId
+      ? sessionBootstrap.workspacePreference
+      : undefined;
+  const bootstrapUpdatedAt = sessionState?.dataUpdatedAt ?? 0;
+  const preference = useBootstrapQuery({
     queryKey: queryKeys.workspacePreferences.mine(userId),
     queryFn: () => workspacePreferencesApi.get(),
     enabled: contextClient != null && !!userId,
-  }, client);
+  }, contextClient && sessionBootstrap && bootstrapPreference
+    ? { identity: sessionBootstrap, data: bootstrapPreference, updatedAt: bootstrapUpdatedAt }
+    : undefined, client);
+  const preferenceLoaded = preference.isSuccess || preference.isFetched;
   const mutation = useAccountBoundMutation({
     mutationFn: async ({ companyId, enabled, owner }: { companyId: string; enabled: boolean; owner: string }) => {
       const result = await workspacePreferencesApi.update(companyId, { coordinatorWorkspaceEnabled: enabled });
@@ -30,10 +44,10 @@ export function useCoordinatorWorkspaceEnabled() {
     },
   }, client);
   const classicWorkspaceEnabled = !!userId && preference.isSuccess
-    && preference.data.userId === userId && preference.data.coordinatorWorkspaceEnabled === false;
+    && preference.data?.userId === userId && preference.data.coordinatorWorkspaceEnabled === false;
   return {
     enabled: !!contextClient && !classicWorkspaceEnabled,
-    loaded: !contextClient || (viewer.loaded && (!userId || preference.isFetched)),
+    loaded: !contextClient || (viewer.loaded && (!userId || preferenceLoaded)),
     userId,
     error: viewer.error ?? preference.error
       ?? (mutation.variables?.owner === userId ? mutation.error : null),

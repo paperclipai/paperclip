@@ -1,6 +1,9 @@
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { selectParticipationCandidates } from "./issue-participation-candidates.js";
+import {
+  selectParticipationCandidates,
+  type ParticipationCandidateArchiveRow,
+} from "./issue-participation-candidates.js";
 import { selectSearchCandidatePage } from "./issue-search-candidates.js";
 import {
   selectPriorityCandidatePage,
@@ -16,8 +19,10 @@ export type IssueListCandidateLastActivity = {
 
 export type IssueListCandidateSelection = {
   ids: string[];
+  parentIdByIssueId?: Map<string, string | null>;
   lastActivityByIssueId: Map<string, IssueListCandidateLastActivity> | null;
   archivedIssueIds?: string[] | null;
+  archiveRowsByIssueId?: Map<string, ParticipationCandidateArchiveRow> | null;
 };
 
 const MAX_TWO_PHASE_WINDOW = 5000;

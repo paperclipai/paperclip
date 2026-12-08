@@ -4649,6 +4649,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
+  tags: ["issues"],
+  summary: "Get the board user's initial Mine inbox by company issue prefix",
+  description: "Board-only presentation read equivalent to GET /api/companies/{companyId}/inbox/mine, resolving the company by its URL issuePrefix so cold browser loads can start the Mine snapshot in parallel with JS and session bootstrap. Returns 404 when the prefix does not match an accessible company.",
+  request: { params: z.object({ companyPrefix: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/inbox/mine",
   tags: ["issues"],
   summary: "Get the board user's initial Mine inbox and required task context",

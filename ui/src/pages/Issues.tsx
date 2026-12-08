@@ -161,7 +161,7 @@ function StreamlinedTasks() {
   }, [navigate]);
 
   const prefetchView = useCallback((next: TaskViewKey) => {
-    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId);
+    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId, undefined, { includeAuxiliary: true });
   }, [queryClient, selectedCompanyId]);
 
   const viewsMenu = (
