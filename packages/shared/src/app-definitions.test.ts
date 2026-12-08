@@ -954,7 +954,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(96);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1840,6 +1840,120 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(recommendedDefaultsForApp(okara!, "mcp-oauth")).toEqual({
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
+    });
+  });
+
+  it("registers Buffer with OAuth + API key methods, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
+    const buffer = getConnectableAppDefinition("buffer");
+    expect(buffer).toBeDefined();
+    expect(buffer!.name).toBe("Buffer");
+    expect(buffer!.branding).toEqual({
+      logoUrl: "/brands/apps/buffer.svg",
+      darkLogoUrl: "/brands/apps/buffer-dark.svg",
+    });
+    expect(buffer!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(buffer!.docsUrl).toBe("https://developers.buffer.com/guides/integrations/mcp.html");
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "buffer")).toBe(true);
+    expect(buffer!.agentInstructions).toMatchObject({
+      id: "buffer-default-v1",
+      version: 1,
+    });
+    expect(buffer!.agentInstructions!.text).toContain("get_account");
+    expect(buffer!.agentInstructions!.text).toContain("saveToDraft");
+    expect(buffer!.reviewedTools).toMatchObject({
+      sourceUrl: "https://developers.buffer.com/guides/integrations/mcp.html",
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    expect(buffer!.reviewedTools?.read).toEqual(
+      expect.arrayContaining([
+        "get_account",
+        "list_channels",
+        "get_channel",
+        "list_posts",
+        "get_post",
+        "get_aggregated_post_metrics",
+        "list_ideas",
+        "list_idea_groups",
+        "list_post_templates",
+        "get_post_template",
+        "list_tags",
+        "get_tag",
+        "list_assets",
+      ]),
+    );
+    expect(buffer!.reviewedTools?.write).toEqual(
+      expect.arrayContaining([
+        "create_post",
+        "edit_post",
+        "create_idea",
+        "create_post_template",
+        "update_post_template",
+        "create_tag",
+        "update_tag",
+        "upload_asset",
+      ]),
+    );
+    expect(buffer!.reviewedTools?.destructive).toEqual(
+      expect.arrayContaining(["delete_post", "delete_post_template", "delete_tag"]),
+    );
+    expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
+    expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
+
+    const oauth = buffer!.methods.find((method) => method.key === "mcp-oauth");
+    expect(oauth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
+      defaults: {
+        serverUrl: "https://mcp.buffer.com/mcp",
+        scopesHint: [
+          "account:read",
+          "posts:read",
+          "posts:write",
+          "ideas:read",
+          "ideas:write",
+          "insights:read",
+          "offline_access",
+        ],
+        oauthAuthorizationParams: { prompt: "consent" },
+      },
+      riskTier: "S4",
+    });
+    expect(oauth!.defaults?.scopesHint).not.toContain("account:write");
+    expect(oauth!.defaults?.scopesHint).not.toContain("channels:write");
+    expect(recommendedDefaultsForApp(buffer!, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+
+    const apiKey = buffer!.methods.find((method) => method.key === "mcp-api-key");
+    expect(apiKey).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      ownershipModes: ["customer"],
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
+      defaults: { serverUrl: "https://mcp.buffer.com/mcp" },
+      keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+      riskTier: "S4",
+    });
+    expect(apiKey!.credentialFields).toEqual([
+      expect.objectContaining({
+        key: "authorization",
+        placeholder: "Paste your Buffer API key",
+        secret: true,
+      }),
+    ]);
+    expect(recommendedDefaultsForApp(buffer!, "mcp-api-key")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
     });
   });
 });

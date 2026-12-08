@@ -462,7 +462,8 @@
   /* Synthetic thread playback cadence; no provider or runtime is involved. */
   --motion-sandbox-stream-tick: 40ms;
   --motion-sandbox-word-tick: 60ms;
-  --motion-conversation-word-fade: 320ms;
+  --motion-conversation-word-fade: 400ms;
+  --motion-conversation-word-stagger: 45ms;
   --conversation-word-start-opacity: 0.08;
   --motion-conversation-tool-shimmer: 2.5s;
   --motion-sandbox-playback-step: 4s;
@@ -4531,13 +4532,13 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
 [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] {
   animation: conversation-word-in var(--motion-conversation-handoff-fade) var(--motion-ease-out) both;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .conversation-stream-word {
-  animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-out) both;
+.conversation-stream-word {
+  animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-in-out) both;
 }
 @media (prefers-reduced-motion: reduce) {
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
-  html:has(.design-proposal-theme) [data-conversation-typography] .conversation-stream-word { animation: none; }
+  .conversation-stream-word { animation: none; }
   html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
     animation: none;
     background-image: none;

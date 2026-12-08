@@ -66,6 +66,20 @@ establish list order, then enriches only visible rows in batches of at most 50.
 
 Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
 
+## Mine Inbox Snapshot
+
+```
+GET /api/companies/{companyId}/inbox/mine
+GET /api/companies/by-prefix/{companyPrefix}/inbox/mine
+```
+
+Returns the signed-in board user's composite Mine inbox snapshot in a single response (`issues`, `contextIssues`, `failureRuns`, `failureIssueIds`, `companyId`, `userId`, plus optional `failureError` / `contextError` when a non-critical source read fails).
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Unauthenticated callers receive `401`; agent API keys receive `403`.
+- **Query parameters**: Neither endpoint accepts query parameters. Passing any query parameter returns `400` (`"The Mine snapshot does not accept query parameters"`).
+- **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
+- **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`

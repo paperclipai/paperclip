@@ -52,6 +52,8 @@ recent choices take precedence over the primary; Chat similarly reopens a valid
 recent conversation before falling back to the primary. Opening Chat does not
 start execution. This preference does not change the org chart or permissions.
 
+In the first agent’s welcome chat, choosing **Interview me about my goals** starts a public professional lookup using the signup name and email. The agent asks the person to confirm or correct a plausible match. It asks about daily apps, a concrete goal, and what would make the result useful. The person can continue from their own description when a match is unavailable. They review the proposed task before Paperclip creates it.
+
 ### Agent Execution
 
 New agents, including the first agent hired during onboarding, default to no

@@ -21,8 +21,7 @@ import { StepHeader } from "./ConnectionSetupHeader";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { ConnectionInstructionsEditor } from "./ConnectionInstructions";
-import { connectionInstructionsConfig, defaultConnectionAgentInstructions, type ConnectionAgentInstructions } from "@paperclipai/shared";
+import { connectionInstructionsConfig } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
@@ -842,7 +841,6 @@ function StandardConnectionSetupFlow({
   const [curatedOAuthClientSecret, setCuratedOAuthClientSecret] = useState("");
   const [vercelConnector, setVercelConnector] = useState("");
   const [connectionMethodKey, setConnectionMethodKey] = useState(aiConnection && aiConnection.mode !== "responsible_user" ? `ai-${aiConnection.method}` : "");
-  const [instructionDraft, setInstructionDraft] = useState<{ slug: string; value: ConnectionAgentInstructions } | null>(null);
   const [configValues, setConfigValues] = useState<Record<string, string | boolean>>({});
   const [pluginSettings, setPluginSettings] = useState<Record<string, unknown>>({});
   const [googleSheetsLinks, setGoogleSheetsLinks] = useState("");
@@ -1582,15 +1580,6 @@ function StandardConnectionSetupFlow({
     }
   };
 
-  const instructionConnection = resumeConnection ?? reconnectConnection ?? resumableOAuthConnection;
-  const instructionTemplate = entry?.agentInstructions;
-  const instructionValue = entry && instructionTemplate
-    ? instructionDraft?.slug === entry.slug ? instructionDraft.value
-      : instructionConnection ? instructionConnection.agentInstructions ?? { ...defaultConnectionAgentInstructions(instructionTemplate)!, enabled: false }
-      : defaultConnectionAgentInstructions(instructionTemplate)
-    : null;
-  const instructionsValid = !instructionValue || Boolean(instructionValue.text.trim());
-
   const applyGenericConnectGuidance = useCallback((guidance: GenericConnectGuidance) => {
     const patch = genericGuidanceFormPatch(guidance);
     setLinkGuidance(patch.guidance);
@@ -1615,10 +1604,6 @@ function StandardConnectionSetupFlow({
           connectionId: connection.id,
           access: installChoice === "all" ? "all_agents" : { agentIds: [...installAgentIds] },
         });
-      }
-      // Persist before navigation, including retries that reuse an existing OAuth draft.
-      if (instructionValue && JSON.stringify(instructionValue) !== JSON.stringify(connection.agentInstructions)) {
-        await toolsApi.updateConnection(connection.id, { agentInstructions: instructionValue });
       }
       return toolsApi.startOAuth(connection.id, {
       ...(connection.config?.sourceTemplateKey === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
@@ -1740,7 +1725,6 @@ function StandardConnectionSetupFlow({
           ...(awsRole.saveDraft ? { saveDraft: true } : {}),
           ...(connectEntry.slug === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
           galleryKey: connectEntry.slug,
-          ...(instructionValue ? { agentInstructions: instructionValue } : {}),
           ...(connectionMethodKey ? { connectionMethodKey } : {}),
           name: connectionName,
           credentialSource,
@@ -2350,7 +2334,6 @@ function StandardConnectionSetupFlow({
       const finished = await toolsApi.finishApp(selectedCompanyId!, connected.connectionId, {
         enabledCatalogEntryIds: enabledIds,
         askFirstCatalogEntryIds: askFirstIds,
-        ...(instructionValue ? { agentInstructions: instructionValue } : {}),
         access: selection,
         ...(requestedAgentId || preservingSavedAccess ? { preserveExistingAccess: true } : {}),
       });
@@ -2677,7 +2660,6 @@ function StandardConnectionSetupFlow({
       preserveAgentAccess={preservesAgentAccess}
       disabled={connectMutation.isPending || oauthStartMutation.isPending}
     />
-    {entry && instructionTemplate && instructionValue && <div className="mt-6"><ConnectionInstructionsEditor provider={entry.name} template={instructionTemplate} value={instructionValue} onChange={(value) => setInstructionDraft({ slug: entry.slug, value })} disabled={connectMutation.isPending || oauthStartMutation.isPending} /></div>}
     {additionalSettings && <div className="mt-6">{additionalSettings}</div>}
     </>
     )
@@ -2851,8 +2833,7 @@ function StandardConnectionSetupFlow({
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
         && entry.slug !== "google-workspace"
-        && additionalSettingsValid
-        && instructionsValid,
+        && additionalSettingsValid,
       ),
       begin: () => void beginDirectOAuth(),
     };
@@ -2880,7 +2861,7 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid && instructionsValid}
+        settingsValid={additionalSettingsValid}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={beginDirectOAuth}
@@ -3168,7 +3149,7 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
-          settingsValid={additionalSettingsValid && instructionsValid && !dedicatedAgentMissing}
+          settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
@@ -3941,7 +3922,7 @@ function KeyStep({
   const capabilityGroups = useMemo(() => {
     if (!methods.some((candidate) => candidate.capabilityProfile)) return [];
     return Array.from(methods.reduce((groups, candidate) => {
-      const key = candidate.capabilityProfile!.key;
+      const key = candidate.capabilityProfile?.key ?? candidate.key;
       const existing = groups.get(key);
       if (existing) {
         existing.methods.push(candidate);
