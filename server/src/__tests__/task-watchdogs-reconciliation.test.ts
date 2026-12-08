@@ -157,6 +157,35 @@ describeEmbeddedPostgres("task watchdog reconciliation", () => {
     expect(wakes).toHaveLength(2);
   });
 
+  it("does not reopen a review when the subtree returns to a stop reviewed earlier", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent(companyId);
+    const sourceId = await seedIssue(companyId, { status: "done" });
+    const childId = await seedIssue(companyId, { parentId: sourceId, status: "done" });
+    await seedWatchdog(companyId, sourceId, agentId);
+    const { service, wakes } = createService();
+    const finishReview = async () => {
+      const [row] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, sourceId));
+      await db.update(issues).set({
+        status: "done", assigneeAgentId: null, assigneeUserId: "watchdog-reviewer",
+      }).where(eq(issues.id, row!.watchdogIssueId!));
+      await service.reconcileTaskWatchdogs({ companyId });
+    };
+
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 1 });
+    await finishReview();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, childId));
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 1 });
+    await finishReview();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, childId));
+
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 0, alreadyReviewed: 1 });
+    expect(wakes).toHaveLength(2);
+    const [row] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, sourceId));
+    expect(row!.lastReviewedStopSnapshot).toMatchObject({ version: 3 });
+    expect((row!.lastReviewedStopSnapshot as { entries: unknown[] }).entries).toHaveLength(2);
+  });
+
   it.each(["batch", "ancestors"] as const)("isolates a failed watchdog and retries it on the next %s reconciliation", async (mode) => {
     const companyId = await seedCompany();
     const otherCompanyId = await seedCompany();

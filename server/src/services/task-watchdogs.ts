@@ -43,6 +43,9 @@ const TASK_WATCHDOG_TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed
 // false-positive stopped-subtree review. The periodic watchdog reconciler
 // re-evaluates after the window, so a genuinely idle issue still triggers.
 const TASK_WATCHDOG_FIRST_RUN_GRACE_MS = 15_000;
+// Upper bound on how many reviewed stop snapshots are remembered per watchdog
+// so the reviewed-history jsonb column stays bounded.
+const TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT = 50;
 
 type ActorFields = {
   agentId?: string | null;
@@ -102,11 +105,27 @@ export type TaskWatchdogClassifierRelation = {
   blockedIssueId: string;
 };
 
+// One remembered review disposition: the exact stopped fingerprint the
+// watchdog reviewed, the material snapshot it was computed from (when
+// available), and when the review completed.
+export type TaskWatchdogReviewedStopEntry = {
+  fingerprint: string;
+  snapshot: TaskWatchdogStopSnapshot | null;
+  reviewedAt: string;
+};
+
 export type TaskWatchdogClassifierConfig = Pick<
   IssueWatchdogSummary,
   "companyId" | "issueId" | "lastReviewedFingerprint"
 > & {
   lastReviewedStopSnapshot?: TaskWatchdogStopSnapshot | null;
+  // Full review memory for the watchdog. Stop states can alternate (A → B → A)
+  // when leaf material flips back and forth; a single remembered fingerprint
+  // cannot cover that, so reviews are journaled and any previously reviewed
+  // fingerprint (or a shrink of a previously reviewed snapshot) suppresses a
+  // new trigger. Optional: when absent the classifier falls back to
+  // lastReviewedFingerprint / lastReviewedStopSnapshot exactly as before.
+  lastReviewedStopHistory?: TaskWatchdogReviewedStopEntry[] | null;
 };
 
 export type TaskWatchdogStoppedLeaf = {
@@ -353,6 +372,69 @@ function parseStopSnapshot(value: unknown): TaskWatchdogStopSnapshot | null {
   return candidate as TaskWatchdogStopSnapshot;
 }
 
+// Reviewed-history journal persisted in the same lastReviewedStopSnapshot
+// jsonb column. Version 2 stored a single snapshot; version 3 stores the
+// ordered list of every review disposition the watchdog completed, so an
+// alternating stop state (A → B → A) stays retired after its first review.
+type TaskWatchdogReviewedStopHistory = {
+  version: 3;
+  entries: TaskWatchdogReviewedStopEntry[];
+};
+
+function parseReviewedStopEntry(value: unknown): TaskWatchdogReviewedStopEntry | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Partial<TaskWatchdogReviewedStopEntry>;
+  if (typeof candidate.fingerprint !== "string") return null;
+  if (!candidate.fingerprint.startsWith(TASK_WATCHDOG_STOP_FINGERPRINT_PREFIX)) return null;
+  return {
+    fingerprint: candidate.fingerprint,
+    snapshot: parseStopSnapshot(candidate.snapshot),
+    reviewedAt: typeof candidate.reviewedAt === "string" ? candidate.reviewedAt : "",
+  };
+}
+
+export function parseReviewedStopHistory(value: unknown): TaskWatchdogReviewedStopEntry[] {
+  if (!value || typeof value !== "object") return [];
+  const candidate = value as Partial<TaskWatchdogReviewedStopHistory> & Partial<TaskWatchdogStopSnapshot>;
+  if (candidate.version === 3 && Array.isArray(candidate.entries)) {
+    return candidate.entries
+      .map(parseReviewedStopEntry)
+      .filter((entry): entry is TaskWatchdogReviewedStopEntry => entry != null);
+  }
+  // A version-2 value is a single reviewed snapshot.
+  const snapshot = parseStopSnapshot(value);
+  if (!snapshot) return [];
+  return [{
+    fingerprint: snapshot.fingerprint,
+    snapshot,
+    reviewedAt: "",
+  }];
+}
+
+function buildReviewedStopHistoryValue(entries: TaskWatchdogReviewedStopEntry[]): TaskWatchdogReviewedStopHistory {
+  return { version: 3, entries };
+}
+
+// Every review the watchdog row remembers. A row written before the journal
+// existed has only lastReviewedFingerprint (and maybe a version-2 snapshot);
+// keep that fingerprint so the exact-hash retirement still covers it.
+function reviewedStopHistoryForWatchdog(
+  watchdog: Pick<IssueWatchdogRow, "lastReviewedFingerprint" | "lastReviewedStopSnapshot" | "lastCompletedAt">,
+): TaskWatchdogReviewedStopEntry[] {
+  const history = parseReviewedStopHistory(watchdog.lastReviewedStopSnapshot);
+  if (
+    watchdog.lastReviewedFingerprint &&
+    !history.some((entry) => entry.fingerprint === watchdog.lastReviewedFingerprint)
+  ) {
+    history.push({
+      fingerprint: watchdog.lastReviewedFingerprint,
+      snapshot: parseStopSnapshot(watchdog.lastReviewedStopSnapshot),
+      reviewedAt: optionalIso(watchdog.lastCompletedAt) ?? "",
+    });
+  }
+  return history;
+}
+
 // Snapshots loaded from jsonb columns come back with Postgres's normalized key
 // order, so equality checks against freshly built snapshots must not depend on
 // object key order.
@@ -537,9 +619,22 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
     waitsByIssueId,
   };
 
+  // Review memory: the row's single lastReviewedFingerprint (latest review,
+  // kept for compatibility) plus the journaled history of every completed
+  // review. Any match — exact fingerprint, or a current snapshot that is a
+  // shrink of any remembered snapshot — retires the state without a new
+  // trigger. Without this, alternating stop states (A → B → A) re-trigger an
+  // already-reviewed A as soon as B's review overwrites the single slot.
+  const reviewedHistory = input.watchdog.lastReviewedStopHistory ?? [];
+  const reviewedEarlier = reviewedHistory.some(
+    (entry) =>
+      entry.fingerprint === stopFingerprint ||
+      isShrinkOfReviewedSnapshot(currentStopSnapshot, entry.snapshot),
+  );
   if (
     input.watchdog.lastReviewedFingerprint === stopFingerprint ||
-    isShrinkOfReviewedSnapshot(currentStopSnapshot, input.watchdog.lastReviewedStopSnapshot)
+    isShrinkOfReviewedSnapshot(currentStopSnapshot, input.watchdog.lastReviewedStopSnapshot) ||
+    reviewedEarlier
   ) {
     return {
       state: "already_reviewed",
@@ -1163,6 +1258,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       watchdog: {
         ...summarizeIssueWatchdog(watchdog),
         lastReviewedStopSnapshot: parseStopSnapshot(watchdog.lastReviewedStopSnapshot),
+        lastReviewedStopHistory: reviewedStopHistoryForWatchdog(watchdog),
       },
       issues: issueRows.map((issue) => ({
         ...issue,
@@ -1352,15 +1448,37 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     const reviewedStopSnapshot = observedSnapshot?.fingerprint === reviewedFingerprint
       ? observedSnapshot
       : null;
+    // Journal the review instead of remembering only the latest one. Stop
+    // states can alternate (A → B → A); with a single slot, B's review erases
+    // A's and A re-triggers despite having been reviewed. The journal lives
+    // in the same lastReviewedStopSnapshot column as a versioned envelope
+    // (version 3), so no schema migration is needed. A reader that knows only
+    // version 2 treats the envelope as absent and keeps using
+    // lastReviewedFingerprint.
+    const previousHistory = reviewedStopHistoryForWatchdog(watchdog);
+    const existingEntry = previousHistory.find((entry) => entry.fingerprint === reviewedFingerprint);
+    const nextEntry: TaskWatchdogReviewedStopEntry = {
+      fingerprint: reviewedFingerprint,
+      snapshot: reviewedStopSnapshot ?? existingEntry?.snapshot ?? null,
+      reviewedAt: new Date().toISOString(),
+    };
+    const nextHistory = previousHistory
+      .filter((entry) => entry.fingerprint !== reviewedFingerprint)
+      .concat(nextEntry)
+      .slice(-TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT);
+    const historyUnchanged = previousHistory.length === nextHistory.length &&
+      previousHistory.some((entry) =>
+        entry.fingerprint === reviewedFingerprint &&
+        canonicalJson(entry.snapshot) === canonicalJson(nextEntry.snapshot));
     if (
       watchdog.lastReviewedFingerprint === reviewedFingerprint &&
-      canonicalJson(parseStopSnapshot(watchdog.lastReviewedStopSnapshot)) === canonicalJson(reviewedStopSnapshot)
+      historyUnchanged
     ) return watchdog;
     const [updated] = await db
       .update(issueWatchdogs)
       .set({
         lastReviewedFingerprint: reviewedFingerprint,
-        lastReviewedStopSnapshot: reviewedStopSnapshot,
+        lastReviewedStopSnapshot: buildReviewedStopHistoryValue(nextHistory),
         lastCompletedAt: new Date(),
         updatedAt: new Date(),
       })
@@ -1382,6 +1500,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         reviewedFingerprint,
         lastObservedFingerprint: watchdog.lastObservedFingerprint,
         reviewedStopSnapshot,
+        reviewedHistoryCount: nextHistory.length,
         watchdogIssueStatus: watchdogIssue.status,
       },
     });
@@ -1786,7 +1905,8 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           checkBudget();
           const includedIds = new Set(subtrees.issues.filter(issue => issue.watchdogId === row.id).map(issue => issue.id));
           const input = { ...shared, watchdog: { ...summarizeIssueWatchdog(row),
-            lastReviewedStopSnapshot: parseStopSnapshot(row.lastReviewedStopSnapshot) },
+            lastReviewedStopSnapshot: parseStopSnapshot(row.lastReviewedStopSnapshot),
+            lastReviewedStopHistory: reviewedStopHistoryForWatchdog(row) },
             issues: shared.issues.filter(issue => includedIds.has(issue.id)) };
           state.push({ watchdog: input.watchdog, issueIds: [...includedIds] });
           const classification = classifyTaskWatchdogSubtree(input);
