@@ -21910,6 +21910,39 @@ describeEmbeddedPostgres("tool access service", () => {
 });
 
 describe("classifyRisk", () => {
+  it("classifies GreenTick customer-messaging tools as destructive and other mutations as writes", () => {
+    for (const name of [
+      "send_message",
+      "schedule_broadcast",
+      "enroll_automation",
+      "publish_workflow",
+      "set_workflow_active",
+      "enable_ai_bot",
+      "publish_flow",
+      "send-message",
+      "schedule-broadcast",
+      "delete_template",
+      "delete_contact",
+      "delete_webhook",
+      "discard_workflow_draft",
+      "deprecate_flow",
+    ]) {
+      expect(classifyRisk({ name }, "greentick")).toBe("destructive");
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "greentick")).toBe("destructive");
+    }
+    for (const name of [
+      "cancel_scheduled_message",
+      "create_template",
+      "create_contacts",
+      "upload_media",
+      "disable_ai_bot",
+      "assign_conversation",
+      "future_mutation",
+    ]) {
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "greentick")).toBe("write");
+    }
+    expect(classifyRisk({ name: "list_wabas" }, "greentick")).toBe("read");
+  });
   it("classifies Fireflies reads and mutations without changing action defaults", () => {
     for (const name of ["fireflies_get_transcripts", "fireflies_get_transcript", "fireflies_get_summary"])
       expect(classifyRisk({ name }, "fireflies")).toBe("read");
