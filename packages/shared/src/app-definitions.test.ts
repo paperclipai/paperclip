@@ -954,7 +954,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(96);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1843,7 +1843,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     });
   });
 
-  it("registers Buffer with OAuth + API key methods, light/dark branding, reviewed tools, agent instructions, and Ask-first write defaults", () => {
+  it("registers Buffer with OAuth + API key methods, light/dark branding, reviewed tools, agent instructions, and Allowed read/write defaults", () => {
     const buffer = getConnectableAppDefinition("buffer");
     expect(buffer).toBeDefined();
     expect(buffer!.name).toBe("Buffer");
