@@ -298,6 +298,8 @@ export interface AdapterExecutionContext {
 export interface AdapterModel {
   id: string;
   label: string;
+  detail?: string;
+  provider?: string;
 }
 
 export type AdapterEnvironmentCheckLevel = "info" | "warn" | "error";
