@@ -6,7 +6,9 @@ const HANDLE_RE = /^paperclip_snapshot_ref_[0-9a-f]{32}$/;
 const HANDLE_IN_TEXT_RE = /\bpaperclip_snapshot_ref_[0-9a-f]{32}\b/g;
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
-const DEFAULT_MAX_ENTRIES = 2000;
+const DEFAULT_MAX_ENTRIES_PER_COMPANY = 2000;
+/** Distinct tokens one tool result may mint; the rest stay subject to redaction. */
+const MAX_MINTS_PER_RESULT = 64;
 const MAX_SNAPSHOT_TOKEN_BYTES = 16 * 1024;
 
 const CREDENTIAL_PREFIX_RE =
@@ -56,35 +58,42 @@ function isSnapshotTokenProperty(parentKey: string | null, key: string): boolean
 }
 
 export class McpSnapshotHandleStore {
-  private readonly entries = new Map<string, StoredSnapshotHandle>();
+  // Partitioned by company so one tenant's results can never evict another's
+  // handles. Every entry gets the same TTL, so insertion order is expiry order.
+  private readonly companies = new Map<string, Map<string, StoredSnapshotHandle>>();
   private readonly ttlMs: number;
-  private readonly maxEntries: number;
+  private readonly maxEntriesPerCompany: number;
   private readonly now: () => number;
 
-  constructor(options?: { ttlMs?: number; maxEntries?: number; now?: () => number }) {
+  constructor(options?: { ttlMs?: number; maxEntriesPerCompany?: number; now?: () => number }) {
     this.ttlMs = options?.ttlMs ?? DEFAULT_TTL_MS;
-    this.maxEntries = options?.maxEntries ?? DEFAULT_MAX_ENTRIES;
+    this.maxEntriesPerCompany = options?.maxEntriesPerCompany ?? DEFAULT_MAX_ENTRIES_PER_COMPANY;
     this.now = options?.now ?? Date.now;
   }
 
-  private pruneExpired(currentTime: number): void {
-    for (const [handle, entry] of this.entries) {
-      if (entry.expiresAt <= currentTime) {
-        this.entries.delete(handle);
-      }
+  /** Drops expired entries from the front only, so each mint costs amortized O(1). */
+  private pruneExpired(entries: Map<string, StoredSnapshotHandle>, currentTime: number): void {
+    for (const [handle, entry] of entries) {
+      if (entry.expiresAt > currentTime) break;
+      entries.delete(handle);
     }
   }
 
   mint(rawToken: string, scope: SnapshotHandleScope): string {
     const currentTime = this.now();
-    this.pruneExpired(currentTime);
-    while (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
+    let entries = this.companies.get(scope.companyId);
+    if (!entries) {
+      entries = new Map();
+      this.companies.set(scope.companyId, entries);
+    }
+    this.pruneExpired(entries, currentTime);
+    while (entries.size >= this.maxEntriesPerCompany) {
+      const oldestKey = entries.keys().next().value;
       if (oldestKey === undefined) break;
-      this.entries.delete(oldestKey);
+      entries.delete(oldestKey);
     }
     const handle = `${HANDLE_PREFIX}${randomBytes(16).toString("hex")}`;
-    this.entries.set(handle, {
+    entries.set(handle, {
       rawToken,
       companyId: scope.companyId,
       scopeKey: scope.scopeKey,
@@ -96,9 +105,11 @@ export class McpSnapshotHandleStore {
 
   resolve(handle: string, scope: SnapshotHandleScope): string {
     const currentTime = this.now();
-    const entry = this.entries.get(handle);
-    if (!entry || entry.expiresAt <= currentTime) {
-      if (entry) this.entries.delete(handle);
+    const entries = this.companies.get(scope.companyId);
+    const entry = entries?.get(handle);
+    if (!entries || !entry || entry.expiresAt <= currentTime) {
+      if (entry) entries?.delete(handle);
+      if (entries && entries.size === 0) this.companies.delete(scope.companyId);
       throw new SnapshotReferenceExpiredError();
     }
     if (
@@ -109,6 +120,11 @@ export class McpSnapshotHandleStore {
       throw new SnapshotReferenceExpiredError();
     }
     return entry.rawToken;
+  }
+
+  /** Live entries held for one company (expired ones may not be pruned yet). */
+  sizeFor(companyId: string): number {
+    return this.companies.get(companyId)?.size ?? 0;
   }
 }
 
@@ -125,7 +141,7 @@ function walkAndMintJsonPayload(
   value: unknown,
   path: Array<string | number>,
   parentKey: string | null,
-  mintToken: (rawToken: string) => string,
+  mintToken: (rawToken: string) => string | null,
   handlesByPath: Map<string, string>,
 ): unknown {
   if (Array.isArray(value)) {
@@ -151,10 +167,12 @@ function walkAndMintJsonPayload(
     const childPath = [...path, key];
     if (isSnapshotTokenProperty(parentKey, key) && isEligibleSnapshotToken(child)) {
       const handle = mintToken(child);
-      handlesByPath.set(encodePath(childPath), handle);
-      next[key] = handle;
-      changed = true;
-      continue;
+      if (handle !== null) {
+        handlesByPath.set(encodePath(childPath), handle);
+        next[key] = handle;
+        changed = true;
+        continue;
+      }
     }
     const updated = walkAndMintJsonPayload(
       child,
@@ -184,7 +202,7 @@ function walkAndMintResult(
   value: unknown,
   path: Array<string | number>,
   parentKey: string | null,
-  mintToken: (rawToken: string) => string,
+  mintToken: (rawToken: string) => string | null,
   handlesByPath: Map<string, string>,
 ): unknown {
   if (Array.isArray(value)) {
@@ -210,10 +228,12 @@ function walkAndMintResult(
     const childPath = [...path, key];
     if (isSnapshotTokenProperty(parentKey, key) && isEligibleSnapshotToken(child)) {
       const handle = mintToken(child);
-      handlesByPath.set(encodePath(childPath), handle);
-      next[key] = handle;
-      changed = true;
-      continue;
+      if (handle !== null) {
+        handlesByPath.set(encodePath(childPath), handle);
+        next[key] = handle;
+        changed = true;
+        continue;
+      }
     }
     if (
       typeof child === "string" &&
@@ -355,9 +375,10 @@ export function prepareMcpResultSnapshotHandles(
     return { sanitizedResult: result, handlesByPath };
   }
   const handlesByRawToken = new Map<string, string>();
-  const mintToken = (rawToken: string): string => {
+  const mintToken = (rawToken: string): string | null => {
     let handle = handlesByRawToken.get(rawToken);
     if (!handle) {
+      if (handlesByRawToken.size >= MAX_MINTS_PER_RESULT) return null;
       handle = store.mint(rawToken, scope);
       handlesByRawToken.set(rawToken, handle);
     }
@@ -384,6 +405,13 @@ export function resolveMcpArgumentSnapshotHandles<T>(
     if (!parameters.includes(HANDLE_PREFIX)) return parameters;
     if (HANDLE_RE.test(parameters)) {
       return store.resolve(parameters, scope) as unknown as T;
+    }
+    // Serialized JSON is parsed, resolved and serialized again so a token with
+    // quotes, backslashes or newlines is escaped rather than spliced in raw.
+    const parsed = tryParseJsonObjectOrArray(parameters);
+    if (parsed !== undefined) {
+      const resolved = resolveMcpArgumentSnapshotHandles(store, parsed, scope);
+      return (resolved === parsed ? parameters : JSON.stringify(resolved)) as unknown as T;
     }
     return parameters.replace(HANDLE_IN_TEXT_RE, (match) => store.resolve(match, scope)) as unknown as T;
   }

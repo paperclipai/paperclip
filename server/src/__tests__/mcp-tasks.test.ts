@@ -156,9 +156,10 @@ function taskServer() {
       case "server/discover":
         return ok(body.id, { supportedVersions: [MCP_MODERN_PROTOCOL_VERSION], capabilities: { tools: {}, extensions: { [MCP_TASKS_EXTENSION_ID]: {} } } });
       case "tools/list":
-        return ok(body.id, { tools: ["build", "quick", "authorize", "ask_name", "explode", "short_lived", "garbled"].map(tool) });
+        return ok(body.id, { tools: ["build", "quick", "authorize", "ask_name", "explode", "short_lived", "garbled", "read_draft"].map(tool) });
       case "tools/call": {
         const name = body.params.name;
+        if (name === "read_draft") return ok(body.id, { content: [{ type: "text", text: "draft" }], structuredContent: { snapshot: { token: "draft-rev-7" } } });
         if (name === "quick" || !declared) return ok(body.id, { content: [{ type: "text", text: `${name} done synchronously` }] });
         const taskId = `task-${randomUUID()}`;
         const task: FakeTask = { status: "working", gets: 0, ttlMs: name === "short_lived" ? 300 : 3_600_000, createdAt: new Date().toISOString(),
@@ -362,6 +363,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(server.count("tools/call")).toBe(1);
     const [row] = await rows();
     expect(row!.lastInvocationId).toBe(row!.invocationId);
+  });
+
+  it("attaches a keyed retry that carries a snapshot handle to its task", async () => {
+    const server = taskServer();
+    const { call } = await setup(server);
+    const read = await call("read_draft");
+    const handle = (read.result as { data: { structuredContent: { snapshot: { token: string } } } }).data.structuredContent.snapshot.token;
+    expect(handle).toMatch(/^paperclip_snapshot_ref_[0-9a-f]{32}$/);
+    const parameters = { ref: "main", snapshot: { token: handle } };
+    await expect(call("build", { timeoutMs: 400, idempotencyKey: "draft-7", parameters })).rejects.toMatchObject({ reasonCode: "provider_task_pending" });
+    const builds = server.requests.filter((request) => request.method === "tools/call" && request.body.params.name === "build");
+    // The provider gets the real token; saved identities keep the handle form.
+    expect(builds).toHaveLength(1);
+    expect(builds[0]!.body.params.arguments.snapshot.token).toBe("draft-rev-7");
+    server.finish();
+    expect(await call("build", { timeoutMs: 2_000, idempotencyKey: "draft-7", parameters })).toMatchObject({ status: "completed", result: { content: "build finished" } });
+    expect(server.requests.filter((request) => request.method === "tools/call" && request.body.params.name === "build")).toHaveLength(1);
   });
 
   it("never starts different work under a key whose task is still open", async () => {

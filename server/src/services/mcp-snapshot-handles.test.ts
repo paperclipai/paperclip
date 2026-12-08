@@ -168,4 +168,51 @@ describe("mcp-snapshot-handles", () => {
       resolveMcpArgumentSnapshotHandles(store, { token: handle }, scope),
     ).toThrow(SnapshotReferenceExpiredError);
   });
+
+  it("escapes tokens resolved inside serialized JSON arguments", () => {
+    const store = new McpSnapshotHandleStore();
+    const rawToken = 'rev"7\\path\nnext';
+    const handle = store.mint(rawToken, scope);
+    const resolved = resolveMcpArgumentSnapshotHandles(
+      store,
+      { body: JSON.stringify({ snapshot: { token: handle } }), note: `see ${handle}` },
+      scope,
+    );
+    expect(JSON.parse(resolved.body)).toEqual({ snapshot: { token: rawToken } });
+    expect(resolved.note).toBe(`see ${rawToken}`);
+  });
+
+  it("keeps each company's handles apart so one tenant cannot evict another's", () => {
+    const store = new McpSnapshotHandleStore({ maxEntriesPerCompany: 3 });
+    const other = { ...scope, companyId: "company-2" };
+    const kept = store.mint("rev-kept", other);
+    for (let i = 0; i < 10; i += 1) store.mint(`rev-${i}`, scope);
+    expect(store.sizeFor(scope.companyId)).toBe(3);
+    expect(resolveMcpArgumentSnapshotHandles(store, { token: kept }, other)).toEqual({ token: "rev-kept" });
+  });
+
+  it("caps how many handles a single tool result can mint", () => {
+    const store = new McpSnapshotHandleStore();
+    const items = Array.from({ length: 100 }, (_, i) => ({ snapshot: { token: `rev-${i}` } }));
+    const { sanitizedResult, handlesByPath } = prepareMcpResultSnapshotHandles(
+      store,
+      { structuredContent: { items } },
+      scope,
+    );
+    expect(handlesByPath.size).toBe(64);
+    expect(store.sizeFor(scope.companyId)).toBe(64);
+    const out = (sanitizedResult as { structuredContent: { items: Array<{ snapshot: { token: string } }> } })
+      .structuredContent.items;
+    expect(out[0]!.snapshot.token).toMatch(/^paperclip_snapshot_ref_/);
+    expect(out[99]!.snapshot.token).toBe("rev-99");
+  });
+
+  it("prunes expired handles as new ones are minted", () => {
+    let now = 1_000_000;
+    const store = new McpSnapshotHandleStore({ ttlMs: 1_000, now: () => now });
+    for (let i = 0; i < 5; i += 1) store.mint(`rev-${i}`, scope);
+    now += 2_000;
+    store.mint("rev-fresh", scope);
+    expect(store.sizeFor(scope.companyId)).toBe(1);
+  });
 });
