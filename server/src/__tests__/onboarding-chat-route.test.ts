@@ -1,7 +1,12 @@
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issueThreadInteractions, issues, projects } from "@paperclipai/db";
+import * as interviewSearch from "../services/work-interview-search.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
+import { followUpWorkLookup } from "../services/work-interview-followup.js";
+import { readWorkProfile } from "../services/work-interview.js";
+import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -151,6 +156,143 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const answers = [choice, details("Draft a launch checklist")];
     const saved = await svc.answerQuestions(chat, card.id, { answers }, { userId });
     expect(saved).toMatchObject({ status: "answered", result: { answers } });
+  });
+
+  it.each(["interview", "do_task", "show_capabilities"])("starts a private work lookup only for the submitted welcome interview (%s)", async choice => {
+    const { app, path, userId } = await setup();
+    const search = vi.spyOn(interviewSearch, "searchPublicWork").mockResolvedValue("Owner at Example — https://example.test/team");
+    try {
+      const chat = (await request(app).post(path).expect(200)).body;
+      await request(app).post(path + "/greeting").expect(200);
+      const interactions = issueThreadInteractionService(ctx.db);
+      const [welcome] = await interactions.listForIssue(chat.id);
+      const answers = [{ questionId: "what_next", optionIds: [choice] },
+        ...(choice === "do_task" ? [{ questionId: "task_description", optionIds: [], otherText: "Plan Friday's review" }] : [])];
+      expect(search).not.toHaveBeenCalled();
+      await interactions.answerQuestions(chat, welcome!.id, { answers }, { userId });
+      const delivery = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn().mockResolvedValue(null) } as never });
+      await delivery.deliver(welcome!.id);
+      await delivery.deliver(welcome!.id);
+      const cards = await interactions.listForIssue(chat.id);
+      expect(cards).toHaveLength(1);
+      expect(search).toHaveBeenCalledTimes(choice === "interview" ? 1 : 0);
+      if (choice === "interview") expect(cards[0]).toMatchObject({ result: { workLookup: { kind: "sources" } } });
+      else expect(cards[0]?.result).not.toHaveProperty("workLookup");
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("runs the opted-in lookup with signup details and saves only the owner’s submitted correction", async () => {
+    const { app, path, companyId, agent, userId } = await setup();
+    const search = vi.spyOn(interviewSearch, "searchPublicWork").mockResolvedValue("Owner at Example — https://example.test/team");
+    try {
+      const chat = (await request(app).post(path).expect(200)).body;
+      expect(chat).toMatchObject({ visibility: "private", projectId: null });
+      expect(dashboardConversationReadable({ type: "board", userId: "another-user" }, chat)).toBe(false);
+      const svc = issueThreadInteractionService(ctx.db);
+      const card = (key: string, draft = "") => svc.create(chat, { kind: "ask_user_questions", idempotencyKey: key,
+        payload: { version: 1, questions: [{ id: "q", prompt: "Draft", helpText: draft,
+          selectionMode: "single", options: [{ id: "ok", label: "OK" }] }] } }, { agentId: agent.id });
+      const first = await card("work-lookup:first");
+      const choose = (id: string) => ({ answers: [{ questionId: "work_lookup", optionIds: [id] }] });
+      await expect(svc.answerQuestions(chat, first.id, choose("lookup"), { userId: "another-user" })).rejects.toThrow();
+      await svc.answerQuestions(chat, first.id, choose("manual"), { userId });
+      const delivery = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn().mockResolvedValue(null) } as never });
+      await delivery.deliver(first.id);
+      expect(search).not.toHaveBeenCalled();
+      const second = await card("work-lookup:retry");
+      await svc.answerQuestions(chat, second.id, choose("lookup"), { userId });
+      expect(search).not.toHaveBeenCalled();
+      await delivery.deliver(second.id);
+      const lookup = (await svc.listForIssue(chat.id)).find(row => row.id === second.id);
+      expect(search).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`${userId}@example.test`), expect.objectContaining({ tool: "web_search_exa" }));
+      expect(lookup).toMatchObject({ result: { workLookup: { kind: "sources" } } });
+      expect(await readWorkProfile(ctx.db, companyId, userId)).toBeNull();
+      await expect(svc.answerQuestions(chat, second.id, choose("lookup"), { userId })).rejects.toThrow();
+      expect(search).toHaveBeenCalledTimes(1);
+      const draft = await card("work-profile:initial", "Marketing lead at Example");
+      expect(draft.payload).toMatchObject({ questionSet: { questions: [{ initialText: "Marketing lead at Example" }] } });
+      const save = (id: string, otherText: string) => svc.answerQuestions(chat, id,
+        { answers: [{ questionId: "work_profile", optionIds: [], otherText }] }, { userId });
+      await save(draft.id, "Engineering lead. I own release reliability and use GitHub.");
+      expect(await readWorkProfile(ctx.db, companyId, userId)).toBe("Engineering lead. I own release reliability and use GitHub.");
+      expect(await readWorkProfile(ctx.db, companyId, "another-user")).toBeNull();
+      await save((await card("work-profile:clear")).id, "");
+      expect(await readWorkProfile(ctx.db, companyId, userId)).toBeNull();
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("allows one targeted refinement and releases fallback skills only for a private opted-in lookup run", async () => {
+    const { app, path, companyId, agent, userId } = await setup();
+    const chat = (await request(app).post(path).expect(200)).body;
+    const svc = issueThreadInteractionService(ctx.db);
+    const create = (key: string) => svc.create(chat, { kind: "ask_user_questions", idempotencyKey: "work-lookup:" + key,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Interview", selectionMode: "single",
+        options: [{ id: "ok", label: "OK" }] }] } }, { agentId: agent.id });
+    await request(app).post(path + "/greeting").expect(200);
+    const [card] = await svc.listForIssue(chat.id);
+    if (!card) throw new Error("Missing welcome card");
+    expect(JSON.stringify(card.payload)).not.toMatch(/\bexa\b/i);
+    const [run] = await ctx.db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running",
+      contextSnapshot: { issueId: chat.id, interactionId: card.id } }).returning();
+    const scope = { companyId, issueId: chat.id, agentId: agent.id, runId: run.id };
+    const fallback = { action: "fallback", reason: "No matching professional source" } as const;
+    const refine = { action: "refine", query: "Owner employer team page" } as const;
+    const search = vi.spyOn(interviewSearch, "searchPublicWork").mockResolvedValue(null)
+      .mockResolvedValueOnce("Unverified directory entry for Owner, no professional byline");
+    try {
+      await expect(followUpWorkLookup(ctx.db, scope, fallback)).rejects.toThrow("opted-in");
+      const delivery = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn().mockResolvedValue(null) } as never });
+      await svc.answerQuestions(chat, card.id, { answers: [{ questionId: "what_next", optionIds: ["interview"] }] }, { userId });
+      await delivery.deliver(card.id);
+      expect((await svc.listForIssue(chat.id)).find(c => c.id === card.id)).toMatchObject({
+        result: { workLookup: { kind: "sources", subject: { name: "Owner" } } },
+      });
+      await expect(followUpWorkLookup(ctx.db, { ...scope, onBehalfOfUserId: "other" }, refine)).rejects.toThrow("opted-in");
+      expect(await followUpWorkLookup(ctx.db, scope, refine)).toEqual({ text: null });
+      expect(await followUpWorkLookup(ctx.db, scope, refine)).toEqual({ text: null });
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(search).toHaveBeenLastCalledWith(refine.query, expect.anything());
+      await expect(followUpWorkLookup(ctx.db, scope, { ...refine, query: "another" })).rejects.toThrow("already been used");
+      expect(await followUpWorkLookup(ctx.db, scope, fallback)).toMatchObject({
+        finder: expect.stringContaining("person-finder"), research: expect.stringContaining("person-research"),
+      });
+      expect((await svc.listForIssue(chat.id)).find(c => c.id === card.id)).toMatchObject({
+        result: { workLookup: { fallbackReason: fallback.reason, refinement: { query: refine.query, text: null } } },
+      });
+      for (const [key, evidence] of [["empty", null], ["unrelated", "Professional bio of a different person"]] as const) {
+        search.mockResolvedValueOnce(evidence);
+        const miss = await create(key);
+        await svc.answerQuestions(chat, miss.id, { answers: [{ questionId: "work_lookup", optionIds: ["lookup"] }] }, { userId });
+        await delivery.deliver(miss.id);
+        expect((await svc.listForIssue(chat.id)).find(c => c.id === miss.id)).toMatchObject({
+          result: { workLookup: { kind: "no_sources", fallbackReason: expect.any(String) } },
+        });
+      }
+      const manual = await create("manual");
+      await svc.answerQuestions(chat, manual.id, { answers: [{ questionId: "work_lookup", optionIds: ["manual"] }] }, { userId });
+      await delivery.deliver(manual.id);
+      await ctx.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chat.id, interactionId: manual.id } }).where(eq(heartbeatRuns.id, run.id));
+      await expect(followUpWorkLookup(ctx.db, scope, refine)).rejects.toThrow("opted-in");
+      expect(search).toHaveBeenCalledTimes(4);
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("keeps dashboard suggestions out of the private interview question queue", async () => {
+    const { app, path, agent } = await setup();
+    const chat = (await request(app).post(path).expect(200)).body;
+    await expect(issueThreadInteractionService(ctx.db).create(chat, {
+      kind: "ask_user_questions", idempotencyKey: "work-dashboard:ownership",
+      payload: { version: 1, questions: [{ id: "area", prompt: "Area", selectionMode: "single",
+        options: [{ id: "edit", label: "Edit", freeText: true }] }] },
+    }, { agentId: agent.id })).rejects.toThrow("dashboard review");
+    expect(await ctx.db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.issueId, chat.id))).toEqual([]);
   });
 
   it("keeps a suggestion as chat context until acceptance creates its standalone task once", async () => {

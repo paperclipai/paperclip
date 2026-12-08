@@ -65,6 +65,7 @@ type RowAction = "confirm" | "dismiss" | "adjust";
 interface Editing {
   id: string;
   title: string;
+  areaTitle: string;
   draft: BarDraft;
   attempted: boolean;
   /** Fields the server said are missing (422). */
@@ -182,6 +183,11 @@ function AdjustForm({
         />
         {titleMissing ? <span className="text-xs text-destructive">Name what you own</span> : null}
       </label>
+      <label className="flex flex-col gap-1.5 text-sm">
+        <span className="font-medium text-foreground">Area</span>
+        <Input value={editing.areaTitle} maxLength={200}
+          onChange={(event) => onChange({ ...editing, areaTitle: event.target.value })} />
+      </label>
       <ResponsibilityBarFields
         draft={editing.draft}
         onChange={(draft) => onChange({ ...editing, draft })}
@@ -273,8 +279,8 @@ export function ProposedResponsibilitiesReview({
   const complete = useMemo(() => visible.filter((item) => proposalMissing(item).length === 0), [visible]);
 
   const startEditing = useCallback((item: ResponsibilityWithRollup, serverMissing: BarField[] = []) => {
-    setEditing({ id: item.id, title: item.title, draft: barDraftFrom(item), attempted: serverMissing.length > 0, serverMissing });
-  }, []);
+    setEditing({ id: item.id, title: item.title, areaTitle: areas.find(area => area.id === item.areaId)?.title ?? "", draft: barDraftFrom(item), attempted: serverMissing.length > 0, serverMissing });
+  }, [areas]);
 
   const run = useCallback(
     async (
@@ -375,6 +381,11 @@ export function ProposedResponsibilitiesReview({
     if (!patch) {
       setEditing({ ...editing, attempted: true });
       return;
+    }
+    const areaTitle = editing.areaTitle.trim();
+    if (areaTitle !== (areas.find(area => area.id === item.areaId)?.title ?? "")) {
+      if (areaTitle) patch.areaTitle = areaTitle;
+      else patch.areaId = null;
     }
     setEditing(null);
     await run([item], "adjust", () => patch);

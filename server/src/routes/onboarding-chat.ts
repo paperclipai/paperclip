@@ -5,6 +5,8 @@ import { agentService } from "../services/agents.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import { ensureOnboardingChat, prepareOnboardingGreeting } from "../services/onboarding-chat.js";
+import { followUpWorkLookup, interviewFollowupSchema } from "../services/work-interview-followup.js";
+import { validate } from "../middleware/validate.js";
 import { assertCompanyAccess } from "./authz.js";
 
 export function onboardingChatRoutes(db: Db) {
@@ -28,5 +30,12 @@ export function onboardingChatRoutes(db: Db) {
   };
   router.post("/companies/:companyId/chats/:agentRef/onboarding", handle(false));
   router.post("/companies/:companyId/chats/:agentRef/onboarding/greeting", handle(true));
+  router.post("/companies/:companyId/chats/:issueId/work-lookup", validate(interviewFollowupSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const { agentId, runId, onBehalfOfUserId } = req.actor;
+    if (req.actor.type !== "agent" || req.actor.source !== "agent_jwt" || !agentId || !runId) throw forbidden("A private chat agent run is required");
+    res.json(await followUpWorkLookup(db, { companyId, issueId: req.params.issueId as string, agentId, runId, onBehalfOfUserId }, req.body));
+  });
   return router;
 }

@@ -31,6 +31,11 @@ test.describe("Onboarding wizard", () => {
     const readDraft = async () =>
       (await (await page.request.get(`/api/agents/${draft.id}?companyId=${companyId}`)).json()) as { name: string };
 
+    // The dashboard resumes the provisional record even if the browser closed
+    // before its owner entered a name.
+    const company = await (await page.request.get(`/api/companies/${companyId}`)).json();
+    await page.goto(`/${company.issuePrefix}/dashboard`);
+    await expect(nameField).toBeVisible();
     await nameField.fill("Ada");
     await expect.poll(async () => (await readDraft()).name, { timeout: 15_000 }).toBe("Ada");
 

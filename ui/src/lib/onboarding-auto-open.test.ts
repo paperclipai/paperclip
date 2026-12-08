@@ -3,10 +3,19 @@ import { claimOnboardingOffer, dashboardOnboardingOptions, resetOnboardingOffers
 
 describe("dashboard onboarding recovery", () => {
   const setup = { id: "setup-1", companyId: "company-1", pauseReason: "setup" as const, status: "paused" as const };
-  const draft = JSON.stringify({ createdCompanyId: "company-1", setupAgentId: "setup-1", step: 4 });
+  const draft = JSON.stringify({ createdCompanyId: "company-1", setupAgentId: "setup-1", agentName: "Ada", step: 4 });
 
   it("resumes the saved setup after a reload", () => {
     expect(dashboardOnboardingOptions("company-1", [setup], draft)).toEqual({ companyId: "company-1", initialStep: 4 });
+  });
+
+  it.each([
+    { step: 3, agentName: "Ada" },
+    { step: 4, agentName: "" },
+    { step: 4, agentName: "  " },
+  ])("returns unfinished naming drafts to the name field (%j)", (fields) => {
+    const raw = JSON.stringify({ ...JSON.parse(draft), ...fields });
+    expect(dashboardOnboardingOptions("company-1", [setup], raw)).toEqual({ companyId: "company-1", initialStep: 3 });
   });
 
   it("waits for agents and starts an empty company at the agent step", () => {

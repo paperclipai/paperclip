@@ -1738,6 +1738,13 @@ export const askUserQuestionsAnswerSchema = z.object({
 
 export const askUserQuestionsResultSchema = z.object({
   version: z.literal(1),
+  workLookup: z.object({
+    kind: z.enum(["sources", "no_sources", "signup_identity", "unavailable"]),
+    text: z.string().max(8000),
+    subject: z.object({ name: z.string(), email: z.string() }).optional(),
+    refinement: z.object({ query: z.string().max(500), text: z.string().max(8000).nullable().optional() }).optional(),
+    fallbackReason: z.string().max(300).optional(),
+  }).optional(),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
     .optional(),

@@ -377,8 +377,9 @@ describeEmbeddedPostgres("responsibility routes", () => {
     const areas = `/api/companies/${company.id}/responsibility-areas`;
     await request(unbound).post(areas).send({ title: "Fundraising" }).expect(403);
     await request(unbound).post(path).send({ title: "Pipeline", ...METRIC, ownerUserId: OWNER }).expect(403);
-    const area = (await request(agent).post(areas).send({ title: "Fundraising", status: "proposed" }).expect(201)).body;
-    const item = (await request(agent).post(path).send({ title: "Pipeline", ...METRIC, areaId: area.id, status: "proposed" }).expect(201)).body;
+    const item = (await request(agent).post(path).send({ title: "Pipeline", areaTitle: "Fundraising", status: "proposed" }).expect(201)).body;
+    const area = (await request(board).get(path)).body.areas.find((a: Created) => a.id === item.areaId);
+    expect(area).toMatchObject({ title: "Fundraising", status: "proposed" });
     expect((await request(board).get(path)).body.proposed.map((r: Created) => r.id)).toEqual([item.id]);
     await request(board).patch(`/api/responsibilities/${item.id}`).send({ status: "active" }).expect(200);
     expect((await request(board).get(areas)).body[0]).toMatchObject({ id: area.id, status: "active" });

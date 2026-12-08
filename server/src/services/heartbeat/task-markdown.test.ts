@@ -25,6 +25,45 @@ describe("heartbeat task markdown rendering", () => {
       expect(buildPaperclipTaskMarkdown({ issue: { ...issue, workMode }, routineSuggestionsEnabled: true })).not.toContain("Routine offer:");
     }
   });
+  it("routes onboarding questions through cards across paths and resumed interview turns", () => {
+    const chat = { issue: { ...issue, conversationAgentId: "agent" }, includeDescription: false };
+    const cardRule = "When you need an answer, create one question card";
+    for (const onboardingStartingPoint of ["interview", "do_task", "show_capabilities"] as const) {
+      expect(buildPaperclipTaskMarkdown({ ...chat, onboardingChat: true, onboardingStartingPoint })).toContain(cardRule);
+    }
+    expect(buildPaperclipTaskMarkdown({ ...chat, workInterviewChat: true })).toContain(cardRule);
+    expect(buildPaperclipTaskMarkdown({ ...chat, onboardingChat: true, onboardingGreeting: true })).not.toContain(cardRule);
+    expect(buildPaperclipTaskMarkdown(chat)).not.toContain(cardRule);
+  });
+
+  it("collects daily tools in the interview and carries connector guidance into subsequent private chats", () => {
+    const chat = { issue: { ...issue, conversationAgentId: "agent" } };
+    const question = "Which tools do you use every day for work?";
+    const gallery = "/tools/gallery";
+    for (const scope of [{ onboardingChat: true, onboardingStartingPoint: "interview" as const }, { workInterviewChat: true }]) {
+      const prompt = buildPaperclipTaskMarkdown({ ...chat, ...scope });
+      expect(prompt).toContain(question);
+      expect(prompt).toContain(gallery);
+    }
+    const nextChat = buildPaperclipTaskMarkdown({ ...chat, workProfile: "I use GitHub Actions for Friday CI reviews." });
+    expect(nextChat).toContain("GitHub Actions for Friday CI reviews");
+    expect(nextChat).toContain(gallery);
+    expect(nextChat).not.toContain(question);
+    for (const path of ["show_capabilities", "do_task"] as const) {
+      expect(buildPaperclipTaskMarkdown({ ...chat, onboardingChat: true, onboardingStartingPoint: path })).not.toContain(question);
+    }
+    expect(buildPaperclipTaskMarkdown(chat)).not.toContain(question);
+  });
+
+  it("supplies both work-only fallback skills on a public search miss", () => {
+    const chat = { issue: { ...issue, conversationAgentId: "agent" }, onboardingChat: true };
+    const miss = buildPaperclipTaskMarkdown({ ...chat, workLookup: { kind: "no_sources", text: "" } });
+    expect(miss).toContain("# person-finder");
+    expect(miss).toContain("# person-research");
+    for (const kind of ["sources", "unavailable", "signup_identity"] as const) {
+      expect(buildPaperclipTaskMarkdown({ ...chat, workLookup: { kind, text: "" } })).not.toContain("# person-finder");
+    }
+  });
 
   it("carries signup context and proposal boundaries into every onboarding chat turn, including legacy greeting runs", () => {
     const input = { issue: { ...issue, conversationAgentId: "agent", description: '{"initialIdea":"Launch a newsletter"}' },
