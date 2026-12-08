@@ -8,6 +8,14 @@ export const PRECONFIGURED_HOME_KEYS = [
   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
 ] as const;
 
+export function defaultXdgDirectories(home: string) {
+  return {
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_DATA_HOME: join(home, ".local/share"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+  };
+}
+
 export function usesPreconfiguredHome(environment: NodeJS.ProcessEnv | undefined): boolean {
   return environment?.[PRECONFIGURED_HOME_ENV] === "preconfigured";
 }

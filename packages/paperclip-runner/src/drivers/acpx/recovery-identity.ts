@@ -1,3 +1,4 @@
+import { defaultXdgDirectories } from "../preconfigured-home.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveClaudeEffort } from "./claude-effort.js";
 import { resolveGrokEffort } from "./grok-effort.js";
@@ -75,6 +76,25 @@ export interface AcpxIdentityRecord {
 // records first hashed ACPX 0.13.1, so the identity keeps that value and they
 // still match after an upgrade.
 const SESSION_IDENTITY_ACPX_VERSION = "0.13.1";
+
+// The first binding omits all implicit defaults. Historical keys recorded any
+// subset of the three defaults explicitly, in preconfigured home environment order.
+function recoveryHomeBindings(home: Readonly<Record<string, string>> | undefined, restoring: boolean) {
+  if (!home?.HOME) return [home];
+  const defaults = Object.entries(defaultXdgDirectories(home.HOME));
+  const base = { ...home };
+  for (const [key] of defaults) delete base[key];
+  const candidates = [base];
+  for (const [key, fallback] of defaults) {
+    const value = home[key];
+    if (value !== undefined && value !== fallback) {
+      for (const candidate of candidates) candidate[key] = value;
+    } else if (restoring) {
+      candidates.push(...candidates.map(candidate => ({ ...candidate, [key]: fallback })));
+    }
+  }
+  return candidates;
+}
 
 export async function createAcpxRecoveryBinding(input: {
   runtimeDirectory: string;
@@ -159,18 +179,16 @@ export async function createAcpxRecoveryBinding(input: {
     ).replace("sha256:", "paperclip-");
     return { profileDigest, profileSessionKey };
   }
-  let home = input.homeBinding;
-  const defaultCache = home?.HOME ? join(home.HOME, ".cache") : undefined;
-  if (home && defaultCache && home.XDG_CACHE_HOME === defaultCache) {
-    const { XDG_CACHE_HOME: _default, ...withoutCache } = home;
-    home = withoutCache;
-  }
-  let keys = keysForHome(home);
-  // Older runners hashed an explicitly configured XDG default. Keep that exact record on restore.
-  if (input.expectedRecordId && input.expectedRecordId !== keys.profileSessionKey
-    && home && defaultCache && home.XDG_CACHE_HOME === undefined) {
-    const legacy = keysForHome({ ...home, XDG_CACHE_HOME: defaultCache });
-    if (legacy.profileSessionKey === input.expectedRecordId) keys = legacy;
+  const [canonical, ...historical] = recoveryHomeBindings(input.homeBinding, input.expectedRecordId !== undefined);
+  let keys = keysForHome(canonical);
+  if (input.expectedRecordId && keys.profileSessionKey !== input.expectedRecordId) {
+    for (const home of historical) {
+      const candidate = keysForHome(home);
+      if (candidate.profileSessionKey === input.expectedRecordId) {
+        keys = candidate;
+        break;
+      }
+    }
   }
   return {
     normalizedSessionId: input.normalizedSessionId,

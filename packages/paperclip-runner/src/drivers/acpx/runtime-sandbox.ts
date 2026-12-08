@@ -5,7 +5,7 @@ import { AGENT_OBSERVABILITY_ENV_KEYS, codexObservabilityToml } from "../agent-o
 import { piProviderConfiguration } from "./pi-provider-config.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { COPILOT_SYSTEM_INSTRUCTIONS_FILE } from "./copilot-profile.js";
-import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { defaultXdgDirectories, preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { randomBytes } from "node:crypto";
 import {
   constants,
@@ -381,6 +381,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
   if (usesPreconfiguredHome(input.environment)) {
     if (input.agent !== "claude" && input.agent !== "codex") throw new Error("preconfigured_home_unsupported_provider");
     const homes = preconfiguredHomeEnvironment(input.environment);
+    const directories = { ...defaultXdgDirectories(homes.HOME), ...homes };
     const workspaceRecordPath = join(root, "workspace");
     await writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`);
     const launchEnvironment = {
@@ -393,9 +394,9 @@ export async function prepareAcpxRuntimeSandbox(input: {
     return {
       root, stateDirectory, workspaceRecordPath,
       homeDirectory: homes.HOME,
-      configDirectory: homes.XDG_CONFIG_HOME ?? join(homes.HOME, ".config"),
-      dataDirectory: homes.XDG_DATA_HOME ?? join(homes.HOME, ".local/share"),
-      cacheDirectory: homes.XDG_CACHE_HOME ?? join(homes.HOME, ".cache"),
+      configDirectory: directories.XDG_CONFIG_HOME,
+      dataDirectory: directories.XDG_DATA_HOME,
+      cacheDirectory: directories.XDG_CACHE_HOME,
       agentHomeDirectory: input.agent === "claude"
         ? homes.CLAUDE_CONFIG_DIR ?? join(homes.HOME, ".claude")
         : homes.CODEX_HOME ?? join(homes.HOME, ".codex"),
