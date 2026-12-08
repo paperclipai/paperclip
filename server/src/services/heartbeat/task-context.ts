@@ -373,6 +373,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       : null,
     onboardingChat,
     onboardingStartingPoint: startingPoint,
+    interviewLookup: startingPoint === "interview" && issueContext?.conversationAgentId === agent.id
+      && welcome?.result && "answers" in welcome.result ? welcome.result.workLookup : undefined,
     onboardingGreeting: context.wakeReason === "onboarding_chat_greeting",
     issue: issueRef
       ? {
