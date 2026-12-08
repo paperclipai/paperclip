@@ -2531,7 +2531,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     return settlement ?? null;
   }
 
-  // The agent's adapter may have changed since launch; only the run's own record says what it started.
   async function launchedAsSessionedLocalAgent(run: Pick<HeartbeatRun, "id" | "companyId" | "runnerProfileJson">,
     dispatchAdapterType: string | null) {
     const launchAdapterType = dispatchAdapterType ?? await historicalAdapterType(db, run);
