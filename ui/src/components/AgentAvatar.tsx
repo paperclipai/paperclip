@@ -24,7 +24,6 @@ export interface AgentAvatarProps {
 export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = "rest", view = "front", muted = false, className }: AgentAvatarProps) {
   const identity = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id);
   const src = agentAvatarUrl(identity, size, 1, pose, muted, "transparent", view);
-  // Include 1x explicitly so WebKit can select the cached PNG as soon as React sets srcSet.
   const srcSet = identity.customAvatarAssetId ? undefined : `${src} 1x, ${agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view)} 2x`;
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const initials = useAvatarInitials(deriveInitials(name ?? agent?.name ?? "Agent"));
