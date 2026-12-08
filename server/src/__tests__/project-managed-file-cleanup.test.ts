@@ -15,7 +15,7 @@ describe("project managed-file cleanup", () => {
     await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
-  it("removes the managed project root without touching external or sibling workspaces", async () => {
+  it.skipIf(process.platform !== "linux")("removes the managed project root without touching external or sibling workspaces", async () => {
     const paperclipHome = await mkdtemp(path.join(os.tmpdir(), "paperclip-project-cleanup-"));
     tempRoots.push(paperclipHome);
     process.env.PAPERCLIP_HOME = paperclipHome;
@@ -39,6 +39,7 @@ describe("project managed-file cleanup", () => {
     await writeFile(path.join(managedWorkspace, "managed.txt"), "managed");
     await writeFile(path.join(externalWorkspace, "external.txt"), "external");
     await writeFile(path.join(siblingWorkspace, "sibling.txt"), "sibling");
+    await symlink(externalWorkspace, path.join(managedWorkspace, "external-link"), "dir");
 
     await removeProjectManagedFiles({
       companyId,
@@ -50,7 +51,7 @@ describe("project managed-file cleanup", () => {
     await expect(access(path.join(siblingWorkspace, "sibling.txt"))).resolves.toBeUndefined();
   });
 
-  it.each(["projects", "company", "project"])("rejects a symlink at the %s directory", async (level) => {
+  it.skipIf(process.platform !== "linux").each(["projects", "company", "project"])("rejects a symlink at the %s directory", async (level) => {
     const home = await mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-link-"));
     tempRoots.push(home);
     process.env.PAPERCLIP_HOME = home;
@@ -70,7 +71,7 @@ describe("project managed-file cleanup", () => {
     await expect(access(sentinel)).resolves.toBeUndefined();
   });
 
-  it("allows cleanup when the managed directory is absent", async () => {
+  it.skipIf(process.platform !== "linux")("allows cleanup when the managed directory is absent", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-absent-"));
     tempRoots.push(home);
     process.env.PAPERCLIP_HOME = home;

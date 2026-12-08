@@ -136,7 +136,8 @@ By default, project deletion leaves files on disk. Pass `deleteFiles=true` or
 `deleteFiles=1` to request cleanup. Omitting the parameter or using `false` or
 `0` leaves files on disk. Cleanup is limited to the project's directory at
 `projects/{companyId}/{projectId}` under the Paperclip instance root. Paperclip
-refuses cleanup through redirected directories. External workspace folders
+requires Linux with `/proc/self/fd` for managed-file cleanup and refuses redirected
+directories. External workspace folders
 and remote repositories are outside the cleanup scope.
 
 Deletion can return `409 Conflict` while the project still has linked tasks,

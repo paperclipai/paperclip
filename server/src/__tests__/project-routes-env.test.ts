@@ -537,6 +537,10 @@ describe("project env routes", () => {
         const endpoint = `/api/projects/${project.id}`;
         const readProject = async () => (await db.select().from(projects).where(eq(projects.id, project.id)))[0];
 
+        const invalidStatus = await request(app).patch(endpoint).send({ status: "deleting" });
+        expect(invalidStatus.status).toBe(400);
+        expect((await readProject()).deletionClaimToken).toBe(project.deletionClaimToken);
+
         mockAccessService.decide.mockResolvedValueOnce({ allowed: true })
           .mockResolvedValueOnce({ allowed: false, explanation: "Workspace write permission required" });
         const forbidden = await request(app).patch(endpoint).send({ status: "in_progress" });

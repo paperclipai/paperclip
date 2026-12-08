@@ -5604,6 +5604,7 @@ registry.registerPath({
   path: "/api/projects/{id}",
   tags: ["projects"],
   summary: "Delete a project",
+  description: "Optionally remove managed project files on Linux with /proc/self/fd. The fileCleanup result reports whether the requested cleanup succeeded.",
   request: {
     params: z.object({ id: z.string() }),
     query: z.object({ deleteFiles: z.enum(["true", "false", "1", "0"]).optional() }),

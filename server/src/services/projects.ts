@@ -6,8 +6,8 @@ import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { lstat, realpath, rm } from "node:fs/promises";
-import path from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readdir, realpath, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import type { Db } from "@paperclipai/db";
 import {
   projects,
@@ -29,6 +29,7 @@ import {
   hasNonAsciiContent,
   isUuidLike,
   normalizeProjectUrlKey,
+  PROJECT_STATUSES,
   type BudgetWindowKind,
   type ProjectBudgetSummary,
   type ProjectDiscoverySummary,
@@ -79,6 +80,43 @@ export type FileCleanupStatus = "not_requested" | "succeeded" | "failed";
 
 const SAFE_PATH_SEGMENT = /^[a-zA-Z0-9_-]+$/;
 
+const OPEN_CLEANUP_DIRECTORY = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+
+function cleanupDirectoryPath(directory: FileHandle): string {
+  return `/proc/self/fd/${directory.fd}`;
+}
+
+async function removeCleanupDirectory(directory: FileHandle, entryPath: string, device: number): Promise<void> {
+  const opened = await directory.stat();
+  if (opened.dev !== device) throw new Error("Refusing managed-file cleanup across filesystem boundaries");
+
+  // Keep every parent pinned. Even if an entry is replaced after readdir,
+  // opening a child cannot follow a symlink and unlink cannot recurse.
+  const directoryPath = cleanupDirectoryPath(directory);
+  for (const name of await readdir(directoryPath)) {
+    const childPath = `${directoryPath}/${name}`;
+    const child = await open(childPath, OPEN_CLEANUP_DIRECTORY).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOTDIR" || err.code === "ELOOP") return null;
+      throw err;
+    });
+    if (child) {
+      try {
+        await removeCleanupDirectory(child, childPath, device);
+      } finally {
+        await child.close();
+      }
+    } else {
+      await unlink(childPath);
+    }
+  }
+
+  const current = await lstat(entryPath);
+  if (current.dev !== opened.dev || current.ino !== opened.ino) {
+    throw new Error("Managed-file cleanup directory changed during removal");
+  }
+  await rmdir(entryPath);
+}
+
 export async function removeProjectManagedFiles(input: {
   companyId: string;
   projectId: string;
@@ -86,28 +124,53 @@ export async function removeProjectManagedFiles(input: {
   if (!SAFE_PATH_SEGMENT.test(input.companyId) || !SAFE_PATH_SEGMENT.test(input.projectId)) {
     throw new Error("Invalid company or project id for managed-file cleanup");
   }
+  if (process.platform !== "linux") {
+    throw new Error("Managed-file cleanup requires Linux directory descriptors");
+  }
 
-  let instanceRoot: string;
+  const instanceRoot = await realpath(resolvePaperclipInstanceRoot()).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (instanceRoot === null) return;
+
+  // Open even the canonical root's ancestors one component at a time. A
+  // no-follow open on the full path would still follow intermediate symlinks.
+  let parent = await open("/", OPEN_CLEANUP_DIRECTORY);
   try {
-    instanceRoot = await realpath(resolvePaperclipInstanceRoot());
+    await stat(cleanupDirectoryPath(parent));
+    const parents = [...instanceRoot.split("/").filter(Boolean), "projects", input.companyId];
+    for (const segment of parents) {
+      const next = await openCleanupPath(`${cleanupDirectoryPath(parent)}/${segment}`);
+      if (!next) return;
+      const previous = parent;
+      parent = next;
+      await previous.close();
+    }
+    const entryPath = `${cleanupDirectoryPath(parent)}/${input.projectId}`;
+    const directory = await openCleanupPath(entryPath);
+    if (!directory) return;
+    try {
+      await removeCleanupDirectory(directory, entryPath, (await parent.stat()).dev);
+    } finally {
+      await directory.close();
+    }
+  } finally {
+    await parent.close();
+  }
+}
+
+async function openCleanupPath(entryPath: string): Promise<FileHandle | null> {
+  try {
+    return await open(entryPath, OPEN_CLEANUP_DIRECTORY);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ENOTDIR" || code === "ELOOP") {
+      throw new Error("Refusing managed-file cleanup through a redirected directory", { cause: err });
+    }
     throw err;
   }
-  let checkedPath = instanceRoot;
-  for (const segment of ["projects", input.companyId, input.projectId]) {
-    checkedPath = path.join(checkedPath, segment);
-    try {
-      const stat = await lstat(checkedPath);
-      if (stat.isSymbolicLink() || !stat.isDirectory() || await realpath(checkedPath) !== checkedPath) {
-        throw new Error("Refusing managed-file cleanup through a redirected directory");
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw err;
-    }
-  }
-  await rm(checkedPath, { recursive: true, force: true });
 }
 
 type ProjectRow = typeof projects.$inferSelect;
@@ -1245,6 +1308,7 @@ export function projectService(
       status: ProjectStatus,
       claimToken: string,
     ) => {
+      if (!PROJECT_STATUSES.includes(status)) throw conflict("Choose a valid project status to reopen the project.");
       await db.transaction(async (tx) => {
         const [updated] = await tx.update(projects)
           .set({ status, deletionClaimToken: null, deletionClaimExpiresAt: null, updatedAt: new Date() })
