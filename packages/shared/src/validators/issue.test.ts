@@ -81,6 +81,11 @@ describe("issue validators", () => {
     expect(issueCommentMetadataSchema.safeParse({ ...metadata, attachmentPreparation: { attachmentId: "bad-id" } }).success).toBe(false);
   });
 
+  it("accepts optional thread prose on issue updates as body or comment", () => {
+    expect(updateIssueSchema.parse({ comment: "handoff" }).comment).toBe("handoff");
+    expect(updateIssueSchema.parse({ body: "handoff" }).body).toBe("handoff");
+  });
+
   it("uses the same bounded unique upload ID contract for comment and update requests", () => {
     const id = "9af8228f-0be7-45ae-a104-6fbe0af6f1d3";
     expect(

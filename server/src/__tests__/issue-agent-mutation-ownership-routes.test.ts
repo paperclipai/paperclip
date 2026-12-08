@@ -35,6 +35,7 @@ const mockIssueService = vi.hoisted(() => ({
   listComments: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
   remove: vi.fn(),
+  removeComment: vi.fn(),
   removeAttachment: vi.fn(),
   update: vi.fn(),
   findMentionedAgents: vi.fn(),
@@ -168,6 +169,7 @@ const mockExternalObjectService = vi.hoisted(() => ({
 const mockIssueTreeControlService = vi.hoisted(() => ({ getActivePauseHoldGate: vi.fn(async (): Promise<unknown> => null) }));
 const mockLogActivity = vi.hoisted(() => vi.fn(async (_db: unknown, _input: LogActivityInput) => undefined));
 const mockObserveCrossIssueInfluence = vi.hoisted(() => vi.fn(async () => null));
+const mockResolveActorSourceTrustForIssue = vi.hoisted(() => vi.fn());
 
 const mockRetryWorkspaceExport = vi.hoisted(() => vi.fn());
 const mockRequestWorkspaceRecovery = vi.hoisted(() => vi.fn());
@@ -238,6 +240,15 @@ function registerRouteMocks() {
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
   }));
+
+  vi.doMock("../services/source-trust.js", async () => {
+    const actual = await vi.importActual<typeof import("../services/source-trust.js")>("../services/source-trust.js");
+    mockResolveActorSourceTrustForIssue.mockImplementation(actual.resolveActorSourceTrustForIssue);
+    return {
+      ...actual,
+      resolveActorSourceTrustForIssue: mockResolveActorSourceTrustForIssue,
+    };
+  });
 
   vi.doMock("../services/cross-issue-influence-limit.js", () => ({
     observeCrossIssueInfluence: mockObserveCrossIssueInfluence,
@@ -686,6 +697,7 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueThreadInteractionService.listForIssue.mockReset();
     mockIssueThreadInteractionService.listForIssue.mockResolvedValue([]);
     mockIssueService.remove.mockReset();
+    mockIssueService.removeComment.mockReset();
     mockIssueService.removeAttachment.mockReset();
     mockIssueService.update.mockReset();
     mockIssueService.findMentionedAgents.mockReset();
@@ -3158,6 +3170,209 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockHeartbeatService.cancelRun).toHaveBeenCalledTimes(1);
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
         .toBeLessThan(mockIssueService.update.mock.invocationCallOrder[0]!);
+    });
+  });
+
+  describe("reassignment handoff comment", () => {
+    const runningRun = {
+      id: ownerRunId,
+      companyId,
+      agentId: ownerAgentId,
+      runtimeMode: "legacy",
+      status: "running",
+      contextSnapshot: { issueId },
+    };
+    const diagnosis = "Diagnosed failing adapter handoff path.";
+    const handoffPayload = {
+      body: diagnosis,
+      status: "todo",
+      assigneeAgentId: peerAgentId,
+      assigneeUserId: null,
+    };
+
+    beforeEach(() => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({
+        status: "in_progress",
+        assigneeAgentId: ownerAgentId,
+        executionRunId: ownerRunId,
+        checkoutRunId: ownerRunId,
+      }));
+      mockHeartbeatService.getRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...runningRun, status: "cancelled" });
+      mockAgentService.resolveByReference.mockImplementation(async (_companyId: string, id: string) => ({
+        ambiguous: false,
+        agent: await mockAgentService.getById(id),
+      }));
+      mockIssueService.addComment.mockImplementation(async (
+        _id: string,
+        body: string,
+        _actor: unknown,
+        options?: { onInsert?: () => void },
+      ) => {
+        options?.onInsert?.();
+        return {
+          id: "comment-handoff",
+          issueId,
+          companyId,
+          body,
+          createdAt: new Date().toISOString(),
+        };
+      });
+    });
+
+    it("persists body as comment before stopping the outgoing run", async () => {
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.addComment.mock.calls.some(call => call[1] === diagnosis)).toBe(true);
+      expect(mockIssueService.addComment.mock.calls.every(call => call[1] !== "cancelled")).toBe(true);
+      expect(mockIssueService.addComment.mock.invocationCallOrder[0])
+        .toBeLessThan(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!);
+      expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
+        .toBeLessThan(mockIssueService.update.mock.invocationCallOrder[0]!);
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        peerAgentId,
+        expect.objectContaining({ payload: expect.objectContaining({ issueId }) }),
+      );
+    });
+
+    it("rejects mismatched body and comment before reassignment side effects", async () => {
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send({ ...handoffPayload, comment: "different prose" });
+
+      expect(res.status).toBe(400);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("passes structured handoff fields to the early comment write", async () => {
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send({ ...handoffPayload, commentKvLabels: { handoff: "true" } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.addComment).toHaveBeenCalledWith(
+        issueId,
+        diagnosis,
+        expect.any(Object),
+        expect.objectContaining({ kvLabels: { handoff: "true" } }),
+      );
+    });
+
+    it("rolls back the handoff comment when the outgoing run stop is unconfirmed", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rolls back the handoff comment when stopping the outgoing run throws", async () => {
+      mockHeartbeatService.cancelRun.mockRejectedValue(
+        new Error("Execution is still stopping; termination has not been verified."),
+      );
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rolls back the handoff comment when the stop settlement lookup throws", async () => {
+      mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.getRun.mockImplementation(async (_id?: string, opts?: { includeExecutionEvidence?: boolean }) => {
+        if (opts?.includeExecutionEvidence) throw new Error("run lookup failed");
+        return runningRun;
+      });
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rolls back the handoff comment when the issue update is rejected", async () => {
+      mockIssueService.update.mockRejectedValue(new Error("issue update failed"));
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+    });
+
+    it("rolls back the handoff comment when a later PATCH gate rejects the reassignment", async () => {
+      mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
+      mockResolveActorSourceTrustForIssue
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("source trust lookup failed"));
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalled();
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.removeComment).toHaveBeenCalledWith(
+        "comment-handoff",
+        ownerAgentId,
+      );
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("does not roll back a pre-existing handoff comment returned by addComment", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue(runningRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue(runningRun);
+      mockIssueService.addComment.mockImplementation(async (_id: string, body: string) => ({
+        id: "comment-handoff",
+        issueId,
+        companyId,
+        body,
+        createdAt: new Date().toISOString(),
+      }));
+
+      const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
+        .patch(`/api/issues/${issueId}`)
+        .send(handoffPayload);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(mockIssueService.removeComment).not.toHaveBeenCalled();
     });
   });
 
