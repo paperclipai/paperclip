@@ -16915,20 +16915,11 @@ describeEmbeddedPostgres("tool access service", () => {
       actor,
     );
     await service.archiveConnection(first.connectionId, company.id, actor);
+    const archived = await service.listConnectionGrants(first.connectionId, company.id);
+    let changedGrantId: string | undefined;
     fetchMock.mockImplementation(async () => {
-      const [organizationGrant] = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.connectionId, first.connectionId),
-            eq(connectionGrants.kind, "organization"),
-          ),
-        )
-        .limit(1);
-      expect(organizationGrant).toMatchObject({ status: "active" });
       const concurrentUpdateAt = new Date(Date.now() + 2_000);
-      await db
+      const [changed] = await db
         .update(connectionGrants)
         .set({
           status: "revoked",
@@ -16936,7 +16927,13 @@ describeEmbeddedPostgres("tool access service", () => {
           revokedAt: concurrentUpdateAt,
           updatedAt: concurrentUpdateAt,
         })
-        .where(eq(connectionGrants.id, organizationGrant!.id));
+        .where(and(
+          eq(connectionGrants.connectionId, first.connectionId),
+          eq(connectionGrants.kind, "organization"),
+          eq(connectionGrants.status, "active"),
+        ))
+        .returning({ id: connectionGrants.id });
+      if (changed) changedGrantId = changed.id;
       throw new Error("provider unavailable");
     });
 
@@ -16967,13 +16964,15 @@ describeEmbeddedPostgres("tool access service", () => {
       first.connectionId,
       company.id,
     );
-    // The concurrent change is newer than this attempt, so rollback keeps it.
+    expect(changedGrantId).toBeDefined();
     expect(afterGrants.grants).toEqual([
       expect.objectContaining({
+        id: changedGrantId,
         kind: "organization",
         status: "revoked",
         credentialSecretRefs: [],
       }),
+      ...archived.grants,
     ]);
   });
 

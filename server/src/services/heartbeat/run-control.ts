@@ -268,7 +268,7 @@ export async function cancelHeartbeatNativeRun(input: {
   reason: string;
   runtimeMode: string | null;
   cancellationRequestId?: string;
-  /** See CancelRunOptions.nativeExitedBeforeDispatch. */
+  /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
   cancel?: (
     runId: string,
@@ -313,11 +313,9 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
-    /** Internal: this process's own fresh executor for the native run exited
-     * before it entered dispatch (no restart recovery, no provider work). No
-     * other controller can acknowledge this Stop, so it settles here instead
-     * of waiting for one. */
-    nativeExitedBeforeDispatch?: boolean;
+    /** Settle a durable Stop. Only a fresh executor that exited before dispatch
+     * can acknowledge it without waiting for another controller. */
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
   };
 
 /** The same durable fence protects both individual Stop and budget fan-out.
@@ -1503,8 +1501,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       return run;
     }
     const agent = await getAgent(run.agentId);
-    const errorCode = options.errorCode ?? "cancelled";
-    const cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
+    let errorCode = options.errorCode ?? "cancelled";
+    let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
@@ -1534,7 +1532,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const [fenced] = await tx.update(heartbeatRuns).set({
           // Record handoff intent before native cancellation can finalize and release
           // the run. Only its audited stop acknowledgement suppresses recovery.
-          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution,
+          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution, preserveCancellation: Boolean(options.nativeStopRecovery),
             reassignmentStopRequested: options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true }),
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
@@ -1555,6 +1553,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return options.expectedStatus ? null : getRun(runId);
       }
       run = fenced;
+      if (options.nativeStopRecovery) {
+        cancellation = readRunCancellation(run.resultJson) ?? cancellation;
+        reason = cancellation.reason;
+        errorCode = readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) ?? errorCode;
+      }
     }
     const resultJson = { ...(agent
       ? {
@@ -1630,7 +1633,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   reason,
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
-                  ...(options.nativeExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native
