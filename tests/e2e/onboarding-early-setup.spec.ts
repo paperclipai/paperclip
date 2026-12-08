@@ -3,7 +3,7 @@ import { test, expect } from "@playwright/test";
 const COMPANY_NAME = `E2E-Early-Setup-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
-  test("the naming step creates the setup draft and keeps the typed name", async ({ page }) => {
+  test("the naming step creates the setup draft and keeps the typed name", async ({ page, browser, baseURL }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -48,6 +48,17 @@ test.describe("Onboarding wizard", () => {
     await expect(page.getByRole("radio").first()).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("onboarding-wizard").getByText("Grace", { exact: true })).toBeVisible();
     await expect.poll(async () => (await readDraft()).name, { timeout: 15_000 }).toBe("Grace");
+
+    const secondBrowser = await browser.newContext({ baseURL });
+    try {
+      const other = await secondBrowser.newPage();
+      await other.goto(`/${company.issuePrefix}/chats`);
+      const wizard = other.getByTestId("onboarding-wizard");
+      await expect(wizard.getByText("Grace", { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(wizard.getByRole("radio").first()).toBeVisible();
+    } finally {
+      await secondBrowser.close();
+    }
 
     const agents = await (await page.request.get(`/api/companies/${companyId}/agents`)).json() as Array<{ id: string; status: string }>;
     expect(agents.filter((agent) => agent.status !== "terminated").map((agent) => agent.id)).toEqual([draft.id]);

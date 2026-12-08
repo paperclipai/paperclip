@@ -23,7 +23,7 @@ export function dashboardOnboardingOptions(
   if (agents.length === 0) return { companyId, initialStep: ONBOARDING_AGENT_STEP };
   if (agents.some(agent => agent.pauseReason !== "setup" || agent.status === "terminated")) return null;
   const serverDraft = ownedFirstRunDraft(companyId, agents, userId);
-  const freshBrowser = serverDraft ? { companyId, initialStep: ONBOARDING_AGENT_STEP } : null;
+  const freshBrowser = serverDraft ? { companyId, initialStep: ONBOARDING_AGENT_STEP } as const : null;
   try {
     const draft = JSON.parse(rawDraft ?? "null");
     if (draft?.createdCompanyId !== companyId
