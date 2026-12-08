@@ -668,7 +668,6 @@ export async function openQualifiedAcpxRuntime(
     .then(async () => {
       const expected = options.resumeIdentity;
       if (!expected) return resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey);
-      // A persistent ACPX record ID is the session key bound to this workspace and profile.
       if (expected.acpxRecordId !== options.providerSessionKey) {
         throw new AcpxRecoveryIdentityMismatch("acpxRecordId");
       }

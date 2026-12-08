@@ -535,7 +535,6 @@ const RUNNER_RECOVERY_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   PROVIDER_SIDE_EFFECT_PENDING,
 ]);
 
-/** Only closed recovery classes may cross the provider diagnostic redaction boundary. */
 export function runAttachRecoveryClass(detail: Record<string, unknown>): RunnerRecoveryFailureClass | undefined {
   if (detail.code !== "command_execution_failed" && detail.code !== "invalid_request") return undefined;
   if (typeof detail.message === "string" &&

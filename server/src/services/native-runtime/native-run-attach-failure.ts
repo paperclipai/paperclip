@@ -54,21 +54,12 @@ function runAttachRejection(message: string): Record<string, unknown> | null {
   return result;
 }
 
-/** The fresh run needs an explicit refusal of saved state. Generic attach errors can include unsettled work. */
 export function runAttachRefusedSavedSession(message: string): boolean {
-  // A nested provider diagnostic can quote a PRP error without being the failed command.
   if (!/^(?:Error: )?(?:native_session_recovery_failed: )?(?:Error: )?PRP command run\.attach /.test(message)) return false;
   const result = runAttachRejection(message);
   return result !== null && runAttachRecoveryClass(result) === "provider_state_incompatible";
 }
 
-/**
- * Classifies confirmed deterministic `PRP command run.attach` rejections so
- * incompatible sessions or unsettled prior work do not schedule a doomed
- * same-run retry. Any unrecognized or transient `command_execution_failed`
- * (such as a network error while reopening the provider) returns null so the
- * normal retryable recovery path continues.
- */
 export function deterministicRunAttachFailure(
   message: string,
 ): typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING | null {
