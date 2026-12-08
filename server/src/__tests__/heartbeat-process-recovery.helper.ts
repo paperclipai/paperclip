@@ -40,7 +40,7 @@ import { ENVIRONMENT_PROVIDER_WAIT, ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_P
 import { requestTaskRetry } from "../services/task-retry.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { currentControllerProcessStamp } from "../services/controller-process-identity.js";
+import { currentControllerProcessStamp, currentProcessSpaceHash, observedProcessStartedAt } from "../services/controller-process-identity.js";
 import {
   registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
@@ -4180,6 +4180,40 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         const run = await reapAndRead(fixture.runId);
 
         expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+      });
+
+      it.each(["unset", "true"])("leaves a live child in this server's own process space to the PID check (flag %s)", async flag => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", flag === "true" ? "true" : "");
+        const thisSpace = currentProcessSpaceHash();
+        await db.update(controllerInstances).set({ processSpace: thisSpace }).where(eq(controllerInstances.bootId, oldBootId));
+        const liveChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
+        try {
+          const fixture = await seedChildInReplacedContainer({ childContainer: thisSpace, controllerContainer: thisSpace });
+          const childStartedAt = await observedProcessStartedAt(liveChild.pid!);
+          await db.update(heartbeatRuns).set({ processPid: liveChild.pid!, processGroupId: null,
+            processStartedAt: new Date(childStartedAt!) }).where(eq(heartbeatRuns.id, fixture.runId));
+
+          const run = await reapAndRead(fixture.runId);
+
+          expect(run.status).toBe("running");
+          expect(run.errorCode).not.toBe("process_lost");
+          expect(await successorsOf(fixture.companyId, fixture.runId)).toEqual([]);
+        } finally {
+          liveChild.kill("SIGKILL");
+        }
+      });
+
+      it("never resumes a run a person stopped", async () => {
+        const fixture = await seedChildInReplacedContainer();
+        expect(await reapAndRead(fixture.runId)).toMatchObject({ errorCode: "process_detached" });
+        await heartbeatService(db).cancelRun(fixture.runId, "Operator Stop");
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+
+        const run = await reapAndRead(fixture.runId);
+        await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+        expect(run.status).toBe("cancelled");
+        expect(await successorsOf(fixture.companyId, fixture.runId)).toEqual([]);
       });
 
       it("keeps the run detached when neither process space could be read", async () => {
