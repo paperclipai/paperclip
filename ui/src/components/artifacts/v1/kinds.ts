@@ -1,4 +1,4 @@
-import { Archive, CodeXml, File, FileText, Film, Globe, Image, Music, Presentation, Table2, type LucideIcon } from "lucide-react";
+import { Archive, CodeXml, File, FileText, Film, Globe, Image, Monitor, Music, Presentation, Table2, type LucideIcon } from "lucide-react";
 import type { CompanyArtifact } from "@paperclipai/shared";
 
 /**
@@ -103,6 +103,17 @@ const ICON: Record<ArtifactKind, Glyph> = {
 export function glyphOf(subject: ArtifactSubject): Glyph {
   if (isAudio(subject)) return Music;
   return ICON[subject.kind];
+}
+
+const ROW_ICON: Record<ArtifactKind, LucideIcon> = {
+  ...(ICON as Record<ArtifactKind, LucideIcon>),
+  pdf: FileText,
+  slides: Monitor,
+};
+
+export function rowIconOf(subject: ArtifactSubject): LucideIcon {
+  if (isAudio(subject)) return Music;
+  return ROW_ICON[subject.kind];
 }
 
 /** The product's media kinds, which the Artifacts page's filter tabs are named after. */

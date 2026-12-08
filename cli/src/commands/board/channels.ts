@@ -1,6 +1,6 @@
 import pc from "picocolors";
 import type { Command } from "commander";
-import type { ChannelPage, ChannelView, ThreadDetailView } from "@paperclipai/shared/sdk";
+import { parseDurationMs, type ChannelPage, type ChannelView, type ThreadDetailView } from "@paperclipai/shared/sdk";
 import { channelsCommand } from "../channels.js";
 import {
   addBoardClientOptions,
@@ -349,6 +349,209 @@ function configureChannelsSubtree(cmd: Command, opts: { forceBoard: boolean }): 
           handleBoardError(err, createOpts);
         }
       }),
+  );
+
+  addBoardClientOptions(
+    cmd
+      .command("update")
+      .alias("config")
+      .description("Update channel description, default project, archive state, or queue/managed-pool config")
+      .argument("<path>", "Channel path (e.g. build/auth)")
+      .option("--description <text>", "Channel description")
+      .option("--project <id-or-slug>", "Default project ID or slug")
+      .option("--clear-project", "Clear default project")
+      .option("--archive", "Archive channel")
+      .option("--unarchive", "Unarchive channel")
+      .option("--lease <dur>", "Default lease duration (e.g. 5m)")
+      .option("--max-lease <dur>", "Maximum lease duration (e.g. 1h)")
+      .option("--max-attempts <n>", "Max claim attempts before poison-pill block", (v) => Number.parseInt(v, 10))
+      .option("--ordering <mode>", "Queue ordering (priority_fifo or strict_fifo)")
+      .option("--managed-pool <agent>", "Bind a managed Paperclip agent to auto-drain this channel")
+      .option("--max-concurrency <n>", "Max concurrent tasks for --managed-pool (default: 1)", (v) => Number.parseInt(v, 10))
+      .option("--clear-managed-pool", "Remove managed pool binding from this channel")
+      .action(
+        async (
+          channelPath: string,
+          updateOpts: BoardCommonOptions & {
+            description?: string;
+            project?: string;
+            clearProject?: boolean;
+            archive?: boolean;
+            unarchive?: boolean;
+            lease?: string;
+            maxLease?: string;
+            maxAttempts?: number;
+            ordering?: string;
+            managedPool?: string;
+            maxConcurrency?: number;
+            clearManagedPool?: boolean;
+          },
+        ) => {
+          try {
+            const resolved = resolveBoardClient(updateOpts);
+            const queueConfig: Record<string, unknown> = {};
+            if (updateOpts.lease) {
+              queueConfig.defaultLeaseSec = Math.max(
+                30,
+                Math.round(parseDurationMs(updateOpts.lease) / 1000),
+              );
+            }
+            if (updateOpts.maxLease) {
+              queueConfig.maxLeaseSec = Math.max(
+                30,
+                Math.round(parseDurationMs(updateOpts.maxLease) / 1000),
+              );
+            }
+            if (updateOpts.maxAttempts !== undefined && Number.isFinite(updateOpts.maxAttempts)) {
+              queueConfig.maxClaimAttempts = updateOpts.maxAttempts;
+            }
+            if (updateOpts.ordering) {
+              if (updateOpts.ordering !== "priority_fifo" && updateOpts.ordering !== "strict_fifo") {
+                throw new Error('Invalid --ordering: expected "priority_fifo" or "strict_fifo"');
+              }
+              queueConfig.ordering = updateOpts.ordering;
+            }
+
+            const updated = await resolved.client.channels.update(channelPath, {
+              ...(updateOpts.description !== undefined
+                ? { description: updateOpts.description }
+                : {}),
+              ...(updateOpts.clearProject
+                ? { defaultProjectId: null }
+                : updateOpts.project
+                  ? { defaultProjectId: updateOpts.project }
+                  : {}),
+              ...(updateOpts.archive
+                ? { archived: true }
+                : updateOpts.unarchive
+                  ? { archived: false }
+                  : {}),
+              ...(Object.keys(queueConfig).length > 0 ? { queueConfig } : {}),
+              ...(updateOpts.clearManagedPool
+                ? { managedPool: null }
+                : updateOpts.managedPool
+                  ? {
+                      managedPool: {
+                        agent: updateOpts.managedPool,
+                        maxConcurrency: updateOpts.maxConcurrency ?? 1,
+                      },
+                    }
+                  : {}),
+            });
+
+            if (resolved.json) {
+              console.log(JSON.stringify(updated, null, 2));
+              return;
+            }
+            if (isScriptOutput(resolved)) {
+              console.log(updated.path);
+              return;
+            }
+            console.log(pc.green(`Updated channel #${updated.path}.`));
+          } catch (err) {
+            handleBoardError(err, updateOpts);
+          }
+        },
+      ),
+  );
+
+  const membersCmd = cmd
+    .command("members")
+    .description("Manage access members on a channel (e.g. --private channels)");
+
+  addBoardClientOptions(
+    membersCmd
+      .command("list")
+      .description("List explicit access members on a channel")
+      .argument("<path>", "Channel path")
+      .action(async (channelPath: string, listOpts: BoardCommonOptions) => {
+        try {
+          const resolved = resolveBoardClient(listOpts);
+          const members = await resolved.client.channels.members.list(channelPath);
+          if (resolved.json) {
+            console.log(JSON.stringify({ items: members }, null, 2));
+            return;
+          }
+          if (members.length === 0) {
+            console.log(pc.dim(`No explicit members on #${channelPath}.`));
+            return;
+          }
+          for (const m of members) {
+            const label = m.displayName ? `${m.displayName} (${m.subjectId})` : m.subjectId;
+            console.log(`  [${m.subjectType}] ${label}`);
+          }
+        } catch (err) {
+          handleBoardError(err, listOpts);
+        }
+      }),
+  );
+
+  addBoardClientOptions(
+    membersCmd
+      .command("add")
+      .description("Grant an agent or user access to a private channel")
+      .argument("<path>", "Channel path")
+      .argument("<target>", "Agent (@name, slug, or UUID) or user ID (with --user)")
+      .option("--user", "Treat <target> as a user ID instead of an agent")
+      .action(
+        async (
+          channelPath: string,
+          target: string,
+          addOpts: BoardCommonOptions & { user?: boolean },
+        ) => {
+          try {
+            const resolved = resolveBoardClient(addOpts);
+            const added = await resolved.client.channels.members.add(
+              channelPath,
+              addOpts.user ? { userId: target } : { agent: target },
+            );
+            if (resolved.json) {
+              console.log(JSON.stringify(added, null, 2));
+              return;
+            }
+            console.log(
+              pc.green(`Added ${added.subjectType} ${added.displayName ?? added.subjectId} to #${channelPath}.`),
+            );
+          } catch (err) {
+            handleBoardError(err, addOpts);
+          }
+        },
+      ),
+  );
+
+  addBoardClientOptions(
+    membersCmd
+      .command("remove")
+      .description("Revoke an agent or user's access to a private channel")
+      .argument("<path>", "Channel path")
+      .argument("<target>", "Agent (@name, slug, or UUID) or user ID (with --user)")
+      .option("--user", "Treat <target> as a user ID instead of an agent")
+      .action(
+        async (
+          channelPath: string,
+          target: string,
+          rmOpts: BoardCommonOptions & { user?: boolean },
+        ) => {
+          try {
+            const resolved = resolveBoardClient(rmOpts);
+            const res = await resolved.client.channels.members.remove(
+              channelPath,
+              rmOpts.user ? { userId: target } : { agent: target },
+            );
+            if (resolved.json) {
+              console.log(JSON.stringify(res, null, 2));
+              return;
+            }
+            console.log(
+              res.removed
+                ? pc.yellow(`Removed ${target} from #${channelPath}.`)
+                : pc.dim(`${target} was not a member of #${channelPath}.`),
+            );
+          } catch (err) {
+            handleBoardError(err, rmOpts);
+          }
+        },
+      ),
   );
 }
 

@@ -16,6 +16,7 @@ import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { ConnectionAccessDefaults, connectionDefaultSummarySentence } from "@/features/connections/ConnectionSetupFlow";
+import { AccountProviderTiles } from "../onboarding/ModelSourceTiles";
 import { PluginTile } from "@/pages/apps/PluginMarketplace";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";
@@ -267,6 +268,7 @@ export function AiProviderSetup({
   );
   const accessDefaults = !reconnect ? (
     <ConnectionAccessDefaults
+      flat={providerGrid}
       companyId={companyId}
       extra={advanced ? modelSettings : undefined}
       agents={agents.data ?? []}
@@ -289,7 +291,7 @@ export function AiProviderSetup({
   if (!reconnect && accountsView.kind === "error") return <QueryErrorState error={accounts.error} action="load connection permissions" onRetry={accountsView.retry} retrying={accountsView.isFetching} />;
   return (
     <div className="mx-auto w-full max-w-2xl space-y-6" onSubmit={(event) => event.stopPropagation()}>
-      {!(step === "provider" && hideProviderHeading) && (
+      {!(hideProviderHeading && (providerGrid || step === "provider")) && (
         <div className="space-y-2">
           <h2 className="text-xl font-semibold">
             {step === "provider"
@@ -318,6 +320,8 @@ export function AiProviderSetup({
         </>
       ) : !advanced ? (
         <AiConnectionCredentialStep
+          providerDialog={providerGrid}
+          onOtherModels={providerGrid ? cancel : undefined}
           companyId={companyId}
           provider={nativeProvider}
           connectionId={reconnect?.id}
@@ -342,6 +346,7 @@ export function AiProviderSetup({
             save.mutate();
           }}
         >
+          {providerGrid && provider && <AccountProviderTiles source={{ id: provider, label, icon: provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider)} /> }} mode={provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
           {(provider === "gateway" || provider === "local") && (
             <>
               <label className="block space-y-2 text-xs text-muted-foreground">
@@ -456,15 +461,15 @@ export function AiProviderSetup({
             </p>
           )}
           {accessDefaults}
-          <div className="flex items-center justify-between gap-3">
-            <Button
+          <div className={cn("flex items-center gap-3", providerGrid ? "justify-end" : "justify-between")}>
+            {!providerGrid && <Button
               type="button"
               variant="ghost"
               onClick={cancel}
               disabled={save.isPending}
             >
               Back
-            </Button>
+            </Button>}
             <Button
               type="submit"
               disabled={

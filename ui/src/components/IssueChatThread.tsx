@@ -10,8 +10,11 @@ import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
+import { ComposerStopButton } from "./task-chat/ComposerStopButton";
 import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
+import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
+export { IssueAssigneePausedNotice };
 import { useEmailComment } from "./EmailMessageCard";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import type {
@@ -824,106 +827,6 @@ class IssueChatErrorBoundary extends Component<
     }
     return this.props.children;
   }
-}
-
-export function IssueAssigneePausedNotice({
-  agent,
-  issueStatus,
-  onResume,
-  resuming,
-}: {
-  agent: Agent | null;
-  issueStatus: string | undefined;
-  onResume?: () => Promise<void> | void;
-  resuming?: boolean;
-}) {
-  if (!agent || agent.status !== "paused" || issueStatusIsTerminalDisposition(issueStatus)) return null;
-
-  // Lifecycle setup is shown by the queued turn and its inline connection card.
-  // Resume changes operator holds; it cannot complete verification.
-  if (!agent.pauseReason && ["preparing", "verifying", "resuming"].includes(agent.lifecycleState ?? "")) return null;
-
-  // A freshly created agent is stored as paused with pauseReason "setup" until
-  // its setup finishes. That is not an operator pause, so say what is actually
-  // happening and point at the real recovery path instead of "Resume agent".
-  if (agent.pauseReason === "setup") {
-    // Only computer preparation advances on its own (matches NewAgentSetup).
-    // A "verifying" or parked draft waits for the user to finish the wizard.
-    const stillPreparing = ["preparing", "pausing"].includes(agent.lifecycleState ?? "");
-    return (
-      <div data-testid="issue-assignee-paused-notice" className="mb-3">
-        <InlineBanner
-          tone="info"
-          compact
-          title={
-            <>
-              <span className="font-medium">{agent.name}</span> is still being set up.
-            </>
-          }
-          actions={
-            stillPreparing ? undefined : (
-              <Button size="sm" variant="outline" asChild>
-                <Link to={agentUrl(agent)} data-testid="issue-assignee-finish-setup">
-                  Finish setup
-                </Link>
-              </Button>
-            )
-          }
-        >
-          {stillPreparing
-            ? "Its computer is being prepared. Runs start automatically when setup finishes."
-            : "Its setup isn't finished yet. Finish setup to let it start runs."}
-        </InlineBanner>
-      </div>
-    );
-  }
-
-  const pauseDetail =
-    agent.pauseReason === "budget"
-      ? "It was paused by a budget hard stop."
-      : agent.pauseReason === "import"
-        ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
-        : agent.pauseReason === "system"
-          ? "It was paused by the system."
-          : agent.pauseReason === "company_archived"
-            ? "It was paused because its company is archived."
-            : agent.pauseReason === "manual"
-              ? "It was paused manually."
-              : "";
-  // Budget pauses clear on their own when the budget resets and archive pauses
-  // clear when the company is restored; resuming by hand would fight either, so
-  // the action is only offered for the rest.
-  const canResume = Boolean(onResume) && agent.pauseReason !== "budget" && agent.pauseReason !== "company_archived";
-
-  return (
-    <div data-testid="issue-assignee-paused-notice" className="mb-3">
-      <InlineBanner
-        tone="warning"
-        icon={PauseCircle}
-        compact
-        title={
-          <>
-            <span className="font-medium">{agent.name}</span> is paused.
-          </>
-        }
-        actions={
-          canResume ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onResume}
-              disabled={resuming}
-              data-testid="issue-assignee-paused-resume"
-            >
-              {resuming ? "Resuming…" : "Resume agent"}
-            </Button>
-          ) : undefined
-        }
-      >
-        New runs will not start until the agent is resumed.{pauseDetail ? ` ${pauseDetail}` : ""}
-      </InlineBanner>
-    </div>
-  );
 }
 
 function fallbackAuthorLabel(message: ThreadMessage) {
@@ -5128,12 +5031,14 @@ const IssueChatComposer = forwardRef<
     [],
   );
 
+  const canShowStop = Boolean(onStop || stopControl.stopping);
   const showStop =
     !submitting &&
     !attaching &&
     body.trim().length === 0 &&
     composerAttachments.length === 0 &&
-    Boolean(onStop || stopControl.stopping);
+    canShowStop;
+  const showSecondaryStop = canShowStop && !showStop;
 
   async function handleSubmit() {
     if (composerPause) return;
@@ -5838,27 +5743,28 @@ const IssueChatComposer = forwardRef<
         ) : null}
 
         {showStop ? (
-          <Button
-            size="icon-sm"
-            disabled={stopControl.stopping}
-            onClick={() => void stopControl.stop()}
-            aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-            title="Stop response"
-          >
-            {stopControl.stopping ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            ) : (
-              <Square className="h-4 w-4 fill-current" aria-hidden />
-            )}
-          </Button>
+          <ComposerStopButton
+            stopping={stopControl.stopping}
+            onStop={() => void stopControl.stop()}
+            variant="primary"
+          />
         ) : (
-          <Button
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            {submitting ? "Posting..." : "Send"}
-          </Button>
+          <>
+            {showSecondaryStop ? (
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+              />
+            ) : null}
+            <Button
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {submitting ? "Posting..." : "Send"}
+            </Button>
+          </>
         )}
       </div>
 
@@ -6256,9 +6162,11 @@ export function IssueChatThread({
 
   const {
     pending: submissionPending,
+    attemptId: submissionAttemptId,
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
     reject: rejectSubmission,
+    cancel: cancelSubmission,
     blocked: startupBlocked,
   } = useRunnerSubmission({
     issueId,
@@ -6973,9 +6881,17 @@ export function IssueChatThread({
                 mentions={mentions}
                 agentMap={agentMap}
                 hasActiveRun={!!hasActiveRun}
-                // A run still waiting in line is stoppable too: Stop takes the
-                // task out of the agent's queue before it ever starts.
-                onStop={activeRunIds.size > 0 ? onCancelRun : undefined}
+                // A run still waiting in line or starting after submission is
+                // stoppable too: Stop cancels it before the environment boots.
+                onStop={
+                  (activeRunIds.size > 0 || (submissionPending && !startupBlocked)) && onCancelRun
+                    ? async () => {
+                        const targetedAttemptId = submissionAttemptId;
+                        await onCancelRun();
+                        cancelSubmission(targetedAttemptId);
+                      }
+                    : undefined
+                }
                 stopPending={stopPending}
                 stopScope={stopScope}
                 currentUserId={currentUserId}

@@ -143,6 +143,8 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
           ? step ? `${step}. ${retryIn}`
             : presentation.setupFailure ? `${presentation.setupFailure.message}. ${retryIn}` : retryIn
           : presentation.retryWait ? presentation.retryWait.message
+          : presentation.runtimeSecretFailure
+            ? <>{presentation.runtimeSecretFailure.body} {presentation.canRetry && presentation.runtimeSecretFailure.nextAction}</>
           : presentation.workspaceFailure
             ? <>Couldn’t prepare the task folders. {presentation.workspaceFailure.message}</>
           : presentation.setupFailure

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, applyPendingMigrations, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { activityRoutes } from "../routes/activity.js";
 import { activityService } from "../services/activity.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -25,7 +29,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     db = createDb(external ?? temporary!.connectionString, { maxConnections: 6, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
     db.$client.options.onnotice = () => {};
     db.$client.options.debug = (_connection, query, parameters) => {
-      if (capture && /from "heartbeat_runs"/.test(query)) queries.push({ query, parameters: [...parameters] });
+      if (capture && /^select /i.test(query)) queries.push({ query, parameters: [...parameters] });
     };
   }, 30_000);
   afterEach(async () => { capture = false; queries.length = 0; await db.execute(sql`truncate companies cascade`); });
@@ -63,9 +67,10 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(recent.map(run => run.runId)).toEqual([viaActivity!.id, direct2!.id]);
     expect(all.map(run => run.runId)).toEqual([viaActivity!.id, direct2!.id, direct1!.id]);
 
-    expect(queries.length).toBeGreaterThan(0);
+    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"/.test(query));
+    expect(runReads.length).toBeGreaterThan(0);
     let runRowsExamined = 0;
-    for (const statement of queries) {
+    for (const statement of runReads) {
       const result = await db.$client.unsafe("EXPLAIN (ANALYZE, FORMAT JSON) " + statement.query, statement.parameters as never[]);
       const visit = (node: Plan) => {
         if (node["Relation Name"] === "heartbeat_runs") runRowsExamined += node["Actual Loops"]
@@ -74,8 +79,64 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
       };
       visit((result[0]!["QUERY PLAN"] as Array<{ Plan: Plan }>)[0]!.Plan);
     }
-    process.stdout.write(JSON.stringify({ issueRunsReadCost: { companyRuns: 20003, runRowsExamined, queryCount: queries.length } }) + "\n");
+    process.stdout.write(JSON.stringify({ issueRunsReadCost: { companyRuns: 20003, runRowsExamined, queryCount: runReads.length } }) + "\n");
     // Two reads of a three-run task. The other task's 20,000 runs must not be scanned.
     expect(runRowsExamined).toBeLessThanOrEqual(100);
   }, 120_000);
+
+  it("keeps ID filters the same size across small, selected and full task histories", async () => {
+    const [company, otherCompany] = await db.insert(companies).values([
+      { name: "History", issuePrefix: "HIST" }, { name: "Other", issuePrefix: "OTH" },
+    ]).returning();
+    const [agent, otherAgent] = await db.insert(agents).values([
+      { name: "Worker", companyId: company!.id }, { name: "Worker", companyId: otherCompany!.id },
+    ]).returning();
+    const [task, otherTask, foreignTask] = await db.insert(issues).values([
+      { companyId: company!.id, title: "Long task" }, { companyId: company!.id, title: "Other task" },
+      { companyId: otherCompany!.id, title: "Foreign task" },
+    ]).returning();
+    const history = Array.from({ length: 125 }, (_, i) => ({
+      id: randomUUID(), companyId: company!.id, agentId: agent!.id, issueId: i === 0 ? null : task!.id,
+      status: "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
+    }));
+    await db.insert(heartbeatRuns).values(history);
+    const [unrelated, foreign] = await db.insert(heartbeatRuns).values([
+      { companyId: company!.id, agentId: agent!.id, issueId: otherTask!.id, status: "succeeded" },
+      { companyId: otherCompany!.id, agentId: otherAgent!.id, issueId: foreignTask!.id, status: "succeeded" },
+    ]).returning();
+    await db.insert(activityLog).values({ companyId: company!.id, actorType: "agent", actorId: agent!.id,
+      action: "issue.updated", entityType: "issue", entityId: task!.id, runId: history[0]!.id });
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", companyIds: [company!.id], userId: "viewer" };
+      next();
+    });
+    app.use("/api", activityRoutes(db));
+    app.use(errorHandler);
+    const url = `/api/issues/${task!.id}/runs`;
+    const ids = history.map(row => row.id).reverse();
+    async function read(expected: string[], selected?: string[]) {
+      queries.length = 0;
+      capture = true;
+      const response = await request(app).get(url).query(selected ? { runIds: selected.join(",") } : {}).expect(200);
+      capture = false;
+      expect(response.body.map((run: { runId: string }) => run.runId)).toEqual(expected);
+      const filters = queries.filter(({ query }) => / = any\(\$\d+::uuid\[\]\)/.test(query));
+      return filters.map(({ query, parameters }) => ({ query, binds: parameters.length }))
+        .sort((a, b) => a.query.localeCompare(b.query));
+    }
+    const single = await read([ids[0]!], [ids[0]!]);
+    const selected = ids.slice(0, 97);
+    expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
+    const full = await read(ids);
+    expect(single).toHaveLength(full.length + 1);
+    for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
+      const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
+      const matches = full.filter(fromTable);
+      expect(matches.length, table).toBeGreaterThan(0);
+      for (const statement of matches) expect(single).toContainEqual(statement);
+    }
+    await request(app).get(url).query({ runIds: ids.slice(0, 101).join(",") }).expect(400);
+  }, 30_000);
 });

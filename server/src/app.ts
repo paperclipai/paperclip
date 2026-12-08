@@ -136,6 +136,7 @@ import { headlessIdentityRoutes } from "./routes/headless-identity.js";
 import { headlessChannelsSchemasRoutes } from "./routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "./routes/headless-queues-events.js";
 import { createClaimLeaseExpiryWorker } from "./services/headless-task-queue.js";
+import { createManagedChannelPoolWorker } from "./services/headless-channel-admin.js";
 import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
@@ -188,6 +189,7 @@ import type { DecisionServiceOptions } from "./services/decisions.js";
 import { userProfileRoutes } from "./routes/user-profiles.js";
 import { sidebarBadgeRoutes } from "./routes/sidebar-badges.js";
 import { sidebarPreferenceRoutes } from "./routes/sidebar-preferences.js";
+import { recentTaskRoutes } from "./routes/recent-tasks.js";
 import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
@@ -670,6 +672,18 @@ export async function createApp(
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
   app.use(voiceWebhookRoutes(db, chatChannels.voice));
+  // Internal OpenRouter trial inference proxy (authenticated strictly by
+  // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
+  // keys). Mount before actorMiddleware so its per-run Bearer token is not
+  // rejected as an invalid agent token.
+  const cloudTrialInferenceController = createCloudTrialInferenceController();
+  setDefaultCloudTrialInferenceController(cloudTrialInferenceController);
+  // Warm resolved experimental settings at startup so staging overrides sync
+  // into PostHog cohort properties before the first request or event.
+  void instanceSettingsService(db)
+    .getExperimental()
+    .catch(() => {});
+  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
   app.use(
     actorMiddleware(db, {
       deploymentMode: opts.deploymentMode,
@@ -763,17 +777,6 @@ export async function createApp(
         })
       : undefined;
 
-  // Internal OpenRouter trial inference proxy (authenticated strictly by
-  // ephemeral per-run bearer token; never requires board session cookies).
-  const cloudTrialInferenceController = createCloudTrialInferenceController();
-  setDefaultCloudTrialInferenceController(cloudTrialInferenceController);
-  // Warm resolved experimental settings at startup so staging overrides sync
-  // into PostHog cohort properties before the first request or event.
-  void instanceSettingsService(db)
-    .getExperimental()
-    .catch(() => {});
-  app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController));
-
   // Mount API routes
   const api = Router();
   const agentAvatars = agentAvatarRoutes();
@@ -784,7 +787,16 @@ export async function createApp(
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
+  const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
+  api.use(headlessChannelsSchemasRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    heartbeat: headlessHeartbeat,
+  }));
+  api.use(headlessQueuesEventsRoutes(db, {
+    deploymentMode: opts.deploymentMode,
+    heartbeat: headlessHeartbeat,
+  }));
   api.use("/companies", companyRoutes(db, opts.storageService));
   api.use(llmRoutes(db));
   api.use(folderRoutes(db));
@@ -917,13 +929,13 @@ export async function createApp(
   api.use(executionWorkspaceRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(emailRoutes(db, emailChannels));
   api.use(goalRoutes(db));
-  api.use(responsibilityRoutes(db));
+  api.use(responsibilityRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilityAreaRoutes(db));
-  api.use(responsibilityBarRoutes(db));
-  api.use(responsibilityDashboardRoutes(db));
+  api.use(responsibilityBarRoutes(db, { heartbeat: connectionIntentHeartbeat }));
+  api.use(responsibilityDashboardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilitySummaryRoutes(db));
-  api.use(responsibilityAutomationRoutes(db, { pluginWorkerManager: workerManager }));
-  api.use(responsibilityStatusReportRoutes(db));
+  api.use(responsibilityAutomationRoutes(db, { heartbeat: connectionIntentHeartbeat, pluginWorkerManager: workerManager }));
+  api.use(responsibilityStatusReportRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(responsibilityMetricRoutes(db));
   api.use(responsibilityRunRoutes(db));
   api.use(onboardingSeedRoutes(db));
@@ -959,6 +971,7 @@ export async function createApp(
   api.use(userProfileRoutes(db));
   api.use(sidebarBadgeRoutes(db));
   api.use(sidebarPreferenceRoutes(db));
+  api.use(recentTaskRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db));
@@ -1011,11 +1024,6 @@ export async function createApp(
   // Issue routes are intentionally mounted after the gateway is constructed because
   // issue approval endpoints delegate to it. The intervening routers use distinct
   // route prefixes, so this dependency does not change issue-route precedence.
-  api.use(headlessChannelsSchemasRoutes(db, { deploymentMode: opts.deploymentMode }));
-  api.use(headlessQueuesEventsRoutes(db, {
-    deploymentMode: opts.deploymentMode,
-    heartbeat: heartbeatService(db, { pluginWorkerManager: workerManager }),
-  }));
   api.use(issueRoutes(db, opts.storageService, {
     chatRunRetries: chatChannels,
     pluginWorkerManager: workerManager,
@@ -1430,6 +1438,10 @@ export async function createApp(
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
   deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
   deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
+  deliveryWork.register(
+    DELIVERY_QUEUES.managedChannelPools,
+    createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
+  );
 
 
   void companyTransferRunService

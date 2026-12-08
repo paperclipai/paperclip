@@ -1,10 +1,23 @@
 import { z } from "zod";
-import type { IssuePriority, IssueStatus } from "../constants.js";
+import { ISSUE_PRIORITIES, type IssuePriority, type IssueStatus } from "../constants.js";
 import type { IssueScope } from "./identity.js";
-import { parseDurationMs } from "./pure.js";
+import { writableKvLabelsRecordSchema } from "./labels.js";
+import {
+  CLAIMABLE_TASK_STATUSES,
+  parseDurationMs,
+  TASK_CLAIM_ASSIGNEE_MODES,
+  type ClaimableTaskStatus,
+  type TaskClaimAssigneeMode,
+} from "./pure.js";
 import { SCHEMA_REF_REGEX, schemaBlockSchema, type SchemaBlock } from "./schemas.js";
 
-export { parseDurationMs };
+export {
+  CLAIMABLE_TASK_STATUSES,
+  parseDurationMs,
+  TASK_CLAIM_ASSIGNEE_MODES,
+  type ClaimableTaskStatus,
+  type TaskClaimAssigneeMode,
+};
 
 export const durationValueSchema = z
   .union([z.number().finite().nonnegative(), z.string().min(1)])
@@ -27,6 +40,9 @@ export const TaskClaimRequestSchema = z
     channel: z.string().min(1).optional(),
     projectId: z.string().min(1).optional(),
     labels: z.array(z.string().min(1)).optional(),
+    status: z.union([z.enum(CLAIMABLE_TASK_STATUSES), z.array(z.enum(CLAIMABLE_TASK_STATUSES))]).optional(),
+    statuses: z.array(z.enum(CLAIMABLE_TASK_STATUSES)).optional(),
+    assignee: z.enum(TASK_CLAIM_ASSIGNEE_MODES).optional(),
     leaseSec: z.number().int().min(1).max(86400).optional(),
     lease: z.union([z.number().finite().positive(), z.string().min(1)]).optional(),
     waitSec: z.number().finite().nonnegative().optional(),
@@ -53,10 +69,101 @@ export const TaskReleaseSchema = z
     claimToken: z.string().min(1).optional(),
     claimEpoch: z.number().int().nonnegative().optional(),
     comment: z.string().optional(),
+    status: z.enum(CLAIMABLE_TASK_STATUSES).optional(),
+    channel: z.string().min(1).optional(),
+    labels: writableKvLabelsRecordSchema.optional(),
+    unsetLabels: z.array(z.string().min(1)).optional(),
   })
   .strict();
 
 export type TaskReleaseInput = z.input<typeof TaskReleaseSchema>;
+
+export const TaskAssignSchema = z
+  .object({
+    assignee: z.string().min(1).nullable().optional(),
+    assigneeAgentId: z.string().uuid().nullable().optional(),
+    unassign: z.boolean().optional(),
+    keepStatus: z.boolean().optional(),
+    force: z.boolean().optional(),
+    comment: z.string().optional(),
+  })
+  .strict();
+
+export type TaskAssignInput = z.input<typeof TaskAssignSchema>;
+
+export const TaskHandoffSchema = z
+  .object({
+    claimToken: z.string().min(1).optional(),
+    claimEpoch: z.number().int().nonnegative().optional(),
+    channel: z.string().min(1).optional(),
+    status: z.enum(CLAIMABLE_TASK_STATUSES).optional(),
+    labels: writableKvLabelsRecordSchema.optional(),
+    unsetLabels: z.array(z.string().min(1)).optional(),
+    ifLabels: z.record(z.string().min(1), z.string().nullable()).optional(),
+    assignee: z.string().min(1).nullable().optional(),
+    unassign: z.boolean().optional(),
+    priority: z.enum(ISSUE_PRIORITIES).optional(),
+    resultSchema: z
+      .string()
+      .refine((v) => SCHEMA_REF_REGEX.test(v.trim()), {
+        message: "Invalid resultSchema ref",
+      })
+      .nullable()
+      .optional(),
+    comment: z.string().optional(),
+  })
+  .strict();
+
+export type TaskHandoffInput = z.input<typeof TaskHandoffSchema>;
+
+export const TaskCancelSchema = z
+  .object({
+    claimToken: z.string().min(1).optional(),
+    claimEpoch: z.number().int().nonnegative().optional(),
+    reason: z.string().optional(),
+    force: z.boolean().optional(),
+  })
+  .strict();
+
+export type TaskCancelInput = z.input<typeof TaskCancelSchema>;
+
+export const TaskReopenSchema = z
+  .object({
+    status: z.enum(["todo", "backlog"]).optional(),
+    comment: z.string().optional(),
+  })
+  .strict();
+
+export type TaskReopenInput = z.input<typeof TaskReopenSchema>;
+
+export const TaskDependenciesMutationSchema = z
+  .object({
+    add: z.array(z.string().min(1)).max(50).optional(),
+    remove: z.array(z.string().min(1)).max(50).optional(),
+    releaseLease: z.boolean().optional(),
+    claimToken: z.string().min(1).optional(),
+    claimEpoch: z.number().int().nonnegative().optional(),
+    comment: z.string().optional(),
+  })
+  .strict();
+
+export type TaskDependenciesMutationInput = z.input<typeof TaskDependenciesMutationSchema>;
+
+export interface TaskDependencyItemView {
+  id: string;
+  identifier: string;
+  title: string;
+  status: IssueStatus;
+}
+
+export interface TaskDependenciesView {
+  issueId: string;
+  identifier: string;
+  status: IssueStatus;
+  blockedBy: TaskDependencyItemView[];
+  blocks: TaskDependencyItemView[];
+  cursor: string;
+}
 
 export const TaskCompleteSchema = z
   .object({
@@ -121,6 +228,17 @@ export const OneLineConfirmSchema = z
   .strict();
 
 export type OneLineConfirmInput = z.input<typeof OneLineConfirmSchema>;
+
+export const ResolveInteractionInputSchema = z
+  .object({
+    note: z.string().optional(),
+    reason: z.string().optional(),
+    answer: z.string().optional(),
+    interactionId: z.string().uuid().optional(),
+  })
+  .strict();
+
+export type ResolveInteractionInput = z.input<typeof ResolveInteractionInputSchema>;
 
 export const SchedulePostSchema = z
   .object({

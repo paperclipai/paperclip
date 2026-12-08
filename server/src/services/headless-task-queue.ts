@@ -10,12 +10,14 @@ import {
   issueLabels,
   issueRelations,
   issues,
+  issueThreadInteractions,
   issueWorkProducts,
   labels,
   projects,
   toolActionRequests,
 } from "@paperclipai/db";
 import {
+  applyKvLabelMutation,
   BUILT_IN_COMPANY_SCHEMAS,
   normalizeChannelPath,
   parseDurationMs,
@@ -30,6 +32,7 @@ import {
   type BoardEventType,
   type BoardEventView,
   type ChannelQueueConfig,
+  type ClaimableTaskStatus,
   type HeadlessIssueView,
   type LabelFilterExpr,
   type SchemaBlock,
@@ -37,6 +40,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-channels.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { assertRequiredQualityReviewComplete } from "./required-quality-review.js";
@@ -65,6 +69,10 @@ const CLAIM_WAKE_EVENTS = new Set<BoardEventType>([
   "task.lease_released",
   "task.lease_expired_requeued",
   "task.unblocked",
+  "task.assigned",
+  "task.handed_off",
+  "task.reopened",
+  "task.dependencies_changed",
   "interaction.resolved",
   "labels.changed",
 ]);
@@ -296,6 +304,18 @@ export async function claimTask(
     ? await resolveProjectReference(db, companyId, parsed.projectId, actor)
     : null;
 
+  const statusSet = new Set<ClaimableTaskStatus>();
+  if (parsed.status !== undefined) {
+    const items = Array.isArray(parsed.status) ? parsed.status : [parsed.status];
+    for (const s of items) statusSet.add(s);
+  }
+  if (parsed.statuses !== undefined) {
+    for (const s of parsed.statuses) statusSet.add(s);
+  }
+  const allowedStatuses: ClaimableTaskStatus[] =
+    statusSet.size > 0 ? Array.from(statusSet) : ["todo"];
+  const assigneeMode = parsed.assignee ?? "unassigned";
+
   const tryClaimOnce = async (): Promise<TaskClaimView | null> => {
     const committed = await db.transaction(async (tx) => {
       let lockedIssue: typeof issues.$inferSelect | undefined;
@@ -367,11 +387,43 @@ export async function claimTask(
             reason: "assigned_to_other_user",
           });
         }
-        if (fresh.status !== "todo") {
+        if (!allowedStatuses.includes(fresh.status as ClaimableTaskStatus)) {
           throw conflict("task_not_claimable", {
             code: "task_not_claimable",
             status: fresh.status,
           });
+        }
+        if (
+          fresh.claimTokenHash !== null ||
+          fresh.claimLeaseExpiresAt !== null ||
+          fresh.checkoutRunId !== null ||
+          fresh.executionRunId !== null
+        ) {
+          throw conflict("task_not_claimable", {
+            code: "task_not_claimable",
+            status: fresh.status,
+            reason: "already_claimed_or_running",
+          });
+        }
+        if (fresh.status === "in_review") {
+          const [pendingInteraction] = await tx
+            .select({ id: issueThreadInteractions.id })
+            .from(issueThreadInteractions)
+            .where(
+              and(
+                eq(issueThreadInteractions.companyId, companyId),
+                eq(issueThreadInteractions.issueId, fresh.id),
+                eq(issueThreadInteractions.status, "pending"),
+              ),
+            )
+            .limit(1);
+          if (pendingInteraction) {
+            throw conflict("task_not_claimable", {
+              code: "task_not_claimable",
+              status: fresh.status,
+              reason: "pending_interaction",
+            });
+          }
         }
 
         const readiness = (
@@ -480,9 +532,14 @@ export async function claimTask(
 
         const conditions = [
           sql`i.company_id = ${companyId}`,
-          sql`i.status = 'todo'`,
-          sql`i.assignee_agent_id IS NULL`,
-          sql`i.assignee_user_id IS NULL`,
+          sql`i.status IN (${sql.join(
+            allowedStatuses.map((s) => sql`${s}`),
+            sql`, `,
+          )})`,
+          sql`i.claim_token_hash IS NULL`,
+          sql`i.claim_lease_expires_at IS NULL`,
+          sql`i.checkout_run_id IS NULL`,
+          sql`i.execution_run_id IS NULL`,
           sql`i.hidden_at IS NULL`,
           sql`i.conversation_agent_id IS NULL`,
           sql`NOT EXISTS (
@@ -511,6 +568,44 @@ export async function claimTask(
               AND h.mode = 'pause'
           )`,
         ];
+
+        if (assigneeMode === "unassigned") {
+          conditions.push(sql`i.assignee_agent_id IS NULL`);
+          conditions.push(sql`i.assignee_user_id IS NULL`);
+        } else if (assigneeMode === "me") {
+          if (actor.agentId) {
+            conditions.push(sql`i.assignee_agent_id = ${actor.agentId}`);
+          } else if (actor.userId) {
+            conditions.push(sql`i.assignee_user_id = ${actor.userId}`);
+          } else {
+            return null;
+          }
+        } else if (assigneeMode === "any") {
+          if (actor.agentId) {
+            conditions.push(
+              sql`((i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL) OR i.assignee_agent_id = ${actor.agentId})`,
+            );
+          } else if (actor.userId) {
+            conditions.push(
+              sql`((i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL) OR i.assignee_user_id = ${actor.userId})`,
+            );
+          } else {
+            conditions.push(sql`i.assignee_agent_id IS NULL`);
+            conditions.push(sql`i.assignee_user_id IS NULL`);
+          }
+        }
+
+        if (allowedStatuses.includes("in_review")) {
+          conditions.push(
+            sql`(i.status <> 'in_review' OR NOT EXISTS (
+              SELECT 1
+              FROM issue_thread_interactions iti
+              WHERE iti.company_id = i.company_id
+                AND iti.issue_id = i.id
+                AND iti.status = 'pending'
+            ))`,
+          );
+        }
 
         if (eligibleChannelIds !== null) {
           conditions.push(
@@ -909,13 +1004,61 @@ export async function releaseTaskClaim(
     }
 
     const now = new Date();
+    let finalChannel = targetChannel;
+    if (input.channel !== undefined) {
+      finalChannel = await ensureChannel(tx, issue.companyId, actor, {
+        path: input.channel,
+      });
+    }
+
+    let nextKvLabels = (issue.kvLabels ?? {}) as Record<string, string>;
+    let labelsChanged = false;
+    if (input.labels !== undefined || (input.unsetLabels && input.unsetLabels.length > 0)) {
+      if (input.labels) {
+        validateWritableKvLabelsOrThrow(input.labels);
+      }
+      if (input.unsetLabels) {
+        for (const k of input.unsetLabels) {
+          if (k.startsWith("paperclip.")) {
+            throw badRequest("Label keys starting with 'paperclip.' are reserved", {
+              error: "reserved_label",
+              code: "reserved_label",
+              key: k,
+            });
+          }
+        }
+      }
+      const applied = applyKvLabelMutation(nextKvLabels, {
+        ...(input.labels ? { set: input.labels } : {}),
+        ...(input.unsetLabels ? { unset: input.unsetLabels } : {}),
+      });
+      if (!applied.ok) {
+        throw conflict("label_conflict", {
+          code: "label_conflict",
+          conflictingKeys: applied.conflictingKeys,
+        });
+      }
+      nextKvLabels = applied.labels;
+      labelsChanged = true;
+    }
+
+    const nextStatus = input.status ?? "todo";
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
+    if (nextStatus === "todo" && (finalChannel?.id ?? issue.channelId)) {
+      await notifyDeliveryWork(
+        tx,
+        DELIVERY_QUEUES.managedChannelPools,
+        (finalChannel?.id ?? issue.channelId)!,
+      );
+    }
 
     const nextEpoch = Number(issue.claimEpoch ?? 0) + 1;
     const [updated] = await tx
       .update(issues)
       .set({
-        status: "todo",
+        status: nextStatus,
+        ...(finalChannel ? { channelId: finalChannel.id } : {}),
+        ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
         claimEpoch: nextEpoch,
         claimTokenHash: null,
         claimLeasedAt: null,
@@ -928,6 +1071,13 @@ export async function releaseTaskClaim(
       })
       .where(eq(issues.id, issue.id))
       .returning();
+
+    if (finalChannel && finalChannel.id !== issue.channelId) {
+      await tx
+        .update(channels)
+        .set({ lastActivityAt: now, updatedAt: now })
+        .where(eq(channels.id, finalChannel.id));
+    }
 
     if (input.comment?.trim()) {
       await tx.insert(issueComments).values({
@@ -947,6 +1097,8 @@ export async function releaseTaskClaim(
       entityId: updated!.id,
       details: {
         claimEpoch: Number(updated!.claimEpoch ?? 0),
+        status: nextStatus,
+        ...(finalChannel ? { channel: finalChannel.path } : {}),
       },
     });
 
@@ -954,31 +1106,37 @@ export async function releaseTaskClaim(
       companyId: issue.companyId,
       type: "task.lease_released",
       channelId: updated!.channelId,
-      channelPath: targetChannel?.path ?? null,
+      channelPath: finalChannel?.path ?? null,
       issueId: updated!.id,
       identifier: updated!.identifier ?? updated!.id,
       actor,
       payload: {
         claimEpoch: Number(updated!.claimEpoch ?? 0),
-      },
-    });
-
-    const readyEvent = await appendBoardEvent(tx, {
-      companyId: issue.companyId,
-      type: "task.ready",
-      channelId: updated!.channelId,
-      channelPath: targetChannel?.path ?? null,
-      issueId: updated!.id,
-      identifier: updated!.identifier ?? updated!.id,
-      actor,
-      payload: {
+        status: nextStatus,
         kvLabels: updated!.kvLabels ?? {},
       },
     });
 
+    const events: BoardEventView[] = [releasedEvent];
+    if (nextStatus === "todo") {
+      const readyEvent = await appendBoardEvent(tx, {
+        companyId: issue.companyId,
+        type: "task.ready",
+        channelId: updated!.channelId,
+        channelPath: finalChannel?.path ?? null,
+        issueId: updated!.id,
+        identifier: updated!.identifier ?? updated!.id,
+        actor,
+        payload: {
+          kvLabels: updated!.kvLabels ?? {},
+        },
+      });
+      events.push(readyEvent);
+    }
+
     return {
-      events: [releasedEvent, readyEvent],
-      cursor: readyEvent.cursor,
+      events,
+      cursor: events[events.length - 1]!.cursor,
     };
   });
 
@@ -1187,6 +1345,11 @@ export async function completeTaskClaim(
     if (issue.claimTokenHash !== null) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
+    await notifyDeliveryWork(
+      tx,
+      DELIVERY_QUEUES.managedChannelPools,
+      JSON.stringify({ companyId: issue.companyId, issueId: issue.id }),
+    );
 
     const [updated] = await tx
       .update(issues)
@@ -1759,6 +1922,10 @@ export function createClaimLeaseExpiryWorker(db: Db) {
           const attemptCount = row.claimAttemptCount ?? 0;
           const shouldRequeue = attemptCount < maxAttempts;
           const nextEpoch = Number(row.claimEpoch ?? 0) + 1;
+
+          if (shouldRequeue && row.channelId) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, row.channelId);
+          }
 
           await tx
             .update(issues)
