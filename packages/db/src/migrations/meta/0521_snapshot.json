@@ -1,5 +1,5 @@
 {
-  "id": "c66471b5-0238-4b49-84e9-1668a3f199ea",
+  "id": "2a9c6e70-ad7f-42b9-978a-418d7757ee11",
   "prevId": "19875c94-59cc-4700-85e8-61b920a9e0d9",
   "version": "7",
   "dialect": "postgresql",
@@ -36898,6 +36898,28 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_run_events_work_preview_run_idx": {
+          "name": "heartbeat_run_events_work_preview_run_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "event_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_run_events\".\"event_type\" in ('item.started', 'item.completed', 'verification.recorded', 'tool.execution.started', 'tool.execution.progressed', 'tool.execution.completed', 'plan.updated', 'research.started', 'research.progressed', 'research.completed', 'delegation.started', 'delegation.updated', 'delegation.completed', 'model.route.changed', 'model.verification.updated', 'artifact.viewed', 'artifact.generated', 'review.mode.changed', 'hook.started', 'hook.completed', 'memory.citation.referenced', 'safety.review.started', 'safety.review.completed', 'terminal.input.sent', 'wait.started', 'wait.completed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_run_events_usage_item_run_idx": {
           "name": "heartbeat_run_events_usage_item_run_idx",
           "columns": [
@@ -51530,98 +51552,6 @@
             "id"
           ],
           "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.plugin_availability_notifications": {
-      "name": "plugin_availability_notifications",
-      "schema": "",
-      "columns": {
-        "issue_id": {
-          "name": "issue_id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "plugin_name": {
-          "name": "plugin_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "email": {
-          "name": "email",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sent_at": {
-          "name": "sent_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "plugin_availability_notifications_company_sent_idx": {
-          "name": "plugin_availability_notifications_company_sent_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "sent_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "plugin_availability_notifications_issue_id_issues_id_fk": {
-          "name": "plugin_availability_notifications_issue_id_issues_id_fk",
-          "tableFrom": "plugin_availability_notifications",
-          "tableTo": "issues",
-          "columnsFrom": [
-            "issue_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "plugin_availability_notifications_company_id_companies_id_fk": {
-          "name": "plugin_availability_notifications_company_id_companies_id_fk",
-          "tableFrom": "plugin_availability_notifications",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

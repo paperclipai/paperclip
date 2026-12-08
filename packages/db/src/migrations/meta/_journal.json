@@ -3638,8 +3638,15 @@
     {
       "idx": 521,
       "version": "7",
-      "when": 1796688696720,
-      "tag": "0521_bumpy_shinobi_shaw",
+      "when": 1796753799695,
+      "tag": "0521_clear_gargoyle",
+      "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1796756637495,
+      "tag": "0522_mushy_warhawk",
       "breakpoints": true
     }
   ]

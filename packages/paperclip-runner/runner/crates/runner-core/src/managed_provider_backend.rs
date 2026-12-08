@@ -2003,6 +2003,7 @@ fn terminal_events(state: &ManagedDurableState, event_type: &str) -> Vec<Normali
             "ownerClass": "human",
         })] },
         "artifacts": [],
+        "runnerFallback": true,
     });
     let turn_terminal_state = if succeeded {
         "completed"
