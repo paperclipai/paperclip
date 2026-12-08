@@ -51,7 +51,7 @@ export function normalizeApiKeyInput(raw: string): string {
 }
 
 export interface MismatchedApiKeyProvider {
-  targetAdapterType: "claude_local" | "codex_local";
+  targetAdapterType: "claude_local" | "codex_local" | "grok_local";
   detectedLabel: string;
 }
 
@@ -66,11 +66,14 @@ export function detectMismatchedApiKeyProvider(
   const key = normalizeApiKeyInput(rawKey);
   if (key.length < 10) return null;
 
-  if (key.startsWith("sk-ant-") && currentAdapterType === "codex_local") {
+  if (key.startsWith("xai-") && currentAdapterType !== "grok_local") {
+    return { targetAdapterType: "grok_local", detectedLabel: "xAI" };
+  }
+  if (key.startsWith("sk-ant-") && (currentAdapterType === "codex_local" || currentAdapterType === "grok_local")) {
     return { targetAdapterType: "claude_local", detectedLabel: "Anthropic" };
   }
   if (
-    currentAdapterType === "claude_local" &&
+    (currentAdapterType === "claude_local" || currentAdapterType === "grok_local") &&
     (key.startsWith("sk-proj-") || (key.startsWith("sk-") && !key.startsWith("sk-ant-") && !key.startsWith("sk-or-")))
   ) {
     return { targetAdapterType: "codex_local", detectedLabel: "OpenAI" };
@@ -97,6 +100,12 @@ export function providerApiKeysHelp(adapterType: string): ProviderApiKeysHelp | 
         url: "https://console.anthropic.com/settings/keys",
         label: "Anthropic API keys",
         hint: "Check that you copied the full sk-ant-… key and that it hasn’t been revoked.",
+      };
+    case "grok_local":
+      return {
+        url: "https://console.x.ai",
+        label: "xAI API keys",
+        hint: "Check that you copied the full xai-… key and that it hasn’t been revoked.",
       };
     case "gemini_local":
       return {

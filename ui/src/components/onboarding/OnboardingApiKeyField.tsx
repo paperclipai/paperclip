@@ -22,12 +22,12 @@ export function OnboardingApiKeyField({
   rejected: boolean;
   onChange: (normalizedValue: string) => void;
   onSubmit: () => void;
-  onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local") => void;
+  onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local" | "grok_local") => void;
 }) {
   const mismatchedProvider = detectMismatchedApiKeyProvider(value, adapterType);
   const apiKeysHelp = rejected ? providerApiKeysHelp(adapterType) : null;
   const article =
-    mismatchedProvider?.detectedLabel === "Anthropic" || mismatchedProvider?.detectedLabel === "OpenAI"
+    mismatchedProvider?.detectedLabel === "Anthropic" || mismatchedProvider?.detectedLabel === "OpenAI" || mismatchedProvider?.detectedLabel === "xAI"
       ? "an"
       : "a";
 
