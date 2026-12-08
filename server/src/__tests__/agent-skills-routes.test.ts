@@ -469,7 +469,8 @@ describe("agent skill routes", () => {
     expect(snapshot.status, JSON.stringify(snapshot.body)).toBe(200);
     expect(snapshot.body.desiredSkills).toEqual([everyone]);
     expect(snapshot.body.allAgentSkillKeys).toEqual([everyone]);
-    expect(mockListAllAgentSkillKeys).toHaveBeenCalledWith(expect.anything(), "company-1", "claude_local", "11111111-1111-4111-8111-111111111111");
+    // The caller is passed so keys of skills the caller cannot read are left out.
+    expect(mockListAllAgentSkillKeys).toHaveBeenCalledWith(expect.anything(), "company-1", "claude_local", "11111111-1111-4111-8111-111111111111", expect.objectContaining({ type: "board", userId: "local-board" }));
 
     const saved = await requestApp(app, baseUrl => request(baseUrl)
       .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
@@ -478,6 +479,21 @@ describe("agent skill routes", () => {
     expect(mockAgentService.update.mock.calls.at(-1)?.[1].adapterConfig.paperclipSkillSync.desiredSkills).toEqual(["company-1/picked"]);
     expect(mockAdapter.syncSkills.mock.calls.at(-1)?.[1]).toContain(everyone);
     expect(saved.body.allAgentSkillKeys).toEqual([everyone]);
+    expect(mockListAllAgentSkillKeys.mock.calls.at(-1)?.[4]).toEqual(expect.objectContaining({ type: "board", userId: "local-board" }));
+  });
+
+  it("decides what sync stores from the target agent's all-agents keys, not the caller's", async () => {
+    const hidden = "company/company-1/hidden";
+    // The target agent gets the skill; the caller cannot read it.
+    mockListAllAgentSkillKeys.mockImplementation(async (...args: unknown[]) => args[4] ? [] : [hidden]);
+    mockAgentService.getById.mockResolvedValue(makeAgent("claude_local"));
+    const app = await createApp();
+    const saved = await requestApp(app, baseUrl => request(baseUrl)
+      .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+      .send({ desiredSkills: [hidden, "company-1/picked"], mode: "replace" }));
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(mockAgentService.update.mock.calls.at(-1)?.[1].adapterConfig.paperclipSkillSync.desiredSkills).toEqual(["company-1/picked"]);
+    expect(saved.body.allAgentSkillKeys).toEqual([]);
   });
 
   it("keeps an alias-stored assignment when the same skill is applied to all agents", async () => {

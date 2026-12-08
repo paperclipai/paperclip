@@ -4031,7 +4031,7 @@ export function agentRoutes(
       return;
     }
     await assertCanReadAgent(req, agent);
-    const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id);
+    const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id, req.actor);
 
     const adapter = findActiveServerAdapter(agent.adapterType);
     if (!adapter?.listSkills) {
@@ -4082,7 +4082,9 @@ export function agentRoutes(
       await assertCanUpdateAgent(req, agent);
 
       const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
-      const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id);
+      // Storage depends only on the target agent; the caller-filtered list only shapes the response.
+      const agentAllAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id);
+      const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id, req.actor);
       const resolvedAssignment = await resolveDesiredSkillAssignment(
         agent.companyId,
         agent.adapterType,
@@ -4101,7 +4103,7 @@ export function agentRoutes(
       // All-agents skills are merged at read/run time; persist them only when already stored or pinned to a version.
       const persistedSkillKeys = new Set(resolvedAssignment.currentSkillKeys);
       const desiredSkillEntries = resolvedAssignment.desiredSkillEntries.filter(
-        (entry) => persistedSkillKeys.has(entry.key) || entry.versionId !== null || !allAgentSkillKeys.includes(entry.key),
+        (entry) => persistedSkillKeys.has(entry.key) || entry.versionId !== null || !agentAllAgentSkillKeys.includes(entry.key),
       );
       const desiredSkills = desiredSkillEntries.map((entry) => entry.key);
       const nextAdapterConfig = writePaperclipSkillSyncPreference(resolvedAssignment.adapterConfig, desiredSkillEntries);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { planAttachAgentsSave } from "./attach-agents-save-plan";
+import { planAttachAgentsSave, runAttachAgentsSave } from "./attach-agents-save-plan";
 
 describe("planAttachAgentsSave", () => {
   it("turns All agents off and still attaches the selected agents and version", () => {
@@ -23,5 +23,37 @@ describe("planAttachAgentsSave", () => {
     expect(planAttachAgentsSave({ savedAllAgents: false, draftAllAgents: false, agentIds: [], versionId: null })).toEqual({
       attach: { agentIds: [], versionId: null },
     });
+  });
+});
+
+describe("runAttachAgentsSave", () => {
+  const plan = { appliesToAllAgents: false, attach: { agentIds: ["a"], versionId: "v2" } };
+
+  it("attaches only after the flag update has finished", async () => {
+    const calls: string[] = [];
+    await runAttachAgentsSave(plan, {
+      updateFlag: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        calls.push("flag");
+        return true;
+      },
+      attach: (agentIds, versionId) => calls.push(`attach:${agentIds.join(",")}:${versionId}`),
+    });
+    expect(calls).toEqual(["flag", "attach:a:v2"]);
+  });
+
+  it("skips the attach when the flag update fails", async () => {
+    const calls: string[] = [];
+    await runAttachAgentsSave(plan, {
+      updateFlag: async () => false,
+      attach: () => calls.push("attach"),
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("attaches directly when the flag does not change", async () => {
+    const calls: string[] = [];
+    await runAttachAgentsSave({ attach: { agentIds: [], versionId: null } }, { attach: () => calls.push("attach") });
+    expect(calls).toEqual(["attach"]);
   });
 });

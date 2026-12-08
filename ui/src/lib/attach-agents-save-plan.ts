@@ -20,3 +20,21 @@ export function planAttachAgentsSave(input: {
   if (!input.draftAllAgents) plan.attach = { agentIds: input.agentIds, versionId: input.versionId };
   return plan;
 }
+
+/**
+ * Runs a save plan in order. The attach waits for the flag update: while the flag is still on,
+ * the server drops unpinned all-agents keys from an agent sync, so a concurrent attach is lost.
+ * A failed flag update (reported by its own toast) skips the attach.
+ */
+export async function runAttachAgentsSave(
+  plan: AttachAgentsSavePlan,
+  handlers: {
+    updateFlag?: (value: boolean) => Promise<boolean>;
+    attach: (agentIds: string[], versionId: string | null) => unknown;
+  },
+): Promise<void> {
+  if (plan.appliesToAllAgents !== undefined && handlers.updateFlag) {
+    if (!(await handlers.updateFlag(plan.appliesToAllAgents))) return;
+  }
+  if (plan.attach) await handlers.attach(plan.attach.agentIds, plan.attach.versionId);
+}

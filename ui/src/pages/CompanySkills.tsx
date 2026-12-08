@@ -36,7 +36,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
-import { planAttachAgentsSave } from "../lib/attach-agents-save-plan";
+import { planAttachAgentsSave, runAttachAgentsSave } from "../lib/attach-agents-save-plan";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useCopyAction } from "../lib/use-copy-action";
 import { EmptyState } from "../components/EmptyState";
@@ -2221,7 +2221,8 @@ function AttachAgentsPopover({
   onSubmit: (nextIds: string[], versionId: string | null) => void;
   appliesToAllAgents?: boolean;
   /** Omit to hide the "All agents" row. */
-  onSubmitAppliesToAll?: (value: boolean) => void;
+  /** Resolves true once the flag is saved. */
+  onSubmitAppliesToAll?: (value: boolean) => Promise<boolean>;
   fullWidth?: boolean;
 }) {
   const [draftVersionId, setDraftVersionId] = useState<string | null>(selectedVersionId);
@@ -2245,8 +2246,7 @@ function AttachAgentsPopover({
           agentIds: Array.from(nextIds),
           versionId: draftVersionId,
         });
-        if (plan.appliesToAllAgents !== undefined) onSubmitAppliesToAll?.(plan.appliesToAllAgents);
-        if (plan.attach) onSubmit(plan.attach.agentIds, plan.attach.versionId);
+        void runAttachAgentsSave(plan, { updateFlag: onSubmitAppliesToAll, attach: onSubmit });
       }}
       pending={pending}
       triggerLabel="Add to agent"
@@ -2923,7 +2923,8 @@ export function SkillDetailPage({
   onToggleStar: () => void;
   starPending: boolean;
   onFork: () => void;
-  onUpdateSettings: (payload: Pick<CompanySkillUpdateRequest, "categories" | "sharingScope" | "appliesToAllAgents">) => void;
+  /** Resolves true when the update succeeds; failures are toasted by the mutation. */
+  onUpdateSettings: (payload: Pick<CompanySkillUpdateRequest, "categories" | "sharingScope" | "appliesToAllAgents">) => Promise<boolean>;
   updateSettingsPending: boolean;
   /** Open the rich move-to-folder dialog for this skill. */
   onMoveToFolder?: () => void;
@@ -5654,7 +5655,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onToggleStar={() => toggleStar.mutate()}
           starPending={toggleStar.isPending}
           onFork={() => activeDetail && navigate(skillStudioNewRoute(activeDetail.id))}
-          onUpdateSettings={(updates) => activeDetail && updateSkillSettings.mutate({ skillId: activeDetail.id, updates })}
+          onUpdateSettings={(updates) => activeDetail
+            ? updateSkillSettings.mutateAsync({ skillId: activeDetail.id, updates }).then(() => true, () => false)
+            : Promise.resolve(false)}
           onMoveToFolder={activeDetail ? () => setMoveDialog({
             skillIds: [activeDetail.id],
             title: `Move "${activeDetail.name}"`,

@@ -3028,13 +3028,15 @@ async function listLastEditorsBySkillId(
 }
 
 /** Skill keys a company applies to every agent; merged into desired skills at read and run time, never persisted per agent.
- * With an agent id, only skills that agent may access (project-restricted sources included) are returned. */
-export async function listAllAgentSkillKeys(db: Pick<Db, "select">, companyId: string, adapterType?: string, agentId?: string): Promise<string[]> {
+ * With an agent id, only skills that agent may access (project-restricted sources included) are returned.
+ * With a caller, only skills the caller may also read are returned, so a response never names a skill the caller cannot see. */
+export async function listAllAgentSkillKeys(db: Pick<Db, "select">, companyId: string, adapterType?: string, agentId?: string, caller?: AuthorizationActor): Promise<string[]> {
   const access = agentId
     ? await skillAccessService(db as Db, { type: "agent", agentId, companyId, source: "agent_key" }).condition(companyId)
     : undefined;
+  const callerAccess = caller ? await skillAccessService(db as Db, caller).condition(companyId) : undefined;
   const rows = await db.select({ key: companySkills.key }).from(companySkills)
-    .where(and(eq(companySkills.companyId, companyId), eq(companySkills.appliesToAllAgents, true), access))
+    .where(and(eq(companySkills.companyId, companyId), eq(companySkills.appliesToAllAgents, true), access, callerAccess))
     .orderBy(asc(companySkills.key));
   return allAgentSkillKeysForAdapter(rows.map(row => row.key), adapterType);
 }

@@ -184,6 +184,19 @@ describeDatabase("skill runtime invalidation", () => {
     expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner", unassigned.id)).toEqual([key]);
     expect((await pluginAgentRuntimeState(db, pluginId, companyId, unassigned.id))!.skills.map(skill => skill.key)).toEqual([key]);
   });
+  it("leaves out a project-restricted all-agents skill key the caller cannot read", async () => {
+    const target = await agent([]); const outsider = await agent([]);
+    await db.insert(companyMemberships).values([target, outsider].map(row => ({ companyId, principalType: "agent", principalId: row.id, status: "active" })));
+    const [project] = await db.insert(projects).values({ companyId, name: "Private all-agents source", visibility: "private" }).returning();
+    const [source] = await db.insert(companySkillSources).values({ companyId, repositoryUrl: "https://github.com/fixture/private", fullName: "fixture/private", trackingRef: "HEAD", accessScope: "projects" }).returning();
+    await db.insert(projectSkillSources).values({ companyId, projectId: project.id, sourceId: source.id, repositoryUrl: source.repositoryUrl, trackingRef: "HEAD" });
+    await db.insert(projectAccessMembers).values({ companyId, projectId: project.id, subjectType: "agent", subjectId: target.id });
+    await db.update(companySkills).set({ accessSourceId: source.id, appliesToAllAgents: true }).where(eq(companySkills.id, skillId));
+    const caller = (agentId: string) => ({ type: "agent" as const, agentId, companyId, source: "agent_key" as const });
+    expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner", target.id)).toEqual([key]);
+    expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner", target.id, caller(outsider.id))).toEqual([]);
+    expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner", target.id, caller(target.id))).toEqual([key]);
+  });
   it("never applies the legacy operational skill to runner agents", async () => {
     const operational = "paperclipai/paperclip/paperclip";
     await db.insert(companySkills).values({ companyId, key: operational, slug: "paperclip", name: "Paperclip", markdown: "x",

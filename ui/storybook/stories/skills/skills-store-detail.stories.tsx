@@ -192,7 +192,7 @@ function SkillDetailHarness({ initialTab = "overview" as DetailTab }: { initialT
       onToggleStar={() => {}}
       starPending={false}
       onFork={() => {}}
-      onUpdateSettings={() => {}}
+      onUpdateSettings={async () => true}
       updateSettingsPending={false}
       onDelete={() => {}}
       deletePending={false}

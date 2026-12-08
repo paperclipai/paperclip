@@ -234,6 +234,36 @@ Returns selectable models for an adapter type.
 - For `opencode_local`, models are discovered from `opencode models` and returned in `provider/model` format.
 - `opencode_local` does not return static fallback models; if discovery is unavailable, this list can be empty.
 
+## Agent Skills
+
+```
+GET /api/agents/{agentId}/skills
+POST /api/agents/{agentId}/skills/sync
+```
+
+`GET` returns the agent's skill snapshot. Its `allAgentSkillKeys` field lists
+the keys of company skills that apply to all agents and that this agent can
+use. A key is left out when the caller cannot read that skill, for example a
+skill from a project-restricted source the caller has no access to.
+
+`POST .../skills/sync` does not store an all-agents skill key for the agent,
+unless the agent already stored that key or the entry pins a version. The skill
+still applies to the agent at run time.
+
+### Skills for all agents
+
+```
+POST /api/companies/{companyId}/skills
+PATCH /api/companies/{companyId}/skills/{skillId}
+```
+
+A company skill has an `appliesToAllAgents` boolean, returned on read and
+accepted on create and update. When it is `true`, the skill applies to every
+agent that can use it, without a per-agent assignment. Only a board user can set
+or change it. An agent request that turns it on or changes it returns `403` with
+code `skill_applies_to_all_agents_board_only`. Sending the stored value is
+allowed.
+
 ## Config Revisions
 
 ```
