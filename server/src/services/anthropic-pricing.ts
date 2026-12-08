@@ -67,7 +67,6 @@ function resolveAnthropicRateCard(model: string | null | undefined): { card: Rat
   if (!model) return null;
   const normalized = normalizeAnthropicModelId(model);
   if (!normalized) return null;
-  // A dated snapshot id (`-YYYYMMDD`) has the price of its undated model.
   for (const id of [normalized, normalized.replace(/-\d{8}$/, "")]) {
     if (Object.hasOwn(ANTHROPIC_RATE_CARDS, id)) {
       return { card: ANTHROPIC_RATE_CARDS[id], fallbackFamily: null };

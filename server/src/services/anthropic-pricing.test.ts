@@ -106,7 +106,6 @@ describe("complete Anthropic receipt pricing", () => {
     const opus41 = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-1-20250805" });
     expect(opus41.pricingProvenance).toMatchObject({ inputCentsPerMillion: "1500", outputCentsPerMillion: "7500" });
 
-    // A long-context variant of a dated id still uses the conservative family maximum.
     const long = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-5-20251101[1m]" });
     expect(long.pricingProvenance).toMatchObject({ version: "anthropic-opus-family-max-2026-12-03" });
   });
