@@ -1957,3 +1957,16 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     });
   });
 });
+
+describe("Remembrance remote MCP connector", () => {
+  it("registers the public no-key method on the hosted server", () => {
+    const remembrance = getConnectableAppDefinition("remembrance");
+    expect(remembrance).toBeDefined();
+    expect(remembrance!.branding).toEqual({ logoUrl: "/brands/apps/remembrance.svg" });
+    expect(remembrance!.agentInstructions?.id).toBe("remembrance.usage");
+    expect(getAppDefinitionForUrl("https://remembrance.dev/api/mcp")?.slug).toBe("remembrance");
+    expect(remembrance!.methods.map((method) => [method.key, method.auth, method.defaults?.serverUrl])).toEqual([
+      ["mcp", "none", "https://remembrance.dev/api/mcp"],
+    ]);
+  });
+});

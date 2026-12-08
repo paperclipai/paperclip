@@ -3175,6 +3175,21 @@
       "liveProof": "not-run",
       "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
       "evidenceLimit": "Public MCP and API documentation and schema validation verified; account-bound live API-key proof is pending."
+    },
+    {
+      "app": "remembrance",
+      "method": "mcp",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Search and load public Remembrance skills and resources, read value proof and connection status, and send search ratings, skill feedback, and task outcomes (11 tools: 8 read, 3 write). Only public skills are available without a key. Remembrance stores each search with its task text.",
+      "evidence": [
+        "https://github.com/DreamArkInc/remembrance-skills/blob/41c4e6fb87a82424c1c288633bb9415be922e50f/README.md"
+      ],
+      "reviewedAt": "2026-12-08",
+      "liveProof": "2026-12-08, plain MCP client without a key against https://remembrance.dev/api/mcp (server remembrance 0.2.43): initialize passed, tools/list returned the 11 tools, one query_skills search returned 2 results, and one get_skill load returned the skill text. A Paperclip connection and agent run were not run.",
+      "evidenceLimit": "Live proof covers anonymous MCP initialize, discovery, one public search, and one public skill load with a plain MCP client. It does not cover a Paperclip connection, the standing guidance, grants, disconnect, agent runs, or a completed call of the three write tools (search rating, skill feedback, task outcome)."
     }
   ]
 }

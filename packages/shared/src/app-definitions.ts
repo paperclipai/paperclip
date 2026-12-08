@@ -30,6 +30,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "buffer",
   "okara",
   "spreadjam",
+  "remembrance",
   "google-sheets",
   "context7",
   "shopify",

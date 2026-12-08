@@ -783,6 +783,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/buffer.svg",
       "darkAsset": "/brands/apps/buffer-dark.svg"
+    },
+    {
+      "slug": "remembrance",
+      "provider": "Remembrance",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/remembrance.svg"
     }
   ]
 }
