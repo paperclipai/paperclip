@@ -85,6 +85,16 @@ function buildPluginDestinations(slots: readonly ResolvedPluginSlot[], companyPr
   });
 }
 
+function matchesSlotDestination(destination: string, currentPath: string | undefined): boolean {
+  if (!currentPath) return false;
+  const [destPathname, destSearch = ""] = destination.split("#")[0]!.split("?");
+  const [currPathname, currSearch = ""] = currentPath.split("#")[0]!.split("?");
+  if (destPathname !== currPathname) return false;
+  const destSlot = new URLSearchParams(destSearch).get("slot");
+  if (!destSlot) return false;
+  return new URLSearchParams(currSearch).get("slot") === destSlot;
+}
+
 export function buildPinnedNavigationItems(
   pins: readonly string[],
   agents: readonly Agent[],
@@ -97,7 +107,9 @@ export function buildPinnedNavigationItems(
   const keys = new Set(pins);
   const items = new Map<string, PinnedNavigationItem>(destinations.map(item => {
     const key = item.pinKey ?? item.to;
-    const active = item.pinKey && item.to.includes("?slot=") ? item.to === currentPath : undefined;
+    const active = item.pinKey && item.to.includes("?slot=")
+      ? matchesSlotDestination(item.to, currentPath)
+      : undefined;
     return [key, { key, to: item.to, label: item.label, icon: <item.icon className="size-4" />, active }] as const;
   }));
   for (const agent of agents) {
@@ -248,7 +260,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         </div>
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
-          <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
+          <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 max-h-(--radix-popover-content-available-height) overflow-y-auto p-1" aria-label="More workspace pages">
             {destinations.map(({ label, to, icon: Icon, pinKey }, index) => <div key={pinKey ?? to}>
                 {index === 6 || index === 10 ? <div role="separator" className="my-1 border-t border-border" /> : null}
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
