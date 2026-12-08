@@ -277,6 +277,9 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
         "companyId", "displayStatus", "externalConversationState", "id", "identifier", "status", "title", "updatedAt",
       ]);
       expect(res.body[0].externalConversationState).toBeNull();
+      await ctx.db.update(issues).set({ identifier: "SUM-7" }).where(eq(issues.id, f.rows[0]!.id));
+      const byIdentifier = await request(app(f.actor)).get(url(f.companyId)).query({ ids: `sum-7,${f.rows[1]!.id},${f.rows[0]!.id}` }).expect(200);
+      expect(byIdentifier.body.map((row: { id: string }) => row.id)).toEqual([f.rows[0]!.id, f.rows[1]!.id]);
       expect(forbiddenRead).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
   });
@@ -304,7 +307,8 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     await ctx.db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, hidden.id));
     const privateId = randomUUID();
     await ctx.db.insert(issues).values({ id: privateId, companyId: f.companyId, title: "Private", visibility: "private", privacyRootIssueId: privateId, responsibleUserId: "someone-else", createdByUserId: "someone-else" });
-    const ids = [f.rows[0]!.id, hidden.id, privateId, foreign.rows[0]!.id, randomUUID()];
+    await ctx.db.update(issues).set({ identifier: "FOR-9" }).where(eq(issues.id, foreign.rows[0]!.id));
+    const ids = [f.rows[0]!.id, hidden.id, privateId, foreign.rows[0]!.id, "for-9", randomUUID()];
     const res = await request(app(f.actor)).get(url(f.companyId)).query({ ids: ids.join(",") }).expect(200);
     expect(res.body.map((row: { id: string }) => row.id)).toEqual([f.rows[0]!.id]);
     const empty = await request(app(f.actor)).get(url(f.companyId)).query({ ids: ids.slice(1).join(",") }).expect(200);
