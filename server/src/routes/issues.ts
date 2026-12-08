@@ -1,3 +1,4 @@
+import { notifyPluginAvailability } from "../services/delivery-work-notifications.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -13962,6 +13963,7 @@ export function issueRoutes(
         return db.transaction(async tx => {
         const created = await svc.create(companyId, data, tx);
         if (!deduplicationReason && pluginAvailabilityNotification) {
+          await notifyPluginAvailability(tx);
           await tx.insert(pluginAvailabilityNotifications).values({ companyId, issueId: created.id, ...pluginAvailabilityNotification });
         }
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {

@@ -1,7 +1,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { pluginAvailabilityNotifications as notices, type Db } from "@paperclipai/db";
-import { APP_STORE_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
-import { AGGREGATOR_APP_CATALOG } from "@paperclipai/shared/aggregator-app-catalog";
+import { APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
+import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity } from "@paperclipai/shared/aggregator-app-catalog";
 import { instanceSettingsService } from "./instance-settings.js";
 import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
 import { aiConnectionRouterService } from "./ai-connection-router.js";
@@ -19,7 +19,10 @@ export async function availablePluginNames(db: Db) {
     if (entry.availability?.available === false) continue;
     for (const alias of [entry.name, entry.slug]) names.set(alias.toLowerCase(), entry.name);
   }
+  const hiddenNative = new Set(CONNECTABLE_APP_DEFINITIONS.filter(app => !names.has(app.slug.toLowerCase()))
+    .flatMap(app => [app.name, app.slug].map(aggregatorAppIdentity)));
   for (const entry of AGGREGATOR_APP_CATALOG) {
+    if ([entry.name, entry.slug, ...entry.aliases].some(alias => hiddenNative.has(aggregatorAppIdentity(alias)))) continue;
     for (const alias of [entry.name, entry.slug, ...entry.aliases]) names.set(alias.toLowerCase(), entry.name);
   }
   return names;

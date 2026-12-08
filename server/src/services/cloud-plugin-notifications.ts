@@ -17,7 +17,7 @@ export function registerCloudPluginNotifications(db: Db, coordinator: Parameters
   const capability = createHmac("sha256", secret).update(`paperclip-cloud-plugin-availability-v1\n${host}`).digest("hex");
   return registerDeadlineWork(coordinator, DELIVERY_QUEUES.pluginAvailability, {
     canRun, retryMs: 60_000,
-    next: async () => Date.now() + 60_000,
+    next: async () => null,
     run: async signal => {
       const companies = await db.selectDistinct({ id: pluginAvailabilityNotifications.companyId })
         .from(pluginAvailabilityNotifications).where(isNull(pluginAvailabilityNotifications.sentAt));
@@ -26,10 +26,12 @@ export function registerCloudPluginNotifications(db: Db, coordinator: Parameters
         if (signal.aborted || !canRun()) break;
         try {
           await deliverAvailablePluginNotifications(db, company.id, async notice => {
+            const payload = JSON.stringify(notice);
+            const signature = createHmac("sha256", capability).update(payload).digest("hex");
             const response = await request(new URL("/v1/tenant/plugin-availability", origin), {
               method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-              headers: { authorization: `Bearer ${capability}`, "x-paperclip-cloud-tenant-host": host, "content-type": "application/json" },
-              body: JSON.stringify(notice),
+              headers: { authorization: `Bearer ${signature}`, "x-paperclip-cloud-tenant-host": host, "content-type": "application/json" },
+              body: payload,
             });
             if (response.status !== 202) throw new Error(`Cloud notification returned ${response.status}`);
           });

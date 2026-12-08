@@ -1,3 +1,5 @@
+import { sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
 import { signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 
 /** Topics for existing durable queues; register intent before their writes. */
@@ -181,4 +183,12 @@ export function subscribeDeliveryWork(owner: object, queue: DeliveryQueue, wake:
   return subscribeDatabaseWork(owner, queue, event => {
     if (event === "settled") wake();
   });
+}
+
+export const PLUGIN_NOTICE_CHANNEL = "paperclip_plugin_availability";
+
+export async function notifyPluginAvailability(tx: Pick<Db, "execute">) {
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginAvailability);
+  // Standalone senders have their own process and DB connection.
+  await tx.execute(sql`select pg_notify(${PLUGIN_NOTICE_CHANNEL}, '')`);
 }

@@ -8,7 +8,7 @@ import { companies, createDb, plugins, startEmbeddedPostgresTestDatabase, plugin
 import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { deliverAvailablePluginNotifications, type PluginNotice } from "../services/plugin-availability-notifications.js";
+import { availablePluginNames, deliverAvailablePluginNotifications, type PluginNotice } from "../services/plugin-availability-notifications.js";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 
@@ -44,6 +44,7 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     });
     await check();
     expect(inbox).toHaveLength(0);
+    expect((await availablePluginNames(db)).has("mem0")).toBe(false);
     const pluginKey = "qa-available-tomorrow";
     const [plugin] = await db.insert(plugins).values({
       pluginKey, packageName: pluginKey, version: "1.0.0",
@@ -107,6 +108,7 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
     await worker!.ready;
     expect(errors).toEqual([]);
     expect(received.sort()).toEqual(ids.sort());
+    expect(coordinator.nextWakeAt()).toBeNull();
     await worker!.stop();
     const rows = await db.select().from(pluginAvailabilityNotifications);
     expect(rows.every(row => row.sentAt instanceof Date)).toBe(true);
