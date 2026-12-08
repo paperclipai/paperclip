@@ -1138,6 +1138,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         pluginTaskError: { operation: "read_state", rpcErrorCode: "timeout", errorCode: "runner_revision_mismatch" },
       });
     });
+
+    it("persists safe closed-enum pluginTaskError metadata on setup failures without leaking worker text", async () => {
+      const f = await fixture();
+      const err = Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        { pluginTaskError: { operation: "submit", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch", rawDetail: "secret" } },
+      );
+      await f.completion.failRunSetup(f.setup(err));
+      const failed = await read(f.run.id);
+      expect(failed.resultJson).toMatchObject({
+        pluginTaskError: { operation: "submit", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch" },
+      });
+      expect(JSON.stringify(failed.resultJson)).not.toContain("secret");
+    });
   });
 
   it("persists a project denial without provider work or an automatic retry", async () => {

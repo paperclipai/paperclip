@@ -14,11 +14,13 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
+import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
@@ -100,6 +102,7 @@ import {
   chatEndpoints,
   chatPublications,
   channels,
+  companies,
   companyMemberships,
   documents,
   executionWorkspaces,
@@ -334,10 +337,12 @@ import {
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
+  assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
   getAccessibleResource,
   getActorInfo,
+  hasCompanyAccess,
   issueNotFoundBody,
 } from "./authz.js";
 import {
@@ -5826,7 +5831,7 @@ export function issueRoutes(
 
   type IssueEdgeReference = IssueRelationIssueSummary | IssueLockedStub;
 
-  async function readableIssueEdgeIds(req: Request, companyId: string, ids: string[]) {
+  async function readableIssueIds(req: Request, companyId: string, ids: string[]) {
     const uniqueIds = [...new Set(ids)];
     if (uniqueIds.length === 0) return new Set<string>();
     const rows = await db
@@ -5862,7 +5867,7 @@ export function issueRoutes(
       edgeIds.add(issue.id);
       pending.push(...(issue.terminalBlockers ?? []));
     }
-    const readableIds = await readableIssueEdgeIds(req, companyId, [...edgeIds]);
+    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
     const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
@@ -5886,7 +5891,7 @@ export function issueRoutes(
     inbound: Array<{ issue: IssueRelationIssueSummary }>;
   }>(req: Request, companyId: string, summary: T) {
     const items = [...summary.outbound, ...summary.inbound];
-    const readableIds = await readableIssueEdgeIds(req, companyId, items.map((item) => item.issue.id));
+    const readableIds = await readableIssueIds(req, companyId, items.map((item) => item.issue.id));
     const redactItems = <I extends { issue: IssueRelationIssueSummary }>(rows: I[]) => rows.map((item) => ({
       ...item,
       issue: readableIds.has(item.issue.id) ? item.issue : lockedIssueStub(item.issue),
@@ -5911,7 +5916,7 @@ export function issueRoutes(
       edgeIds.add(issue.id);
       pending.push(...(issue.terminalBlockers ?? []));
     }
-    const readableIds = await readableIssueEdgeIds(req, companyId, [...edgeIds]);
+    const readableIds = await readableIssueIds(req, companyId, [...edgeIds]);
     const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
       if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
       const { terminalBlockers, ...visibleFields } = issue;
@@ -8844,6 +8849,7 @@ export function issueRoutes(
       listOptions?: IssueListOptions;
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
+      skipEtag?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -8997,7 +9003,7 @@ export function issueRoutes(
       return {
         kind: "compact",
         body,
-        etag: compactIssueListEtag(body),
+        etag: options.skipEtag ? "" : compactIssueListEtag(body),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -9041,7 +9047,7 @@ export function issueRoutes(
       return {
         kind: "compact",
         body: compactResult,
-        etag: compactIssueListEtag(compactResult),
+        etag: options.skipEtag ? "" : compactIssueListEtag(compactResult),
         cacheControl: "private, must-revalidate",
         pagination,
         serverTimingPhases: timing?.phases(),
@@ -9062,10 +9068,9 @@ export function issueRoutes(
     };
   }
 
-  router.get("/companies/:companyId/inbox/mine", async (req, res) => {
+  async function handleInboxMineSnapshot(req: Request, res: Response, companyId: string) {
     const startedAt = Date.now();
     const timing = createInboxMineTiming();
-    const companyId = req.params.companyId as string;
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     if (Object.keys(req.query).length > 0) {
@@ -9085,7 +9090,11 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, { listOptions, canReadCompanyScope });
+      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, {
+        listOptions,
+        canReadCompanyScope,
+        skipEtag: true,
+      });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
@@ -9093,8 +9102,13 @@ export function issueRoutes(
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
-        const body = { userId, ...await readInboxMine({
-          loadIssues: () => timing.time("issues", () => readCompact(listFilters, "index", { timePhase: timing.listPhases })),
+        const body = { companyId, userId, ...await readInboxMine({
+          loadIssues: (issueOpts) => timing.time("issues", () => readCompact(listFilters, "index", {
+            timePhase: timing.listPhases,
+            ...(canReadCompanyScope && issueOpts?.onPageRows
+              ? { onPageRowRefs: issueOpts.onPageRows }
+              : {}),
+          })),
           loadFailures: () => timing.time("failures", async () => {
             if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
@@ -9131,9 +9145,39 @@ export function issueRoutes(
       res.status(429).json({ error: "Too many concurrent issue-list requests for this actor/client", retryAfterSeconds: coordinated.retryAfterSeconds ?? 1 });
       return;
     }
+    const serializedBody = JSON.stringify(coordinated.response.body);
     logIssueListRequest({ req, res, companyId, requestKey, startedAt, cacheStatus: coordinated.cacheStatus,
-      bodyBytes: estimatedJsonBytes(coordinated.response.body), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
-    res.json(coordinated.response.body);
+      bodyBytes: Buffer.byteLength(serializedBody, "utf8"), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
+    res.type("application/json").send(serializedBody);
+  }
+
+  router.get("/companies/by-prefix/:companyPrefix/inbox/mine", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    if (!req.actor.userId) throw new HttpError(401, "A signed-in board user is required");
+    if (Object.keys(req.query).length > 0) {
+      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
+      return;
+    }
+    const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
+    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [company] = await db
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, normalizedPrefix))
+      .limit(1);
+    if (!company || !hasCompanyAccess(req, company.id)) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    await handleInboxMineSnapshot(req, res, company.id);
+  });
+
+  router.get("/companies/:companyId/inbox/mine", async (req, res) => {
+    await handleInboxMineSnapshot(req, res, req.params.companyId as string);
   });
 
   router.get("/companies/:companyId/issues", async (req, res) => {
@@ -10329,7 +10373,7 @@ export function issueRoutes(
       timing.time("stalled_dependencies", async () => {
         const stalled = await listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id });
         if (stalled.length === 0) return stalled;
-        const readable = await readableIssueEdgeIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
+        const readable = await readableIssueIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
         return stalled.filter(entry => readable.has(entry.stalledIssueId));
       }),
     ]);
@@ -11498,6 +11542,25 @@ export function issueRoutes(
     res.json(workProducts);
   });
 
+  router.get("/companies/:companyId/issues/pull-request-work-products", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (isTaskBridgeKeyActor(req)) {
+      res.status(403).json({ error: "Task bridge keys cannot use company-wide issue list APIs" });
+      return;
+    }
+    const query = pullRequestWorkProductsQuerySchema.safeParse(req.query);
+    if (!query.success) {
+      res.status(400).json({ error: pullRequestWorkProductsQueryError });
+      return;
+    }
+    const issueIds = query.data.issueIds.toLowerCase().split(",");
+    const readableIds = await readableIssueIds(req, companyId, issueIds);
+    const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, [...readableIds]);
+    res.set("Cache-Control", "private, no-store");
+    res.json({ workProductsByIssueId: Object.fromEntries(workProducts) });
+  });
+
   router.get("/issues/:id/external-objects", async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(
@@ -11532,33 +11595,10 @@ export function issueRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
-      const requestedIssueIds = [...new Set(req.body.issueIds as string[])];
-      const candidateIssues =
-        requestedIssueIds.length > 0
-          ? await db
-              .select({
-                id: issueRows.id,
-                companyId: issueRows.companyId,
-                projectId: issueRows.projectId,
-                parentId: issueRows.parentId,
-                assigneeAgentId: issueRows.assigneeAgentId,
-                assigneeUserId: issueRows.assigneeUserId,
-                status: issueRows.status,
-              })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.companyId, companyId),
-                  inArray(issueRows.id, requestedIssueIds),
-                ),
-              )
-          : [];
-      const readableIssueIds = (
-        await filterIssuesForActor(req, candidateIssues)
-      ).map((issue) => issue.id);
+      const readableIds = await readableIssueIds(req, companyId, req.body.issueIds);
       const summaries = await externalObjectsSvc.getIssueSummaries(
         companyId,
-        readableIssueIds,
+        [...readableIds],
       );
       res.json({ summaries: Object.fromEntries(summaries) });
     },
@@ -15791,8 +15831,11 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
+      const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
+        !claudeCodeBlocksCommentWake &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
           (!!commentBody &&
@@ -17769,6 +17812,7 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
+            !claudeCodeBlocksCommentWake &&
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
@@ -20584,8 +20628,10 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
+      const claudeCodeBlocksCommentWake = isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, issue));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
+        !claudeCodeBlocksCommentWake &&
         !(isBlocked && (await getExecutionBlocker(db, issue.companyId, issue.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
@@ -21276,6 +21322,7 @@ export function issueRoutes(
         if (
           assigneeId &&
           !goalCommentSteered &&
+          !claudeCodeBlocksCommentWake &&
           shouldWakeAssigneeForComment &&
           !(await agentWakeHeldByWorkspace(db, {
             actorType: actor.actorType,

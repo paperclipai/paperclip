@@ -1,5 +1,5 @@
 {
-  "id": "fde480c6-dffd-4200-a322-009757140de7",
+  "id": "2a9c6e70-ad7f-42b9-978a-418d7757ee11",
   "prevId": "19875c94-59cc-4700-85e8-61b920a9e0d9",
   "version": "7",
   "dialect": "postgresql",
@@ -36898,6 +36898,28 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_run_events_work_preview_run_idx": {
+          "name": "heartbeat_run_events_work_preview_run_idx",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "event_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_run_events\".\"event_type\" in ('item.started', 'item.completed', 'verification.recorded', 'tool.execution.started', 'tool.execution.progressed', 'tool.execution.completed', 'plan.updated', 'research.started', 'research.progressed', 'research.completed', 'delegation.started', 'delegation.updated', 'delegation.completed', 'model.route.changed', 'model.verification.updated', 'artifact.viewed', 'artifact.generated', 'review.mode.changed', 'hook.started', 'hook.completed', 'memory.citation.referenced', 'safety.review.started', 'safety.review.completed', 'terminal.input.sent', 'wait.started', 'wait.completed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_run_events_usage_item_run_idx": {
           "name": "heartbeat_run_events_usage_item_run_idx",
           "columns": [
@@ -38608,21 +38630,6 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running', 'scheduled_retry')",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_wakeup_request_id_idx": {
-          "name": "heartbeat_runs_wakeup_request_id_idx",
-          "columns": [
-            {
-              "expression": "wakeup_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
           "concurrently": true,
           "method": "btree",
           "with": {}
