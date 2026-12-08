@@ -1,5 +1,6 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
+import { operatorPermissionConfigChanged } from "../services/native-runtime/operator-permission-config.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
@@ -4515,6 +4516,8 @@ export function agentRoutes(
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
+    if (req.actor.type === "agent" && operatorPermissionConfigChanged(rollbackAdapterConfig, asRecord(existing.adapterConfig)))
+      throw forbidden("Only an operator can configure Runner permission settings.");
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
     assertNoAgentProcessAdapterMutation(
       req,
@@ -5915,6 +5918,8 @@ export function agentRoutes(
       }
       if (req.actor.type === "agent" && rawEffectiveAdapterConfig.homeMode !== existingAdapterConfig.homeMode)
         throw forbidden("Only an operator can configure Runner homeMode.");
+      if (req.actor.type === "agent" && operatorPermissionConfigChanged(rawEffectiveAdapterConfig, existingAdapterConfig))
+        throw forbidden("Only an operator can configure Runner permission settings.");
       if (changingAdapterType || requestedAdapterConfig) {
         assertNoAgentLocalAdapterHostCommandMutation(
           req,
