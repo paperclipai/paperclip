@@ -421,7 +421,6 @@ export interface PaperclipPluginManifestV1 {
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };
       };
-      /** Required for attachmentViewer: lowercase content types and/or extensions, optional byte limit */
       attachmentMatch?: { contentTypes?: string[]; extensions?: string[]; maxBytes?: number };
       /** For page and companySettingsPage: single route segment */
       routePath?: string;
