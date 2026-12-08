@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { heartbeatRuns, companySkillRepositorySnapshots } from "@paperclipai/db";
+import { heartbeatRuns, companySkillRepositorySnapshots } from "@2kfi/db";
 import { nativeSha256 } from "./canonical.js";
 import { parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 

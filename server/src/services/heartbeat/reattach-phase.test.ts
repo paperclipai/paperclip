@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import { agents, closeLivenessDb, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agents, closeLivenessDb, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@2kfi/db";
 import { eq, sql } from "drizzle-orm";
 import { logger } from "../../middleware/logger.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";

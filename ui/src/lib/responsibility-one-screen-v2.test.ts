@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ResponsibilityTaskSummary } from "@paperclipai/shared";
+import type { ResponsibilityTaskSummary } from "@2kfi/shared";
 import { ago, projectDueStat, projectProgressLabel, routineStat, runStat, splitTasksForTable } from "./responsibility-one-screen-v2";
 
 const NOW = new Date(2026, 10, 13, 12, 0, 0);

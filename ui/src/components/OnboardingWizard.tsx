@@ -1,16 +1,16 @@
 import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { OnboardingSignInMark, OnboardingSignInRetry } from "./AdapterLoginChrome";
 import { selectOnboardingModel } from "../lib/onboarding-model-selection";
-import type { AiConnectionLoginIntent } from "@paperclipai/shared";
+import type { AiConnectionLoginIntent } from "@2kfi/shared";
 import { cancelAdapterLoginSession, cancelPendingAdapterLogin, matchesAdapterLoginTarget } from "./useAdapterLoginCancellation";
 import { useQueryView } from "@/components/QueryView";
-import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
+import type { AgentRunner, AgentRunnerChoice } from "@2kfi/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { normalizeApiKeyInput } from "../lib/onboarding-login-helpers";
 import { OnboardingApiKeyField } from "./onboarding/OnboardingApiKeyField";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin, useLoginAttemptHost } from "../lib/agent-computer-login";
-import { agentHarnessType, agentRunner } from "@paperclipai/shared";
+import { agentHarnessType, agentRunner } from "@2kfi/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
 import { describeError } from "@/api/errors";
@@ -31,11 +31,11 @@ import {
 } from "@/lib/cloud-trial-gate";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import { useConnectionModelsState } from "./ai-connections/useConnectionModels";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding } from "@2kfi/shared";
 import { storeProviderApiKey } from "../lib/provider-credential";
 import { SavedProviderKeySelect, useSavedProviderKeys } from "./onboarding/SavedProviderKeySelect";
 import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
-import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
+import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@2kfi/shared";
 import { OnboardingCharacter } from "./onboarding/OnboardingCharacter";
 import { useCallback, useEffect, useState, useMemo, useRef } from "react";
 import type { CSSProperties } from "react";
@@ -48,8 +48,8 @@ import type {
   ClaudeOAuthTokenStatusResponse,
   Environment,
   InstanceSettings,
-} from "@paperclipai/shared";
-import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { AGENT_ROLES, AGENT_ROLE_LABELS, ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, resolveCloudTrialModel } from "@2kfi/shared";
 import { AdapterLoginPanel, ModelDropdown } from "./AgentConfigForm";
 import {
   CONNECT_SOURCE_NAMES,
@@ -172,11 +172,11 @@ import { defaultCreateValues } from "./agent-config-defaults";
 import { onboardingDraftStorage, restoreOnboardingState } from "../lib/onboarding-state";
 import { selectDefaultCompanyGoalId } from "../lib/onboarding-launch";
 import { buildNewAgentRuntimeConfig, buildOnboardingAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
-import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
-import { DEFAULT_CURSOR_LOCAL_MODEL } from "@paperclipai/adapter-cursor-local";
-import { DEFAULT_GEMINI_LOCAL_MODEL } from "@paperclipai/adapter-gemini-local";
-import { DEFAULT_KIMI_LOCAL_MODEL } from "@paperclipai/adapter-kimi-local";
-import { isValidOpenCodeModelId } from "@paperclipai/adapter-opencode-local";
+import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@2kfi/adapter-codex-local";
+import { DEFAULT_CURSOR_LOCAL_MODEL } from "@2kfi/adapter-cursor-local";
+import { DEFAULT_GEMINI_LOCAL_MODEL } from "@2kfi/adapter-gemini-local";
+import { DEFAULT_KIMI_LOCAL_MODEL } from "@2kfi/adapter-kimi-local";
+import { isValidOpenCodeModelId } from "@2kfi/adapter-opencode-local";
 import {
   canGoBackFromOnboardingStep,
   canJumpToOnboardingStep,

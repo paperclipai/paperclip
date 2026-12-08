@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { LINK_PREVIEW_BATCH_LIMIT, type LinkPreviewBatchResult, type LinkPreviewResult, type LinkPreviewTarget } from "@paperclipai/shared";
+import { LINK_PREVIEW_BATCH_LIMIT, type LinkPreviewBatchResult, type LinkPreviewResult, type LinkPreviewTarget } from "@2kfi/shared";
 import { linkPreviewQueryOptions, type LinkPreviewLoader } from "./link-preview-query";
 
 export const MAX_PAGE_LINK_PREVIEWS = 200;

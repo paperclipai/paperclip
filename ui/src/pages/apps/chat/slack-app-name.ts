@@ -1,4 +1,4 @@
-import { defaultSlackAppConfiguration } from "@paperclipai/shared";
+import { defaultSlackAppConfiguration } from "@2kfi/shared";
 
 export function slackBotNameForAgent(agentName: string): string {
   return defaultSlackAppConfiguration(agentName).botName;

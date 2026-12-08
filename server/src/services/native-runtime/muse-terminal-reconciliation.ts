@@ -1,4 +1,4 @@
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { museRunnerBroker } from "../muse-runner-broker.js";
 import { logger } from "../../middleware/logger.js";
 

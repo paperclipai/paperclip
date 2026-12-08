@@ -16,7 +16,7 @@ import {
   toolApplications,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { generateClientKeyPair } from "../services/tool-access/oauth/client-credentials.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";

@@ -173,7 +173,7 @@ export function resolveRealCodex(repositoryRoot: string): { command: string; ver
     manifestPath = createRequire(bridge).resolve("@openai/codex/package.json");
   } catch {
     try {
-      const adapter = runnerRequire.resolve("@paperclipai/adapter-codex-local/server");
+      const adapter = runnerRequire.resolve("@2kfi/adapter-codex-local/server");
       manifestPath = createRequire(createRequire(adapter).resolve("@agentclientprotocol/codex-acp/package.json")).resolve("@openai/codex/package.json");
     } catch {
       manifestPath = runnerRequire.resolve("@openai/codex/package.json");

@@ -1,4 +1,4 @@
-import type { ProjectWorkspaceRuntimeConfig } from "@paperclipai/shared";
+import type { ProjectWorkspaceRuntimeConfig } from "@2kfi/shared";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

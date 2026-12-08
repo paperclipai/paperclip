@@ -4,7 +4,7 @@ import { act } from "react";
 import swarmRun from "../transcript/fixtures/antigravity-swarm-run.json";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
-import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import type { HeartbeatRunEvent } from "@2kfi/shared";
 import { paperclipRunnerUIAdapter } from "@/adapters/paperclip-runner";
 import type { TranscriptEntry } from "@/adapters";
 import { nativeRunEventsToTranscript } from "@/components/transcript/native-run-events";

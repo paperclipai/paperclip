@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PaperclipPluginManifestV1 } from "@2kfi/shared";
 import { listReadyPluginEnvironmentDrivers, pluginDriverLoginAdapters, pluginDriverSupportedAdapters, pluginSupportsLoginPty } from "../services/plugin-environment-driver.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 

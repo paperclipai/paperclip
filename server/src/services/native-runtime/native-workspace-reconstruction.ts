@@ -4,8 +4,8 @@ import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifi
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { and, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, assets, environmentLeases, heartbeatRuns, issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { reconstructWorkspaceSchema, type ExecutionReconciliation } from "@paperclipai/shared";
+import { agentWakeupRequests, assets, environmentLeases, heartbeatRuns, issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@2kfi/db";
+import { reconstructWorkspaceSchema, type ExecutionReconciliation } from "@2kfi/shared";
 import type { z } from "zod";
 import { conflict } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";

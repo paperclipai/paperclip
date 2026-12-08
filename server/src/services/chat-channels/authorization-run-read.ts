@@ -1,4 +1,4 @@
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { and, eq, sql } from "drizzle-orm";
 
 type Database = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];

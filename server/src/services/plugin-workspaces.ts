@@ -13,12 +13,12 @@ import {
   projects,
   projectWorkspaces,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   readWorkspaceProviderBinding,
   type WorkspaceProviderBinding,
   type ExecutionWorkspace,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   pluginWorkspaceParamsSchema,
   workspaceProviderOperationSchema,
@@ -26,7 +26,7 @@ import {
   type PluginWorkspaceRecoveryPullRequest,
   type PluginWorkspaceParams,
   type PluginFreshWorkspace,
-} from "@paperclipai/plugin-sdk";
+} from "@2kfi/plugin-sdk";
 import { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { pluginRegistryService } from "./plugin-registry.js";
@@ -79,7 +79,7 @@ export async function preparePluginWorkspace(
     mode: string;
     strategy: string;
     selectedProviderPluginId?: string | null;
-    environment?: Pick<import("@paperclipai/shared").Environment, "id" | "driver" | "config" | "name"> | null;
+    environment?: Pick<import("@2kfi/shared").Environment, "id" | "driver" | "config" | "name"> | null;
     branchMode?: "create" | "existing";
     branchName?: string | null;
     baseRef?: string | null;

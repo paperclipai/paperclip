@@ -7,7 +7,7 @@ import type {
   StatusCard,
   StatusCardSummaryRevision,
   StatusCardUpdate,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 
 export interface StatusCardDryRun {

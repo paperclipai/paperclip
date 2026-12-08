@@ -21,8 +21,8 @@ import {
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
-} from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@2kfi/shared";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   getEmbeddedPostgresTestSupport,

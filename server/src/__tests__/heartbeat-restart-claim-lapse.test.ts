@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@2kfi/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { releaseLapsedNativeRestartClaim } from "../services/native-runtime/native-execution-lease.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

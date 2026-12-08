@@ -6,7 +6,7 @@ import {
   type BrowserUseViewportState,
   type BrowserUseSettings,
   type TaskBrowser,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { browserUseApi } from "@/api/browser-use";
 import { TaskBrowserPanel } from "@/components/task-side-panel/TaskBrowserPanel";
 

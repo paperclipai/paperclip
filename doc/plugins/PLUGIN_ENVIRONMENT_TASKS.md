@@ -16,7 +16,7 @@ Implement `onEnvironmentTask` with the SDK types:
 import type {
   PluginEnvironmentTaskParams,
   PluginEnvironmentTaskResult,
-} from "@paperclipai/plugin-sdk";
+} from "@2kfi/plugin-sdk";
 
 type TaskHook = (
   params: PluginEnvironmentTaskParams,
@@ -349,7 +349,7 @@ error data.
 | `runner_revision_mismatch` | The installed Runner does not match the revision that the plugin launches. Throw it from `describe` or `submit` before you prepare or start a task. | A run that has not started provider work is retried for up to 10 minutes. Agent verification checks again every minute. The task is not blocked during this wait. |
 
 ```ts
-import { PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
+import { PluginEnvironmentTaskError } from "@2kfi/plugin-sdk";
 
 if (installed.revision !== expectedRevision) {
   throw new PluginEnvironmentTaskError("runner_revision_mismatch");

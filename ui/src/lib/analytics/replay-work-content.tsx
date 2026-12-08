@@ -11,7 +11,7 @@
 
 import { useLayoutEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { connectionSourceSlug, isAppAggregator, type ToolConnection } from "@paperclipai/shared";
+import { connectionSourceSlug, isAppAggregator, type ToolConnection } from "@2kfi/shared";
 import { authApi } from "@/api/auth";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
 import { toolsApi } from "@/api/tools";

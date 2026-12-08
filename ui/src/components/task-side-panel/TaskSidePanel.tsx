@@ -23,7 +23,7 @@ import {
   isArtifactReviewDocumentKey,
   type Issue,
   type IssueDocument,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   Globe,
   AppWindow,

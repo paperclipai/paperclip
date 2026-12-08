@@ -14,7 +14,7 @@ import {
   toolConnections,
   connectionGrants,
   agents,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   createAiConnectionSchema,
   aiConnectionLoginIntentSchema,
@@ -28,7 +28,7 @@ import {
   type AiConnectionBinding,
   type AiConnectionList,
   aiConnectionPoolConfigSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { accessService } from "../services/access.js";

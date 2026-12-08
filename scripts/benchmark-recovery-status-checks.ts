@@ -13,7 +13,7 @@
  * workspace recovery proof also compares every condition the change touched,
  * for every recovery action of the fixture.
  *
- *   pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-recovery-status-checks.ts --baseline-ref=<commit>
+ *   pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-recovery-status-checks.ts --baseline-ref=<commit>
  *
  * Options: --fixture=<name> (repeatable), --samples=<n>, --skip-hash-plan, --out=<file>.
  */

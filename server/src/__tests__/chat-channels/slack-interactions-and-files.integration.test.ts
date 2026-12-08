@@ -1,17 +1,17 @@
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
-import { subscribeDatabaseWork } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@2kfi/db";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { stageReceiptReactionRemovals } from "../../services/chat-receipt-reactions.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { registerChatActionWork } from "../../services/chat-action-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { registerChatDeliveryWork } from "../../services/chat-delivery-work.js";
 import { notifyChatPublicationWork } from "../../services/chat-work-notifications.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../../services/delivery-work-notifications.js";
-import { toolActionRequests, toolInvocations } from "@paperclipai/db";
+import { toolActionRequests, toolInvocations } from "@2kfi/db";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
-import { toolCatalogEntries } from "@paperclipai/db";
+import { toolCatalogEntries } from "@2kfi/db";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -23,7 +23,7 @@ import express from "express";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agentWakeupRequests, activityLog, assets, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companies, companyMemberships, heartbeatRuns, issueComments, issueAttachments, issueQuestionResponseDeliveries, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, activityLog, assets, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companies, companyMemberships, heartbeatRuns, issueComments, issueAttachments, issueQuestionResponseDeliveries, issueThreadInteractions, issues } from "@2kfi/db";
 import type { Attachment, Message } from "chat";
 import { errorHandler } from "../../middleware/index.js";
 import { type ChatChannelService } from "../../services/chat-channels.js";
@@ -257,7 +257,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
   }
 
   it("refreshes Slack tool guidance without restoring disabled catalog policies", async () => {
-    const { SLACK_TOOLS } = await import("@paperclipai/shared");
+    const { SLACK_TOOLS } = await import("@2kfi/shared");
     const { slackBotCatalogIsCurrent, syncSlackBotTools } = await import("../../services/connectors/slack-catalog.js");
     const fixture = await seedCompany();
     const { endpoint } = await configuredSlackEndpoint(fixture);
@@ -635,7 +635,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await rejected;
     await expect(oauth.status(fixture.companyId, endpoint.id, "owner-user")).resolves.toMatchObject({ connected: false });
     await expect(oauth.status(randomUUID(), endpoint.id, "owner-user")).rejects.toThrow("not found");
-    const { toolProfiles, toolProfileBindings } = await import("@paperclipai/db");
+    const { toolProfiles, toolProfileBindings } = await import("@2kfi/db");
     const [slackProfile] = await db.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, fixture.companyId), eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`)));
     const [removedBinding] = await db.delete(toolProfileBindings).where(and(eq(toolProfileBindings.profileId, slackProfile.id), eq(toolProfileBindings.targetId, binding.agentId))).returning();
     await expect(resolveConnectorAssignments(db, recovered)).resolves.toEqual([]);

@@ -1,5 +1,5 @@
-import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
-import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
+import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@2kfi/shared";
+import type { PluginWorkspaceOperationFailureReason } from "@2kfi/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";

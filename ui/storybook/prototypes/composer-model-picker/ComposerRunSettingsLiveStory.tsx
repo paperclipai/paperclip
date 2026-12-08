@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { ArrowUp } from "lucide-react";
-import type { Agent, IssueWorkMode } from "@paperclipai/shared";
+import type { Agent, IssueWorkMode } from "@2kfi/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { ComposerRunSettingsPicker } from "@/components/task-chat/ComposerRunSettingsPicker";
 import { ComposerAddMenu, ComposerModeChip } from "@/components/task-chat/ComposerAddMenu";

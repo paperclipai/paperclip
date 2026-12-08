@@ -1,7 +1,7 @@
 import { useState, type ComponentProps } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { CONNECTABLE_APP_DEFINITIONS, type AppDefinition } from "@paperclipai/shared";
+import { CONNECTABLE_APP_DEFINITIONS, type AppDefinition } from "@2kfi/shared";
 import {
   ConnectionAccessDefaults,
   connectionDefaultSummarySentence,

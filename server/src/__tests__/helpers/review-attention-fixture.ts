@@ -26,8 +26,8 @@ import {
   toolApplications,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
-import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { defaultGitHubReviewPolicy } from "@2kfi/shared";
 import { buildIssueGraphLivenessIncidentKey, RECOVERY_ORIGIN_KINDS } from "../../services/recovery/origins.js";
 
 /**

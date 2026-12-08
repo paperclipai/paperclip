@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
+import type { Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@2kfi/shared";
 import { AlertCircle, Repeat } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { documentAnnotationsApi } from "@/api/document-annotations";

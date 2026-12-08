@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
-import type { RunAuthority } from "@paperclipai/shared";
+import { agents, heartbeatRuns, type Db } from "@2kfi/db";
+import type { RunAuthority } from "@2kfi/shared";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { forbidden } from "../errors.js";

@@ -8,14 +8,14 @@ import {
   costEvents,
   responsibilitySummaryInvocations,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   aiConnectionCatalogSlug,
   aiConnectionMetadataSchema,
   centsToUnits,
   hidesCompanySection,
   unitsToCents,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { applyCostCorrectionInTransaction } from "./accounting-corrections.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity } from "./activity-log.js";

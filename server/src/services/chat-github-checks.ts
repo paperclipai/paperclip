@@ -13,8 +13,8 @@ import {
   chatGitHubConfigurations,
   chatGitHubReviews,
   type Db,
-} from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { GitHubReviewEventContext } from "@2kfi/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
   githubBotRepositoryClient,

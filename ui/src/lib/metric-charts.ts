@@ -7,7 +7,7 @@ import {
   type ResponsibilityMetricPoint,
   type ResponsibilityMetricSummary,
   type ResponsibilityMetricView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { formatMetricRange, formatMetricValue } from "./responsibilities";
 
 /**

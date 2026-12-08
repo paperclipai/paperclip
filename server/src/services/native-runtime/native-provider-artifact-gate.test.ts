@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { CommandManagedRuntimeRunner } from "@2kfi/adapter-utils/command-managed-runtime";
 import type { NativeProviderArtifactSource } from "./native-provider-artifacts.js";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@2kfi/plugin-sdk";
 import { NativeProviderArtifactTransferTimeoutError } from "./native-provider-artifacts.js";
 import { NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import {

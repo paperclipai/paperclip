@@ -11,7 +11,7 @@ import { useNavigate } from "@/lib/router";
 import { AiConnectionAccountControls } from "./AiConnectionAccountControls";
 import { AiConnectionUsagePanel } from "./AiConnectionUsagePanel";
 import { AiConnectionAccountDetails } from "./AiConnectionAccountDetails";
-import { aiConnectionCatalogSlug, type ToolConnection, type AiConnectionMetadata } from "@paperclipai/shared";
+import { aiConnectionCatalogSlug, type ToolConnection, type AiConnectionMetadata } from "@2kfi/shared";
 import { aiMethodLabel } from "./model";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";

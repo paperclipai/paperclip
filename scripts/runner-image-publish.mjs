@@ -351,7 +351,7 @@ export function runnerLockState(context, { run = (command, args, options) => spa
   assert.ok(existsSync(path.join(context, "packages", "paperclip-runner", "package.json")), `${context} is not a Runner build context`);
   assert.ok(!existsSync(path.join(context, ".git")), `${context} is a checkout: pnpm can rewrite its pnpm-lock.yaml. Check an exported build context`);
   const result = run("pnpm", ["install", "--frozen-lockfile", "--lockfile-only", "--offline", "--ignore-scripts",
-    "--filter", "@paperclipai/paperclip-runner..."], { cwd: context, encoding: "utf8" });
+    "--filter", "@2kfi/paperclip-runner..."], { cwd: context, encoding: "utf8" });
   if (result.error) throw result.error;
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   if (result.status === 0) return { state: "current", detail: "pnpm-lock.yaml matches the Runner's manifests" };

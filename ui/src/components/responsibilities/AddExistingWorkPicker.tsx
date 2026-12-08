@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { LinkResponsibility } from "@paperclipai/shared";
+import type { LinkResponsibility } from "@2kfi/shared";
 import { Plus } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";

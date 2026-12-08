@@ -4,16 +4,16 @@ import { attachSandboxCreation, environmentService } from "./environments.js";
 import { createOwnedSandbox, queueSandboxCreationCleanup, recordSandboxCreationResource } from "./sandbox-creation-operations.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { releaseProviderRecoveryTransfers, stageProviderFreshWorkspace } from "./provider-fresh-workspace.js";
-import { agentHarnessName, readWorkspaceProviderBinding } from "@paperclipai/shared";
+import { agentHarnessName, readWorkspaceProviderBinding } from "@2kfi/shared";
 import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 import { canReadStoppedPluginTaskCredential, settlePluginTaskCredentialHandoff } from "./plugin-task-credential-writeback.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@2kfi/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
   environmentTaskErrorCodeData, PluginEnvironmentTaskError, readEnvironmentTaskErrorCode, ENVIRONMENT_TASK_ERROR_CODES,
   type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
-  type PluginEnvironmentTaskErrorCode } from "@paperclipai/plugin-sdk";
+  type PluginEnvironmentTaskErrorCode } from "@2kfi/plugin-sdk";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";

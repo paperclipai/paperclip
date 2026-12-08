@@ -15,8 +15,8 @@
  * or its worker is down, and is completed the next time the worker starts.
  */
 import { and, eq, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { pluginConnectorLegacyAccess, toolConnections, type Db } from "@paperclipai/db";
-import { pluginAppSlug } from "@paperclipai/shared";
+import { pluginConnectorLegacyAccess, toolConnections, type Db } from "@2kfi/db";
+import { pluginAppSlug } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { LEGACY_PLUGIN_TOOLS_APP_SLUG, loadPluginAppCatalog } from "./plugin-app-catalog.js";
 

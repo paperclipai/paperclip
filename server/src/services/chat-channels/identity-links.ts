@@ -4,9 +4,9 @@ import { createSlackIdentityLinks, type SlackIdentityEffectStager } from "./slac
 import { createHash, randomBytes } from "node:crypto";
 import { and, asc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
-import { authUsers, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, companies, companyMemberships } from "@paperclipai/db";
+import { authUsers, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, companies, companyMemberships } from "@2kfi/db";
 
 import { conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 

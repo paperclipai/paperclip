@@ -10,8 +10,8 @@ import {
   secretAccessEvents,
   toolApplications,
   toolConnections,
-} from "@paperclipai/db";
-import type { ToolCredentialSecretRef } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { ToolCredentialSecretRef } from "@2kfi/shared";
 import {
   githubBotRepositoryClient,
   githubBotRepositoryToken,

@@ -1,4 +1,4 @@
-import { getAppStoreDefinition } from "@paperclipai/shared";
+import { getAppStoreDefinition } from "@2kfi/shared";
 
 /** An IAM role ARN, the same shape the AWS app definition requires. */
 const IAM_ROLE_ARN_SHAPE = "^arn:aws[a-z-]*:iam::[0-9]{12}:role/(?:[A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$";

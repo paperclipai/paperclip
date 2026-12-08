@@ -4,10 +4,10 @@
  */
 
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { companySecretBindings } from "@paperclipai/db";
-import type { EnvSecretRefBinding, SecretProjectionClass, SecretVersionSelector } from "@paperclipai/shared";
-import { envBindingSecretRefSchema } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { companySecretBindings } from "@2kfi/db";
+import type { EnvSecretRefBinding, SecretProjectionClass, SecretVersionSelector } from "@2kfi/shared";
+import { envBindingSecretRefSchema } from "@2kfi/shared";
 import {
   collectSecretRefPaths,
   isUuidSecretRef,

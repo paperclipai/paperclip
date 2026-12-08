@@ -4,7 +4,7 @@ import {
   getAvailableConnectionMethods,
   type AppDefinition,
   type ConnectionMethodDef,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * One-method sign-in skips the access step. These providers' warnings (Railway

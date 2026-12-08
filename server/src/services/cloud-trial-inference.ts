@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import type { MigrateCloudTrialAgentsInput } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import type { MigrateCloudTrialAgentsInput } from "@2kfi/shared";
 import type { AuthorizationActor } from "./authorization.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
 import {

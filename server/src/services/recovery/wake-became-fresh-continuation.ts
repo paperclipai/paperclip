@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, type Db } from "@2kfi/db";
 import { logger } from "../../middleware/logger.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 

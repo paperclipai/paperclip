@@ -13,7 +13,7 @@ import {
   issueThreadInteractions,
   issues,
   responsibilities,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityBarRoutes } from "../routes/responsibility-bars.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";

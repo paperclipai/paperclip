@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { AgentSetupProgress, AgentSetupProgressItem, AwsConnectionSetup } from "@paperclipai/shared";
+import type { AgentSetupProgress, AgentSetupProgressItem, AwsConnectionSetup } from "@2kfi/shared";
 import type { AgentSetupProgressClient } from "@/components/AgentSetupProgress";
 import { AwsRoleSetup, type AwsRoleSetupClient } from "@/features/connections/AwsRoleSetup";
 

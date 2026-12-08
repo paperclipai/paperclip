@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, companies, companyMemberships, createDb, environments, goals, issues, projectAccessMembers, projectGoals, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, companies, companyMemberships, createDb, environments, goals, issues, projectAccessMembers, projectGoals, projects, projectWorkspaces } from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

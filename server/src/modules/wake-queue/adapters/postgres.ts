@@ -27,9 +27,9 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../../../services/queued-comment-delivery.js";
-import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
+import { extractIssueReferenceIdentifiers, isUuidLike } from "@2kfi/shared";
 import {
   activityLog,
   agentWakeupRequests,
@@ -41,7 +41,7 @@ import {
   issueRelations,
   issues,
   nativeRunFinalizations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";

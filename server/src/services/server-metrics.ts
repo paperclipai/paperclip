@@ -9,7 +9,7 @@ import {
   type RecordableHistogram,
 } from "node:perf_hooks";
 import type { RequestHandler } from "express";
-import { databaseStatementCount, type DedicatedDbConnectionStats } from "@paperclipai/db";
+import { databaseStatementCount, type DedicatedDbConnectionStats } from "@2kfi/db";
 import { readBuildCommit } from "../build-commit.js";
 
 export const SERVER_METRICS_ENV = "PAPERCLIP_SERVER_METRICS";

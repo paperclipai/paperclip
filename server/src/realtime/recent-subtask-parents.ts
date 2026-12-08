@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { issues, type Db } from "@2kfi/db";
 import { z } from "zod";
 import { issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";

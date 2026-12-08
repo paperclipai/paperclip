@@ -1,4 +1,4 @@
-import { parseLeadingUserCommand } from "@paperclipai/shared";
+import { parseLeadingUserCommand } from "@2kfi/shared";
 
 /**
  * Slash commands typed in the task composer. What the signed-in user submits

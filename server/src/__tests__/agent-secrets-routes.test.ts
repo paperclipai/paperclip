@@ -17,8 +17,8 @@ import {
   createDb,
   heartbeatRuns,
   secretAccessEvents,
-} from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET, type AgentApiKeyScope } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { LOW_TRUST_REVIEW_PRESET, type AgentApiKeyScope } from "@2kfi/shared";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { secretRoutes } from "../routes/secrets.js";

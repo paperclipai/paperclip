@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { ToolCatalogEntry, ToolConnection } from "@paperclipai/shared";
+import type { ToolCatalogEntry, ToolConnection } from "@2kfi/shared";
 import { toolsApi } from "@/api/tools";
 import { describeError } from "@/api/errors";
 import { QueryErrorState } from "@/components/QueryView";

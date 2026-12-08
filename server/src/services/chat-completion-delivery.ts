@@ -3,8 +3,8 @@ import { notifyNativeResponsePresentation } from "./native-response-presentation
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { extractIssueReferenceMatches } from "@paperclipai/shared";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@2kfi/db";
+import { extractIssueReferenceMatches } from "@2kfi/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 

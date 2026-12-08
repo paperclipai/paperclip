@@ -5,7 +5,7 @@ import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
 import { useRef, type ReactNode } from "react";
-import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
+import type { ExecutionProjection, RunStartupStage } from "@2kfi/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { cn } from "@/lib/utils";

@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { eq, sql } from "drizzle-orm";
-import { closeRegisteredClients, createDb, heartbeatRunEvents, heartbeatRuns, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type Db } from "@paperclipai/db";
+import { closeRegisteredClients, createDb, heartbeatRunEvents, heartbeatRuns, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type Db } from "@2kfi/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { createNativeRunLogTestTables } from "../../__tests__/helpers/native-run-log-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { canonicalProviderEventsFromCodex } from "@paperclipai/paperclip-runner";
+import { canonicalProviderEventsFromCodex } from "@2kfi/paperclip-runner";
 import type { RunLogHandle, RunLogStore } from "../run-log-store.js";
 import type { StorageProvider } from "../../storage/types.js";
 import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/index.js";

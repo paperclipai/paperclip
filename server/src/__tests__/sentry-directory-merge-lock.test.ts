@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { withDirectoryMergeLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { withDirectoryMergeLock } from "@2kfi/adapter-utils/workspace-restore-merge";
 
 // `@sentry/node` is an optional peer and is not installed for this suite.
 // Mock it and the exact-version gate so the opt-in capture path runs.

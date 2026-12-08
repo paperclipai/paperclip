@@ -1,11 +1,11 @@
 import { and, desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   chatConversations,
   chatEndpoints,
   chatPublications,
-} from "@paperclipai/db";
-import type { ExternalChannelBindingSummary } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { ExternalChannelBindingSummary } from "@2kfi/shared";
 import { chatProviderConversationUrl } from "./chat-provider-links.js";
 
 /**

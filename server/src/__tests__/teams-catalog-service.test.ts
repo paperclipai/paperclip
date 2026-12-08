@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
-import { parseFrontmatterMarkdown } from "@paperclipai/shared/frontmatter";
+import { parseFrontmatterMarkdown } from "@2kfi/shared/frontmatter";
 import { executeRunnerApi } from "../services/native-runtime/runner-api-client.js";
-import type { CatalogTeam } from "@paperclipai/shared";
+import type { CatalogTeam } from "@2kfi/shared";
 
 const companyPrefix = vi.hoisted(() => vi.fn());
 const testDb = { select: () => ({ from: () => ({ where: () => ({ limit: companyPrefix }) }) }) };

@@ -1,4 +1,4 @@
-import type { AdapterEnvironmentTestResult } from "@paperclipai/shared";
+import type { AdapterEnvironmentTestResult } from "@2kfi/shared";
 
 export async function selectOnboardingModel(input: {
   explicitModel?: string;

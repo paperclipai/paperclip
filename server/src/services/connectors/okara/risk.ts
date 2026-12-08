@@ -1,4 +1,4 @@
-import type { ToolRiskLevel } from "@paperclipai/shared";
+import type { ToolRiskLevel } from "@2kfi/shared";
 
 const DESTRUCTIVE_VERB =
   /(?:^|-)(?:delete|remove|destroy|unpublish|publish|spend|launch|activate|cancel|revoke)(?:$|-)/;

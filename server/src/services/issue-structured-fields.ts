@@ -1,7 +1,7 @@
 import type { Request } from "express";
 import { and, asc, eq, isNull } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { channels, issueComments } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { channels, issueComments } from "@2kfi/db";
 import {
   isUuidLike,
   MAX_ISSUE_KV_LABELS,
@@ -10,7 +10,7 @@ import {
   validateAgainstJsonSchema,
   type LabelFilterExpr,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import type { ActivityPublication } from "./activity-log.js";
 import {

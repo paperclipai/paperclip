@@ -274,7 +274,7 @@ export function renderOperationGroupsDocument(input: OperationGroupsInput): stri
   const scenarioById = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
 
   lines.push(
-    "<!-- GENERATED FILE — DO NOT EDIT. Run `pnpm --filter @paperclipai/paperclip-runner exec tsx scripts/generate-operation-groups.ts`. -->",
+    "<!-- GENERATED FILE — DO NOT EDIT. Run `pnpm --filter @2kfi/paperclip-runner exec tsx scripts/generate-operation-groups.ts`. -->",
     "",
     `# ${source.documentTitle}`,
     "",
@@ -478,9 +478,9 @@ export function renderOperationGroupsDocument(input: OperationGroupsInput): stri
     "Regenerate and check reproducibly:",
     "",
     "```sh",
-    "pnpm --filter @paperclipai/paperclip-runner exec tsx scripts/generate-operation-groups.ts",
-    "pnpm --filter @paperclipai/paperclip-runner exec tsx scripts/generate-operation-groups.ts --check",
-    "pnpm --filter @paperclipai/paperclip-runner exec vitest run src/catalog/operation-groups-doc.test.ts src/catalog/reconciliation.test.ts src/catalog/catalog-docs.test.ts",
+    "pnpm --filter @2kfi/paperclip-runner exec tsx scripts/generate-operation-groups.ts",
+    "pnpm --filter @2kfi/paperclip-runner exec tsx scripts/generate-operation-groups.ts --check",
+    "pnpm --filter @2kfi/paperclip-runner exec vitest run src/catalog/operation-groups-doc.test.ts src/catalog/reconciliation.test.ts src/catalog/catalog-docs.test.ts",
     "```",
     "",
     "The `--check` path fails on catalog membership, optional-group coverage, control-plane coverage, PRP schema families/counts, behavior/scenario membership, legacy alias folds, source-contract targets, generated live contracts, package exports, or byte-level Markdown drift. Generation is offline and uses only checked-in inputs.",

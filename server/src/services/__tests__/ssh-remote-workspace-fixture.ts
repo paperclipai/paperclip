@@ -6,10 +6,10 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companyMemberships, closeRegisteredClients, companies, createDb, environments,
-  executionWorkspaces, issues } from "@paperclipai/db";
+  executionWorkspaces, issues } from "@2kfi/db";
 import { buildSshEnvLabFixtureConfig, getSshEnvLabSupport, shellQuote, startSshEnvLabFixture,
-  stopSshEnvLabFixture, type SshEnvLabFixtureState } from "@paperclipai/adapter-utils/ssh";
-import type { AiProvider } from "@paperclipai/shared";
+  stopSshEnvLabFixture, type SshEnvLabFixtureState } from "@2kfi/adapter-utils/ssh";
+import type { AiProvider } from "@2kfi/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";

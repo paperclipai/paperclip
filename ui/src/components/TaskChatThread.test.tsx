@@ -23,14 +23,14 @@ import type {
   IssueQueuedCommentQueue,
   IssueThreadInteraction,
   TaskBrowser,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
 import { genericPendingRequestConfirmationInteraction, pendingConnectionIntentInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { TaskChatScrollNavigation, useTaskChatScrollNavigation } from "./task-chat/scroll-navigation";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
-import type { HeartbeatRunEvent } from "@paperclipai/shared";
-import type { HeartbeatRun } from "@paperclipai/shared";
+import type { HeartbeatRunEvent } from "@2kfi/shared";
+import type { HeartbeatRun } from "@2kfi/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
 import { ApiError } from "@/api/api-error";
 import * as runAnswerVisibility from "@/lib/run-answer-visibility";

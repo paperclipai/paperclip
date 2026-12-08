@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
-import { execute } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "@2kfi/adapter-utils";
+import { execute } from "@2kfi/hermes-paperclip-adapter/gateway/server";
 import { legacyExecutionNeedsReconciliation } from "../services/legacy-execution-recovery.js";
 import { readTransientRecoveryContractFromRun } from "../services/heartbeat/retries.js";
 

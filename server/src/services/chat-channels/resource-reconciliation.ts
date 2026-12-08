@@ -8,12 +8,12 @@ import { baseTeamsConversationId } from "./microsoft-teams/resources.js";
 import { slackResourceLabelIsFallback } from "./slack/resources.js";
 import { telegramResourceLabelIsFallback, prepareTelegramResourceMigration, migrateTelegramResourceConversations } from "./telegram/resources.js";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
-import { chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, toolConnections, type Db } from "@paperclipai/db";
+import { chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, toolConnections, type Db } from "@2kfi/db";
 import {
   assertChatExecutionDefaultsAccess,
   normalizeChatExecutionDefaultsForProvider,
 } from "../chat-execution-defaults.js";
-import type { ChatExecutionDefaults, ChatEndpointSetupState } from "@paperclipai/shared";
+import type { ChatExecutionDefaults, ChatEndpointSetupState } from "@2kfi/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../errors.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { notifyChatDeliveryWork, notifyChatEndpointWork } from "../chat-work-notifications.js";

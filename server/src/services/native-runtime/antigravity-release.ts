@@ -3,7 +3,7 @@ import {
   QUALIFIED_ACPX_PROFILES,
   type NativeExecutionInput,
 } from "../../vendor/paperclip-runner/index.js";
-import { supportsLinuxLibc } from "@paperclipai/shared";
+import { supportsLinuxLibc } from "@2kfi/shared";
 import type { RunnerTarget } from "../agent-runner-selection.js";
 import { ANTIGRAVITY_REMOTE_TARGET, resolveAntigravityCandidateAdmission } from "./acpx-qualification.js";
 

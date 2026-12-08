@@ -3,7 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import {
   agents, authUsers, agentWakeupRequests, closeLivenessDb, companies, createDb, environmentLeases, environments, heartbeatRunEvents,
   heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { heartbeatService } from "../heartbeat.js";

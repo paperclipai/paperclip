@@ -1,6 +1,6 @@
 import { and, eq, gte, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { issues, issueThreadInteractions } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { issues, issueThreadInteractions } from "@2kfi/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { historicalQuestionCondition } from "./issue-question-context.js";

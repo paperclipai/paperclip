@@ -1,5 +1,5 @@
-import { chatExecutionDefaultsSchema, type ChatExecutionDefaults } from "@paperclipai/shared";
-import { type Db, projects } from "@paperclipai/db";
+import { chatExecutionDefaultsSchema, type ChatExecutionDefaults } from "@2kfi/shared";
+import { type Db, projects } from "@2kfi/db";
 import { and, eq } from "drizzle-orm";
 import { projectReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";

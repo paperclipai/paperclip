@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw, UserRound } from "lucide-react";
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import {
   attentionCanWithdraw,

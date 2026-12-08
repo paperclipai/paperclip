@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   channelAccessMembers,
@@ -8,7 +8,7 @@ import {
   issueLabels,
   issues,
   labels,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   channelQueueConfigSchema,
   CHANNEL_VISIBILITIES,
@@ -19,7 +19,7 @@ import {
   type ChannelQueueConfig,
   type ChannelVisibility,
   type CreateChannelInput,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import {
   logActivity,

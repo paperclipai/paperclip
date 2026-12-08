@@ -1,7 +1,7 @@
 import {
   RESPONSIBILITY_DUE_SOON_DAYS,
   RESPONSIBILITY_RECENTLY_COMPLETED_DAYS,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   ResponsibilityArea,
   ResponsibilityDetail,
@@ -13,7 +13,7 @@ import type {
   ResponsibilityTaskSummary,
   ResponsibilityWithRollup,
   ResponsibilityWorkSignal,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   daysBetween,
   describeMetricReading,

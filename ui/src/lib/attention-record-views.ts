@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 import { queryKeys } from "./queryKeys";
 import type { IssueThreadInteraction } from "./issue-thread-interactions";
 

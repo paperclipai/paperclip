@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { usdToUnits } from "@paperclipai/shared";
-import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
+import { usdToUnits } from "@2kfi/shared";
+import type { AdapterUsageCheckpoint } from "@2kfi/adapter-utils";
 import {
   ANTHROPIC_FAMILY_MAX_RATE_CARDS,
   ANTHROPIC_RATE_CARDS,

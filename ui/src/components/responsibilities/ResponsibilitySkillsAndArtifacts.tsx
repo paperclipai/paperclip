@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import type { Agent, CompanyArtifact, ResponsibilitySkillSummary } from "@paperclipai/shared";
-import { RESPONSIBILITY_ARTIFACT_COUNT_LIMIT } from "@paperclipai/shared";
+import type { Agent, CompanyArtifact, ResponsibilitySkillSummary } from "@2kfi/shared";
+import { RESPONSIBILITY_ARTIFACT_COUNT_LIMIT } from "@2kfi/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { ArtifactCard } from "@/components/artifacts/ArtifactCard";
 import { ArtifactSingleTile, ArtifactTileGrid, subjectFromCompanyArtifact } from "@/components/artifacts/v1";

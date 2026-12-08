@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
-import { createDb } from "@paperclipai/db";
+import { createDb } from "@2kfi/db";
 
 // Every workspace-recovery test file that uses
 // PAPERCLIP_WORKSPACE_RECOVERY_TEST_DATABASE_URL truncates that database.

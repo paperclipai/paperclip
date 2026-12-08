@@ -1,4 +1,4 @@
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@2kfi/plugin-sdk";
 import { isSandboxDiskFullFailure } from "../../vendor/paperclip-runner/index.js";
 import { isSandboxDiskFullText } from "./remote-runner-disk-reserve.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";

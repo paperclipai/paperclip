@@ -1,4 +1,4 @@
-import type { ExternalObjectMentionGroup, ExternalObjectSummary } from "@paperclipai/shared";
+import type { ExternalObjectMentionGroup, ExternalObjectSummary } from "@2kfi/shared";
 import { api } from "./client";
 
 export const externalObjectsApi = {

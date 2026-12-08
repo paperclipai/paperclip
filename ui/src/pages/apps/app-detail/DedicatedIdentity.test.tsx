@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionGrant, ConnectionGrantsResponse } from "@paperclipai/shared";
+import type { ConnectionGrant, ConnectionGrantsResponse } from "@2kfi/shared";
 import { IdentitiesSection } from "./IdentitiesSection";
 
 vi.mock("@/components/ProviderToolIcon", () => ({ ProviderToolIcon: () => null }));

@@ -13,17 +13,17 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   chatActions,
   chatConversations,
   chatPublications,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   ToolCredentialSecretRef,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   TELEGRAM_DRAFT_ACTION_KIND,

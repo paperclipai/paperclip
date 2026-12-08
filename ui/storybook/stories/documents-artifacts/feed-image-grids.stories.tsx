@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { IssueAttachment, IssueComment, IssueWorkProduct } from "@paperclipai/shared";
+import type { IssueAttachment, IssueComment, IssueWorkProduct } from "@2kfi/shared";
 import { expect, userEvent, within } from "storybook/test";
 import { TaskChatThreadView } from "../../../src/components/task-chat/TaskChatThreadView";
 import { TaskChatPresentationProvider } from "../../../src/components/task-chat/presentation-mode";

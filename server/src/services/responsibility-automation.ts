@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   DEFAULT_ROUTINE_CADENCE,
   RESPONSIBILITY_AUTOMATION_CANDIDATE_LIMIT,
@@ -22,7 +22,7 @@ import {
   type ResponsibilityAutomationStalled,
   type ResponsibilityRoutineOffer,
   type RoutineStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { responsibilityService, type ResponsibilityReadScope } from "./responsibilities.js";
 import { automationConversationService } from "./responsibility-automation-conversations.js";
@@ -50,7 +50,7 @@ const START_ORDER = [STANDING_CHECK_TRIGGER_KIND, "schedule", "webhook"];
 /**
  * How automated an owner's responsibilities are (experimental,
  * `enableResponsibilities`): per active responsibility, its running
- * automations against its manual tasks (the rule is in `@paperclipai/shared`'s
+ * automations against its manual tasks (the rule is in `@2kfi/shared`'s
  * responsibility-automation), the automations that do not run, and the manual
  * tasks ranked by how worth automating they are, each with an instant hint,
  * the agent a conversation would be with and any open conversation. Each

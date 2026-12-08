@@ -6,7 +6,7 @@ import {
   issues,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   DEFAULT_ONBOARDING_VARIANT,
@@ -20,7 +20,7 @@ import {
   type CloudTrialInferenceState,
   type CloudTrialInferenceStatus,
   type OnboardingVariant,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { accessService } from "./access.js";

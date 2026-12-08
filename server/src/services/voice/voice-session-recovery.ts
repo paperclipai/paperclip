@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { chatEndpoints, chatVoiceSessions, toolConnections, type Db } from "@paperclipai/db";
+import { chatEndpoints, chatVoiceSessions, toolConnections, type Db } from "@2kfi/db";
 import { HttpError } from "../../errors.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { withVoiceSessionChange, type VoiceRecoveryScope } from "./voice-recovery-notifications.js";

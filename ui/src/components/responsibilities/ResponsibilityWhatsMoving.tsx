@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { RESPONSIBILITY_DETAIL_TASK_LIMIT } from "@paperclipai/shared";
+import { RESPONSIBILITY_DETAIL_TASK_LIMIT } from "@2kfi/shared";
 import { Card } from "@/components/ui/card";
 import { describeStale } from "@/lib/responsibilities";
 import { responsibilityWorkList } from "@/lib/responsibility-views";

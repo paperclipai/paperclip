@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacyLaunchUnpreparedFailure,
   isRestartClassFailureCode } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";

@@ -1,7 +1,7 @@
 import type {
   ChatAdapterCapabilities,
   ChatProvider,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 const PROVIDER_LABELS: Record<ChatProvider, string> = {
   speko: "Speko",

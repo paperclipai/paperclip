@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@paperclipai/shared";
+import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@2kfi/shared";
 import {
   applyExperimentalSettingsPatch,
   applyCloudCatalogDefaults,

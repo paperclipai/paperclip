@@ -7,7 +7,7 @@
  * not running" into a retryable unavailable error.
  */
 import { and, eq } from "drizzle-orm";
-import { plugins, type Db } from "@paperclipai/db";
+import { plugins, type Db } from "@2kfi/db";
 import {
   PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS,
   PLUGIN_CONNECTOR_TOOL_NAME,
@@ -16,13 +16,13 @@ import {
   type AppDefinition,
   type ConnectionMethodDef,
   type PluginConnectorToolDef,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   ConnectorToolDescriptor,
   ConnectorToolListConnection,
   ToolResult,
   ToolRunContext,
-} from "@paperclipai/plugin-sdk";
+} from "@2kfi/plugin-sdk";
 import type { PaperclipDefinedToolDefinition } from "./connectors/paperclip-defined-tools.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";

@@ -1,11 +1,11 @@
-import type { UsageSummary } from "@paperclipai/adapter-utils";
+import type { UsageSummary } from "@2kfi/adapter-utils";
 import {
   asString,
   asNumber,
   asBoolean,
   parseObject,
   parseJson,
-} from "@paperclipai/adapter-utils/server-utils";
+} from "@2kfi/adapter-utils/server-utils";
 
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;

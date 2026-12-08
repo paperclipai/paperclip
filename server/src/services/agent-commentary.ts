@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { agentCommentary, agents, heartbeatRuns, issues, nativeRunResults, type Db } from "@paperclipai/db";
-import { isUuidLike, submitAgentCommentarySchema, type AgentCommentaryAcknowledgement } from "@paperclipai/shared";
+import { agentCommentary, agents, heartbeatRuns, issues, nativeRunResults, type Db } from "@2kfi/db";
+import { isUuidLike, submitAgentCommentarySchema, type AgentCommentaryAcknowledgement } from "@2kfi/shared";
 import { badRequest, conflict, forbidden, HttpError } from "../errors.js";
 import { redactSensitiveText } from "../redaction.js";
 import { persistActivity, publishActivity } from "./activity-log.js";

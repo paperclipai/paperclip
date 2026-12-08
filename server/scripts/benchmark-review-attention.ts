@@ -14,7 +14,7 @@
  * counts, the same attention feed, the same task index, the same task list
  * and the same review attention for every task in review.
  *
- *   pnpm --filter @paperclipai/server exec tsx scripts/benchmark-review-attention.ts \
+ *   pnpm --filter @2kfi/server exec tsx scripts/benchmark-review-attention.ts \
  *     --baseline-ref=<pre-fix commit> --tasks=3000,9000 --agents=60 --company-sources
  *
  * Options: --tasks (comma-separated fixture sizes, default 3000,9000),
@@ -38,7 +38,7 @@ import { getHeapStatistics } from "node:v8";
 import { Session } from "node:inspector/promises";
 import express from "express";
 import { and, desc, eq } from "drizzle-orm";
-import { createDb, issues } from "@paperclipai/db";
+import { createDb, issues } from "@2kfi/db";
 import { meterDatabaseStatements } from "../src/__tests__/helpers/database-statement-meter.js";
 import { seedAttentionSummaryVolume } from "../src/__tests__/helpers/attention-summary-fixture.js";
 import { startEmbeddedPostgresTestDatabase } from "../src/__tests__/helpers/embedded-postgres.js";

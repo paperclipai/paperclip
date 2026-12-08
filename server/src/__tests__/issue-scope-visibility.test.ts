@@ -11,12 +11,12 @@ import {
   issues,
   issueThreadInteractions,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   createIssueSchema,
   deriveDefaultIssueScope,
   updateIssueSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";

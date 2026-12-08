@@ -1,4 +1,4 @@
-import { aiConnectionCatalogSlug } from "@paperclipai/shared";
+import { aiConnectionCatalogSlug } from "@2kfi/shared";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { Button } from "@/components/ui/button";

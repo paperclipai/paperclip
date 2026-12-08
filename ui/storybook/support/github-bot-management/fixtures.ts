@@ -2,7 +2,7 @@ import {
   defaultGitHubReviewPolicy,
   type GitHubChatConfiguration,
   type GitHubTaskReview,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   ChatEndpoint,
   ChatEndpointResource,

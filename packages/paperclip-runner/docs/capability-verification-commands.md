@@ -2,7 +2,7 @@
 
 Every command here runs from the repository root, is offline and deterministic,
 starts no Paperclip service, and holds no credential. All are prefixed
-`pnpm --filter @paperclipai/paperclip-runner`.
+`pnpm --filter @2kfi/paperclip-runner`.
 
 | Surface | Command | Expected result |
 | --- | --- | --- |

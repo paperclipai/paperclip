@@ -14,7 +14,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { Router, type Request, type Response, type NextFunction } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   boardEvents,
   channels,
@@ -24,7 +24,7 @@ import {
   issueThreadInteractions,
   primeDatabaseWorkTransactionId,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   createChannelInputSchema,
   ISSUE_PRIORITIES,
@@ -44,7 +44,7 @@ import {
   type IssueStatus,
   type SchemaBlock,
   type ThreadDetailView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";

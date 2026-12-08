@@ -1,14 +1,14 @@
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { issueComments, issues, type Db } from "@paperclipai/db";
+import { issueComments, issues, type Db } from "@2kfi/db";
 import {
   mcpAppMessageSentSchema,
   mcpAppModelContextUpdateSchema,
   normalizeMcpAppModelContext,
   type McpAppModelContext,
   type McpAppViewDetail,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import { logActivity } from "../services/index.js";
 import { assertBoard, getAccessibleResource } from "./authz.js";

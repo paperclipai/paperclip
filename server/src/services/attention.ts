@@ -3,7 +3,7 @@ import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttenti
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   agents,
@@ -20,9 +20,9 @@ import {
   issueThreadInteractions,
   issues,
   projects,
-} from "@paperclipai/db";
-import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS } from "@paperclipai/shared";
-import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
+} from "@2kfi/db";
+import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS } from "@2kfi/shared";
+import { normalizedContentHash } from "@2kfi/shared/portability-hash";
 import type {
   AttentionAudience,
   AttentionClaimResult,
@@ -51,8 +51,8 @@ import type {
   AttentionWorkspaceRef,
   IssueThreadInteractionEffectiveResolverPolicySource,
   IssueThreadInteractionResolverPolicyProvenance,
-} from "@paperclipai/shared";
-import { withoutSqlStatementText } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { withoutSqlStatementText } from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,

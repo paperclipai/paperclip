@@ -1,9 +1,9 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@2kfi/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
-import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+import { EXECUTION_RECONCILIATION_CAUSES } from "@2kfi/shared";
 
 export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {

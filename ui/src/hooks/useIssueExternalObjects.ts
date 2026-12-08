@@ -5,7 +5,7 @@ import type {
   ExternalObjectMention,
   ExternalObjectMentionGroup,
   ExternalObjectSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { externalObjectsApi } from "../api/externalObjects";
 import { queryKeys } from "../lib/queryKeys";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";

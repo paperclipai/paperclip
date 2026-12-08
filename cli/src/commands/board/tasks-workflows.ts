@@ -1,12 +1,12 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { ISSUE_PRIORITIES, type IssuePriority } from "@paperclipai/shared";
+import { ISSUE_PRIORITIES, type IssuePriority } from "@2kfi/shared";
 import {
   CLAIMABLE_TASK_STATUSES,
   type ClaimableTaskStatus,
   type HeadlessIssueView,
   type TaskDependenciesView,
-} from "@paperclipai/shared/sdk";
+} from "@2kfi/shared/sdk";
 import {
   addBoardClientOptions,
   collectOption,

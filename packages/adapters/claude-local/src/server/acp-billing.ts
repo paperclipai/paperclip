@@ -1,5 +1,5 @@
-import type { AdapterBillingType } from "@paperclipai/adapter-utils";
-import { parseObject } from "@paperclipai/adapter-utils/server-utils";
+import type { AdapterBillingType } from "@2kfi/adapter-utils";
+import { parseObject } from "@2kfi/adapter-utils/server-utils";
 
 export function resolveManagedApiKeyBilling(
   config: Record<string, unknown>,

@@ -1,15 +1,15 @@
-# @paperclipai/create-paperclip-plugin
+# @2kfi/create-paperclip-plugin
 
 Scaffolding tool for creating new Paperclip plugins.
 
 ```bash
-npx @paperclipai/create-paperclip-plugin my-plugin
+npx @2kfi/create-paperclip-plugin my-plugin
 ```
 
 Or with options:
 
 ```bash
-npx @paperclipai/create-paperclip-plugin @acme/my-plugin \
+npx @2kfi/create-paperclip-plugin @acme/my-plugin \
   --template connector \
   --category connector \
   --display-name "Acme Connector" \
@@ -22,16 +22,16 @@ Supported categories: `connector`, `workspace`, `automation`, `ui`
 
 Generates:
 - typed manifest + worker entrypoint
-- example UI widget using the supported `@paperclipai/plugin-sdk/ui` hooks
-- test file using `@paperclipai/plugin-sdk/testing`
+- example UI widget using the supported `@2kfi/plugin-sdk/ui` hooks
+- test file using `@2kfi/plugin-sdk/testing`
 - `esbuild` and `rollup` config files using SDK bundler presets
 - dev server script for hot-reload (`paperclip-plugin-dev-server`)
 
-The scaffold starts with plain React elements so the generated plugin stays minimal. For Paperclip-native controls, import shared host components such as `MarkdownEditor`, `FileTree`, `AssigneePicker`, and `ProjectPicker` from `@paperclipai/plugin-sdk/ui`.
+The scaffold starts with plain React elements so the generated plugin stays minimal. For Paperclip-native controls, import shared host components such as `MarkdownEditor`, `FileTree`, `AssigneePicker`, and `ProjectPicker` from `@2kfi/plugin-sdk/ui`.
 
-Inside this repo, the generated package uses `@paperclipai/plugin-sdk` via `workspace:*`.
+Inside this repo, the generated package uses `@2kfi/plugin-sdk` via `workspace:*`.
 
-Outside this repo, the scaffold snapshots `@paperclipai/plugin-sdk` from your local Paperclip checkout into a `.paperclip-sdk/` tarball and points the generated package at that local file by default. You can override the SDK source explicitly:
+Outside this repo, the scaffold snapshots `@2kfi/plugin-sdk` from your local Paperclip checkout into a `.paperclip-sdk/` tarball and points the generated package at that local file by default. You can override the SDK source explicitly:
 
 ```bash
 node packages/plugins/create-paperclip-plugin/dist/bin.js @acme/my-plugin \

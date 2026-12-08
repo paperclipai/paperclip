@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { executionWorkspaceSnapshots, heartbeatRuns, workspaceOperations, type Db } from "@paperclipai/db";
-import type { RemoteWorkspaceRunReference } from "@paperclipai/shared";
+import { executionWorkspaceSnapshots, heartbeatRuns, workspaceOperations, type Db } from "@2kfi/db";
+import type { RemoteWorkspaceRunReference } from "@2kfi/shared";
 
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 

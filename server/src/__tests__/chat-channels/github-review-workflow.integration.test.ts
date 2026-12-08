@@ -15,7 +15,7 @@ import {
   issueComments,
   issueRecoveryActions,
   nativeRunFinalizations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   const candidate = process.env.PAPERCLIP_TELEGRAM_STOP_ADAPTER_MODULE;
@@ -144,7 +144,7 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
           },
         });
         if (snapshotScenario) {
-          const { workspaceOperations } = await import("@paperclipai/db");
+          const { workspaceOperations } = await import("@2kfi/db");
           await db.update(heartbeatRuns).set({ status: "failed", errorCode: "execution_finalization_deadline_exceeded",
             runnerProfileJson: { nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v3", state: "prepared",
               descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,

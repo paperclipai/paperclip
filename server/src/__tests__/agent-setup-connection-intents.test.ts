@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { activityLog, agents, companies, companyMemberships, heartbeatRuns, issues, issueThreadInteractions,
-  connectionIntentDeliveries, toolApplications, toolConnections, connectionGrants, aiProviderDefaults, plugins, aiConnectionTaskPins, aiConnectionRouterCursors, createDb } from "@paperclipai/db";
-import type { AiConnectionRouterRequest } from "@paperclipai/shared";
+  connectionIntentDeliveries, toolApplications, toolConnections, connectionGrants, aiProviderDefaults, plugins, aiConnectionTaskPins, aiConnectionRouterCursors, createDb } from "@2kfi/db";
+import type { AiConnectionRouterRequest } from "@2kfi/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

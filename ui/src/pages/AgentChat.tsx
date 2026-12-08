@@ -12,7 +12,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { TaskDetailSurface } from "./IssueDetail";
-import { isUuidLike, type Issue } from "@paperclipai/shared";
+import { isUuidLike, type Issue } from "@2kfi/shared";
 import { afterVisibleConversationPaint, OnboardingWelcomeContext, rememberOnboardingWelcome, seenOnboardingWelcome } from "@/lib/onboarding-chat";
 import { captureOnboardingStepFailed } from "@/lib/analytics/onboarding-analytics";
 import { Button } from "@/components/ui/button";

@@ -18,9 +18,9 @@ import {
   toolConnections,
   toolInvocations,
   toolMcpElicitations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq } from "drizzle-orm";
-import { paperclipQuestionSetPayloadSchema } from "@paperclipai/shared";
+import { paperclipQuestionSetPayloadSchema } from "@2kfi/shared";
 import { forgetMcpHttpSessions, MCP_MODERN_PROTOCOL_VERSION, mcpClientCapabilities, mcpHttpRequestInit } from "../services/mcp-http.js";
 import {
   buildElicitationQuestionSet,

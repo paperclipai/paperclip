@@ -14,9 +14,9 @@ const { runChildProcess, ensureCommandResolvable, resolveCommandForLogs } = vi.h
   resolveCommandForLogs: vi.fn(async () => "pi"),
 }));
 
-vi.mock("@paperclipai/adapter-utils/server-utils", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/server-utils")>(
-    "@paperclipai/adapter-utils/server-utils",
+vi.mock("@2kfi/adapter-utils/server-utils", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/server-utils")>(
+    "@2kfi/adapter-utils/server-utils",
   );
   return {
     ...actual,

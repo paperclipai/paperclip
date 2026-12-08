@@ -65,7 +65,7 @@ function createBootstrapInvite() {
     pnpmCommand,
     [
       "--filter",
-      "@paperclipai/db",
+      "@2kfi/db",
       "exec",
       "tsx",
       BOOTSTRAP_SCRIPT_PATH,

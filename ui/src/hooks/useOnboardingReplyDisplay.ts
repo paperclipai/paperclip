@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import type { IssueComment, IssueThreadInteraction } from "@paperclipai/shared";
+import type { IssueComment, IssueThreadInteraction } from "@2kfi/shared";
 import type { RunForIssue } from "@/api/activity";
 import { captureProductAnalyticsEvent, hasCapturedProductEvent } from "@/lib/analytics/product-analytics";
 

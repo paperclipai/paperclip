@@ -20,7 +20,7 @@ import {
   principalPermissionGrants,
   projects,
   startEmbeddedPostgresTestDatabase,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { findServerAdapter, listEnabledServerAdapters } from "../adapters/registry.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";

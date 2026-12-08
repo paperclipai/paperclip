@@ -3,7 +3,7 @@ import {
   parseSchemaRef,
   type ParsedSchemaRef,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 export const EMPTY_SCHEMA_BLOCKS: readonly SchemaBlock[] = [];
 

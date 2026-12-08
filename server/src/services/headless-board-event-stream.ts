@@ -1,12 +1,12 @@
 import { and, asc, eq, gt, inArray } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   boardEvents,
   channels,
   issueLabels,
   issues,
   labels,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   boardEventTypeSchema,
   formatEventCursor,
@@ -21,7 +21,7 @@ import {
   type BoardEventView,
   type LabelFilterExpr,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest } from "../errors.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import {

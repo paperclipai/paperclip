@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, budgetEvaluationWork, budgetPolicies, budgetReservations, companies, costEvents, createDb, heartbeatRuns, issues,
   nativeRunFinalizations, type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { budgetService } from "../services/budgets.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";

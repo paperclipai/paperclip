@@ -12,7 +12,7 @@ import {
   type ResponsibilityAutomationLevel,
   type ResponsibilityAutomationOverview,
   type ResponsibilityAutomationStalled,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   CompanyArtifact,
   Responsibility,
@@ -27,7 +27,7 @@ import type {
   ResponsibilitySummary,
   ResponsibilityWithRollup,
   ResponsibilityWorkSignal,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /** Synthetic responsibilities, areas and work for stories and UI tests. */
 export const RESPONSIBILITY_FIXTURE_COMPANY_ID = "company-storybook";

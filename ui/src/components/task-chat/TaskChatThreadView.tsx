@@ -8,7 +8,7 @@ import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
-import type { IssueAttachment } from "@paperclipai/shared";
+import type { IssueAttachment } from "@2kfi/shared";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";

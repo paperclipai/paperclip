@@ -172,7 +172,7 @@ test("nightly-only suites manifest excludes listed suites only in PR mode and re
       head,
       lanes: {
         "general-server-without-chat": {
-          shards: [{ "@paperclipai/server": [sampleGeneralSuite, sampleKeptGeneralSuite] }],
+          shards: [{ "@2kfi/server": [sampleGeneralSuite, sampleKeptGeneralSuite] }],
         },
       },
     };
@@ -182,14 +182,14 @@ test("nightly-only suites manifest excludes listed suites only in PR mode and re
       ["--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1"],
       { ...prEnv, PAPERCLIP_CI_TEST_SELECTION: selectionFile, PAPERCLIP_CI_SELECTION_HASH: selHash },
     );
-    assert.deepEqual(prSelected.selection["@paperclipai/server"], [sampleKeptGeneralSuite], "selected PR run must drop nightly-only suite");
+    assert.deepEqual(prSelected.selection["@2kfi/server"], [sampleKeptGeneralSuite], "selected PR run must drop nightly-only suite");
 
     const fullSelected = dryRunJson(
       ["--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1"],
       { ...prEnv, PAPERCLIP_CI_FULL: "1", PAPERCLIP_CI_TEST_SELECTION: selectionFile, PAPERCLIP_CI_SELECTION_HASH: selHash },
     );
     assert.deepEqual(
-      fullSelected.selection["@paperclipai/server"],
+      fullSelected.selection["@2kfi/server"],
       [sampleGeneralSuite, sampleKeptGeneralSuite],
       "PAPERCLIP_CI_FULL=1 selected run must keep nightly-only suite",
     );
@@ -307,15 +307,15 @@ test("general-workspaces-b 2-shard split partitions projects cleanly without Vit
 
   assert.equal(shard0.workspacesVitestShard, null);
   assert.equal(shard1.workspacesVitestShard, null);
-  assert.deepEqual(shard0.workspaceProjects, ["@paperclipai/adapter-utils"]);
+  assert.deepEqual(shard0.workspaceProjects, ["@2kfi/adapter-utils"]);
   assert.ok(shard1.workspaceProjects.length === unsharded.workspaceProjects.length - 1);
 
   const combined = [...shard0.workspaceProjects, ...shard1.workspaceProjects].sort();
   assert.deepEqual(combined, [...unsharded.workspaceProjects].sort(), "2-shard partition must cover every project exactly once");
 
   // Unknown future projects get default weight and are still partitioned cleanly.
-  const withFuture = partitionWorkspaceProjects([...unsharded.workspaceProjects, "@paperclipai/future-pkg"], 2);
-  assert.ok(withFuture.flatMap((s) => s.projects).includes("@paperclipai/future-pkg"));
+  const withFuture = partitionWorkspaceProjects([...unsharded.workspaceProjects, "@2kfi/future-pkg"], 2);
+  assert.ok(withFuture.flatMap((s) => s.projects).includes("@2kfi/future-pkg"));
   assert.deepEqual(selectWorkspaceProjectsShard(unsharded.workspaceProjects, 0, 1), unsharded.workspaceProjects);
 
   const directory = mkdtempSync(path.join(os.tmpdir(), "workspaces-b-shards-"));
@@ -362,7 +362,7 @@ test("general-workspaces-b 2-shard split partitions projects cleanly without Vit
 
 test("ensure-workspace-package-links discovers workspace packages and repairs stale links without tsx", { skip: process.platform === "win32" }, async () => {
   const discovered = discoverWorkspacePackagePaths(repoRoot);
-  for (const name of ["@paperclipai/server", "@paperclipai/ui", "@paperclipai/shared", "@paperclipai/db", "@paperclipai/plugin-sdk", "paperclipai"]) {
+  for (const name of ["@2kfi/server", "@2kfi/ui", "@2kfi/shared", "@2kfi/db", "@2kfi/plugin-sdk", "paperclipai"]) {
     assert.ok(discovered.has(name), `expected workspace package ${name}`);
   }
 
@@ -375,10 +375,10 @@ test("ensure-workspace-package-links discovers workspace packages and repairs st
     mkdirSync(path.join(sharedDir, "src"), { recursive: true });
     mkdirSync(staleDir, { recursive: true });
     mkdirSync(path.join(serverDir, "node_modules", "@paperclipai"), { recursive: true });
-    writeFileSync(path.join(sharedDir, "package.json"), JSON.stringify({ name: "@paperclipai/shared" }));
+    writeFileSync(path.join(sharedDir, "package.json"), JSON.stringify({ name: "@2kfi/shared" }));
     writeFileSync(path.join(serverDir, "package.json"), JSON.stringify({
-      name: "@paperclipai/server",
-      dependencies: { "@paperclipai/shared": "workspace:*" },
+      name: "@2kfi/server",
+      dependencies: { "@2kfi/shared": "workspace:*" },
     }));
     symlinkSync(staleDir, path.join(serverDir, "node_modules", "@paperclipai", "shared"));
 

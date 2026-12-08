@@ -6,7 +6,7 @@ import {
   type McpAppCallToolResult,
   type McpAppModelContext,
   type McpAppResourceCsp,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { safeExternalHttpUrl } from "../../lib/safe-url";
 
 /**

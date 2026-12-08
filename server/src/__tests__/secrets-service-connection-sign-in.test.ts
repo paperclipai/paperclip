@@ -13,8 +13,8 @@ import {
   toolApplications,
   toolConnections,
   userSecretDefinitions,
-} from "@paperclipai/db";
-import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+} from "@2kfi/db";
+import { withAccountHomeSecretMutationLock } from "@2kfi/adapter-codex-local/server";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));

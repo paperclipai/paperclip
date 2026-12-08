@@ -90,7 +90,7 @@ already visible conversation.
 Compare the full service against a pinned commit before this optimization:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-chat-questions.ts \
+pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-chat-questions.ts \
   --baseline-ref=909e29dd07 --unrelated=1000
 ```
 

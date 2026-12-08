@@ -26,7 +26,7 @@ const read = tool(
 const command = tool(
   "command",
   "exec_command",
-  "pnpm --filter @paperclipai/ui typecheck",
+  "pnpm --filter @2kfi/ui typecheck",
   "completed",
   "Typecheck passed.",
 );

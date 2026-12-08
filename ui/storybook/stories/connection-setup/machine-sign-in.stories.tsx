@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { ConnectToolAppResult, MachineSignInSetupResult } from "@paperclipai/shared";
+import type { ConnectToolAppResult, MachineSignInSetupResult } from "@2kfi/shared";
 import { MachineSignInSetup, type MachineSignInClient } from "@/features/connections/MachineSignInSetup";
 
 const LINK = "https://mcp.reports.example/mcp";

@@ -1,4 +1,4 @@
-import type { CompanyPortabilityFileEntry } from "@paperclipai/shared";
+import type { CompanyPortabilityFileEntry } from "@2kfi/shared";
 
 const contentTypeByExtension: Record<string, string> = {
   ".gif": "image/gif",

@@ -15,7 +15,7 @@ import {
   issueRecoveryActions,
   issues,
   workspaceOperations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";

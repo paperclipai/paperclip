@@ -2,7 +2,7 @@ import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronsUpDown, PanelLeftOpen, Plus, Search, Users, X } from "lucide-react";
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
 import { Badge } from "./ui/badge";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { AgentChatPicker } from "@/components/AgentChatPicker";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";

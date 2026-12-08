@@ -9,7 +9,7 @@ import type {
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileWithDetails,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";

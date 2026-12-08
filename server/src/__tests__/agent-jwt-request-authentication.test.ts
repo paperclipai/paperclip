@@ -14,7 +14,7 @@ import {
   issueComments,
   issues,
   runIdentityContexts,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";

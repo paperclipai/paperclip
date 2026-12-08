@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { completionContracts, nativeRunResults, workAssessments } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { completionContracts, nativeRunResults, workAssessments } from "@2kfi/db";
 import { classifyNativeEvidence, type NativeEvidenceAssessment } from "./evidence-classifier.js";
 import { nativeSha256 } from "./canonical.js";
 import type { NativeMonitorDelivery, NativePreservedMonitorWait, NativeSupersededMonitorWait } from "./native-monitor-delivery.js";

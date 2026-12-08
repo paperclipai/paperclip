@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agentSetupProgress, type AgentSetupProgressItemRecord } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agentSetupProgress, type AgentSetupProgressItemRecord } from "@2kfi/db";
 import {
   AGENT_SETUP_PROGRESS_LIMITS,
   type AgentSetupProgress,
@@ -11,14 +11,14 @@ import {
   type FinishAgentSetup,
   type SetAgentSetupChecklist,
   type UpdateAgentSetupItem,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { HttpError, conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { publishLiveEvent } from "./live-events.js";
 
 /**
  * Checklists that a person's own agent fills in while it sets something up for
- * them (see `@paperclipai/shared` agent-setup-progress). The board creates one
+ * them (see `@2kfi/shared` agent-setup-progress). The board creates one
  * and gets a token for the agent; the agent's writes are checked against the
  * token's hash and pushed to the page as a live event.
  */

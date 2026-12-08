@@ -1,6 +1,6 @@
 import { AdapterMark } from "@/components/AdapterMark";
-import { models as claudeModels } from "@paperclipai/adapter-claude-local";
-import { models as codexModels } from "@paperclipai/adapter-codex-local";
+import { models as claudeModels } from "@2kfi/adapter-claude-local";
+import { models as codexModels } from "@2kfi/adapter-codex-local";
 import { composerDefaultModel, EFFORT_LABELS, readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { OrgChartControls, type OrgChartActions } from "@/components/OrgChartControls";
 import { AgentCharacter } from "@/components/AgentCharacter";
@@ -13,7 +13,7 @@ import { Link, useNavigate, useLocation } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
-import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS } from "@2kfi/shared";
 import { layoutOrganization, routeReportingEdges, type LayoutNode } from "./org-chart/layout";
 import { collectChartTasks } from "./org-chart/tasks";
 import { createTaskPreview } from "./org-chart/task-preview";
@@ -28,7 +28,7 @@ import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Download, Network, Upload, Layers, Paperclip } from "lucide-react";
-import { AGENT_ROLE_LABELS, type Agent } from "@paperclipai/shared";
+import { AGENT_ROLE_LABELS, type Agent } from "@2kfi/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
-import { agentWakeupRequests, agents, chatActions, chatConversations, createDb, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatConversations, createDb, issues, type Db } from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
 import { dueChatAction, nextChatActionAt } from "../services/chat-action-work.js";

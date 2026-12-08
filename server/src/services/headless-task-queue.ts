@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   boardEvents,
@@ -15,7 +15,7 @@ import {
   labels,
   projects,
   toolActionRequests,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   applyKvLabelMutation,
   BUILT_IN_COMPANY_SCHEMAS,
@@ -37,7 +37,7 @@ import {
   type LabelFilterExpr,
   type SchemaBlock,
   type TaskClaimView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-channels.js";

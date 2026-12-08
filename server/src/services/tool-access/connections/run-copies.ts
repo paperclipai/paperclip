@@ -7,8 +7,8 @@ import {
   issueDocuments,
   nativeRunResults,
   type Db,
-} from "@paperclipai/db";
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@2kfi/shared";
 import { settledRunSql } from "./content-deletion.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import { withoutFreeText } from "./content-cleaning.js";

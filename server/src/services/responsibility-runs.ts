@@ -1,11 +1,11 @@
 import { and, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issues, responsibilities, routineRuns } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { heartbeatRuns, issues, responsibilities, routineRuns } from "@2kfi/db";
 import {
   RESPONSIBILITY_RECENT_RUNS_DEFAULT_LIMIT,
   RESPONSIBILITY_RECENT_RUNS_MAX_LIMIT,
   type ResponsibilityRecentRuns,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { responsibilityService, type ResponsibilityReadScope } from "./responsibilities.js";

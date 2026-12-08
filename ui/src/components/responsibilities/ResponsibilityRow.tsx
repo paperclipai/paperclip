@@ -1,5 +1,5 @@
 import { memo } from "react";
-import type { Agent, ResponsibilityArea, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { Agent, ResponsibilityArea, ResponsibilityWithRollup } from "@2kfi/shared";
 import { MoreHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";

@@ -1,4 +1,4 @@
-# `@paperclipai/plugin-boxd`
+# `@2kfi/plugin-boxd`
 
 boxd sandbox provider for Paperclip. [boxd](https://boxd.sh) runs each sandbox
 as an isolated KVM microVM. This package lives alongside E2B, Daytona and the
@@ -12,7 +12,7 @@ Once a stable release is available, install the package from the Plugins page
 by name, or use the CLI:
 
 ```sh
-paperclipai plugin install @paperclipai/plugin-boxd
+paperclipai plugin install @2kfi/plugin-boxd
 ```
 
 Before the first stable release, the `latest` tag can still point to the
@@ -20,8 +20,8 @@ Before the first stable release, the `latest` tag can still point to the
 no plugin functionality. Check the published tags and choose a real release:
 
 ```sh
-npm view @paperclipai/plugin-boxd dist-tags --json
-paperclipai plugin install @paperclipai/plugin-boxd --version <published-version>
+npm view @2kfi/plugin-boxd dist-tags --json
+paperclipai plugin install @2kfi/plugin-boxd --version <published-version>
 ```
 
 Replace `<published-version>` with the version shown for the desired tag, such

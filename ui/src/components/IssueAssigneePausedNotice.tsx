@@ -1,4 +1,4 @@
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentUrl } from "@/lib/utils";

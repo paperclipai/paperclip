@@ -1,5 +1,5 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { agentRuntimeState, agentTaskSessions, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentRuntimeState, agentTaskSessions, heartbeatRuns, type Db } from "@2kfi/db";
 
 function readSessionId(resultJson: unknown): string[] {
   const record = resultJson && typeof resultJson === "object" && !Array.isArray(resultJson) ? resultJson as Record<string, unknown> : {};

@@ -1,4 +1,4 @@
-import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@2kfi/shared";
 
 /**
  * How long a queued follow-up waits before it is steered into the live turn,

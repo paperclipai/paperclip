@@ -1,8 +1,8 @@
 /**
  * Runner-side crash points: the same `PAPERCLIP_CRASH_POINT` contract as
- * `@paperclipai/shared/crash-points`, for the controller code in this package
+ * `@2kfi/shared/crash-points`, for the controller code in this package
  * (it runs inside the Paperclip server process). This package does not depend
- * on `@paperclipai/shared`, so it keeps this small copy; the names are checked
+ * on `@2kfi/shared`, so it keeps this small copy; the names are checked
  * against the shared registry by server/src/__tests__/crash-point-call-sites.test.ts.
  *
  * Disarmed (always under NODE_ENV=production) a call is one comparison.

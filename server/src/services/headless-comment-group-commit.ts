@@ -1,17 +1,17 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   issueComments,
   issueLabels,
   issues,
   labels,
   primeDatabaseWorkTransactionId,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   BoardEventView,
   CommentView,
   SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";

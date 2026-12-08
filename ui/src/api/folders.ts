@@ -7,7 +7,7 @@ import type {
   MoveFolderItemRequest,
   MoveFolderRequest,
   UpdateFolderRequest,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api, type RequestOptions } from "./client";
 
 export const foldersApi = {

@@ -1,8 +1,8 @@
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_OPENCODE_LOCAL_MODEL } from "@paperclipai/adapter-opencode-local";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { DEFAULT_OPENCODE_LOCAL_MODEL } from "@2kfi/adapter-opencode-local";
+import { LOW_TRUST_REVIEW_PRESET } from "@2kfi/shared";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 
 vi.mock("acpx/runtime", () => ({
@@ -136,19 +136,19 @@ function registerModuleMocks() {
     localAgentRunnerTarget: () => ({ driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" }),
     localPaperclipRunnerSupported: () => true,
   }));
-  vi.doMock("@paperclipai/adapter-utils/ssh", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("@paperclipai/adapter-utils/ssh")>()),
+  vi.doMock("@2kfi/adapter-utils/ssh", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@2kfi/adapter-utils/ssh")>()),
     runSshCommand: mockRunSshCommand,
   }));
-  vi.doMock("@paperclipai/adapter-opencode-local/server", async () => {
-    const actual = await vi.importActual<typeof import("@paperclipai/adapter-opencode-local/server")>("@paperclipai/adapter-opencode-local/server");
+  vi.doMock("@2kfi/adapter-opencode-local/server", async () => {
+    const actual = await vi.importActual<typeof import("@2kfi/adapter-opencode-local/server")>("@2kfi/adapter-opencode-local/server");
     return {
       ...actual,
       ensureOpenCodeModelConfiguredAndAvailable: mockEnsureOpenCodeModelConfiguredAndAvailable,
     };
   });
 
-  vi.doMock("@paperclipai/shared/telemetry", () => ({
+  vi.doMock("@2kfi/shared/telemetry", () => ({
     trackAgentCreated: mockTrackAgentCreated,
     trackErrorHandlerCrash: vi.fn(),
   }));

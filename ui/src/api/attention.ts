@@ -12,7 +12,7 @@ import type {
   AttentionTransferResult,
   DecisionHistoryPage,
   DecisionHistoryQuery,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 
 function cardPath(companyId: string, sourceKind: AttentionSourceKind, sourceId: string, action: string) {

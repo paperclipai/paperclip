@@ -3,7 +3,7 @@ import {
   onboardingTelemetryEventSchema,
   onboardingTelemetryEventToPostHogProperties,
   type OnboardingTelemetryEventInput,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import { isPostHogDirectTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";

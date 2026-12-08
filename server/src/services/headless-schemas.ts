@@ -1,7 +1,7 @@
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
-import { companySchemas } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { companySchemas } from "@2kfi/db";
 import {
   assertSafeRegexPattern,
   BUILT_IN_COMPANY_SCHEMAS,
@@ -13,7 +13,7 @@ import {
   type CompanySchemaView,
   type JsonSchemaObject,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { enforceHeadlessScopes, type DbOrTx, type HeadlessActorContext } from "./headless-common.js";

@@ -1,5 +1,5 @@
-import { centsToUsd, unitsToCents, usdToUnits } from "@paperclipai/shared";
-import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
+import { centsToUsd, unitsToCents, usdToUnits } from "@2kfi/shared";
+import type { AdapterUsageCheckpoint } from "@2kfi/adapter-utils";
 
 type RateTuple = readonly [input: string, cachedInput: string, cacheWrite1h: string, output: string];
 

@@ -3,8 +3,8 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { count, eq } from "drizzle-orm";
-import * as schema from "@paperclipai/db";
-import { canonicalJson, INSPECTION_HEADER } from "@paperclipai/shared";
+import * as schema from "@2kfi/db";
+import { canonicalJson, INSPECTION_HEADER } from "@2kfi/shared";
 import {
   customerSuccessRoutes,
   RUN_LIVENESS_AUDIENCE,

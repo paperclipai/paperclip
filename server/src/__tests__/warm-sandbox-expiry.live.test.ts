@@ -16,8 +16,8 @@ import { createRequire } from "node:module";
 import { access, writeFile } from "node:fs/promises";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues, plugins } from "@paperclipai/db";
-import type { Environment } from "@paperclipai/shared";
+import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues, plugins } from "@2kfi/db";
+import type { Environment } from "@2kfi/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
@@ -145,7 +145,7 @@ describeLive("live Daytona warm sandbox expiry", () => {
     daytona = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
     await db.insert(companies).values({ id: ids.company, name: "Disposable warm expiry", issuePrefix: "LWE" });
     await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "No provider turn", adapterType: "paperclip_runner" });
-    await db.insert(plugins).values({ id: ids.plugin, pluginKey: manifest.id, packageName: "@paperclipai/plugin-daytona",
+    await db.insert(plugins).values({ id: ids.plugin, pluginKey: manifest.id, packageName: "@2kfi/plugin-daytona",
       version: manifest.version, apiVersion: 1, categories: ["automation"], manifestJson: manifest, status: "ready", installOrder: 1 });
     await db.insert(environments).values({ id: ids.environment, name: `Warm expiry ${ids.environment.slice(0, 8)}`, driver: "sandbox", config });
     environment = (await db.select().from(environments).where(eq(environments.id, ids.environment)))[0] as unknown as Environment;

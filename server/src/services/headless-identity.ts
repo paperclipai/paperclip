@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Request } from "express";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agentApiKeys, agents, boardApiKeys, companies } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agentApiKeys, agents, boardApiKeys, companies } from "@2kfi/db";
 import {
   AGENT_ROLES,
   deriveAgentUrlKey,
@@ -12,7 +12,7 @@ import {
   type CompanyResolutionView,
   type DeploymentMode,
   type WhoAmIView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, notFound, unauthorized } from "../errors.js";
 import { assertCompanyAccess, boardAccessRequired, getActorInfo } from "../routes/authz.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";

@@ -1,4 +1,4 @@
-# @paperclipai/adapter-utils
+# @2kfi/adapter-utils
 
 ## Unreleased
 

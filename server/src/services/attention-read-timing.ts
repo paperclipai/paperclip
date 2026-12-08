@@ -1,6 +1,6 @@
 import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
-import { withDatabaseOperation } from "@paperclipai/db";
-import type { AttentionFeedView } from "@paperclipai/shared";
+import { withDatabaseOperation } from "@2kfi/db";
+import type { AttentionFeedView } from "@2kfi/shared";
 
 // Closed, content-free Observability dimensions for attention read endpoints.
 // OpenTelemetry stays a strict no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset

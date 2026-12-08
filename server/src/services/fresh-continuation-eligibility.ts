@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions, issues,
-  type Db } from "@paperclipai/db";
-import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
+  type Db } from "@2kfi/db";
+import { EXECUTION_RECONCILIATION_CAUSES } from "@2kfi/shared";
 import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./system-recovery-state.js";
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
   recoveryRunSql } from "./continuation-cause.js";

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { ResponsibilityArea, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { ResponsibilityArea, ResponsibilityWithRollup } from "@2kfi/shared";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi, responsibilityAreasApi } from "@/api/responsibilities";
 import { Button } from "@/components/ui/button";

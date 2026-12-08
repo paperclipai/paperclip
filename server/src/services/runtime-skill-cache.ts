@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
-import type { CompanySkill } from "@paperclipai/shared";
+import type { CompanySkill } from "@2kfi/shared";
 import { currentControllerProcessStamp, readControllerProcess } from "./controller-process-identity.js";
 import { proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
 

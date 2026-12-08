@@ -2,7 +2,7 @@ import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@2kfi/shared";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -49,7 +49,7 @@ import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
-import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
+import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@2kfi/shared";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -70,8 +70,8 @@ import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import type { ExecutionProjection } from "@paperclipai/shared";
-import type { IssueParentAdjustment } from "@paperclipai/shared";
+import type { ExecutionProjection } from "@2kfi/shared";
+import type { IssueParentAdjustment } from "@2kfi/shared";
 import {
   confirmPlacement,
   planIssueParentChange,
@@ -108,7 +108,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   chatActions,
@@ -158,7 +158,7 @@ import {
   projects,
   toolConnections,
   workspaceOperations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   AcceptedPlanDecomposition,
   IssueComment,
@@ -177,7 +177,7 @@ import type {
   LowTrustBoundary,
   SchemaBlock,
   SuccessfulRunHandoffState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   clampIssueRequestDepth,
   deriveDefaultIssueScope,
@@ -189,7 +189,7 @@ import {
   isAgentCreatedIssue,
   isUuidLike,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";

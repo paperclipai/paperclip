@@ -46,4 +46,4 @@ Errors: `400` for an invalid body, `401` when the token is missing or does not o
 
 ## Adding It to Another Setup Page
 
-In the UI, `useAgentSetupProgress` (in `ui/src/components/AgentSetupProgress.tsx`) creates the checklist. `agentSetupProgressInstructions` writes the prompt section with the agent's commands, and `AgentSetupProgressPanel` shows the checklist. A new page adds its purpose to `AGENT_SETUP_PROGRESS_PURPOSES` in `@paperclipai/shared`.
+In the UI, `useAgentSetupProgress` (in `ui/src/components/AgentSetupProgress.tsx`) creates the checklist. `agentSetupProgressInstructions` writes the prompt section with the agent's commands, and `AgentSetupProgressPanel` shows the checklist. A new page adds its purpose to `AGENT_SETUP_PROGRESS_PURPOSES` in `@2kfi/shared`.

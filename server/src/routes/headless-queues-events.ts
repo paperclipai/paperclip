@@ -1,11 +1,11 @@
 import { Router, type Request, type Response } from "express";
-import { type Db } from "@paperclipai/db";
+import { type Db } from "@2kfi/db";
 import {
   parseDurationMs,
   type BoardEventType,
   type BoardEventView,
   type DeploymentMode,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";

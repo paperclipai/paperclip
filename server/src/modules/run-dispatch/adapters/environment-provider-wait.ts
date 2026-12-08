@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, type Db } from "@2kfi/db";
 import { parkScheduledRetryInTx } from "./scheduled-retry-park.js";
 import {
   ENVIRONMENT_PROVIDER_WAIT,

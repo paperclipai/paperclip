@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, lt, lte, or, sql } from "drizzle-orm";
-import { linkPreviews, type Db } from "@paperclipai/db";
-import type { LinkPreviewResult, LinkPreviewTarget } from "@paperclipai/shared";
+import { linkPreviews, type Db } from "@2kfi/db";
+import type { LinkPreviewResult, LinkPreviewTarget } from "@2kfi/shared";
 import type { LinkPreviewScope } from "./link-previews.js";
 
 export interface StoredLinkPreview { result: LinkPreviewResult; expiresAt: number; checkedAt: number }

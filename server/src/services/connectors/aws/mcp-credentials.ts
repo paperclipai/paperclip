@@ -6,7 +6,7 @@ import {
   STSClient,
 } from "@aws-sdk/client-sts";
 import { CreateOAuth2TokenWithIAMCommand, SigninClient } from "@aws-sdk/client-signin";
-import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { getConnectableAppDefinition } from "@2kfi/shared";
 
 /**
  * Credentials for AWS's hosted MCP server, minted on the control plane for each

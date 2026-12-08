@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { issues, type Db } from "@2kfi/db";
 import { Router, type Request } from "express";
-import { isUuidLike, normalizeIssueIdentifier, prepareWorkspaceRepositorySchema, selectTaskWorkspaceSchema } from "@paperclipai/shared";
+import { isUuidLike, normalizeIssueIdentifier, prepareWorkspaceRepositorySchema, selectTaskWorkspaceSchema } from "@2kfi/shared";
 import { accessService } from "../services/access.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { issueReadSqlCondition } from "../services/authorization.js";

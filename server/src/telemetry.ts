@@ -7,7 +7,7 @@ import {
   resolveTelemetryConfig,
   loadOrCreateState,
   trackServerStarted,
-} from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared/telemetry";
 import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { serverVersion } from "./version.js";
 import { getCloudStackContext } from "./services/cloud-instance.js";
@@ -18,7 +18,7 @@ import {
   isFreeInferenceOnboardingVariant,
   normalizeOnboardingVariant,
   type OnboardingVariant,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   resetResolvedCloudTrialInferenceEnabledForTests,
   setResolvedCloudTrialInferenceEnabled,

@@ -1,5 +1,5 @@
-import type { CompanySecret, EnvBinding, SecretVersionSelector, UserSecretDefinition } from "@paperclipai/shared";
-import { ENV_VAR_NAME_RE, looksLikeCredentialToken } from "@paperclipai/shared";
+import type { CompanySecret, EnvBinding, SecretVersionSelector, UserSecretDefinition } from "@2kfi/shared";
+import { ENV_VAR_NAME_RE, looksLikeCredentialToken } from "@2kfi/shared";
 
 export type RowSource = "text" | "secret" | "user_secret";
 

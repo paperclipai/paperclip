@@ -1,4 +1,4 @@
-import type { AdapterModel } from "@paperclipai/adapter-utils";
+import type { AdapterModel } from "@2kfi/adapter-utils";
 
 /**
  * Order Claude models the way the Claude app does (#14877): the newest release of each

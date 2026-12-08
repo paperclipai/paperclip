@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { migrateRunEvidence, type RunEvidenceMigrationItem } from "./run-evidence-migration.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 

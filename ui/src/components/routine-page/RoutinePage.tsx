@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
-import type { Issue, RoutineDetail, RoutineTrigger } from "@paperclipai/shared";
+import type { Issue, RoutineDetail, RoutineTrigger } from "@2kfi/shared";
 import {
   ArrowLeft,
   CalendarClock,

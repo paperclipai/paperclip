@@ -6,7 +6,7 @@ import {
   companySecrets,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { secretService } from "./secrets.js";
 import { HttpError, conflict, forbidden, unprocessable } from "../errors.js";
 import { githubPublicationRetry, githubProviderRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";

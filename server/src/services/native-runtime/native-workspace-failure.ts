@@ -1,4 +1,4 @@
-import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { classifyWorkspaceRestoreFailure } from "@2kfi/adapter-utils/workspace-restore-merge";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
 
 export type NativeWorkspaceFailureCode =

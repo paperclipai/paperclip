@@ -1,5 +1,5 @@
 import { and, desc, eq, lt, sql, type SQLWrapper } from "drizzle-orm";
-import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, type Db } from "@2kfi/db";
 import { publicNativeChatProgressText } from "../../safe-native-chat-progress.js";
 import { createRunSecretRedactionRegistry } from "../../run-secret-redaction.js";
 import type { NativeProgressPolicy } from "../../chat-native-progress-policy.js";

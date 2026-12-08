@@ -35,13 +35,13 @@ export function chatBoundaryFingerprint(descriptor: ChatCatalogDescriptor, execu
     if (!cli || !path.isAbsolute(cli) || !expectedCli || !expectedServer) throw new Error("Empty-installation boundary requires actual immutable installed CLI and server identity pins");
     if (realpathSync(cli) !== cli) throw new Error("Boundary installed CLI must be canonical and unlinked");
     const cliManifest = JSON.parse(readFileSync(path.resolve(path.dirname(cli), "../package.json"), "utf8"));
-    const serverManifestPath = findPackageJSON("@paperclipai/server", pathToFileURL(cli));
+    const serverManifestPath = findPackageJSON("@2kfi/server", pathToFileURL(cli));
     if (!serverManifestPath) throw new Error("Boundary CLI has no resolvable installed server");
     const serverManifest = JSON.parse(readFileSync(serverManifestPath, "utf8"));
     const serverEntry = path.join(path.dirname(serverManifestPath), "dist/index.js");
     const digest = (name: string) => createHash("sha256").update(readFileSync(name)).digest("hex");
     const cliSha256 = digest(cli); const serverSha256 = digest(serverEntry);
-    if (cliManifest.name !== "paperclipai" || serverManifest.name !== "@paperclipai/server" || cliManifest.version !== serverManifest.version
+    if (cliManifest.name !== "paperclipai" || serverManifest.name !== "@2kfi/server" || cliManifest.version !== serverManifest.version
       || cliSha256 !== expectedCli || serverSha256 !== expectedServer) throw new Error("Boundary installed CLI/server differ from their declared pins");
     installedIdentity = { version: cliManifest.version, cliSha256, serverSha256 };
   } else if (descriptor.boundaryTarget !== "authenticated-harness") throw new Error("Boundary target identity is undeclared");

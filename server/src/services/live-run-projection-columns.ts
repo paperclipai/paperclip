@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRuns } from "@2kfi/db";
 import { runStopPresentationJson } from "./run-cancellation.js";
 
 /**

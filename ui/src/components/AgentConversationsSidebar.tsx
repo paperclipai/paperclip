@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";

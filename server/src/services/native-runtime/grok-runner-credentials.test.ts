@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareGrokRunnerCredentials } from "./grok-runner-credentials.js";
 
 const { companyHome } = vi.hoisted(() => ({ companyHome: vi.fn() }));
-vi.mock("@paperclipai/adapter-grok-local/server", () => ({
+vi.mock("@2kfi/adapter-grok-local/server", () => ({
   resolveManagedGrokHomeDir: companyHome,
   grokHomeHasUsableAuth: async () => false,
 }));

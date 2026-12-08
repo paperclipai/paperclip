@@ -1,5 +1,5 @@
 import { and, eq, gte, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm";
-import { activityLog, chatEndpoints, chatVoiceReports, chatVoiceSessions, issues, type Db } from "@paperclipai/db";
+import { activityLog, chatEndpoints, chatVoiceReports, chatVoiceSessions, issues, type Db } from "@2kfi/db";
 import { logger } from "../../middleware/logger.js";
 import { documentService } from "../documents.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";

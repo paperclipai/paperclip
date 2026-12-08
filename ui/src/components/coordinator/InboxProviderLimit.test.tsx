@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { AttentionItem, AttentionProviderLimit } from "@paperclipai/shared";
+import type { AttentionItem, AttentionProviderLimit } from "@2kfi/shared";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";

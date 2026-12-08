@@ -1,7 +1,7 @@
 import { createContext, useContext, useMemo, useLayoutEffect, useRef, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { createLinkPreviewPageLoader } from "@/lib/link-preview-page-loader";
-import type { LinkPreviewBatchResult, LinkPreviewResult, LinkPreviewTarget } from "@paperclipai/shared";
+import type { LinkPreviewBatchResult, LinkPreviewResult, LinkPreviewTarget } from "@2kfi/shared";
 import { api } from "@/api/client";
 
 export interface LinkPreviewContextValue {

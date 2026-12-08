@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { PAPERCLIP_EVENTS } from "@paperclipai/shared/telemetry/generated/paperclip-telemetry";
+import { PAPERCLIP_EVENTS } from "@2kfi/shared/telemetry/generated/paperclip-telemetry";
 
 // Each event name has exactly one sender. The server sends every
 // `PAPERCLIP_EVENTS` event, so browser code must never capture one too, or

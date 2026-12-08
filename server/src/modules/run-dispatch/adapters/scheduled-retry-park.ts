@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 
 export async function parkScheduledRetryInTx(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,

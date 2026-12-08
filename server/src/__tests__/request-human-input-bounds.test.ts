@@ -2,8 +2,8 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import {
   capabilitySemanticToolDescriptor,
   paperclipSemanticAction,
-} from "@paperclipai/paperclip-runner";
-import { createIssueThreadInteractionSchema } from "@paperclipai/shared";
+} from "@2kfi/paperclip-runner";
+import { createIssueThreadInteractionSchema } from "@2kfi/shared";
 import { describe, expect, it } from "vitest";
 
 describe("request_human_input advertised bounds", () => {

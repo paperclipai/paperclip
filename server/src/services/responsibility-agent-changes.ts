@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { companyMemberships, issueComments, issueThreadInteractions } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { companyMemberships, issueComments, issueThreadInteractions } from "@2kfi/db";
 import { forbidden } from "../errors.js";
 import { lockDashboard, responsibilityDashboardVersionService } from "./responsibility-dashboard-versions.js";
 

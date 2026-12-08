@@ -1,5 +1,5 @@
 import { and, eq, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 
 /**

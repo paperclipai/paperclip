@@ -5,7 +5,7 @@ import { SidebarRecentTasks } from "@/components/SidebarRecentTasks";
 import { recordRecentTask, getRecentTasksStorageKey } from "@/lib/recent-tasks";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
 import { storybookIssues } from "../../fixtures/paperclipData";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 
 type Args = {
   classic: boolean;

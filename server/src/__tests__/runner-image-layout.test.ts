@@ -82,7 +82,7 @@ function elf(machine: number) {
 function workspace(root: string, { machine = 62, arch = "x64", digest = BUILD_INPUTS } = {}) {
   const runner = "packages/paperclip-runner";
   write(root, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
-  write(root, `${runner}/package.json`, '{"name":"@paperclipai/paperclip-runner","type":"module"}\n');
+  write(root, `${runner}/package.json`, '{"name":"@2kfi/paperclip-runner","type":"module"}\n');
   write(root, `${runner}/scripts/provision-grok.mjs`, "// provisions Grok\n");
   write(root, `${runner}/src/providers/grok/platforms.json`, '{"version":"1.0.13"}\n');
   write(root, `${runner}/src/live/runnerd-codex-transport.ts`, 'const RUNNER_CLIENT_VERSION = "0.3.0";\n');

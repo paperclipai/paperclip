@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { companies, companySecrets, createDb, tailscaleConnections, type Db } from "@paperclipai/db";
+import { companies, companySecrets, createDb, tailscaleConnections, type Db } from "@2kfi/db";
 import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { tailscaleConnectionService } from "./connections.js";

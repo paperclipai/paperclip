@@ -6,7 +6,7 @@ import {
   resubmitApprovalSchema,
   type Approval,
   type ApprovalComment,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   addCommonClientOptions,
   apiPath,

@@ -120,7 +120,7 @@ For a command that must run the local checked-out source with a value, use the
 direct-exec form: `node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts
 <command> <args>`.
 
-The `pnpm --filter @paperclipai/*` build and test commands are not CLI
+The `pnpm --filter @2kfi/*` build and test commands are not CLI
 invocation. They do not change.
 
 ### Offline and air-gapped use
@@ -731,7 +731,7 @@ also creates agents.
 
 ### Catalog (app-shipped skills)
 
-The Paperclip app ships a curated catalog under `@paperclipai/skills-catalog`.
+The Paperclip app ships a curated catalog under `@2kfi/skills-catalog`.
 Browse and inspect commands never mutate company state; `install` adds a catalog
 skill to the company library.
 
@@ -835,7 +835,7 @@ still enforced by the server in both cases.
 ## Teams Commands
 
 `paperclipai teams` works with the app-shipped team catalog in
-`@paperclipai/teams-catalog`. Browse, search, inspect, and file reads do not
+`@2kfi/teams-catalog`. Browse, search, inspect, and file reads do not
 change company state. `preview` runs the company import planner, and `install`
 imports the catalog team into an existing company.
 
@@ -1352,7 +1352,7 @@ pc wait [<channel|id>] [--event <types>] [--label <filter>] [--mentions] [--afte
 
 ### TypeScript SDK (`paperclipai/sdk`)
 
-Scripts, CI pipelines, and custom harnesses can import the zero-config TypeScript SDK from `paperclipai/sdk` (or `@paperclipai/shared/sdk` inside the monorepo):
+Scripts, CI pipelines, and custom harnesses can import the zero-config TypeScript SDK from `paperclipai/sdk` (or `@2kfi/shared/sdk` inside the monorepo):
 
 ```ts
 import { paperclip } from "paperclipai/sdk";

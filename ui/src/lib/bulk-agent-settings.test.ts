@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { createCloudHarnessPolicy } from "./cloud-harness-policy";
 import { sampleHarnesses } from "@/test-support/harness-availability";
 import { bulkAgentDisabledReason, mapBulkAgents, sameBinding } from "./bulk-agent-settings";

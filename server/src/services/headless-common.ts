@@ -1,6 +1,6 @@
 import type { Request } from "express";
 import { and, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   boardApiKeys,
@@ -12,7 +12,7 @@ import {
   issues,
   labels,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   clientScopesSchema,
   deriveAgentUrlKey,
@@ -32,7 +32,7 @@ import {
   type IssueStatus,
   type LabelFilterExpr,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound, unauthorized } from "../errors.js";
 import {
   authorizationService,

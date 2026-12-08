@@ -36,15 +36,15 @@ import {
   scheduledBoardPosts,
   workspaceOperations,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   type BoardEventView,
   type HeadlessIssueView,
   type InteractionView,
   type ScheduleView,
   type TaskClaimView,
-} from "@paperclipai/shared";
-import { parseSseEventStream } from "@paperclipai/shared/sdk/sse";
+} from "@2kfi/shared";
+import { parseSseEventStream } from "@2kfi/shared/sdk/sse";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";

@@ -1,4 +1,4 @@
-import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
+import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction, type PaperclipQuestionSetPayload } from "@2kfi/shared";
 import { issueThreadInteractionFixtureMeta } from "./issueThreadInteractionFixtures";
 
 /*

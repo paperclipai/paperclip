@@ -1,4 +1,4 @@
-import type { ResponsibilityHealth, ResponsibilityMetricSummary } from "@paperclipai/shared";
+import type { ResponsibilityHealth, ResponsibilityMetricSummary } from "@2kfi/shared";
 import { describeMetricReading, describeStale, type MetricReading } from "@/lib/responsibilities";
 import { cn } from "@/lib/utils";
 import { healthStatusStyle, StaleFlag } from "./ResponsibilityHealthBadge";

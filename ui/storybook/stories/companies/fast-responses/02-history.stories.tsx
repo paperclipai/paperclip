@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { FastResponseHistoryEntry } from "@paperclipai/shared";
+import type { FastResponseHistoryEntry } from "@2kfi/shared";
 import { DecisionHistoryTable } from "@/components/decision-models/DecisionHistory";
 import { entry } from "../../../support/decision-models/fixtures";
 const receipt: FastResponseHistoryEntry = {

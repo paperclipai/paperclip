@@ -1,4 +1,4 @@
-import type { ResponsibilityArea, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { ResponsibilityArea, ResponsibilityWithRollup } from "@2kfi/shared";
 import { groupByArea, responsibilityPath } from "./responsibilities";
 import { activeResponsibilities } from "./responsibility-views";
 

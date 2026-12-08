@@ -5,7 +5,7 @@ import {
   isFreeInferenceOnboardingVariant,
   normalizeOnboardingVariant,
   type OnboardingVariant,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
 import {
   getResolvedCloudTrialInferenceEnabled,

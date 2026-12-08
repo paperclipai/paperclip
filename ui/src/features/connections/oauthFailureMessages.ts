@@ -1,4 +1,4 @@
-import { isTransientUpstreamHttpStatus } from "@paperclipai/shared";
+import { isTransientUpstreamHttpStatus } from "@2kfi/shared";
 
 const DEFAULT_OAUTH_FAILURE_MESSAGE = "Authorization did not complete. Try again when you’re ready.";
 

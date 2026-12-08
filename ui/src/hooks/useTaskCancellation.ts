@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { issuesApi } from "@/api/issues";
 import { useConfirmTaskCancellation } from "@/context/TaskCancellationContext";
 import { bindAccount } from "@/lib/account-scope";

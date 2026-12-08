@@ -5,8 +5,8 @@ import type {
   EnvSecretRefBinding,
   SecretProposalView,
   SecretVersionSelector,
-} from "@paperclipai/shared";
-import { looksLikeCredentialToken } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { looksLikeCredentialToken } from "@2kfi/shared";
 import { cn } from "../lib/utils";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { Input } from "@/components/ui/input";

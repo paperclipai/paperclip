@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
-import { connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
-import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+import { connectionGrants, heartbeatRuns, type Db } from "@2kfi/db";
+import { readProviderFailure, type ProviderFailure } from "@2kfi/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";

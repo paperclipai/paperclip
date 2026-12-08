@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import type { Issue, IssueRecentComments } from "@paperclipai/shared";
+import type { Issue, IssueRecentComments } from "@2kfi/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "./issue-detail-preload-events";

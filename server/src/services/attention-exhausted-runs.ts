@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@2kfi/db";
 
 import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
 

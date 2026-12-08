@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { McpAppViewSummary } from "@paperclipai/shared";
+import type { McpAppViewSummary } from "@2kfi/shared";
 import { Maximize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useMcpAppIssueId, useMcpAppViewsForRun, type McpAppViewsFreshness } from "./McpAppIssueContext";

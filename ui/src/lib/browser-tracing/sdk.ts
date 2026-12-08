@@ -43,7 +43,7 @@ import {
 import { FetchInstrumentation } from "@opentelemetry/instrumentation-fetch";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { onCLS, onINP, onLCP, type Metric } from "web-vitals";
-import type { BrowserTracingConfig } from "@paperclipai/shared";
+import type { BrowserTracingConfig } from "@2kfi/shared";
 import type { ApiResourceCollector, TracingSdkHandle } from "./controller";
 import type { PageLoadMeasurement, PageLoadRecorder } from "./page-load-recorder";
 import { OtlpFetchExporter } from "./otlp-fetch-exporter";

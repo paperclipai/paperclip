@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, isNotNull, notExists, sql } from "drizzle-orm";
-import { agents, environments, executionWorkspaces, type Db } from "@paperclipai/db";
+import { agents, environments, executionWorkspaces, type Db } from "@2kfi/db";
 
 export function localWorkspaceDependencyWhere(db: Pick<Db, "select">) {
   const taskOwner = sql`${executionWorkspaces.metadata}->'runnerTaskWorkspaceOwner'`;

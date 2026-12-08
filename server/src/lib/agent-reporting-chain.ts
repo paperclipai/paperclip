@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import type { agents, Db } from "@paperclipai/db";
+import type { agents, Db } from "@2kfi/db";
 
 export type AgentReportingChainRow = Pick<typeof agents.$inferSelect, "id" | "companyId" | "name" | "reportsTo" | "status">;
 

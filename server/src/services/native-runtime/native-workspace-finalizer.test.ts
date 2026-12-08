@@ -1,4 +1,4 @@
-import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
+import { armCrashPointForTest } from "@2kfi/shared/crash-points";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import * as pluginWorkspaces from "../plugin-workspaces.js";
@@ -39,7 +39,7 @@ import {
   workspaceOperations,
   workAssessments,
   statusDecisions,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";

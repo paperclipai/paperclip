@@ -6,7 +6,7 @@ import {
   toolAccessAuditEvents,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity, type LogActivityInput } from "./activity-log.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";

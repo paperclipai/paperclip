@@ -6,7 +6,7 @@ import { databaseCheck } from "../checks/database-check.js";
 import type { PaperclipConfig } from "../config/schema.js";
 
 const database = vi.hoisted(() => ({ createDb: vi.fn(), execute: vi.fn() }));
-vi.mock("@paperclipai/db", () => ({ createDb: database.createDb }));
+vi.mock("@2kfi/db", () => ({ createDb: database.createDb }));
 
 beforeEach(() => {
   vi.stubEnv("DATABASE_URL", undefined);

@@ -1,8 +1,8 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { agentHarnessName, requiresExecutionReconciliation } from "@paperclipai/shared";
+import { agents, heartbeatRuns, issues, type Db } from "@2kfi/db";
+import { agentHarnessName, requiresExecutionReconciliation } from "@2kfi/shared";
 import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES } from "./continuation-cause.js";
-import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
+import { trackAgentTaskCompleted, trackAgentTaskRun } from "@2kfi/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";

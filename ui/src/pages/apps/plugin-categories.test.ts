@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AGGREGATOR_APP_CATALOG } from "@paperclipai/shared/aggregator-app-catalog";
+import { AGGREGATOR_APP_CATALOG } from "@2kfi/shared/aggregator-app-catalog";
 import { aggregatorPluginCategory, groupPluginsByCategory } from "./plugin-categories";
 import { PLUGIN_CATEGORY_ORDER, type PluginCategoryId } from "./PluginMarketplace";
 

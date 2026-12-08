@@ -1,9 +1,9 @@
 import { Router, type Request, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   updateDocumentResourceMembershipSchema,
   updateResourceMembershipSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo } from "./authz.js";
 import { logActivity, resourceMembershipService } from "../services/index.js";

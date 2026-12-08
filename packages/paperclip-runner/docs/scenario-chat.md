@@ -96,9 +96,9 @@ session** returns to the seeded turn 0 and stays there.
 ## Commands
 
 ```sh
-pnpm --filter @paperclipai/paperclip-runner run demo:scenarios       # open the surface
-pnpm --filter @paperclipai/paperclip-runner run test:scenarios       # runtime + component tests
-pnpm --filter @paperclipai/paperclip-runner run test:browser:scenarios
+pnpm --filter @2kfi/paperclip-runner run demo:scenarios       # open the surface
+pnpm --filter @2kfi/paperclip-runner run test:scenarios       # runtime + component tests
+pnpm --filter @2kfi/paperclip-runner run test:browser:scenarios
 # Recorded evidence generation is deferred from this release.
 ```
 

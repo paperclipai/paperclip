@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agentWakeupRequests,
   documentAnnotationAnchorSnapshots,
@@ -14,7 +14,7 @@ import {
   issueDocuments,
   issues,
   routineDocuments,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import {
@@ -31,7 +31,7 @@ import {
   CreateDocumentAnnotationComment,
   CreateDocumentAnnotationThread,
   UpdateDocumentAnnotationThread,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 
 const ANNOTATION_QUESTION_WAKE_WINDOW_MS = 10 * 60 * 1000;

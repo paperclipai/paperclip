@@ -17,4 +17,4 @@ export const ANTIGRAVITY_CLI_QUOTA_SCOPE = "antigravity_cli";
 export const ANTIGRAVITY_SWARM_REQUESTED_ACTION = "issue.antigravity_swarm_requested";
 
 /** A Google Antigravity agent: the only kind of agent that runs a /swarm (the one rule, packages/shared). */
-export { isAntigravityAgent } from "@paperclipai/shared";
+export { isAntigravityAgent } from "@2kfi/shared";

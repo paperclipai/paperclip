@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import type { createDb } from "@paperclipai/db";
+import type { createDb } from "@2kfi/db";
 
 type Db = ReturnType<typeof createDb>;
 

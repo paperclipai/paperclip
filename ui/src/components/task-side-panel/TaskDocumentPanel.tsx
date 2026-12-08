@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { IssueDocument } from "@paperclipai/shared";
+import type { IssueDocument } from "@2kfi/shared";
 import { ArrowUpRight, FileQuestion, Loader2 } from "lucide-react";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { ApiError } from "@/api/client";

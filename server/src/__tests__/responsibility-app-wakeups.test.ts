@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, issues, responsibilities } from "@paperclipai/db";
+import { agents, companies, createDb, issues, responsibilities } from "@2kfi/db";
 import { createApp } from "../app.js";
 import * as heartbeatModule from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

@@ -1,12 +1,12 @@
 import { and, asc, eq, ne } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { responsibilities, responsibilityMetricReadings, responsibilityMetrics } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { responsibilities, responsibilityMetricReadings, responsibilityMetrics } from "@2kfi/db";
 import {
   RESPONSIBILITY_PRIMARY_METRIC_POSITION,
   defaultPrimaryDisplay,
   resolveResponsibilityMetricKind,
   type ResponsibilityMetricDisplay,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * Row-level helpers for responsibility metrics that both the responsibilities

@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, notExists, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issues } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { heartbeatRuns, issues } from "@2kfi/db";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 
 type StoppedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "status" | "startedAt" | "contextSnapshot">;

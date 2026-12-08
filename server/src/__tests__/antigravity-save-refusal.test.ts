@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, agentConfigRevisions, builtInManagedResources, companies, companyMemberships, createDb, environments, plugins } from "@paperclipai/db";
+import { agents, agentConfigRevisions, builtInManagedResources, companies, companyMemberships, createDb, environments, plugins } from "@2kfi/db";
 import { agentRoutes } from "../routes/agents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import * as environmentTests from "../services/agent-environment-test.js";

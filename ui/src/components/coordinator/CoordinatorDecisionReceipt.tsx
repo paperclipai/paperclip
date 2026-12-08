@@ -1,5 +1,5 @@
 import { ArrowUpRight, Check } from "lucide-react";
-import type { DecisionHistoryItem } from "@paperclipai/shared";
+import type { DecisionHistoryItem } from "@2kfi/shared";
 import { decisionHistoryContext, decisionHistoryHeadline } from "@/lib/coordinator-attention";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";

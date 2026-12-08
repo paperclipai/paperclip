@@ -1,4 +1,4 @@
-import { JsonRpcCallError, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, environmentResumeErrorData } from "@2kfi/plugin-sdk";
 import { collectRunFailureDiagnostics } from "../services/run-failure-diagnostics.js";
 import { readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
@@ -17,7 +17,7 @@ import {
   getSshEnvLabSupport,
   startSshEnvLabFixture,
   stopSshEnvLabFixture,
-} from "@paperclipai/adapter-utils/ssh";
+} from "@2kfi/adapter-utils/ssh";
 import {
   activityLog,
   workspaceOperations,
@@ -37,7 +37,7 @@ import {
   nativeRunFinalizations,
   plugins,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -60,12 +60,12 @@ import { remoteExecutionHasStopped } from "../services/remote-execution-terminat
 import { heartbeatService } from "../services/heartbeat.ts";
 import { secretService } from "../services/secrets.ts";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
-import type { Environment, EnvironmentDriver, EnvironmentStatus } from "@paperclipai/shared";
+import type { Environment, EnvironmentDriver, EnvironmentStatus } from "@2kfi/shared";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
   type StartupSpanContext,
-} from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+} from "@2kfi/adapter-utils/acpx-engine/startup-timing";
 import { traceparentFromContextToken } from "../instrumentation.ts";
 import { ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.ts";
@@ -282,7 +282,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     return db.insert(plugins).values({
       id: pluginId,
       pluginKey,
-      packageName: input.packageName ?? "@paperclipai/plugin-fake-sandbox",
+      packageName: input.packageName ?? "@2kfi/plugin-fake-sandbox",
       version: "1.0.0",
       apiVersion: 1,
       categories: ["automation"],
@@ -2431,7 +2431,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     });
     await insertSandboxProviderPlugin(pluginId, {
       pluginKey: "paperclip.fake-plugin-ready-sandbox-provider",
-      packageName: "@paperclipai/plugin-fake-ready-sandbox",
+      packageName: "@2kfi/plugin-fake-ready-sandbox",
       displayName: "Fake Plugin Ready Sandbox Provider",
       description: "Test fake plugin provider readiness",
       environmentDrivers: [
@@ -2513,11 +2513,11 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     });
     const sharedDriver = [{ driverKey: "fake-plugin-shared", kind: "sandbox_provider", displayName: "Fake Shared", configSchema: { type: "object" } }];
     await insertSandboxProviderPlugin(disabledPluginId, {
-      pluginKey: "paperclip.fake-shared-disabled", packageName: "@paperclipai/plugin-fake-shared-disabled",
+      pluginKey: "paperclip.fake-shared-disabled", packageName: "@2kfi/plugin-fake-shared-disabled",
       environmentDrivers: sharedDriver, status: "disabled", installOrder: 1,
     });
     await insertSandboxProviderPlugin(creatorPluginId, {
-      pluginKey: "paperclip.fake-shared-creator", packageName: "@paperclipai/plugin-fake-shared-creator",
+      pluginKey: "paperclip.fake-shared-creator", packageName: "@2kfi/plugin-fake-shared-creator",
       environmentDrivers: sharedDriver, status: "ready", installOrder: 2,
     });
     const workerManager = {
@@ -2566,7 +2566,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     });
     await insertSandboxProviderPlugin(pluginId, {
       pluginKey: "paperclip.fake-plugin-reload-sandbox-provider",
-      packageName: "@paperclipai/plugin-fake-reload-sandbox",
+      packageName: "@2kfi/plugin-fake-reload-sandbox",
       displayName: "Fake Plugin Reload Sandbox Provider",
       description: "Test fake plugin provider reload readiness",
       environmentDrivers: [
@@ -2668,7 +2668,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     // provider and the probe reports ready.
     await insertSandboxProviderPlugin(pluginId, {
       pluginKey: "paperclip.fake-plugin-missing-sandbox-provider",
-      packageName: "@paperclipai/plugin-fake-missing-sandbox",
+      packageName: "@2kfi/plugin-fake-missing-sandbox",
       displayName: "Fake Plugin Missing Sandbox Provider",
       description: "Test fake plugin provider missing readiness",
       environmentDrivers: [
@@ -2786,7 +2786,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.insert(plugins).values({
       id: pluginId,
       pluginKey: SECRET_REF_PLUGIN_KEY,
-      packageName: "@paperclipai/plugin-secret-sandbox",
+      packageName: "@2kfi/plugin-secret-sandbox",
       version: "1.0.0",
       apiVersion: 1,
       categories: ["automation"],

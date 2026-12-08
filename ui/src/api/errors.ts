@@ -15,7 +15,7 @@
 import {
   isRetryableUpstreamFailure,
   isUpstreamBadGatewayFailureCode,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { CancelledError } from "@tanstack/react-query";
 
 export type ErrorKind =

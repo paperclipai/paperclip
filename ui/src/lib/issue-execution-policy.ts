@@ -1,5 +1,5 @@
-import type { IssueExecutionPolicy, IssueExecutionStageParticipant, IssueExecutionStagePrincipal } from "@paperclipai/shared";
-import { issueExecutionPolicySchema } from "@paperclipai/shared";
+import type { IssueExecutionPolicy, IssueExecutionStageParticipant, IssueExecutionStagePrincipal } from "@2kfi/shared";
+import { issueExecutionPolicySchema } from "@2kfi/shared";
 import { parseAssigneeValue } from "./assignees.js";
 import { createUuid as newId } from "./uuid.js";
 

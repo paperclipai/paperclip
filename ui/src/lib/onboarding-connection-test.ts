@@ -1,4 +1,4 @@
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, type AdapterEnvironmentTestResult } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, type AdapterEnvironmentTestResult } from "@2kfi/shared";
 
 export const ONBOARDING_CONNECTION_TEST_TIMEOUT_MS = 120_000;
 

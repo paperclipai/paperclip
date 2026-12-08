@@ -17,8 +17,8 @@ import {
   issueThreadInteractions,
   issueWorkProducts,
   issues,
-} from "@paperclipai/db";
-import type { AttentionItem } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { AttentionItem } from "@2kfi/shared";
 import { DEFAULT_DECISION_SHELF_DAYS } from "../services/decision-retention.js";
 import {
   getEmbeddedPostgresTestSupport,

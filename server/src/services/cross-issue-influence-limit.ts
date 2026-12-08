@@ -1,7 +1,7 @@
 import { and, count, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { activityLog, heartbeatRuns } from "@2kfi/db";
+import { isUuidLike, issueWriteDenialResponse } from "@2kfi/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 

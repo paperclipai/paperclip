@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { APP_DEFINITIONS } from "@paperclipai/shared";
+import { APP_DEFINITIONS } from "@2kfi/shared";
 import { AWS_ROLE_ARN_PATTERN } from "./mcp-credentials.js";
 import { awsConnectionRoleName, awsRoleSetup } from "./setup.js";
 

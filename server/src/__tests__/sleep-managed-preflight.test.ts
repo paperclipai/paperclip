@@ -5,7 +5,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createDb } from '@paperclipai/db';
+import { createDb } from '@2kfi/db';
 import { resolveExternalTestDatabaseUrl } from './helpers/external-test-database.js';
 import { prepareMaintenanceRuntime } from './helpers/maintenance/runtime-build.js';
 import { startMaintenanceServer, withMaintenanceProvider } from './helpers/maintenance/server-harness.js';

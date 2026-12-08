@@ -5,7 +5,7 @@ import {
   searchRunnerApi,
 } from "./runner-api-catalog.js";
 import Ajv from "ajv";
-import { updateIssueSchema } from "@paperclipai/shared";
+import { updateIssueSchema } from "@2kfi/shared";
 import {
   assertRunnerApiDispatchable,
   executeRunnerApi,

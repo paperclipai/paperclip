@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { statusCardRefreshPolicySchema } from "@paperclipai/shared";
+import { statusCardRefreshPolicySchema } from "@2kfi/shared";
 import {
   chooseStatusCardUpdateKind,
   diffStatusCardFingerprint,

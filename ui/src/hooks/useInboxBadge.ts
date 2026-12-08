@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { sidebarBadgesApi } from "../api/sidebarBadges";
-import type { InboxDismissal } from "@paperclipai/shared";
+import type { InboxDismissal } from "@2kfi/shared";
 import { isTransientError } from "../api/errors";
 import { inboxDismissalsApi } from "../api/inboxDismissals";
 import { queryKeys } from "../lib/queryKeys";

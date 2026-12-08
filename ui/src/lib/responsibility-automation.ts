@@ -12,14 +12,14 @@ import {
   type ResponsibilityAutomationOverview,
   type ResponsibilityAutomationStalled,
   type ResponsibilityWithRollup,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { describeReadingAge } from "./responsibilities";
 import { outlineAreaGroups, type OutlineAreaGroup } from "./responsibility-views";
 
 /**
  * Derivations for the Dashboard's Automation view and the automation line on
  * a responsibility page (experimental, `enableResponsibilities`). The rule
- * itself (levels, share, ranking, the trigger hint) is in `@paperclipai/shared`;
+ * itself (levels, share, ranking, the trigger hint) is in `@2kfi/shared`;
  * this joins the server's automation read with the overview the page already
  * has and puts it in words. Pure, so the view stays a plain renderer.
  */

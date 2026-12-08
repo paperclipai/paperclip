@@ -31,7 +31,7 @@ import {
   startEmbeddedPostgresTestDatabase,
   toolApplications,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   installTeamsFileConsentHook,
   restoreTeamsFileConsentBinding,

@@ -1,4 +1,4 @@
-import type { CreateRoutineFromTask, Routine, RoutineFromTaskResult, SuggestRoutineInteraction } from "@paperclipai/shared";
+import type { CreateRoutineFromTask, Routine, RoutineFromTaskResult, SuggestRoutineInteraction } from "@2kfi/shared";
 import { api } from "./client";
 
 /** Routine offers on finished tasks (experimental `enableResponsibilities`). */

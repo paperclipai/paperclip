@@ -1,6 +1,6 @@
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { and, eq, gte, sql } from "drizzle-orm";
-import { agents, dotRunnerAssignments, grokBotDispatches, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, dotRunnerAssignments, grokBotDispatches, heartbeatRuns, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { captureRunFailure, type RunFailureStatus } from "../sentry.js";
 import {
   collectRunFailureDiagnostics,
@@ -13,7 +13,7 @@ import {
 } from "./run-failure-diagnostics.js";
 import { logger } from "../middleware/logger.js";
 import { isUnexpectedRunCancellation } from "./run-cancellation.js";
-import { readConnectionFailure, type ConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
+import { readConnectionFailure, type ConnectionFailure } from "@2kfi/adapter-utils/connection-failure";
 import { isOwnedAiConnectionSelectionRejection } from "./ai-connection-configuration-failure.js";
 import { readRunFailureReportingMode, type RunFailureReportingMode } from "../sentry-run-failure-policy.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
@@ -27,7 +27,7 @@ import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnos
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
-import { readProviderFailure } from "@paperclipai/shared";
+import { readProviderFailure } from "@2kfi/shared";
 import {
   emitAgentTaskRun,
   isNewTerminalRunFailure,

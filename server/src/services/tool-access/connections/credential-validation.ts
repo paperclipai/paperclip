@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { companySecrets } from "@paperclipai/db";
-import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { companySecrets } from "@2kfi/db";
+import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@2kfi/shared";
 import { unprocessable } from "../../../errors.js";
 
 function assertClass3ToolCredentialRefAllowed(ref: {

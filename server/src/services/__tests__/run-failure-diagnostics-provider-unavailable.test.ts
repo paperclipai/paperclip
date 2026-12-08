@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { heartbeatRuns } from "@paperclipai/db";
+import type { heartbeatRuns } from "@2kfi/db";
 import { captureEnvironmentAcquisitionDiagnostic } from "../environment-acquisition-diagnostics.js";
 import { collectRunFailureDiagnostics } from "../run-failure-diagnostics.js";
 

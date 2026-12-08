@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import express from "express";
 import request from "supertest";
 import { agents, agentWakeupRequests, companies, companyMemberships, createDb, environmentLeases, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@2kfi/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";

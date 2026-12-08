@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import type { ExecutionAgentQueue } from "@paperclipai/shared";
+import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@2kfi/db";
+import type { ExecutionAgentQueue } from "@2kfi/shared";
 import { parseObject } from "../../adapters/utils.js";
 import {
   OLDEST_DISPATCH_SHARE,

@@ -1,7 +1,7 @@
 import request from "supertest";
 import { and, eq, like } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { folders } from "@paperclipai/db";
+import { folders } from "@2kfi/db";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { folderService } from "../services/folders.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";

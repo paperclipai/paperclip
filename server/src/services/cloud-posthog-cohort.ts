@@ -1,4 +1,4 @@
-import { normalizeOnboardingVariant, type OnboardingVariant } from "@paperclipai/shared";
+import { normalizeOnboardingVariant, type OnboardingVariant } from "@2kfi/shared";
 
 /**
  * Process-scoped resolved state for the Cloud onboarding / starter-inference

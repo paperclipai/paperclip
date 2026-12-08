@@ -21,7 +21,7 @@ Probe a hypothetical change (the file need not actually be modified):
 
 ```sh
 node scripts/ci/vitest-impact-report.mjs \
-  --project @paperclipai/ui --file ui/src/pages/Inbox.tsx \
+  --project @2kfi/ui --file ui/src/pages/Inbox.tsx \
   --output /tmp/inbox-impact.json
 ```
 
@@ -31,7 +31,7 @@ the event's base SHA, as the existing CI planner does:
 
 ```sh
 node scripts/ci/vitest-impact-report.mjs \
-  --project @paperclipai/ui --project @paperclipai/server \
+  --project @2kfi/ui --project @2kfi/server \
   --base BASE_SHA --output /tmp/pr-impact.json
 ```
 

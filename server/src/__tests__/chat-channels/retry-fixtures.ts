@@ -4,14 +4,14 @@ import { withQueuedCommentIdsInWakePayload } from "../../services/issue-queued-c
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
 import { githubChatManagementService } from "../../services/chat-github-management.js";
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
-import { chatGitHubConfigurations } from "@paperclipai/db";
+import { chatGitHubConfigurations } from "@2kfi/db";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, chatActions, chatDeliveries, chatEndpointResources, chatExternalPrincipals, chatMessageLinks, chatPublications, completionContracts, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, environmentLeases } from "@paperclipai/db";
-import { type ChatProvider } from "@paperclipai/shared";
+import { agents, agentWakeupRequests, chatActions, chatDeliveries, chatEndpointResources, chatExternalPrincipals, chatMessageLinks, chatPublications, completionContracts, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, environmentLeases } from "@2kfi/db";
+import { type ChatProvider } from "@2kfi/shared";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { type ChatChannelService } from "../../services/chat-channels.js";

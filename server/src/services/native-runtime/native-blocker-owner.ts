@@ -1,5 +1,5 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { authUsers, companyMemberships, issues, type Db } from "@paperclipai/db";
+import { authUsers, companyMemberships, issues, type Db } from "@2kfi/db";
 
 const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : null;
 

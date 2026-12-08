@@ -1,5 +1,5 @@
 import { Archive, FileText, Monitor, Music } from "lucide-react";
-import type { CompanyArtifact } from "@paperclipai/shared";
+import type { CompanyArtifact } from "@2kfi/shared";
 import { describe, expect, it } from "vitest";
 import { glyphOf, isPortrait, kindFor, labelOf, mediaKindOf, rowIconOf, subjectFromCompanyArtifact, treatmentOf } from "./kinds";
 import { testSubject } from "./test-subject";

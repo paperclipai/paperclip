@@ -4,7 +4,7 @@ import type {
   ToolCatalogEntry,
   ToolProfileEntry,
   ToolProfileWithDetails,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { resolveAllowList } from "./ProfilesTab";
 
 function tool(partial: Partial<ToolCatalogEntry> & { id: string; toolName: string }): ToolCatalogEntry {

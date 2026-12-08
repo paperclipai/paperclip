@@ -9,7 +9,7 @@ import {
   getSshEnvLabSupport,
   startSshEnvLabFixture,
   stopSshEnvLabFixture,
-} from "@paperclipai/adapter-utils/ssh";
+} from "@2kfi/adapter-utils/ssh";
 import {
   agents,
   companies,
@@ -19,8 +19,8 @@ import {
   environmentLeases,
   environments,
   heartbeatRuns,
-} from "@paperclipai/db";
-import type { Environment, EnvironmentDriver } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { Environment, EnvironmentDriver } from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

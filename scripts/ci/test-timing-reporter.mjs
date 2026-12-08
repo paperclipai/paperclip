@@ -5,7 +5,7 @@ import path from "node:path";
 export const timingPrefix = "PAPERCLIP_TEST_TIMING ";
 
 export function fileTiming(module, root = process.cwd()) {
-  if (module.project.name !== "@paperclipai/server" || module.state() !== "passed") return null;
+  if (module.project.name !== "@2kfi/server" || module.state() !== "passed") return null;
   const file = path.relative(root, module.moduleId).split(path.sep).join("/");
   if (!/^server\/(?:src|scripts)\/.+\.test\.[cm]?[jt]s$/.test(file)) return null;
   const durationMs = moduleDurationMs(module.diagnostic());

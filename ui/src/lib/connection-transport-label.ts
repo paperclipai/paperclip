@@ -1,4 +1,4 @@
-import type { ToolConnection } from "@paperclipai/shared";
+import type { ToolConnection } from "@2kfi/shared";
 
 export function connectionTransportLabel(transport: ToolConnection["transport"]): string {
   if (transport === "mcp_remote") return "Remote HTTP";

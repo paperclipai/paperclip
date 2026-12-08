@@ -1,4 +1,4 @@
-import { agentAvatarUrl as apiAvatarUrl } from "@paperclipai/shared";
+import { agentAvatarUrl as apiAvatarUrl } from "@2kfi/shared";
 
 /** Resolve against iframe.html so CSS backgrounds also work under hosted branch prefixes. */
 export const agentAvatarUrl: typeof apiAvatarUrl = (...args) => {

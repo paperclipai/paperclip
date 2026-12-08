@@ -23,8 +23,8 @@ import {
   heartbeatRuns,
   issues,
   issueComments,
-} from "@paperclipai/db";
-import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+} from "@2kfi/db";
+import { startEmbeddedPostgresTestDatabase } from "@2kfi/db/test-embedded-postgres";
 import { aiConnectionService } from "../services/ai-connections.js";
 import {
   enqueueFastResponse,
@@ -36,7 +36,7 @@ import {
   fastResponseReceipt,
   type FastResponseOutcome,
 } from "../services/fast-response-provider.js";
-import { FAST_RESPONSE_DEFAULT_MODEL } from "@paperclipai/shared";
+import { FAST_RESPONSE_DEFAULT_MODEL } from "@2kfi/shared";
 import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,

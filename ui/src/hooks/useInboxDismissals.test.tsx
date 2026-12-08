@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { InboxDismissal } from "@paperclipai/shared";
+import type { InboxDismissal } from "@2kfi/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { list, dismiss } = vi.hoisted(() => ({ list: vi.fn(), dismiss: vi.fn() }));

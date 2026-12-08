@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatExecutionDefaultsSchema, updateChatEndpointSchema, replaceChatEndpointResourcesSchema } from "@paperclipai/shared";
+import { chatExecutionDefaultsSchema, updateChatEndpointSchema, replaceChatEndpointResourcesSchema } from "@2kfi/shared";
 import {
   normalizeChatExecutionDefaultsForProvider,
   resolveChatExecutionDefaults,

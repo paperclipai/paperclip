@@ -76,9 +76,9 @@ import {
 } from "@/components/InlineEntitySelector";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
-import type { IssueAttachment, IssueWorkMode } from "@paperclipai/shared";
-import type { RunnerGoalCapability } from "@paperclipai/shared";
-import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
+import type { IssueAttachment, IssueWorkMode } from "@2kfi/shared";
+import type { RunnerGoalCapability } from "@2kfi/shared";
+import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@2kfi/shared";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
@@ -91,7 +91,7 @@ import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip } from "./ComposerAddMenu";
 import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
-import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import type { Agent, IssueAssigneeAdapterOverrides } from "@2kfi/shared";
 
 /** Structurally identical to IssueChatThread's module-private CommentReassignment. */
 export interface CommentReassignment {

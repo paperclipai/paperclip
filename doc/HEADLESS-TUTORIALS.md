@@ -358,6 +358,6 @@ pc channels update build/auth --project web-app --managed-pool @coder --max-conc
 
 ## Reference Example: Building a Custom Minimal Web UI
 
-Because Channels, Tasks, Interactions, and SSE streams are exposed through `@paperclipai/shared/sdk`, you can build custom dashboards or lightweight team viewers without modifying Paperclip's main React board UI.
+Because Channels, Tasks, Interactions, and SSE streams are exposed through `@2kfi/shared/sdk`, you can build custom dashboards or lightweight team viewers without modifying Paperclip's main React board UI.
 
 See [`tools/experimental/channels-viewer/`](../tools/experimental/channels-viewer/README.md) for a zero-dependency runnable example (`./tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs`) that renders a live monospace `activity`, `#channel`, `tasks`, and `thread` viewer using standard Paperclip authentication.

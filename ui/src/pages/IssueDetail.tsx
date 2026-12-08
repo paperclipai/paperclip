@@ -12,7 +12,7 @@ import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { IssueQueuedCommentQueue } from "@2kfi/shared";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
@@ -437,7 +437,7 @@ import {
   workspaceFileRefSchema,
   isUuidLike,
   type ExecutionAgentQueue,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -1198,7 +1198,7 @@ type IssueDetailChatTabProps = {
   retryPreparing?: boolean;
   queryIssueId?: string;
   hasLiveConnection: boolean;
-  browsers?: import("@paperclipai/shared").TaskBrowser[];
+  browsers?: import("@2kfi/shared").TaskBrowser[];
   onOpenBrowser?: (browserId: string) => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   issueId: string;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent, ToolCatalogEntry, ToolPolicy, ToolProfileConfiguration } from "@paperclipai/shared";
+import type { Agent, ToolCatalogEntry, ToolPolicy, ToolProfileConfiguration } from "@2kfi/shared";
 import {
   activeConnectionIntentProfiles,
   askFirstCatalogIds,

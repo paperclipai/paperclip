@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ChatEndpoint } from "@paperclipai/shared";
-import type { Db } from "@paperclipai/db";
+import type { ChatEndpoint } from "@2kfi/shared";
+import type { Db } from "@2kfi/db";
 
 const activityMocks = vi.hoisted(() => ({
   logActivity: vi.fn(async (_db, _input, postCommitPublications?: unknown[]) => {

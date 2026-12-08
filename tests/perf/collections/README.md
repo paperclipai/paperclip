@@ -5,7 +5,7 @@ creates 220 unassigned backlog tasks and 110 board approvals. It does not invoke
 a model. The origin must be a loopback address.
 
 ```sh
-pnpm --filter @paperclipai/ui build
+pnpm --filter @2kfi/ui build
 PAPERCLIP_COLLECTION_PERF_BASE_URL=http://127.0.0.1:3219 \
   pnpm exec playwright test --config tests/perf/collections/playwright.config.ts
 ```

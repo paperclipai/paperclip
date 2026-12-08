@@ -184,7 +184,7 @@ name, an email, a URL, a repository name, or an endpoint address.
 The server emits these events through
 `server/src/services/product-telemetry.ts`. Each emit site runs inside the
 transaction that writes the change, and the helper sends the event only after
-that transaction commits (`afterTransactionCommit` in `@paperclipai/db`). A
+that transaction commits (`afterTransactionCommit` in `@2kfi/db`). A
 rolled-back write sends nothing. This includes a write in a savepoint that
 rolls back while the outer transaction commits. The
 helper also wraps the track call in `withTelemetryCompany()`, so Cloud direct

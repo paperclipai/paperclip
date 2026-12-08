@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { agents, companyMemberships, principalPermissionGrants, type Db } from "@paperclipai/db";
-import { updateAgentPermissionGrantSchema, isUuidLike } from "@paperclipai/shared";
+import { agents, companyMemberships, principalPermissionGrants, type Db } from "@2kfi/db";
+import { updateAgentPermissionGrantSchema, isUuidLike } from "@2kfi/shared";
 import { and, eq } from "drizzle-orm";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";

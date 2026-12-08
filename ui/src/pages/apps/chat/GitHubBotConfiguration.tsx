@@ -7,7 +7,7 @@ import {
   type GitHubChatConfiguration,
   type GitHubReviewPolicy,
   type GitHubAllowedPerson,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { accessApi } from "@/api/access";
 import { queryKeys } from "@/lib/queryKeys";
 import { GitHubSponsorSelect } from "./GitHubSponsorSelect";

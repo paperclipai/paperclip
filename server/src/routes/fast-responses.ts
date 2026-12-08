@@ -1,10 +1,10 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   SETTINGS_OPERATOR_MANAGED_ERROR_CODE,
   hidesCompanySection,
   updateFastResponseSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";

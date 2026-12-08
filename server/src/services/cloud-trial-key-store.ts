@@ -14,7 +14,7 @@ import {
   type CloudTrialInferenceState,
   type CloudTrialMigrationTargetOverrides,
   type OnboardingVariant,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getCloudStackContext, type CloudInstanceEnv } from "./cloud-instance.js";

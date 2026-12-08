@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   companies,
@@ -19,7 +19,7 @@ import {
   toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   AgentApiKeyScope,
   AgentEnvConfig,
@@ -36,7 +36,7 @@ import type {
   SecretProviderConfigHealthStatus,
   SecretProviderConfigStatus,
   SecretVersionSelector,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   agentHarnessType,
   CLASS3_STATIC_LEASE_ALLOWLIST,
@@ -52,7 +52,7 @@ import {
   secretProviderConfigPayloadSchema,
   secretProviderConfigDiscoveryPreviewSchema,
   updateSecretProviderConfigSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -96,7 +96,7 @@ import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
 import {
   assertAccountHomeCacheDirStillValid,
   withAccountHomeSecretMutationLock,
-} from "@paperclipai/adapter-codex-local/server";
+} from "@2kfi/adapter-codex-local/server";
 
 function latestDate(a: Date | null, b: Date | null): Date | null {
   if (!a) return b;

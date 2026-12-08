@@ -4,7 +4,7 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { TASK_QUESTION_GUIDANCE } from "../issue-question-context.js";
-import { routineSuggestionAgentGuidance } from "@paperclipai/shared";
+import { routineSuggestionAgentGuidance } from "@2kfi/shared";
 import { ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
 
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =

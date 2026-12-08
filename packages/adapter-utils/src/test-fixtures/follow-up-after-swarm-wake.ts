@@ -1,4 +1,4 @@
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import type { ExecutionContinuationEnvelope } from "@2kfi/shared";
 
 export const FOLLOW_UP_SWARM_RUN_ID = "5a1d0c2e-7f3b-4c41-9b0a-0d3c8e9f1a21";
 export const FOLLOW_UP_REQUEST_ID = "6b2e1d3f-8a4c-4d52-8c1b-1e4d9f0a2b32";

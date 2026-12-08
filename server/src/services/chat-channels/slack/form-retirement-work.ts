@@ -3,7 +3,7 @@ import { replaceSlackFormReceiptSignature } from "./form-signature-refresh.js";
 import { parseSlackFormRetirementReceipt } from "./ack-retirement-receipt.js";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import { chatActions, type Db } from "@paperclipai/db";
+import { chatActions, type Db } from "@2kfi/db";
 import { verifySlackFormRetirementReceipt } from "./receipt-authority.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { parseSlackFormPublicEnrollment, parseSlackFormBinding, sameSlackFormBinding } from "./cloud-forms.js";

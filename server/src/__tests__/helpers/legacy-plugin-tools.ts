@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { toolApplications, toolConnectionInstalls, toolConnections, type Db } from "@paperclipai/db";
-import { pluginAppSlug } from "@paperclipai/shared";
+import { toolApplications, toolConnectionInstalls, toolConnections, type Db } from "@2kfi/db";
+import { pluginAppSlug } from "@2kfi/shared";
 
 /**
  * Give every agent of a company a plugin's legacy top-level tools, the way an

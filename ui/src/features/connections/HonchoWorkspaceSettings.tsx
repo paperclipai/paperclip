@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { connectionInstructionsConfig, type ToolConnection } from "@paperclipai/shared";
+import { connectionInstructionsConfig, type ToolConnection } from "@2kfi/shared";
 import { describeError } from "@/api/errors";
 import { toolsApi } from "@/api/tools";
 import { Button } from "@/components/ui/button";

@@ -28,7 +28,7 @@ import {
   isNull,
   sql,
 } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
@@ -37,7 +37,7 @@ import {
   isToolConnectionAttentionHealth,
   type ChatProvider,
   type SourceTrustMetadata,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   agents,
   assets,
@@ -66,7 +66,7 @@ import {
   toolConnections,
   toolProfileEntries,
   toolProfiles,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
 import { ReviewedChatBindingNotReadyError, type ReviewedChatBindingDenialReason } from "../reviewed-chat-binding-diagnostics.js";
@@ -115,12 +115,12 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
-} from "@paperclipai/adapter-utils/server-utils";
+} from "@2kfi/adapter-utils/server-utils";
 import {
   extractSkillMentionIds,
   isUuidLike,
-} from "@paperclipai/shared";
-import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
+} from "@2kfi/shared";
+import { evaluateCodexCredentialReadiness } from "@2kfi/adapter-codex-local/server";
 import { mergeExecutionEnv, readRoutineExecutionEnvironment } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 

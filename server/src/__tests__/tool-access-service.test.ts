@@ -63,7 +63,7 @@ import {
   toolStdioCommandTemplates,
   userSecretDefinitions,
   userSecretDeclarations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   APP_DEFINITIONS,
@@ -82,7 +82,7 @@ import {
   createToolConnectionSchema,
   type CreateToolConnection,
   type GoogleWorkspaceConnectorProfileId,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

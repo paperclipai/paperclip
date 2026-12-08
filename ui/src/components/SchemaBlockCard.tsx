@@ -24,7 +24,7 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import type { SchemaBlock } from "@paperclipai/shared";
+import type { SchemaBlock } from "@2kfi/shared";
 import { Badge } from "@/components/ui/badge";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {

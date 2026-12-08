@@ -35,7 +35,7 @@ import {
   issues,
   chatPublications,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   aiConnectionCatalogSlug,
   aiConnectionMetadataSchema,
@@ -49,7 +49,7 @@ import {
   type FastResponseHistoryEntry,
   type UpdateFastResponse,
   type FastResponseTestResult,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { aiConnectionService } from "./ai-connections.js";
 import type { PreparedCloudTrialFastResponse } from "./cloud-trial-proxy.js";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";

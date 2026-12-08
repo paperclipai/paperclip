@@ -17,11 +17,11 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   type BillingType,
   type CostStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   agents,
   agentConfigRevisions,
@@ -31,7 +31,7 @@ import {
   heartbeatRuns,
   workspaceRestoreFailureCodesSql,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerAdapter } from "../../adapters/index.js";
@@ -54,9 +54,9 @@ import {
   hasSessionCompactionThresholds,
   resolveSessionCompactionPolicy,
   type SessionCompactionPolicy,
-} from "@paperclipai/adapter-utils";
-import { isUuidLike } from "@paperclipai/shared";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "@paperclipai/shared";
+} from "@2kfi/adapter-utils";
+import { isUuidLike } from "@2kfi/shared";
+import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "@2kfi/shared";
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";

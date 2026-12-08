@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import type { ProviderFailure } from "@paperclipai/shared";
+import type { ProviderFailure } from "@2kfi/shared";
 import { ProviderFailureNotice } from "./ProviderFailureNotice";
 
 const render = (failure: ProviderFailure) => renderToStaticMarkup(<ProviderFailureNotice failure={failure} />);

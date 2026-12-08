@@ -8,9 +8,9 @@ import { chatNativeProgressCommitNotification, notifyChatNativeProgress, publish
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { and, asc, eq, getTableColumns, is, sql } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
-import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
+import type { Db } from "@2kfi/db";
+import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@2kfi/db";
+import { DATABASE_WORK_CHANNEL } from "@2kfi/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";

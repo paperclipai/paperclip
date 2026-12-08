@@ -3,8 +3,8 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { activityLog, companyMemberships, issues, projects, userRecentTasks } from "@paperclipai/db";
-import { RECENT_TASKS_MAX_ENTRIES } from "@paperclipai/shared";
+import { activityLog, companyMemberships, issues, projects, userRecentTasks } from "@2kfi/db";
+import { RECENT_TASKS_MAX_ENTRIES } from "@2kfi/shared";
 import { recentTaskRoutes } from "../routes/recent-tasks.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import {

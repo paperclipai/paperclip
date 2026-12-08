@@ -1,6 +1,6 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { sql } from "drizzle-orm";
-import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { remoteWorkspaceRunReferenceSchema } from "@2kfi/shared";
 import { createNativeRunnerUpgradeHeaderMemo, nativeRunnerCheckpointRevisionSql, nativeRunnerUpgradeHeaderSql, NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES,
   NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES, type NativeRunnerUpgradeHeaderRead } from "../native-runtime/native-runner-checkpoint.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";

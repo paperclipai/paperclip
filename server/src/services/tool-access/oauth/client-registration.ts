@@ -5,9 +5,9 @@ import { resolveOAuthClientIdMetadataDocumentUrl } from "./client-metadata.js";
 import type { OAuthProviderEndpoints, OAuthClientRegistrationSource } from "./types.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolConnections } from "@paperclipai/db";
-import type { AppDefinition } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { toolConnections } from "@2kfi/db";
+import type { AppDefinition } from "@2kfi/shared";
 import { conflict, notFound, unprocessable } from "../../../errors.js";
 import { type RemoteHttpEndpointLookup } from "../../remote-http-endpoint-guard.js";
 
@@ -15,7 +15,7 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 import { singleFlight } from "../single-flight.js";
 import { configuredOAuthClientForConnection, manualOAuthClientRequiredError, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
 import { addOAuthProviderFailureConnector } from "./provider-failure-diagnostics.js";
-import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { getConnectableAppDefinition } from "@2kfi/shared";
 const oauthRegistrationFlights = new Map<string, Promise<unknown>>();
 
 export function oauthProviderFailureConnector(sourceTemplateKey: unknown): string {

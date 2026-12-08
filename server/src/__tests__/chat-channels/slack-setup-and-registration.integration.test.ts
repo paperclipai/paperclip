@@ -1,9 +1,9 @@
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
-import { subscribeDatabaseWork } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@2kfi/db";
 import * as activityLogModule from "../../services/activity-log.js";
-import { chatSlackManagerGrants, chatSlackRegistrations, toolOauthStates } from "@paperclipai/db";
+import { chatSlackManagerGrants, chatSlackRegistrations, toolOauthStates } from "@2kfi/db";
 import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../services/paperclip-cloud-connector.js";
-import { buildSlackAppManifest, SLACK_MANAGER_SCOPES } from "@paperclipai/shared";
+import { buildSlackAppManifest, SLACK_MANAGER_SCOPES } from "@2kfi/shared";
 import { registerChatActionWork } from "../../services/chat-action-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
@@ -14,7 +14,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, activityLog, authUsers, chatActions, chatEndpointLeases, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, joinRequests, companySecrets, companies, companyMemberships, createDb, principalPermissionGrants } from "@paperclipai/db";
+import { agents, activityLog, authUsers, chatActions, chatEndpointLeases, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, joinRequests, companySecrets, companies, companyMemberships, createDb, principalPermissionGrants } from "@2kfi/db";
 import { chatChannelService, type ChatChannelServiceOptions } from "../../services/chat-channels.js";
 import type { ChatSdkRuntime } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.

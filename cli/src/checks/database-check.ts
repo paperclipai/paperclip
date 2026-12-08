@@ -26,7 +26,7 @@ export async function databaseCheck(config: PaperclipConfig, configPath?: string
     }
 
     try {
-      const { createDb } = await import("@paperclipai/db");
+      const { createDb } = await import("@2kfi/db");
       const db = createDb(connectionString);
       await db.execute("SELECT 1");
       return {

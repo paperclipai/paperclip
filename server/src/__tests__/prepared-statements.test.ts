@@ -1,7 +1,7 @@
 import { eq, fillPlaceholders, sql } from "drizzle-orm";
 import { PgDialect, pgTable, timestamp, uuid } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { columnPlaceholder, preparedStatement, preparedStatements } from "../services/prepared-statements.js";
 
 describe("prepared statements", () => {

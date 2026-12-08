@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
-import { chatActions, chatConversations, chatDeliveries, chatEndpoints, type Db } from "@paperclipai/db";
+import { chatActions, chatConversations, chatDeliveries, chatEndpoints, type Db } from "@2kfi/db";
 import { forbidden, HttpError } from "../../../errors.js";
 
 export type GitHubResponseSource = {

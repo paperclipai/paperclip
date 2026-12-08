@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, within } from "storybook/test";
-import type { Agent, ResponsibilityMetricSet } from "@paperclipai/shared";
+import type { Agent, ResponsibilityMetricSet } from "@2kfi/shared";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { ResponsibilityMetricSetView } from "@/components/responsibilities/ResponsibilityMetricSet";
 import { ResponsibilityStatusBlock } from "@/components/responsibilities/ResponsibilityStatusLead";

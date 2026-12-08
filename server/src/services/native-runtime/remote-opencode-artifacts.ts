@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { CommandManagedRuntimeRunner } from "@2kfi/adapter-utils/command-managed-runtime";
 import type { NativeProviderArtifactReceipt } from "./native-provider-artifacts.js";
 import type { ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 

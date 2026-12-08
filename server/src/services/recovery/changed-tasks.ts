@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { issues } from "@paperclipai/db";
+import { issues } from "@2kfi/db";
 
 /** Tasks whose own rows changed since `since`, for the backstop between full
  * passes. An assignee agent's row counts only for a change that can make its

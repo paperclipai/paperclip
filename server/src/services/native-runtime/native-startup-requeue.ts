@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints, type Db } from "@2kfi/db";
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";

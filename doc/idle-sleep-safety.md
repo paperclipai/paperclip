@@ -491,7 +491,7 @@ same actual server/database even through different host names. Set
 binaries are outside `PATH`.
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx scripts/qualify-idle-database-backup.ts /absolute/new/output-directory pg_dump
+pnpm --filter @2kfi/server exec tsx scripts/qualify-idle-database-backup.ts /absolute/new/output-directory pg_dump
 ```
 
 Use a fresh source/restore pair and output directory for a second run with
@@ -509,7 +509,7 @@ workflow after closing their clients.
 
 The integration suite is
 `server/src/__tests__/database-backup-checkpoint-qualification.integration.ts`. Local
-runs use `pnpm --filter @paperclipai/server exec vitest run --config vitest.backup-qualification.config.ts`, require the same explicit URL pair, and use
+runs use `pnpm --filter @2kfi/server exec vitest run --config vitest.backup-qualification.config.ts`, require the same explicit URL pair, and use
 bounded clients. The dedicated Backup checkpoint qualification CI job provisions
 both fixtures and matching PostgreSQL clients. Missing URLs or clients fail this
 required integration invocation; it is separate from the default unit suite. The suite

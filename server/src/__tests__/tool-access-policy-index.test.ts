@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb, toolPolicies, type Db as DbClient } from "@paperclipai/db";
-import { toolPolicyConditionsSchema, type ToolAccessDecisionInput } from "@paperclipai/shared";
+import { createDb, toolPolicies, type Db as DbClient } from "@2kfi/db";
+import { toolPolicyConditionsSchema, type ToolAccessDecisionInput } from "@2kfi/shared";
 import {
   createToolAccessDecisionCache,
   evaluatePolicyConditions,

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { Agent, ResponsibilityArea, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { Agent, ResponsibilityArea, ResponsibilityWithRollup } from "@2kfi/shared";
 import { ChevronDown, CircleAlert, CircleCheck, MoreHorizontal, Plus, SquarePen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";

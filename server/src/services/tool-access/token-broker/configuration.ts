@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
-import { toolApplications, toolConnections } from "@paperclipai/db";
-import type { ConnectionTokenIssuancePath, ConnectionTokenRequest } from "@paperclipai/shared";
+import { toolApplications, toolConnections } from "@2kfi/db";
+import type { ConnectionTokenIssuancePath, ConnectionTokenRequest } from "@2kfi/shared";
 import { forbidden, unprocessable } from "../../../errors.js";
 
 function asRecord(value: unknown): Record<string, unknown> {

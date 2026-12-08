@@ -19,7 +19,7 @@ export async function loadPaperclipSdk(explicitSdk) {
     new URL("../../../../cli/dist/sdk.js", import.meta.url).href,
     new URL("../../../../packages/shared/dist/sdk/index.js", import.meta.url).href,
     "paperclipai/sdk",
-    "@paperclipai/shared/sdk",
+    "@2kfi/shared/sdk",
   ];
   let lastErr = null;
   for (const specifier of candidates) {
@@ -32,7 +32,7 @@ export async function loadPaperclipSdk(explicitSdk) {
   }
   const detail = lastErr instanceof Error ? ` (${lastErr.message})` : "";
   throw new Error(
-    `Unable to load paperclipai/sdk${detail}. Build the workspace SDK first with: pnpm --filter @paperclipai/shared build && pnpm --filter paperclipai build`,
+    `Unable to load paperclipai/sdk${detail}. Build the workspace SDK first with: pnpm --filter @2kfi/shared build && pnpm --filter paperclipai build`,
   );
 }
 

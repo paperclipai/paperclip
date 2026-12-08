@@ -151,25 +151,25 @@ owns it.
 
 ```sh
 # Deterministic fake-mode app (no provider process)
-pnpm --filter @paperclipai/paperclip-runner console:issue-thread
+pnpm --filter @2kfi/paperclip-runner console:issue-thread
 
 # Focused browser suite, including the axe gate on all 12 slugs × 2 viewports
-pnpm --filter @paperclipai/paperclip-runner test:browser:scenarios
+pnpm --filter @2kfi/paperclip-runner test:browser:scenarios
 
 # View-model and live-projection unit tests
-pnpm --filter @paperclipai/paperclip-runner exec vitest run src/issue-thread
+pnpm --filter @2kfi/paperclip-runner exec vitest run src/issue-thread
 
 # Screenshot matrix (12 slugs × 2 viewports) and its byte-stability check
 # Recorded evidence generation is deferred from this release.
-pnpm --filter @paperclipai/paperclip-runner check:capability:ui
+pnpm --filter @2kfi/paperclip-runner check:capability:ui
 
 # Real runnerd + real Codex through the same HTTP routes the browser uses
-pnpm --filter @paperclipai/paperclip-runner smoke:capability:ui
+pnpm --filter @2kfi/paperclip-runner smoke:capability:ui
 # Recorded evidence generation is deferred from this release.
 ```
 
 Hosts without the Playwright chromium system libraries can either run
-`pnpm --filter @paperclipai/paperclip-runner verify:rootless` or set
+`pnpm --filter @2kfi/paperclip-runner verify:rootless` or set
 `PAPERCLIP_RUNNER_CHROMIUM_PATH` to a preinstalled Chromium.
 
 The committed PNGs are pinned to the Chromium build listed in

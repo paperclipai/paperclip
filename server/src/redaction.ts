@@ -1,6 +1,6 @@
-import { redactCommandText } from "@paperclipai/adapter-utils";
-import { isPublicExecutorToolSelector, looksLikeCredentialJwt } from "@paperclipai/adapter-utils/command-redaction";
-import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { redactCommandText } from "@2kfi/adapter-utils";
+import { isPublicExecutorToolSelector, looksLikeCredentialJwt } from "@2kfi/adapter-utils/command-redaction";
+import { looksLikeCredentialToken } from "@2kfi/shared";
 
 const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
 const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;

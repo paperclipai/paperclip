@@ -28,7 +28,7 @@ export async function ownedInstalledTarget(ctx: ChatCatalogContext) {
   if (![cli, server].every(file => file.startsWith(root + path.sep))) throw new Error("Installed operation refuses artifacts outside its owned attempt");
   const launch = installedReleaseLaunch(cli);
   const serverManifest = JSON.parse(await readFile(path.resolve(server, "../../package.json"), "utf8"));
-  if (launch.version !== r.version || serverManifest.name !== "@paperclipai/server" || serverManifest.version !== r.version
+  if (launch.version !== r.version || serverManifest.name !== "@2kfi/server" || serverManifest.version !== r.version
     || createHash("sha256").update(await readFile(cli)).digest("hex") !== r.cliSha256
     || createHash("sha256").update(await readFile(server)).digest("hex") !== r.serverSha256) throw new Error("Installed artifact identity differs from receipt");
   const row = (await execute("ps", ["-p", String(r.serverPid), "-o", "uid=", "-o", "command="], { timeout: 5000 })).stdout.trim();

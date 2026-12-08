@@ -22,7 +22,7 @@
 // Product events that the server already sends (`PAPERCLIP_EVENTS`) must never
 // be captured here; `product-analytics-events.test.ts` enforces that.
 
-import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
+import type { BrowserAnalyticsConfig } from "@2kfi/shared";
 import {
   ANALYTICS_MASK_TEXT_SELECTOR,
   ANALYTICS_NO_CAPTURE_CLASS,

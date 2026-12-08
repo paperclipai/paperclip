@@ -1,6 +1,6 @@
 import { and, eq, ne, sql } from "drizzle-orm";
-import { environmentLeases, type Db } from "@paperclipai/db";
-import type { EnvironmentLease } from "@paperclipai/shared";
+import { environmentLeases, type Db } from "@2kfi/db";
+import type { EnvironmentLease } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { supersedeReusableSandboxLease } from "./environment-lease-handoff.js";
 

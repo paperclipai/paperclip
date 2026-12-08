@@ -11,7 +11,7 @@ import {
   responsibilityTargetLabel,
   updateResponsibilitySchema,
   type ResponsibilityBarMetric,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { buildMetricSummary, buildResponsibilityRollup, buildStatusSentence, type ResponsibilityMetricInput } from "../services/responsibilities.js";
 import { buildResponsibilityBarGuidance } from "../services/responsibility-bar-guidance.js";
 import { buildPaperclipTaskMarkdown } from "../services/heartbeat/task-markdown.js";

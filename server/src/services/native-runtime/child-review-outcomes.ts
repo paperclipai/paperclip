@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, issueThreadInteractions, statusDecisions, type Db } from "@paperclipai/db";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { heartbeatRuns, issues, issueThreadInteractions, statusDecisions, type Db } from "@2kfi/db";
+import type { ExecutionContinuationEnvelope } from "@2kfi/shared";
 import { issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 
 /** Recorded decisions are evidence for the parent, never new review authority. */

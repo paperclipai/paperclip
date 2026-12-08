@@ -4,13 +4,13 @@ import {
   eq,
   sql,
 } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   chatPublications,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   SafeChatPublicationPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   splitTelegramPublicationText,

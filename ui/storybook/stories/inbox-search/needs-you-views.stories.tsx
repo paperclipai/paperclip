@@ -6,7 +6,7 @@ import type {
   AttentionPersonalView,
   AttentionSourceKind,
   AttentionViewCounts,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { AttentionSnoozedGroup, AttentionStaleGroup } from "@/components/AttentionCloseMenu";
 import { AttentionQueueRow } from "@/components/AttentionQueueRow";
 import { AttentionUnassignedBanner, AttentionViewSwitch } from "@/components/AttentionViews";

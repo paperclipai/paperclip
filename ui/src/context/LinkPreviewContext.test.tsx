@@ -4,7 +4,7 @@ import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { recognizeLinkPreview } from "@paperclipai/shared";
+import { recognizeLinkPreview } from "@2kfi/shared";
 import { LinkPreviewProvider, useLinkPreviewContext } from "./LinkPreviewContext";
 import { queryKeys } from "@/lib/queryKeys";
 

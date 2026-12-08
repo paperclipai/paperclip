@@ -16,7 +16,7 @@ import {
   toolConnectionContentDeletions,
   toolConnectionInstalls,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";

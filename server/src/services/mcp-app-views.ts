@@ -1,13 +1,13 @@
 import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolMcpAppViews } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { toolMcpAppViews } from "@2kfi/db";
 import {
   getAppDefinitionForApplicationKey,
   type McpAppCallToolResult,
   type McpAppModelContext,
   type McpAppToolUi,
   type McpAppViewSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 
 /** Views shown per task. The chat renders the newest calls; older ones fall back to the plain tool row. */

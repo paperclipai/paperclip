@@ -1,6 +1,6 @@
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { heartbeatRunEvents } from "@2kfi/db";
 import { PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
 
 /**

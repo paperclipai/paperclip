@@ -79,13 +79,13 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
   type HeartbeatRunStatusPhase,
   type RequestConfirmationResult,
   type RunLivenessState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   agents,
   agentRuntimeState,
@@ -107,7 +107,7 @@ import {
   issueWorkProducts,
   routines,
   workspaceOperations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
@@ -192,11 +192,11 @@ import {
 } from "../../redaction.js";
 import {
   type RuntimeStatusUpdate,
-} from "@paperclipai/adapter-utils";
+} from "@2kfi/adapter-utils";
 import {
   UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
   UNMANAGED_BACKGROUND_TASK_STOP_REASON,
-} from "@paperclipai/adapter-utils/server-utils";
+} from "@2kfi/adapter-utils/server-utils";
 import {
   clearHeartbeatRunRuntimeStatus,
   getHeartbeatRunRuntimeStatus,
@@ -205,7 +205,7 @@ import {
   setHeartbeatRunRuntimeStatus,
 } from "../heartbeat-run-runtime-status.js";
 import { clearRunStartupStage, getRunStartupStage } from "../run-startup-stage.js";
-import type { RunStartupStage } from "@paperclipai/shared";
+import type { RunStartupStage } from "@2kfi/shared";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";
 

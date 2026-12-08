@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type { StorageService } from "../storage/index.js";
 import { migrateLocalSkillPackageObjects } from "./skill-package-storage-migration.js";
 

@@ -11,7 +11,7 @@ import {
   googlePendingRevocations,
   toolAccessAuditEvents,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {

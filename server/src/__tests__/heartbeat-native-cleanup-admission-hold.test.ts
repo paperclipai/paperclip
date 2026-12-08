@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { hostname } from "node:os";
-import { agents, companies, createDb, environmentLeases, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, environmentLeases, heartbeatRuns, issues } from "@2kfi/db";
 import {
   executeNativeSession,
   NativeSessionCloseUnrecoverableError,

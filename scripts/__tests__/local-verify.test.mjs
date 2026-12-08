@@ -55,7 +55,7 @@ test("real selected execution reuses passes and invalidates source, environment,
   assert.equal(failedAgain.status, 1, failedAgain.text);
   assert.doesNotMatch(failedAgain.text, /reusing a passing local result/);
   rmSync(path.join(f.root, "ui/src/new.test.ts"));
-  f.write("ui/vitest.config.mjs", 'export default {test:{name:"@paperclipai/ui",include:["src/**/*.test.ts"],testTimeout:10000}};');
+  f.write("ui/vitest.config.mjs", 'export default {test:{name:"@2kfi/ui",include:["src/**/*.test.ts"],testTimeout:10000}};');
   const config = f.run();
   assert.equal(config.status, 2, config.text);
   assert.match(config.text, /Broader verification required/);
@@ -101,7 +101,7 @@ test("local chat selection schedules affected split chat suites through general-
   const f = fixture(t);
   f.write("ui/src/leaf.ts", "export const value = 1;\n");
   f.write("vitest.config.mjs", 'export default {test:{projects:["server"]}};');
-  f.write("server/vitest.config.mjs", 'export default {test:{name:"@paperclipai/server",include:["src/**/*.test.ts"]}};');
+  f.write("server/vitest.config.mjs", 'export default {test:{name:"@2kfi/server",include:["src/**/*.test.ts"]}};');
   f.write("server/src/leaf.ts", "export const value = 1;\n");
   f.write("server/src/__tests__/chat-channels/sample.integration.test.ts", 'import {test,expect} from "vitest"; import {value} from "../../leaf"; test("chat selection",()=>expect(value).toBeGreaterThan(0));');
   f.write("server/src/__tests__/chat-channels/unrelated.integration.test.ts", 'import {test,expect} from "vitest"; test("unrelated chat",()=>expect(1).toBe(1));');
@@ -115,7 +115,7 @@ test("local chat selection schedules affected split chat suites through general-
   assert.equal(plan.kind, "selected", plan.reason);
   assert.deepEqual(plan.selectedFiles, ["server/src/__tests__/chat-channels/sample.integration.test.ts"]);
   assert.deepEqual(plan.manifest.lanes["general-chat"].shards, [
-    { "@paperclipai/server": ["server/src/__tests__/chat-channels/sample.integration.test.ts"] },
+    { "@2kfi/server": ["server/src/__tests__/chat-channels/sample.integration.test.ts"] },
   ]);
 });
 

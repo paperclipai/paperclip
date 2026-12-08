@@ -6,7 +6,7 @@
 // value that is not in the page's list becomes `other`, so a hand-edited URL
 // never puts free text into a span.
 
-import { ATTENTION_PERSONAL_VIEWS } from "@paperclipai/shared";
+import { ATTENTION_PERSONAL_VIEWS } from "@2kfi/shared";
 import { TASK_VIEW_KEYS, TASK_VIEW_PARAM } from "@/lib/task-views";
 import { ATTENTION_VIEW_PARAM } from "@/lib/attention-views";
 

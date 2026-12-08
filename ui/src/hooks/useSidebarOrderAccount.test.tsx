@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Company, Project } from "@paperclipai/shared";
+import type { Company, Project } from "@2kfi/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { markCachedSession } from "@/lib/cached-session";

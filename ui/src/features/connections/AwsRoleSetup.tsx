@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, ChevronRight, Download, Loader2 } from "lucide-react";
-import type { AwsConnectionSetup } from "@paperclipai/shared";
+import type { AwsConnectionSetup } from "@2kfi/shared";
 import { ROLE_ARN_PATTERN, roleArnFromAgentSummary } from "./aws-role-arn";
 import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";

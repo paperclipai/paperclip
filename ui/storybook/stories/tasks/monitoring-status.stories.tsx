@@ -19,7 +19,7 @@ import { AgentTaskCard } from "@/components/chat/AgentWorkPanels";
 import { installFixtureApi } from "../../support/capability-gaps/api";
 import { makeStatusCard } from "../../support/capability-gaps/status-cards";
 import { storybookIssues, storybookAgents } from "../../fixtures/paperclipData";
-import { instanceExperimentalSettingsSchema, type Issue } from "@paperclipai/shared";
+import { instanceExperimentalSettingsSchema, type Issue } from "@2kfi/shared";
 
 const companyId = "company-storybook";
 const nextCheckAt = new Date(Date.now() + 10 * 60_000);

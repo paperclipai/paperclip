@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES } from "@paperclipai/adapter-utils";
+import { PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES } from "@2kfi/adapter-utils";
 import { getServerAdapter } from "../../adapters/registry.js";
 import { resolvePaperclipRunnerNativeProviderInput, resolvePaperclipRunnerProviderProfile } from "../native-runtime/provider-profile.js";
 import { resolveHeartbeatNativeLifecyclePolicy } from "./native-lifecycle.js";

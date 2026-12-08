@@ -29,7 +29,7 @@ import {
   type IssueComment,
   upsertIssueDocumentSchema,
   upsertIssueFeedbackVoteSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   addCommonClientOptions,
   apiPath,

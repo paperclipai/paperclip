@@ -8,7 +8,7 @@ import {
   environments,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   createDbSetupTokenCleanupStore,
   SetupTokenSessionService,

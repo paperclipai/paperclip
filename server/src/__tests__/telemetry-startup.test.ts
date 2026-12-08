@@ -10,8 +10,8 @@ const stateFactory = vi.hoisted(() => vi.fn(() => ({
   firstSeenVersion: "0.0.0",
 })));
 
-vi.mock("@paperclipai/shared/telemetry", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@paperclipai/shared/telemetry")>(),
+vi.mock("@2kfi/shared/telemetry", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@2kfi/shared/telemetry")>(),
   loadOrCreateState: stateFactory,
 }));
 vi.mock("../home-paths.js", () => ({ resolvePaperclipInstanceRoot: () => "/unused-test-instance" }));
@@ -59,7 +59,7 @@ describe("server telemetry startup", () => {
       throw Object.assign(new Error("private telemetry path cannot be written"), { code: "EACCES" });
     });
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const { TelemetryClient } = await import("@paperclipai/shared/telemetry");
+    const { TelemetryClient } = await import("@2kfi/shared/telemetry");
     const periodicFlush = vi.spyOn(TelemetryClient.prototype, "startPeriodicFlush");
     const { initTelemetry, getTelemetryClient } = await import("../telemetry.js");
 
@@ -79,8 +79,8 @@ describe("server telemetry startup", () => {
     fixtureDirs.push(fixtureDir);
     const blockedStateDir = path.join(fixtureDir, "telemetry");
     writeFileSync(blockedStateDir, "this file prevents directory creation");
-    const { loadOrCreateState } = await vi.importActual<typeof import("@paperclipai/shared/telemetry")>(
-      "@paperclipai/shared/telemetry",
+    const { loadOrCreateState } = await vi.importActual<typeof import("@2kfi/shared/telemetry")>(
+      "@2kfi/shared/telemetry",
     );
     stateFactory.mockImplementationOnce(() => loadOrCreateState(blockedStateDir, "0.0.0-test"));
     vi.spyOn(console, "warn").mockImplementation(() => {});

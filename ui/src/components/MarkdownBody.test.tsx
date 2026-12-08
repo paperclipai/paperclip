@@ -12,12 +12,12 @@ import {
   buildSkillMentionHref,
   buildUserMentionHref,
   appearanceForPalette,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { ThemeProvider } from "../context/ThemeContext";
 import { companyPathFromProtocolRelativeHref, MarkdownBody } from "./MarkdownBody";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "../lib/task-status-presentation";
-import type { IssueBlockerAttention } from "@paperclipai/shared";
+import type { IssueBlockerAttention } from "@2kfi/shared";
 import { MarkdownWordStreaming } from "./MarkdownWordStreaming";
 import { queryKeys } from "../lib/queryKeys";
 import type { WorkspaceFileAvailabilityTarget } from "../lib/workspace-file-availability";

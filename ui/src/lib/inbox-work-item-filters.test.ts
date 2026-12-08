@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Approval, HeartbeatRun, JoinRequest } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, JoinRequest } from "@2kfi/shared";
 import { getInboxWorkItems } from "./inbox";
 import { filterInboxWorkItems } from "./inbox-work-item-filters";
 import { defaultIssueFilterState, type IssueFilterState } from "./issue-filters";

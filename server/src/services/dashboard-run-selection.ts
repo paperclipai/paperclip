@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import { heartbeatRuns } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { heartbeatRuns } from "@2kfi/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 
 const MAX_CANDIDATES_PER_POOL = 1_000;

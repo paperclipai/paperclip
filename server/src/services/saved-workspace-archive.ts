@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
+import { executionWorkspaceSnapshots, type Db } from "@2kfi/db";
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { getWorkspaceSnapshot, openWorkspaceSnapshotRanges } from "./remote-workspace-snapshot-storage.js";

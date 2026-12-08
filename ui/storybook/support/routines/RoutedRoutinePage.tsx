@@ -1,4 +1,4 @@
-import type { Issue, RoutineDetail as RoutineDetailData, RoutineTrigger } from "@paperclipai/shared";
+import type { Issue, RoutineDetail as RoutineDetailData, RoutineTrigger } from "@2kfi/shared";
 import { Layout } from "@/components/Layout";
 import { Route, Routes } from "@/lib/router";
 import { RoutineDetail } from "@/pages/RoutineDetail";

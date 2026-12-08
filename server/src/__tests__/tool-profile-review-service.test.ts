@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { createDb, toolCatalogEntries, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { createDb, toolCatalogEntries, toolProfileEntries, toolProfiles } from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createProfileProjectionFixture } from "./helpers/tool-profile-projection-fixture.js";
 import { createToolProfileService } from "../services/tool-access/profiles/service.js";

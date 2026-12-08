@@ -1,11 +1,11 @@
 import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { responsibilities, responsibilityAreas } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { responsibilities, responsibilityAreas } from "@2kfi/db";
 import type {
   CreateResponsibilityArea,
   ResponsibilityArea,
   UpdateResponsibilityArea,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, notFound } from "../errors.js";
 
 type AreaRow = typeof responsibilityAreas.$inferSelect;

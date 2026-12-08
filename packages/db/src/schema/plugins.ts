@@ -8,7 +8,7 @@ import {
   index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import type { PluginCategory, PluginStatus, PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PluginCategory, PluginStatus, PaperclipPluginManifestV1 } from "@2kfi/shared";
 
 /**
  * `plugins` table — stores one row per installed plugin.

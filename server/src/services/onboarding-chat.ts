@@ -1,6 +1,6 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, onboardingWelcomeQuestionPayload } from "@paperclipai/shared";
+import { agentWakeupRequests, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, type Db } from "@2kfi/db";
+import { ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, onboardingWelcomeQuestionPayload } from "@2kfi/shared";
 import { issueService } from "./issues.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";

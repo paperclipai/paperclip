@@ -1,6 +1,6 @@
 import { HttpError } from "../errors.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, issues, type Db } from "@2kfi/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 

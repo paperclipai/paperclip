@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
-import { readWorkspaceProviderBinding, type Environment } from "@paperclipai/shared";
+import { executionWorkspaces, type Db } from "@2kfi/db";
+import { readWorkspaceProviderBinding, type Environment } from "@2kfi/shared";
 import {
   parseWorkspacePrepareResult,
   parseWorkspaceProviderResult,
@@ -10,7 +10,7 @@ import {
   type PluginWorkspaceOperation,
   type PluginWorkspaceParams,
   type PluginWorkspaceResult,
-} from "@paperclipai/plugin-sdk";
+} from "@2kfi/plugin-sdk";
 import { conflict } from "../errors.js";
 import { requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { WorkspaceProviderFailureError, workspaceProviderCallFailure } from "./workspace-provider-failure.js";

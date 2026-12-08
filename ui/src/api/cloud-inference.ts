@@ -3,7 +3,7 @@ import type {
   CloudTrialTelemetryEventInput,
   MigrateCloudTrialAgentsInput,
   MigrateCloudTrialAgentsResult,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 
 export const cloudInferenceApi = {

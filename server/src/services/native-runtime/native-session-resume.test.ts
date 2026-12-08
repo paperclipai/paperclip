@@ -24,14 +24,14 @@ import {
   nativeHarnessBackups,
   nativeRunFinalizations,
   nativeRunResults,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { describe, expect, it, vi } from "vitest";
 import {
   CodexAppServerDriver,
   HarnessDriverBackend,
   createCodexTaskEnvelope,
   createRunnerdCodexTransport as createCapabilityRunnerdCodexTransport,
-} from "@paperclipai/paperclip-runner";
+} from "@2kfi/paperclip-runner";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase as startEmbeddedDatabase,
@@ -85,7 +85,7 @@ const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_D
 async function startEmbeddedPostgresTestDatabase(prefix: string) {
   const externalUrl = externalTestDatabaseUrl;
   if (!externalUrl) return startEmbeddedDatabase(prefix);
-  const { closeRegisteredClients } = await import("@paperclipai/db");
+  const { closeRegisteredClients } = await import("@2kfi/db");
   return { connectionString: externalUrl, cleanup: async () => {
     const db = createDb(externalUrl);
     try { await db.execute(sql`TRUNCATE TABLE companies CASCADE`); }

@@ -1,9 +1,9 @@
 import { and, eq } from "drizzle-orm";
-import { agents, type Db } from "@paperclipai/db";
-import type { AgentLifecycleRequest } from "@paperclipai/shared";
+import { agents, type Db } from "@2kfi/db";
+import type { AgentLifecycleRequest } from "@2kfi/shared";
 import { secretService } from "./secrets.js";
 import { persistActivity } from "./activity-log.js";
-import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+import { withAccountHomeSecretMutationLock } from "@2kfi/adapter-codex-local/server";
 
 type Scope = { companyId: string; agentId: string; pluginId: string };
 

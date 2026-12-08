@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import type { ResponsibilityMetricView } from "@paperclipai/shared";
+import type { ResponsibilityMetricView } from "@2kfi/shared";
 import {
   barRects,
   CHART_HEIGHT,

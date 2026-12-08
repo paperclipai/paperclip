@@ -18,13 +18,13 @@ import {
   responsibilityAreas,
   responsibilityDashboardVersions,
   responsibilityLinks,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_VERSION_LIMIT,
   createDashboardChangeSetSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityDashboardRoutes } from "../routes/responsibility-dashboard.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";

@@ -3,7 +3,7 @@ import {
   googleWorkspaceRestShippedSchemaHashes,
   googleWorkspaceRestToolDefinition,
 } from "../google-workspace-rest-dispatch.js";
-import type { toolConnections } from "@paperclipai/db";
+import type { toolConnections } from "@2kfi/db";
 import { pluginConnectionMethod, pluginConnectionToolDefinition } from "../plugin-connector-runtime.js";
 import { shouldQuarantineNewEntries } from "../tool-access/catalog/descriptors.js";
 

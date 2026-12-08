@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Folder, FolderOpen } from "lucide-react";
-import type { Issue, Project } from "@paperclipai/shared";
+import type { Issue, Project } from "@2kfi/shared";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";

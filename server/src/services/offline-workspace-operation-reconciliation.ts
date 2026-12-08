@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRuns, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@2kfi/db";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { offlineWorkspaceMigrationBlockers } from "./remote-workspace-migration-tree.js";

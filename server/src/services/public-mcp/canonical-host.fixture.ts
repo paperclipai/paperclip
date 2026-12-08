@@ -8,7 +8,7 @@ import {tmpdir} from "node:os";
 import path from "node:path";
 import express from "express";
 import {eq,sql} from "drizzle-orm";
-import {applyPendingMigrations,createDb,closeRegisteredClients,closeLivenessDb,closeCheckpointDb,closeFileStorageDb,companies,authUsers,companyMemberships,issues,mcpOauthGrants,mcpOauthClients,mcpOauthDeviceRequests,mcpOauthClientChanges,mcpOauthClientMirrorState,mcpEventDeliveries,mcpEventSubscriptions,mcpMutationReceipts,activityLog} from "@paperclipai/db";
+import {applyPendingMigrations,createDb,closeRegisteredClients,closeLivenessDb,closeCheckpointDb,closeFileStorageDb,companies,authUsers,companyMemberships,issues,mcpOauthGrants,mcpOauthClients,mcpOauthDeviceRequests,mcpOauthClientChanges,mcpOauthClientMirrorState,mcpEventDeliveries,mcpEventSubscriptions,mcpMutationReceipts,activityLog} from "@2kfi/db";
 import {resolveExternalTestDatabaseUrl} from "../../lib/dedicated-test-database-url.js";
 import {publicMcpIngressRoutes,publicMcpManagementRoutes} from "../../routes/public-mcp.js";
 import {issueRoutes} from "../../routes/issues.js";

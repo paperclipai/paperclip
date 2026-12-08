@@ -1,11 +1,11 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agents, authUsers, issueThreadInteractions, issues, responsibilities, responsibilityLinks } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agents, authUsers, issueThreadInteractions, issues, responsibilities, responsibilityLinks } from "@2kfi/db";
 import {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   automationHintForTask,
   type ProposeAutomationPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { asNumber, parseObject } from "../adapters/utils.js";
 import { agentWakesOnItsOwn } from "./routine-standing-checks.js";
 

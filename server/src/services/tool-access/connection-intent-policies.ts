@@ -6,7 +6,7 @@ import {
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { ToolAccessMutationDb } from "./types.js";
 
 function asRecord(value: unknown): Record<string, unknown> | null {

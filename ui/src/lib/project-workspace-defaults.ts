@@ -1,4 +1,4 @@
-import type { ExecutionWorkspaceMode, ProjectExecutionWorkspaceDefaultMode } from "@paperclipai/shared";
+import type { ExecutionWorkspaceMode, ProjectExecutionWorkspaceDefaultMode } from "@2kfi/shared";
 
 type ProjectWorkspaceDefaultSource = {
   workspaces?: Array<{ id: string; isPrimary: boolean }>;

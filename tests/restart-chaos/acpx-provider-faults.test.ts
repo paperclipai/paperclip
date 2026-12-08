@@ -188,7 +188,7 @@ describe("ACPX sidecar hook", () => {
     await mkdir(path.join(runner, "dist", "live"), { recursive: true });
     await mkdir(path.join(runner, "dist", "cli"), { recursive: true });
     await mkdir(path.join(root, "node_modules"));
-    await writeFile(path.join(runner, "package.json"), JSON.stringify({ name: "@paperclipai/paperclip-runner", type: "module" }));
+    await writeFile(path.join(runner, "package.json"), JSON.stringify({ name: "@2kfi/paperclip-runner", type: "module" }));
     await writeFile(path.join(runner, "dist", "live", "helper.js"), "export const helperUrl = import.meta.url;\n");
     await writeFile(path.join(runner, "dist", "live", "runnerd-codex-transport.js"), [
       `import { helperUrl } from "./helper.js";`,

@@ -1,4 +1,4 @@
-import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shared";
+import type { ExecutionAgentQueue, ExecutionProjection } from "@2kfi/shared";
 import { agentDetailHref } from "../pages/agent-detail-navigation";
 import { agentRouteRef } from "./utils";
 

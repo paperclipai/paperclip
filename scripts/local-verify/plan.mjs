@@ -28,7 +28,7 @@ export async function planVerification({ root, env, diff, full = false }) {
     const groups = [...new Set(["general_tests", "verify_serialized_server"].flatMap(job =>
       coarse.jobs[job]?.run ? coarse.jobs[job].matrix.include.map(entry => entry.group ?? "serialized") : []))];
     const inventories = new Map(groups.map(group => [group, inventory(root, env, group)]));
-    const projects = [...new Set([...inventories.values()].flatMap(value => value.workspaceProjects ?? ["@paperclipai/server"]))];
+    const projects = [...new Set([...inventories.values()].flatMap(value => value.workspaceProjects ?? ["@2kfi/server"]))];
     const { selectProjects } = await import("../ci/select-projects.mjs");
     const graphs = await selectProjects({ root, projects, changed: productInputs(diff.changed), concurrency: 1, env });
     if (graphs.some(graph => !graph.isolated)) throw new Error("Non-isolated projects require broad verification");
@@ -41,7 +41,7 @@ export async function planVerification({ root, env, diff, full = false }) {
       const value = inventories.get(group);
       const owners = value.workspaceProjects
         ? Object.fromEntries(value.workspaceProjects.map(project => [project, byProject.get(project).inventory]))
-        : { "@paperclipai/server": group === "serialized"
+        : { "@2kfi/server": group === "serialized"
           ? value.selectedSerializedSuites
           : group === "general-chat"
             ? value.selectedChatSuites

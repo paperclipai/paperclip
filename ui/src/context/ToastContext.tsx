@@ -1,4 +1,4 @@
-import type { AgentAppearance } from "@paperclipai/shared";
+import type { AgentAppearance } from "@2kfi/shared";
 import {
   createContext,
   useCallback,

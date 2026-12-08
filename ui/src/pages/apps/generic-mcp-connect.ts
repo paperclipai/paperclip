@@ -4,8 +4,8 @@ import {
   isTransientUpstreamHttpStatus,
   mcpRemoteHeaderRejectionMessage,
   paperclipPeerFromMcpUrl,
-} from "@paperclipai/shared";
-import type { ConnectionGrantKind, GenericMcpAuthMode } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import type { ConnectionGrantKind, GenericMcpAuthMode } from "@2kfi/shared";
 
 /**
  * Logic behind the guided "Connect your own MCP server" flow (PAP-17087).

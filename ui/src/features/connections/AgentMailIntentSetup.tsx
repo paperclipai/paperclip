@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike } from "@2kfi/shared";
 import { emailApi } from "@/api/email";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";

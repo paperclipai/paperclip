@@ -5,7 +5,7 @@ import {
   projectTaskExecutionPolicies as policies,
   projects,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { TaskExecutionPolicyStore } from "../application/policy.js";
 import { decideSettlement, sameAdmissionRecord, type AdmissionRecord, type AdmittedProjectSet } from "../domain/admission.js";

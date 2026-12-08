@@ -427,7 +427,7 @@ jobs:
             pnpm install --frozen-lockfile
           fi
 
-      # The typecheck lane builds @paperclipai/server, whose build script
+      # The typecheck lane builds @2kfi/server, whose build script
       # rebuilds the Runner release binary; without the shared Rust cache that
       # is a ~3m40s cold compile of all third-party crates (run 35036001734,
       # 2026-09-15). Same restore-only contract as Verify Paperclip Runner.
@@ -576,9 +576,9 @@ jobs:
         run: |
           pnpm run typecheck:build-gaps
           node scripts/typecheck-test-programs.mjs --low-memory
-          pnpm --filter @paperclipai/server typecheck
+          pnpm --filter @2kfi/server typecheck
           node scripts/typecheck-test-projects.mjs --low-memory --reuse-declarations
-          pnpm exec vitest run --project @paperclipai/server server/src/__tests__/cli-invocation-safety.test.ts
+          pnpm exec vitest run --project @2kfi/server server/src/__tests__/cli-invocation-safety.test.ts
           pnpm run test:release-registry
 
       - name: Upload CI profile timings
@@ -1222,7 +1222,7 @@ jobs:
         # so the vitest lanes' --shard lands on `vitest run`. Do not add a
         # `--` separator: pnpm forwards it literally and vitest would then
         # read the shard flag as a test filter.
-        run: pnpm --filter @paperclipai/paperclip-runner ${{ matrix.command }}
+        run: pnpm --filter @2kfi/paperclip-runner ${{ matrix.command }}
 
       - name: Upload CI profile timings
         continue-on-error: true
@@ -1433,7 +1433,7 @@ jobs:
         run: node scripts/runner-release-crate-cache.mjs mark-current
 
       - name: Build Runner Evalbook viewer
-        run: pnpm --filter @paperclipai/paperclip-runner build:issue-thread
+        run: pnpm --filter @2kfi/paperclip-runner build:issue-thread
 
       # On ordinary PRs, Typecheck + Release Registry checks every server type in
       # parallel, so server build only needs JS emit (`PAPERCLIP_TSC_EMIT_ONLY=1`).
@@ -1448,7 +1448,7 @@ jobs:
       # verification; ordinary PRs already boot the server in e2e_shards.
       - name: Build production runtime bundle
         run: |
-          pnpm --filter @paperclipai/server build:runtime
+          pnpm --filter @2kfi/server build:runtime
           if [ "${PAPERCLIP_CI_FULL:-}" = "1" ]; then
             scripts/server-boot-smoke.sh node server/dist-runtime/index.mjs
           fi

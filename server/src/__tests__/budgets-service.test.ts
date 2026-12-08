@@ -15,7 +15,7 @@ import {
   issues,
   nativeRunFinalizations,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { budgetService, deliverBudgetEnforcement, hasPendingBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.ts";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,

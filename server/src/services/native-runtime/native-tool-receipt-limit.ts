@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, type heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, type heartbeatRuns, type Db } from "@2kfi/db";
 import { validatePrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { readRunCancellation } from "../run-cancellation.js";

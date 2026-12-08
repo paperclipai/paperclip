@@ -6,7 +6,7 @@ import { GripVertical, PinOff } from "lucide-react";
 import { RecentTaskNavItem } from "./RecentTaskNavItem";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { cn } from "@/lib/utils";
-import type { Project } from "@paperclipai/shared";
+import type { Project } from "@2kfi/shared";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
 
 export type PinnedNavigationItem = { key: string; label: string } & (

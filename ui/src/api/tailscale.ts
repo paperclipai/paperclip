@@ -1,7 +1,7 @@
-import type { TailscaleConnection, TailscaleDeviceLogin } from "@paperclipai/shared";
+import type { TailscaleConnection, TailscaleDeviceLogin } from "@2kfi/shared";
 import { api } from "./client";
 
-export type { TailscaleConnection } from "@paperclipai/shared";
+export type { TailscaleConnection } from "@2kfi/shared";
 export type TailscaleDevice = { id: string; name: string; hostname: string; address: string; os: string; online: boolean };
 export const tailscaleApi = {
   list: (companyId: string) => api.get<TailscaleConnection[]>(`/companies/${companyId}/tailscale-connections`),

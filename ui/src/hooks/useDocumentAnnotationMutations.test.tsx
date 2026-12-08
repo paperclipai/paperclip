@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
-import type { DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
+import type { DocumentAnnotationThreadWithComments } from "@2kfi/shared";
 import { ThreadCard } from "@/components/DocumentAnnotationPanel";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { applyOptimisticReaction, useDocumentAnnotationMutations } from "./useDocumentAnnotationMutations";

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
-import { chatEndpointLeases, type Db } from "@paperclipai/db";
+import { chatEndpointLeases, type Db } from "@2kfi/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];

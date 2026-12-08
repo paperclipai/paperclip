@@ -1,4 +1,4 @@
-import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { looksLikeCredentialToken } from "@2kfi/shared";
 import {
   containsSigV4PresignedUrl,
   protectSigV4PresignedUrlParameters,

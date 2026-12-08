@@ -27,7 +27,7 @@ import {
   routines,
   routineTriggers,
   workspaceRuntimeServices,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   copyGitHooksToWorktreeGitDir,
   copySeededSecretsKey,

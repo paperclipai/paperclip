@@ -9,16 +9,16 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type { DbTransaction } from "../runtime-types.js";
 
 import {
   chatEndpoints,
   chatPublications,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   SafeChatPublicationPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   renderPublicationTransportText,

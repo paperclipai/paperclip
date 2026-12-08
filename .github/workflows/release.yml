@@ -73,7 +73,7 @@ env:
   # a real incident and the job failing is correct.
   #
   # Raised to 30 minutes on 2026-09-14, when 10 was not enough twice in a
-  # row: @paperclipai/server was accepted at 17:49:09 and became visible at
+  # row: @2kfi/server was accepted at 17:49:09 and became visible at
   # 18:04:29 — five minutes after the poll gave up. Each timeout aborts the
   # release mid-batch, leaving that version half-published, and because the
   # next version number is derived from what is already on npm the retry

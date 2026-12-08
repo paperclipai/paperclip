@@ -1,5 +1,5 @@
-import { normalizeAdapterExecutionTargetSessionIdentity } from "@paperclipai/adapter-utils/execution-target";
-import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
+import { normalizeAdapterExecutionTargetSessionIdentity } from "@2kfi/adapter-utils/execution-target";
+import type { AdapterSessionCodec } from "@2kfi/adapter-utils";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;

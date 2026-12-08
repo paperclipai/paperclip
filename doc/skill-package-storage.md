@@ -252,7 +252,7 @@ for i in range(1348):
 with open("/tmp/skill-package-benchmark.json", "w") as output:
     json.dump(files, output, separators=(",", ":"))
 PYTHON
-pnpm --filter @paperclipai/server exec tsx scripts/benchmark-native-skill-preparation.ts --snapshot-file=/tmp/skill-package-benchmark.json --package-store=external --native-assets=true --actor=agent --staging-shape=true --network-delay-ms=5 --selected-skills=10 --warm-runs=20
+pnpm --filter @2kfi/server exec tsx scripts/benchmark-native-skill-preparation.ts --snapshot-file=/tmp/skill-package-benchmark.json --package-store=external --native-assets=true --actor=agent --staging-shape=true --network-delay-ms=5 --selected-skills=10 --warm-runs=20
 ```
 
 The fixture generator reproduces the recorded file counts and JSON size, with new

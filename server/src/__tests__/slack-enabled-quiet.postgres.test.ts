@@ -23,7 +23,7 @@ import { expect, it, vi } from "vitest";
 import { activityLog, agentRuntimeState, agentTaskSessions, agentWakeupRequests, agents, applyPendingMigrations, authUsers,
   chatActions, chatConversations, chatEndpoints, chatExternalPrincipals, chatPublications, chatSlackRegistrations,
   closeCheckpointDb, closeFileStorageDb, closeLivenessDb, companies, companyMemberships, companySecrets, companySkills,
-  costEvents, createDb, financeEvents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolConnections } from "@paperclipai/db";
+  costEvents, createDb, financeEvents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolConnections } from "@2kfi/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { guardSlackFixtureNetwork } from "./helpers/slack-cloud/transport.js";
 import { ChatRuntime } from "../services/chat-runtime.js";

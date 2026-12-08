@@ -1,4 +1,4 @@
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { assigneeValueFromSelection } from "./assignees";
 import { isAgentTaskTarget } from "./company-members";

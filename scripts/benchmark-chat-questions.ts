@@ -8,7 +8,7 @@ import { agents, companies, createDb, issues, issueThreadInteractions, startEmbe
 import { conversationDecisionReceiptsService } from "../server/src/services/conversation-decision-receipts.js";
 import { attentionService } from "../server/src/services/attention.js";
 import { resolveExternalTestDatabaseUrl } from "../server/src/__tests__/helpers/external-test-database.js";
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 
 const baselineRef = process.argv.find(arg => arg.startsWith("--baseline-ref="))?.slice(15);
 assert.ok(baselineRef, "Pass the pre-fix --baseline-ref commit");

@@ -13,14 +13,14 @@ import {
   companyMemberships,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   safeGitHubAppInstallUrl,
   safeGitHubInstallationManagementUrl,
   type GitHubAppRegistrationInput,
   type GitHubAppWizardState,
   type GitHubAppCloudState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { HttpError, badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import {

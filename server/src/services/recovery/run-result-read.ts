@@ -1,4 +1,4 @@
-import { heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRuns } from "@2kfi/db";
 import { sql } from "drizzle-orm";
 
 const recoveryResultKeys = [

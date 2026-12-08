@@ -6,7 +6,7 @@ import type {
   ResponsibilityArea,
   ResponsibilityLooseWork,
   ResponsibilityWithRollup,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { FolderOpen, Repeat } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";

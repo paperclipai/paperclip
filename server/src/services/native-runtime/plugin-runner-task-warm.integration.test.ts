@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import { createRunnerdCodexTransport, createRunnerProviderLaunch, defaultCapabilityRunnerdBinary,
-  runnerLaunchRequirementsDigest, readRunnerdArtifactBinding, type RunnerProcessLaunchSpec, type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
+  runnerLaunchRequirementsDigest, readRunnerdArtifactBinding, type RunnerProcessLaunchSpec, type RunnerProviderLaunchRequirements } from "@2kfi/paperclip-runner";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
 
 const fakeCodex = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/runner/target/debug/fake-codex-app-server");
@@ -42,7 +42,7 @@ it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex
       authorityRunId: source.runId, accountIdentity: "synthetic-account", warmTaskVersion: 1 as const, pollMs: 5 };
     const owner = createPluginRunnerTaskOwner(input);
     const launcher = owner.driver.runnerProcessLauncher!;
-    const cores = new Set<import("@paperclipai/paperclip-runner").DurablePrpControlPlane>();
+    const cores = new Set<import("@2kfi/paperclip-runner").DurablePrpControlPlane>();
     const bundle = createRunnerdCodexTransport({ ...owner.driver,
       get authorityRunId() { return owner.driver.authorityRunId; },
       runnerProcessLauncher: next => { spec = next; return launcher(next); },
@@ -136,7 +136,7 @@ it.skipIf(!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodex
       authorityRunId: identity.runId, pollMs: 5, onSessionRetained: async () => { retained.count++; },
     });
     const launcher = owner.driver.runnerProcessLauncher!;
-    const cores = new Set<import("@paperclipai/paperclip-runner").DurablePrpControlPlane>();
+    const cores = new Set<import("@2kfi/paperclip-runner").DurablePrpControlPlane>();
     const bundle = createRunnerdCodexTransport({ ...owner.driver,
       runnerStateDirectory: runnerStateDir,
       runnerProcessLauncher: next => { spec = next; return launcher(next); },

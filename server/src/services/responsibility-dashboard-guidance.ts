@@ -1,13 +1,13 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { authUsers, issueThreadInteractions, issues, responsibilities, responsibilityAreas } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { authUsers, issueThreadInteractions, issues, responsibilities, responsibilityAreas } from "@2kfi/db";
 import {
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_SENTENCE_MAX,
   responsibilityDashboardSentence,
   type ProposeDashboardChangesPayload,
   type ResponsibilityDashboardMode,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * The standing instructions for the agent in a person's dashboard

@@ -1,9 +1,9 @@
 import { Router } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   cloudTrialTelemetryEventSchema,
   migrateCloudTrialAgentsSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden, HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import {

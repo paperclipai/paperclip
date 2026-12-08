@@ -1,6 +1,6 @@
 
 import { describe, expect, it } from "vitest";
-import type { CompanySecretProviderConfig, SecretProviderDescriptor } from "@paperclipai/shared";
+import type { CompanySecretProviderConfig, SecretProviderDescriptor } from "@2kfi/shared";
 import {
   buildCreateVaultOptions,
   findCreateProviderReplacement,

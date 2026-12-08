@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, chatMessageLinks, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, chatMessageLinks, createDb, heartbeatRuns, type Db } from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureReviewWaitQueries, seedGitHubReviewCheck, seedGitHubReviewWait,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";

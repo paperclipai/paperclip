@@ -1,6 +1,6 @@
 import { join, posix, resolve } from "node:path";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import type { CommandManagedRuntimeRunner } from "@2kfi/adapter-utils/command-managed-runtime";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { and, eq, sql } from "drizzle-orm";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { acpxRuntimeSessionDirectoryName, type NativeExecutionInput, type NativeSession } from "../../vendor/paperclip-runner/index.js";

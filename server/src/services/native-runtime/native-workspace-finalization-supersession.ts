@@ -1,5 +1,5 @@
 import { and, asc, eq, ne, sql } from "drizzle-orm";
-import { workspaceOperations, type Db } from "@paperclipai/db";
+import { workspaceOperations, type Db } from "@2kfi/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { isNativeWorkspaceFinalizationOperationActive } from "../workspace-operations.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";

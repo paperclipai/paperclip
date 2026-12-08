@@ -4,8 +4,8 @@ import { execute } from "./execute.js";
 import { testEnvironment } from "./test.js";
 
 const remoteCommandProbe = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => undefined));
-vi.mock("@paperclipai/adapter-utils/execution-target", async importOriginal => ({
-  ...await importOriginal<typeof import("@paperclipai/adapter-utils/execution-target")>(),
+vi.mock("@2kfi/adapter-utils/execution-target", async importOriginal => ({
+  ...await importOriginal<typeof import("@2kfi/adapter-utils/execution-target")>(),
   ensureAdapterExecutionTargetCommandResolvable: remoteCommandProbe,
 }));
 

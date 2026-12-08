@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
-import type { CompanySecret } from "@paperclipai/shared";
+import type { CompanySecret } from "@2kfi/shared";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";

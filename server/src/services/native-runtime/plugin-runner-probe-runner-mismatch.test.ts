@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
+import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@2kfi/plugin-sdk";
 import { probePluginRunnerEnvironment } from "./plugin-runner-probe.js";
 import { assertHarnessTestPassed } from "../agent-harness-verification.js";
 

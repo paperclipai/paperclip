@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, FileCheck2 } from "lucide-react";
-import type { ConversationTaskHandoff, IssueSummary } from "@paperclipai/shared";
+import type { ConversationTaskHandoff, IssueSummary } from "@2kfi/shared";
 import type { SuggestTasksInteraction } from "@/lib/issue-thread-interactions";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";

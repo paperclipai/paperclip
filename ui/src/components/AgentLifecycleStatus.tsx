@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { agentsApi } from "../api/agents";
 import { queryKeys } from "../lib/queryKeys";
-import type { Agent, AgentLifecycleState } from "@paperclipai/shared";
+import type { Agent, AgentLifecycleState } from "@2kfi/shared";
 import { Loader2, Pause } from "lucide-react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";

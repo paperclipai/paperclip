@@ -18,7 +18,7 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
-import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
+import { recognizeLinkPreview, type LinkPreviewState } from "@2kfi/shared";
 import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
@@ -63,7 +63,7 @@ import type {
   Agent,
   ExternalObjectLivenessState,
   ExternalObjectStatusCategory,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 function MarkdownAgentMention({ agentId, children, style }: {
   agentId: string;

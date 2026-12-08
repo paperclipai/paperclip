@@ -9,7 +9,7 @@ import { notifyGitHubCredentialChange } from "./github-connection-notifications.
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { dispatchGitHubBotCloudEvent } from "./chat-github-cloud-ingress.js";
 import { dispatchSlackCloudEvent } from "./chat-channels/slack/cloud-ingress.js";
-import { chatEndpoints } from "@paperclipai/db";
+import { chatEndpoints } from "@2kfi/db";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -18,7 +18,7 @@ import {
   externalObjects,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq, ne, sql } from "drizzle-orm";
 import {
   logActivity,

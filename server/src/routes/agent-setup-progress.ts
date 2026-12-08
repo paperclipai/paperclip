@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
-import { toolConnections } from "@paperclipai/db";
-import type { Db } from "@paperclipai/db";
+import { toolConnections } from "@2kfi/db";
+import type { Db } from "@2kfi/db";
 import { z } from "zod";
 import {
   agentSetupItemKeyPattern,
@@ -10,7 +10,7 @@ import {
   setAgentSetupChecklistSchema,
   updateAgentSetupItemSchema,
   type CreateAgentSetupProgress,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { notFound, unprocessable } from "../errors.js";
 import { connectionManagementGuard } from "./connection-management-authz.js";
 import { validate } from "../middleware/validate.js";

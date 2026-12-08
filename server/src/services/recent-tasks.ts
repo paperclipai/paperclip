@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { issues, userRecentTasks } from "@paperclipai/db";
-import { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { issues, userRecentTasks } from "@2kfi/db";
+import { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "@2kfi/shared";
 
 type RecentTaskRow = { issueId: string; recordedAt: Date };
 

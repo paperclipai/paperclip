@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import {
   agentWakeupRequests, chatActions, chatEndpoints, chatGitHubReviews, heartbeatRuns,
   issueAttachments, issueComments, issues, runIdentityContexts, type Db,
-} from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import { logActivity } from "../../activity-log.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";

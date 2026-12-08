@@ -1,4 +1,4 @@
-import type { WorkspaceFileSelector } from "@paperclipai/shared";
+import type { WorkspaceFileSelector } from "@2kfi/shared";
 
 export interface ParsedWorkspaceFileRef {
   path: string;

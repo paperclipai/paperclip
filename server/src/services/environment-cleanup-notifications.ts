@@ -1,8 +1,8 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { environmentLeases } from "@paperclipai/db";
+import { environmentLeases } from "@2kfi/db";
 import { notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyNativeEnvironmentSettlement, type NativeEnvironmentSettlementScope } from "./native-environment-settlement-notifications.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";

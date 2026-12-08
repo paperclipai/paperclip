@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import { antigravityApiKeyModels, type AiConnectionBinding } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { antigravityApiKeyModels, type AiConnectionBinding } from "@2kfi/shared";
 import { AntigravityModelDiscoveryCleanupError, AntigravityRuntimeUnavailableError, discoverAntigravityModels } from "../vendor/paperclip-runner/index.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";

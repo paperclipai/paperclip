@@ -12,7 +12,7 @@ import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
-import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
+import { normalizeEscapedLineBreaks } from "@2kfi/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
 import {
@@ -24,7 +24,7 @@ import { bindQualityReview, requiredQualityReview } from "./required-quality-rev
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { connectionIntentDeliveries } from "@paperclipai/db";
+import { connectionIntentDeliveries } from "@2kfi/db";
 import { isDeepStrictEqual } from "node:util";
 import {
   and,
@@ -39,7 +39,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   assets,
@@ -60,10 +60,10 @@ import {
   issues,
   toolActionRequests,
   toolOauthStates,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   trackInteractionResolved,
-} from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared/telemetry";
 import type {
   AcceptIssueThreadInteraction,
   AskUserQuestionsAnswer,
@@ -105,7 +105,7 @@ import type {
   SuggestTasksResultCreatedTask,
   SubmitIssueThreadInteractionVerdicts,
   WithdrawIssueThreadInteraction,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   acceptIssueThreadInteractionSchema,
   askUserQuestionsPayloadSchema,
@@ -144,7 +144,7 @@ import {
   suggestTasksResultSchema,
   submitIssueThreadInteractionVerdictsSchema,
   withdrawIssueThreadInteractionSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -154,7 +154,7 @@ import {
   appendBoardEvent,
   publishCommittedBoardEvent,
 } from "./headless-common.js";
-import type { BoardEventView } from "@paperclipai/shared";
+import type { BoardEventView } from "@2kfi/shared";
 import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
 import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
 import { authorizationService } from "./authorization.js";

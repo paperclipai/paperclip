@@ -1,5 +1,5 @@
 import { and, asc, eq, isNull, isNotNull, notInArray, sql } from 'drizzle-orm';
-import { projectSkillSources, projectWorkspaces, type Db } from '@paperclipai/db';
+import { projectSkillSources, projectWorkspaces, type Db } from '@2kfi/db';
 
 export const MAX_COMPANY_PENDING_SKILL_IMPORTS = 100;
 export const MAX_PROJECT_PENDING_SKILL_IMPORTS = 20;

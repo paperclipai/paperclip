@@ -9,7 +9,7 @@ import {
   executionWorkspaces,
   heartbeatRuns,
   workspaceOperations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {

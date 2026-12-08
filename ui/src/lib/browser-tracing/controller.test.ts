@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import type { BrowserTracingConfig } from "@paperclipai/shared";
+import type { BrowserTracingConfig } from "@2kfi/shared";
 import type { PageLoadMeasurement } from "./page-load-recorder";
 import {
   observeApiResources,

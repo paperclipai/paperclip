@@ -20,7 +20,7 @@
  */
 import { createHash } from "node:crypto";
 import { and, eq, like, or, sql } from "drizzle-orm";
-import { plugins, toolConnections, type Db } from "@paperclipai/db";
+import { plugins, toolConnections, type Db } from "@2kfi/db";
 import {
   appDefinitionSchema,
   connectionSourceSlug,
@@ -30,7 +30,7 @@ import {
   pluginAppSlug,
   setPluginAppDefinitions,
   type AppDefinition,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { inferToolRisk } from "./tool-risk-inference.js";
 

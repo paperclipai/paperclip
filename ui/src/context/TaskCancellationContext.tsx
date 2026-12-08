@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { bindAccount } from "@/lib/account-scope";
 import { Button } from "@/components/ui/button";

@@ -5,8 +5,8 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
-import type { ServerGitInfo } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import type { ServerGitInfo } from "@2kfi/shared";
 
 const BUILD_COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const POLL_INTERVAL_MS = 5000;

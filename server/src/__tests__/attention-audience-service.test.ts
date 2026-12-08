@@ -15,8 +15,8 @@ import {
   inboxDismissals,
   issueThreadInteractions,
   issues,
-} from "@paperclipai/db";
-import type { AttentionAudience, AttentionFeedView } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { AttentionAudience, AttentionFeedView } from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

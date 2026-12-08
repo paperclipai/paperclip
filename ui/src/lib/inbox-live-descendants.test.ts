@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Issue, IssueBlockerAttention } from "@paperclipai/shared";
+import type { Issue, IssueBlockerAttention } from "@2kfi/shared";
 import { resolveInboxIssueBlockerAttention, resolveIssueLiveDescendantCount, resolveIssueRunningDescendantCount } from "./inbox-live-descendants";
 
 function makeIssue(overrides: Partial<Issue>): Issue {

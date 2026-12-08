@@ -21,7 +21,7 @@ import {
 } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   chatActions,
@@ -29,7 +29,7 @@ import {
   chatEndpoints,
   chatPublications,
   chatTeamsFileTransfers,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import { logger } from "../../../middleware/logger.js";
 

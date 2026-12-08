@@ -17,8 +17,8 @@
  * The env-var parsing is a pure function so it is trivially unit-testable.
  */
 
-import type { Db } from "@paperclipai/db";
-import type { InstanceExecutionMode } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import type { InstanceExecutionMode } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { environmentService, type KubernetesEnvironmentConfigInput } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";

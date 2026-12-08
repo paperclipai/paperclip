@@ -1,4 +1,4 @@
-import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { fastResponseHistoryBody } from "@2kfi/shared";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import {
@@ -10,7 +10,7 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   documentRevisions,
@@ -19,7 +19,7 @@ import {
   issueComments,
   issueDocuments,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   PaperclipSemanticDispatcher,
   type PaperclipJsonValue,

@@ -8,7 +8,7 @@ import {
   issueThreadInteractions,
   issueWorkProducts,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { ReviewAttentionFixture } from "./review-attention-fixture.js";
 
 const EXHAUSTED = "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued";

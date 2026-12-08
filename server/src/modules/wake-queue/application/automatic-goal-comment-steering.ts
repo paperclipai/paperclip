@@ -1,4 +1,4 @@
-import type { Issue, RunnerGoalProjection } from "@paperclipai/shared";
+import type { Issue, RunnerGoalProjection } from "@2kfi/shared";
 
 type AutomaticGoalCommentSteeringPorts = {
   readGoal(

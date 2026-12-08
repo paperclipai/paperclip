@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, applyPendingMigrations, companies, createDb, instanceSettings, type Db } from "@paperclipai/db";
+import { activityLog, applyPendingMigrations, companies, createDb, instanceSettings, type Db } from "@2kfi/db";
 import { eq, sql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import os from "node:os";

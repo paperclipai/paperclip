@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sql } from "drizzle-orm";
-import { createDb, type Db } from "@paperclipai/db";
+import { createDb, type Db } from "@2kfi/db";
 import {
   S3Client,
   CreateBucketCommand,

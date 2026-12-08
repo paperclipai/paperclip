@@ -1,4 +1,4 @@
-import type { ExecutionBlocker } from "@paperclipai/shared";
+import type { ExecutionBlocker } from "@2kfi/shared";
 import type { createWakeRecoveryDeferral } from "./recovery-deferral.js";
 
 type ContinuationWait = { reason: string; message: string };

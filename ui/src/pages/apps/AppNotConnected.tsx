@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ToolConnection } from "@paperclipai/shared";
-import { isConnectableAppSlug } from "@paperclipai/shared";
+import type { ToolConnection } from "@2kfi/shared";
+import { isConnectableAppSlug } from "@2kfi/shared";
 import { Navigate, useNavigate, useParams } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";

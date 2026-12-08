@@ -1,7 +1,7 @@
 import type { Request } from "express";
 import { and, eq, inArray } from "drizzle-orm";
-import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { heartbeatRuns, issueComments, type Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import { loadRunBoundIssue } from "../services/issue-creation-source.js";
 
 const directedRuns = new WeakMap<Request, Promise<boolean>>();

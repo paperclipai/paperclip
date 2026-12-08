@@ -1,6 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
-import { issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { issueThreadInteractions, issues, type Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 
 /**
  * A question that no run asked, such as the onboarding opening card, can be

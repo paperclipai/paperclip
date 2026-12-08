@@ -3,7 +3,7 @@ import type {
   ResponsibilityRecentRun,
   ResponsibilityRoutineSummary,
   ResponsibilityTaskSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { isTerminalTaskStatus, localDateKey } from "./responsibilities";
 
 /**

@@ -1,7 +1,7 @@
 import { NativePullRequestCompletionError, nativePullRequestCompletionKey, nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
-import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
+import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@2kfi/db";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";

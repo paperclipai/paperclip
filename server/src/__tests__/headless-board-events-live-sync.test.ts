@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { BoardEventView, LiveEvent } from "@paperclipai/shared";
+import type { BoardEventView, LiveEvent } from "@2kfi/shared";
 import {
   buildBoardEventLiveActivityPayload,
   publishCommittedBoardEvent,

@@ -6,7 +6,7 @@ import {
   type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationCommentReactionSummary,
   type DocumentAnnotationThreadWithComments,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   Check,
   Copy,
@@ -30,7 +30,7 @@ import { useCopyToast } from "@/lib/use-copy-action";
 import { deriveInitials } from "./Identity";
 import { MarkdownBody } from "./MarkdownBody";
 import type { PendingAnchor } from "./DocumentAnnotationLayer";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import type { CompanyUserProfile } from "@/lib/company-members";
 import { useDocumentAnnotationMutations } from "@/hooks/useDocumentAnnotationMutations";
 

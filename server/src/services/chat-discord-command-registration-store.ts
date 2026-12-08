@@ -5,7 +5,7 @@ import {
   chatActions,
   chatDiscordCommandOwners,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   createDiscordCommandRegistration,
   parseDiscordCommandRegistration,

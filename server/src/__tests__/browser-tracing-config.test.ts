@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { authSessionSchema } from "@paperclipai/shared";
+import { authSessionSchema } from "@2kfi/shared";
 import { browserTracesUrl, resolveBrowserTracingConfig } from "../browser-tracing-config.js";
 
 const cloud = { PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token" };

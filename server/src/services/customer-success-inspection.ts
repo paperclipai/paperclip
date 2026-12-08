@@ -2,13 +2,13 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import { and, asc, count, desc, eq, getTableColumns, type SQL } from "drizzle-orm";
 import { getTableConfig, type AnyPgTable, type AnyPgColumn } from "drizzle-orm/pg-core";
-import * as schema from "@paperclipai/db";
-import type { Db } from "@paperclipai/db";
+import * as schema from "@2kfi/db";
+import type { Db } from "@2kfi/db";
 import {
   MAX_INSPECTION_BYTES,
   type InspectionQuery,
   type InspectionResource,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type { StorageService } from "../storage/types.js";
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { redactAgentAdapterConfig, redactEventPayload } from "../redaction.js";

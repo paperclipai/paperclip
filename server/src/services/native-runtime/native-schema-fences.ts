@@ -1,11 +1,11 @@
 import { and, eq } from "drizzle-orm";
-import { issueComments } from "@paperclipai/db";
+import { issueComments } from "@2kfi/db";
 import {
   parseSchemaRef,
   validateAgainstJsonSchema,
   type ParsedSchemaRef,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, unprocessable } from "../../errors.js";
 import type { DbOrTx } from "../headless-common.js";
 import { validateWritableKvLabelsOrThrow } from "../headless-channels.js";

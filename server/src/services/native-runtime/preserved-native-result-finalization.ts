@@ -1,7 +1,7 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { completionContracts, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
-  nativeRunResults, type Db } from "@paperclipai/db";
+  nativeRunResults, type Db } from "@2kfi/db";
 import { z } from "zod";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";

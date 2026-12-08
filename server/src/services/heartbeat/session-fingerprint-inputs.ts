@@ -1,7 +1,7 @@
 import {
   isPaperclipRunnerProvider,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
-} from "@paperclipai/adapter-utils";
+} from "@2kfi/adapter-utils";
 
 export type SessionFingerprintClassification =
   | { kind: "kept"; reason: string }

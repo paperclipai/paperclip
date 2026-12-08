@@ -7,7 +7,7 @@
  * tree so published server packages have no workspace runtime dependency.
  * Keep server imports pointed at this relative boundary.
  */
-type RunnerModule = typeof import("@paperclipai/paperclip-runner");
+type RunnerModule = typeof import("@2kfi/paperclip-runner");
 
 export type {
   AntigravityBrowserLoginFailureReason,
@@ -82,11 +82,11 @@ export type {
   RunnerProcessLaunchSpec,
   StrictCompletionContractInput,
   TransportCloseReason,
-} from "@paperclipai/paperclip-runner";
+} from "@2kfi/paperclip-runner";
 export type DurablePrpControlPlane =
-  import("@paperclipai/paperclip-runner").DurablePrpControlPlane;
+  import("@2kfi/paperclip-runner").DurablePrpControlPlane;
 export type PaperclipSemanticDispatcher =
-  import("@paperclipai/paperclip-runner").PaperclipSemanticDispatcher;
+  import("@2kfi/paperclip-runner").PaperclipSemanticDispatcher;
 
 const sourceUrl = new URL(
   "../../../../packages/paperclip-runner/src/index.ts",
@@ -122,7 +122,7 @@ export const inspectWarmRunTransition = runner.inspectWarmRunTransition;
 export const inspectStagedRunAttachment = runner.inspectStagedRunAttachment;
 export const inspectRetainedRunInstructions = runner.inspectRetainedRunInstructions;
 export const inspectStagedRunAttachmentHeader = runner.inspectStagedRunAttachmentHeader;
-export type StagedRunAttachment = import("@paperclipai/paperclip-runner").StagedRunAttachment;
+export type StagedRunAttachment = import("@2kfi/paperclip-runner").StagedRunAttachment;
 export const readRunnerdArtifactBinding = runner.readRunnerdArtifactBinding;
 export const readLinuxProcessStartedAt = runner.readLinuxProcessStartedAt;
 export const NativeSessionCloseUnrecoverableError =
@@ -135,7 +135,7 @@ export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeC
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
-export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
+export type SemanticInputAdmission = import("@2kfi/paperclip-runner").SemanticInputAdmission;
 export const PaperclipSemanticDispatcher = runner.PaperclipSemanticDispatcher;
 export const CAPABILITY_SEMANTIC_TOOL_CATALOG =
   runner.CAPABILITY_SEMANTIC_TOOL_CATALOG;
@@ -162,8 +162,8 @@ export const describeRunnerdNativeSessionBackend = runner.describeRunnerdNativeS
 export const createPaperclipRunnerAuthorizedToolSet =
   runner.createPaperclipRunnerAuthorizedToolSet;
 export const createRunnerdCodexTransport: (
-  options?: import("@paperclipai/paperclip-runner").RunnerdCodexTransportOptions,
-) => import("@paperclipai/paperclip-runner").RunnerdCodexTransport =
+  options?: import("@2kfi/paperclip-runner").RunnerdCodexTransportOptions,
+) => import("@2kfi/paperclip-runner").RunnerdCodexTransport =
   runner.createRunnerdCodexTransport;
 export const defaultCapabilityRunnerdBinary =
   runner.defaultCapabilityRunnerdBinary;

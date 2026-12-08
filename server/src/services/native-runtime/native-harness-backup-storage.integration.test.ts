@@ -4,7 +4,7 @@ import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } fr
 import { join } from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
-  nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
+  nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@2kfi/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";

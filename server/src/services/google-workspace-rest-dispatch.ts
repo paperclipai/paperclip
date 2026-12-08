@@ -7,7 +7,7 @@ import {
   googleWorkspaceToolTitle,
   type GoogleWorkspaceService,
   type GoogleWorkspaceToolTransport,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   GOOGLE_WORKSPACE_REST_SHIPPED_SCHEMA_HASHES,
   GoogleToolError,

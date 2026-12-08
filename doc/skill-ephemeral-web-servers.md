@@ -70,8 +70,8 @@ the concrete retained asset obligations independently of installation eligibilit
 Run on the host retaining the original runtime asset files, and follow its cursor:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx scripts/migrate-skill-packages.ts --phase=runtime-assets --company=<uuid> --limit=10
-pnpm --filter @paperclipai/server exec tsx scripts/migrate-skill-packages.ts --phase=runtime-assets --company=<uuid> --limit=10 --apply
+pnpm --filter @2kfi/server exec tsx scripts/migrate-skill-packages.ts --phase=runtime-assets --company=<uuid> --limit=10
+pnpm --filter @2kfi/server exec tsx scripts/migrate-skill-packages.ts --phase=runtime-assets --company=<uuid> --limit=10 --apply
 ```
 
 Studio tests deliver the selected saved version through the same native Runner
@@ -108,8 +108,8 @@ not prove the other is finished.
 Run the existing bounded CLI with the target's explicit database and storage config:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx scripts/migrate-skill-packages.ts --phase=eligibility --company=<uuid> --limit=10
-pnpm --filter @paperclipai/server exec tsx scripts/migrate-skill-packages.ts --phase=installations --company=<uuid> --limit=10
+pnpm --filter @2kfi/server exec tsx scripts/migrate-skill-packages.ts --phase=eligibility --company=<uuid> --limit=10
+pnpm --filter @2kfi/server exec tsx scripts/migrate-skill-packages.ts --phase=installations --company=<uuid> --limit=10
 ```
 
 These commands return a cursor. Continue each phase with `--after=<uuid>` until an
@@ -129,7 +129,7 @@ use the latest branch as a replacement for missing installed content.
    local source again before publication:
 
    ```sh
-   pnpm --filter @paperclipai/server exec tsx scripts/migrate-skill-packages.ts --phase=installations --company=<uuid> --limit=10 --apply
+   pnpm --filter @2kfi/server exec tsx scripts/migrate-skill-packages.ts --phase=installations --company=<uuid> --limit=10 --apply
    ```
 
 4. Keep all original directories, versions and inline bytes. Conversion does not

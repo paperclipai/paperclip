@@ -1,4 +1,4 @@
-import type { McpAppCallToolResult, McpAppModelContext, McpAppViewDetail, McpAppViewSummary, ToolCallProgressSnapshot } from "@paperclipai/shared";
+import type { McpAppCallToolResult, McpAppModelContext, McpAppViewDetail, McpAppViewSummary, ToolCallProgressSnapshot } from "@2kfi/shared";
 import { api } from "./client";
 
 /** MCP Apps views recorded for a task's tool calls. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { randomAgentAppearance } from "@paperclipai/shared";
+import { randomAgentAppearance } from "@2kfi/shared";
 import { configPatchFromSnapshot } from "../lib/agent-records.js";
 
 const baseSnapshot = {

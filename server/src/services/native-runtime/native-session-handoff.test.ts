@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
+import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@2kfi/adapter-utils/model-facing-history";
 import { renderNativeSessionHandoff } from "./native-session-handoff.js";
 
 const modelFacingHistorySources = [

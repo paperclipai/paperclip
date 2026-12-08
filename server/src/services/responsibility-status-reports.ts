@@ -1,6 +1,6 @@
 import { and, asc, desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { companies, issues, responsibilities, responsibilityStatusReports } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { companies, issues, responsibilities, responsibilityStatusReports } from "@2kfi/db";
 import {
   RESPONSIBILITY_STATUS_REPORT_FRESH_DAYS,
   RESPONSIBILITY_STATUS_REPORT_HISTORY_LIMIT,
@@ -13,7 +13,7 @@ import {
   type ResponsibilityStatusReportStatus,
   type ResponsibilityStatusReportsOverview,
   type WriteResponsibilityStatusReport,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import type { AuthorizationActor } from "./authorization.js";

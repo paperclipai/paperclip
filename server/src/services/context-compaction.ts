@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns } from "@paperclipai/db";
-import type { IssueContextCompaction } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { agents, heartbeatRuns } from "@2kfi/db";
+import type { IssueContextCompaction } from "@2kfi/shared";
 
 /**
  * On-demand context compaction ("Compact now").

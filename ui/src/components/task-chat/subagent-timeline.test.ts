@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import type { HeartbeatRunEvent } from "@2kfi/shared";
 import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
 import type { TranscriptEntry } from "@/adapters";
 import { buildTurnTimelineRows, paperclipRunnerTimelineItems, transcriptToTaskChatItems } from "./transcript-adapter";

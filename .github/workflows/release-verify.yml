@@ -557,7 +557,7 @@ jobs:
         run: |
           set -euo pipefail
           for check in $RUNNER_CHECKS; do
-            pnpm --filter @paperclipai/paperclip-runner "$check"
+            pnpm --filter @2kfi/paperclip-runner "$check"
           done
 
       - name: Run Paperclip Runner package Vitest lane
@@ -565,7 +565,7 @@ jobs:
         env:
           RUNNER_VITEST_LANE: ${{ matrix.vitest_lane }}
         # Do not insert `--`: pnpm forwards it literally to run-pr-vitest-lane.mjs.
-        run: pnpm --filter @paperclipai/paperclip-runner test:typescript:vitest "--package-lane=$RUNNER_VITEST_LANE"
+        run: pnpm --filter @2kfi/paperclip-runner test:typescript:vitest "--package-lane=$RUNNER_VITEST_LANE"
 
       - name: Compute the Runner debug crate cache key
         id: runner_debug_crate_key
@@ -590,7 +590,7 @@ jobs:
         # Protocol tests need debug binaries. Populate their dependencies in
         # the sole cache writer, so a cold save also serves the protocol lane.
         if: ${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}
-        run: pnpm --filter @paperclipai/paperclip-runner build:rust
+        run: pnpm --filter @2kfi/paperclip-runner build:rust
 
       - name: Save the Runner debug crate
         if: ${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && steps.runner_debug_crate.outputs.cache-hit != 'true' }}
@@ -885,7 +885,7 @@ jobs:
           let failure;
           try {
             for (const [name, args, cwd] of [
-              ['typescript', ['--filter', '@paperclipai/paperclip-runner', 'build:typescript'], root],
+              ['typescript', ['--filter', '@2kfi/paperclip-runner', 'build:typescript'], root],
               ['native', ['build:binary'], join(root, 'packages/paperclip-runner')],
             ]) {
               builds.push(startPrefetch({ name, cmd: 'pnpm', args, cwd, env: process.env, logPath: join(logs, name + '.log') }));

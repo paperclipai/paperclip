@@ -17,8 +17,8 @@ import {
   routineRuns,
   routineTriggers,
   routines,
-} from "@paperclipai/db";
-import type { ResponsibilityAutomation, ResponsibilityAutomationOverview } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { ResponsibilityAutomation, ResponsibilityAutomationOverview } from "@2kfi/shared";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityAutomationRoutes } from "../routes/responsibility-automation.js";
 import { routineSuggestionRoutes } from "../routes/routine-suggestions.js";

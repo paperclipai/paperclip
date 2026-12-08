@@ -6,7 +6,7 @@ import {
   toolConnections,
   userSecretDeclarations,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { connectionSecretsUsedByOtherConsumers } from "./connection-credentials.js";
 
 export type SecretConsumerScope = {

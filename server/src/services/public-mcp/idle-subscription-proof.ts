@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { asc, isNull, sql } from "drizzle-orm";
-import { mcpEventSubscriptions, type Db } from "@paperclipai/db";
-import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { mcpEventSubscriptions, type Db } from "@2kfi/db";
+import { ISSUE_STATUSES } from "@2kfi/shared";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import type { IdleMcpInspectionBudget, IdleMcpWakeProof } from "./idle-wake-proof.js";
 

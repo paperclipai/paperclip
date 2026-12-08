@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
-import { activityLog, assets, runnerApiResponseReservations, type Db } from "@paperclipai/db";
+import { activityLog, assets, runnerApiResponseReservations, type Db } from "@2kfi/db";
 import type { StorageService } from "../../storage/types.js";
 import { logger } from "../../middleware/logger.js";
 import { incrementToolRuntimeMetricCounter } from "../tool-runtime-metrics.js";

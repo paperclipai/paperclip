@@ -1,4 +1,4 @@
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { api } from "./client";
 export const agentChatsApi = {
   startOnboarding: (companyId: string, agentRef: string) => api.post<Issue>(

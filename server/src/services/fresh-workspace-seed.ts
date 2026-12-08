@@ -3,8 +3,8 @@ import { lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:
 import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, type Db } from "@2kfi/db";
+import type { ExecutionContinuationEnvelope } from "@2kfi/shared";
 import { isTaskOwnedLocalWorkspace, readableOwnGitRoot, recoveryGenerationSettled, sourceNeedsWorkspaceRepair,
   workspaceHasOtherWriter } from "./fresh-workspace-continuation.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";

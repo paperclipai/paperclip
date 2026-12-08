@@ -10,7 +10,7 @@ import {
   type CompanySearchResult,
   type CompanySearchScope,
   type CompanySearchSort,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -54,7 +54,7 @@ import {
   type FilterChipLookups,
 } from "../lib/search-filters";
 import type { ReactNode } from "react";
-import type { Agent, IssueLabel, Project } from "@paperclipai/shared";
+import type { Agent, IssueLabel, Project } from "@2kfi/shared";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const IDENTIFIER_PATTERN = /^[A-Z]+-\d+$/;

@@ -1,6 +1,6 @@
 import { dashboardOwner } from "./responsibility-owner.js";
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   acceptDashboardChangeSetSchema,
   createDashboardChangeSetSchema,
@@ -11,7 +11,7 @@ import {
   type AcceptedDashboardChangeSet,
   type ProposeDashboardChangesInteraction,
   type RestoredDashboardVersion,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AttentionAudience, AttentionItem, AttentionReceipt, AttentionSourceKind } from "@paperclipai/shared";
+import type { AttentionAudience, AttentionItem, AttentionReceipt, AttentionSourceKind } from "@2kfi/shared";
 import {
   ATTENTION_COMPANY_AUDIENCE_TEXT,
   ATTENTION_POOL_AUDIENCE_TEXT,

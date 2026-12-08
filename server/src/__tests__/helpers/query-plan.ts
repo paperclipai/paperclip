@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { createDb } from "@paperclipai/db";
+import type { createDb } from "@2kfi/db";
 
 export type CapturedQuery = { query: string; params: unknown[] };
 

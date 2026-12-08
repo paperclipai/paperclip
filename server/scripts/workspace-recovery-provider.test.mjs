@@ -10,8 +10,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
-  issues, workspaceOperations } from "@paperclipai/db";
-import { NOOP_PLUGIN_TRACER } from "@paperclipai/plugin-sdk";
+  issues, workspaceOperations } from "@2kfi/db";
+import { NOOP_PLUGIN_TRACER } from "@2kfi/plugin-sdk";
 import { startEmbeddedPostgresTestDatabase } from "../src/__tests__/helpers/embedded-postgres.js";
 import { readSystemRecovery } from "../src/services/system-recovery-state.js";
 import { recoverRetainedWorkspace } from "../src/services/workspace-recovery.js";

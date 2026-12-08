@@ -102,8 +102,8 @@ pnpm build
 
 If full suite is too heavy locally, run at least:
 ```bash
-pnpm --filter @paperclipai/server test:run -- openclaw-gateway
-pnpm --filter @paperclipai/server typecheck
-pnpm --filter @paperclipai/ui typecheck
+pnpm --filter @2kfi/server test:run -- openclaw-gateway
+pnpm --filter @2kfi/server typecheck
+pnpm --filter @2kfi/ui typecheck
 pnpm --filter paperclipai typecheck
 ```

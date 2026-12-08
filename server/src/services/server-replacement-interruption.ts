@@ -1,4 +1,4 @@
-import type { heartbeatRuns } from "@paperclipai/db";
+import type { heartbeatRuns } from "@2kfi/db";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
 import { readControllerProcess } from "./controller-process-identity.js";

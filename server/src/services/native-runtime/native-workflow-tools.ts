@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
-import type { Db } from "@paperclipai/db";
+import { createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@2kfi/shared";
+import type { Db } from "@2kfi/db";
 import { badRequest } from "../../errors.js";
 import { casesDisabledError } from "../cases-disabled.js";
 import { requireCasesEnabled } from "../workflows.js";

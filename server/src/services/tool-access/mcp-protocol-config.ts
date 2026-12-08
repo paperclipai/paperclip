@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolConnections } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { toolConnections } from "@2kfi/db";
 
 /** What MCP negotiation learns about a server and saves on its connection. */
 export type McpNegotiationFields = {

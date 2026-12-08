@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { AutomationConversationRef } from "@paperclipai/shared";
+import type { AutomationConversationRef } from "@2kfi/shared";
 import { automationConversationsApi } from "@/api/automation-conversations";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate } from "@/lib/router";

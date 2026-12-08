@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, budgetPolicies, companies, createDb } from "@paperclipai/db";
+import { agents, budgetPolicies, companies, createDb } from "@2kfi/db";
 import { AccountingContentionError, accountingRetryDelayMs } from "../services/accounting-transaction.js";
 import { budgetService } from "../services/budgets.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";

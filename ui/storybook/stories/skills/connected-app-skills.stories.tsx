@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { CompanyMcpSkill } from "@paperclipai/shared";
+import type { CompanyMcpSkill } from "@2kfi/shared";
 import { ConnectedAppSkillsList } from "@/components/skills/ConnectedAppSkills";
 
 const base: CompanyMcpSkill = {

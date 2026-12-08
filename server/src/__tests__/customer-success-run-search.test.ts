@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import * as schema from "@paperclipai/db";
+import * as schema from "@2kfi/db";
 import { readCustomerSuccessResource } from "../services/customer-success-inspection.js";
 import { searchCustomerSuccessRuns } from "../services/customer-success-run-search.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";

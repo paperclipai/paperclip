@@ -1,6 +1,6 @@
 import pc from "picocolors";
 import type { Command } from "commander";
-import { parseDurationMs, type ChannelPage, type ChannelView, type ThreadDetailView } from "@paperclipai/shared/sdk";
+import { parseDurationMs, type ChannelPage, type ChannelView, type ThreadDetailView } from "@2kfi/shared/sdk";
 import { channelsCommand } from "../channels.js";
 import {
   addBoardClientOptions,

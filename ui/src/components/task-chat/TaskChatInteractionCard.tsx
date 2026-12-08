@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { onboardingWelcomeQuestionPayload, type IssueDocument } from "@paperclipai/shared";
+import { onboardingWelcomeQuestionPayload, type IssueDocument } from "@2kfi/shared";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";

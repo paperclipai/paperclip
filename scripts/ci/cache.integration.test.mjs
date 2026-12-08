@@ -35,7 +35,7 @@ test("real Turbo keeps full runs and different selected test sets in separate ca
     write("doc/DEVELOPING.md", "before"); write("doc/plans/example.md", "before");
     write("docs/api/issues.md", "before");
     write("server/src/a.test.ts", "// a"); write("server/src/b.test.ts", "// b");
-    write("check.cjs", `const fs=require('node:fs');fs.appendFileSync('calls.txt','call\\n');const file=process.env.PAPERCLIP_CI_TEST_SELECTION;fs.writeFileSync('result.txt',file?JSON.parse(fs.readFileSync(file)).lanes['general-server-without-chat'].shards[0]['@paperclipai/server'].join(','):'full');`);
+    write("check.cjs", `const fs=require('node:fs');fs.appendFileSync('calls.txt','call\\n');const file=process.env.PAPERCLIP_CI_TEST_SELECTION;fs.writeFileSync('result.txt',file?JSON.parse(fs.readFileSync(file)).lanes['general-server-without-chat'].shards[0]['@2kfi/server'].join(','):'full');`);
     write("bin/pnpm", `#!${process.execPath}\nconst {spawnSync}=require('node:child_process');const args=process.argv.slice(2);if(args[0]==='--version')console.log('9.15.4');else{const r=spawnSync(${JSON.stringify(turbo)},args.slice(2),{stdio:'inherit'});process.exit(r.status??1);}`);
     chmodSync(path.join(directory, "bin/pnpm"), 0o755);
     git("add", ".");
@@ -45,7 +45,7 @@ test("real Turbo keeps full runs and different selected test sets in separate ca
     const run = (testFile) => {
       const selection = path.join(directory, ".ci-test-selection/manifest.json");
       json(".ci-test-selection/manifest.json", { version: 1, head, lanes: {
-        "general-server-without-chat": { shards: [{ "@paperclipai/server": [testFile ?? "server/src/a.test.ts"] }] },
+        "general-server-without-chat": { shards: [{ "@2kfi/server": [testFile ?? "server/src/a.test.ts"] }] },
       } });
       const result = spawnSync(process.execPath, [path.join(directory, "scripts/ci/run-task.mjs")], {
         cwd: directory, encoding: "utf8", env: { ...process.env, PATH: `${directory}/bin:${process.env.PATH}`,

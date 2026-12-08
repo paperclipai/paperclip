@@ -5,7 +5,7 @@
  * provider calls, production data, or model inference. Alternates the baseline
  * and current policy services, one listing (fresh decision cache) per run.
  *
- * pnpm --filter @paperclipai/server exec tsx scripts/benchmark-tool-policy-matching.ts \
+ * pnpm --filter @2kfi/server exec tsx scripts/benchmark-tool-policy-matching.ts \
  *   --baseline-ref origin/master --tools 800 --rounds 9
  */
 import { execFileSync } from "node:child_process";
@@ -14,8 +14,8 @@ import { rmSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
-import { createDb, toolPolicies, type Db as DbClient } from "@paperclipai/db";
-import type { ToolAccessDecisionInput } from "@paperclipai/shared";
+import { createDb, toolPolicies, type Db as DbClient } from "@2kfi/db";
+import type { ToolAccessDecisionInput } from "@2kfi/shared";
 import { startEmbeddedPostgresTestDatabase } from "../src/__tests__/helpers/embedded-postgres.js";
 import { createListingFixture } from "../src/__tests__/helpers/tool-gateway-listing-fixture.js";
 import { stagingShapedToolPolicies } from "../src/__tests__/helpers/tool-policy-index-fixture.js";

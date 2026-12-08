@@ -3,14 +3,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { and, eq, ne } from "drizzle-orm";
-import { agents, type Db } from "@paperclipai/db";
+import { agents, type Db } from "@2kfi/db";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   isAgentUsingCloudTrialInference,
   type AiConnectionMetadata,
-} from "@paperclipai/shared";
-import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
+} from "@2kfi/shared";
+import { OPENROUTER_ATTRIBUTION_HEADERS } from "@2kfi/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import {

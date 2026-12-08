@@ -1,11 +1,11 @@
 import { and, eq, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   channels,
   issueComments,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   applyKvLabelMutation,
   TaskAssignSchema,
@@ -15,7 +15,7 @@ import {
   type BoardEventView,
   type HeadlessIssueView,
   type IssueStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";

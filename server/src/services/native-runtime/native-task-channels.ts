@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { channels, issues } from "@paperclipai/db";
-import { isUuidLike, parseLabelFilterExpr } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { channels, issues } from "@2kfi/db";
+import { isUuidLike, parseLabelFilterExpr } from "@2kfi/shared";
 import { badRequest, notFound } from "../../errors.js";
 import {
   assertChannelAccess,

@@ -5,10 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  projectAccessMembers, projects, projectSkillSources } from "@paperclipai/db";
+  projectAccessMembers, projects, projectSkillSources } from "@2kfi/db";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
+import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@2kfi/adapter-utils/server-utils";
 import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";

@@ -1,4 +1,4 @@
-import type { ResponsibilitySummary } from "@paperclipai/shared";
+import type { ResponsibilitySummary } from "@2kfi/shared";
 import { timeAgo } from "./timeAgo";
 
 /**

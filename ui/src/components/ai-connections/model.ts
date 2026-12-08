@@ -1,6 +1,6 @@
 /** Redacted presentation contracts shared with the production API. */
-import { isAiConnectionCompatible, type AiConnectionMetadata, type AiProvider, type AiAuthMethod, type AiManagedConnectionSummary, type AiConnectionBinding } from "@paperclipai/shared";
-export type { AiProvider, AiAuthMethod, AiConnectionBinding } from "@paperclipai/shared";
+import { isAiConnectionCompatible, type AiConnectionMetadata, type AiProvider, type AiAuthMethod, type AiManagedConnectionSummary, type AiConnectionBinding } from "@2kfi/shared";
+export type { AiProvider, AiAuthMethod, AiConnectionBinding } from "@2kfi/shared";
 export type AiConnectionStatus = AiManagedConnectionSummary["status"];
 
 export const AI_PROVIDERS: Record<

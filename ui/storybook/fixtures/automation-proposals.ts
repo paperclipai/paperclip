@@ -2,7 +2,7 @@ import type {
   AcceptedAutomationProposal,
   ProposeAutomationInteraction,
   ProposeAutomationPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { RESPONSIBILITY_FIXTURE_COMPANY_ID } from "./responsibilities";
 
 /** Synthetic automation proposals, one per way an automation starts, for stories and UI tests. */

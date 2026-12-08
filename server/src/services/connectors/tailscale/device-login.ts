@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gt, isNull } from "drizzle-orm";
-import { tailscaleConnections, type Db } from "@paperclipai/db";
-import type { TailscaleDeviceLogin } from "@paperclipai/shared";
+import { tailscaleConnections, type Db } from "@2kfi/db";
+import type { TailscaleDeviceLogin } from "@2kfi/shared";
 import { forbidden, notFound, unprocessable } from "../../../errors.js";
 import { logActivity } from "../../activity-log.js";
 import { secretService } from "../../secrets.js";

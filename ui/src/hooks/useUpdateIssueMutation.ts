@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "./useTaskCancellation";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { describeError, isTransientError } from "@/api/errors";
 import { issuesApi, type IssueUpdateResponse } from "@/api/issues";
 import { useToastActions } from "@/context/ToastContext";

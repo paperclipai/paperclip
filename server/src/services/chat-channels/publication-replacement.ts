@@ -1,6 +1,6 @@
 import { slackPublicProgressReceiptToReplace, slackPublicProgressSupersessionReason, isSlackPublicProgress, slackProgressCompletionTarget } from "./slack/public-progress.js";
 import { imessageProgressSupersessionReason } from "./imessage-photon/publications.js";
-import { fastResponseRequests } from "@paperclipai/db";
+import { fastResponseRequests } from "@2kfi/db";
 
 import {
   and,
@@ -17,7 +17,7 @@ import {
 } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   agentWakeupRequests,
@@ -28,13 +28,13 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   SafeChatPublicationPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   isUuidLike,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   NativeChatReviewPresentationContentionError,

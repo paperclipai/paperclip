@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CompanySecret, EnvBinding, RoutineEnvConfig, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { CompanySecret, EnvBinding, RoutineEnvConfig, RoutineTrigger, RoutineVariable } from "@2kfi/shared";
 import { GitBranch, Plus, Webhook, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { InlineEntitySelector } from "@/components/InlineEntitySelector";

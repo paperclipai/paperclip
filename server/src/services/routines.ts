@@ -10,7 +10,7 @@ import { authenticateWebhookCreationRun, validateCreationRun } from "./task-crea
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   activityLog,
@@ -38,7 +38,7 @@ import {
   routineTriggers,
   routineWebhookTestReceipts,
   userWorkspacePreferences,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   CreateRoutine,
   CreateRoutineTrigger,
@@ -57,7 +57,7 @@ import type {
   RunRoutine,
   UpdateRoutine,
   UpdateRoutineTrigger,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   WORKSPACE_BRANCH_ROUTINE_VARIABLE,
   getBuiltinRoutineVariableValues,
@@ -69,8 +69,8 @@ import {
   routineRevisionSnapshotSchema,
   stringifyRoutineVariableValue,
   syncRoutineVariablesWithTemplate,
-} from "@paperclipai/shared";
-import { trackRoutineRun } from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared";
+import { trackRoutineRun } from "@2kfi/shared/telemetry";
 import { HttpError, badRequest, conflict, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";

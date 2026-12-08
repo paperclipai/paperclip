@@ -1,25 +1,25 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
+import { createPromptContextFixture } from "@2kfi/adapter-utils/test-fixtures/prompt-context";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
-import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
-import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
+import type { AdapterExecutionContext, AdapterInvocationMeta } from "@2kfi/adapter-utils";
+import { runChildProcess } from "@2kfi/adapter-utils/server-utils";
+import { parseAcpxStdoutLine } from "@2kfi/adapter-utils/acpx-engine/ui";
 
 // Wrap the shared staging seam in a call-recording spy that still delegates to
 // the real implementation (a runner-backed sandbox test exercises it end to
 // end against the local sandbox stand-in). This lets a test assert the exact
 // `assets` the Claude remote managed-home seam sends it without changing any
 // real behavior for the other tests.
-vi.mock("@paperclipai/adapter-utils/execution-target", async (importActual) => {
-  const actual = await importActual<typeof import("@paperclipai/adapter-utils/execution-target")>();
+vi.mock("@2kfi/adapter-utils/execution-target", async (importActual) => {
+  const actual = await importActual<typeof import("@2kfi/adapter-utils/execution-target")>();
   return {
     ...actual,
     prepareAdapterExecutionTargetRuntime: vi.fn(actual.prepareAdapterExecutionTargetRuntime),
   };
 });
-import { prepareAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
+import { prepareAdapterExecutionTargetRuntime } from "@2kfi/adapter-utils/execution-target";
 vi.mock("./cli-capabilities.js", async (importActual) => {
   const actual = await importActual<typeof import("./cli-capabilities.js")>();
   return { ...actual, readBundledClaudeCodeVersion: vi.fn(actual.readBundledClaudeCodeVersion) };
@@ -870,7 +870,7 @@ describe("claude_local ACP lane", () => {
       await fs.writeFile(path.join(root, dir, "sdk.mjs"), "");
     }
 
-    const adapterModule = path.join(root, "node_modules/@paperclipai/adapter-claude-local/dist/server/cli-capabilities.js");
+    const adapterModule = path.join(root, "node_modules/@2kfi/adapter-claude-local/dist/server/cli-capabilities.js");
     await expect(readBundledClaudeCodeVersion(adapterModule)).resolves.toBe("2.1.257");
   });
 

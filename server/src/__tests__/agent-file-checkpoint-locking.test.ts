@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, fileStorageDb, heartbeatRuns,
-  issueThreadInteractions, issues, principalPermissionGrants } from "@paperclipai/db";
+  issueThreadInteractions, issues, principalPermissionGrants } from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";

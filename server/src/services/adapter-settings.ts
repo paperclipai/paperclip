@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import { instanceSettings } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { instanceSettings } from "@2kfi/db";
 import { eq } from "drizzle-orm";
 import { open } from "node:fs/promises";
 import { constants } from "node:fs";

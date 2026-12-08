@@ -1,4 +1,4 @@
-import { announcementIdSchema } from "@paperclipai/shared";
+import { announcementIdSchema } from "@2kfi/shared";
 
 const memory = new Map<string, boolean>();
 export function announcementStoragePrefix(userId: string) {

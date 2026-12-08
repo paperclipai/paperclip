@@ -13,7 +13,7 @@ import {
   type RoutineSuggestionCadence,
   type RoutineSuggestionFrequency,
   type RoutineSuggestionWeekday,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { routineSuggestionsApi } from "@/api/routine-suggestions";

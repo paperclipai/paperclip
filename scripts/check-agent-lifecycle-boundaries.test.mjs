@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { agentLifecycleWriteViolations } from "./check-agent-lifecycle-boundaries.mjs";
-const source = body => `import { agents as records } from "@paperclipai/db"; ${body}`;
+const source = body => `import { agents as records } from "@2kfi/db"; ${body}`;
 test("finds inserts, deletes, and lifecycle writes through an import alias", () => {
   for (const body of ["db.insert(records).values(input)", "db.delete(records)", "db.update(records).set({ lifecycleState: 'ready' })", "db.update(records).set({ pauseReason })"]) {
     assert.equal(agentLifecycleWriteViolations(source(body)).length, 1);

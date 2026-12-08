@@ -50,7 +50,7 @@ import { randomUUID } from "node:crypto";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agentWakeupRequests,
   completionContracts,
@@ -66,9 +66,9 @@ import {
   statusDecisionEffects,
   workAssessments,
   workspaceOperations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { classifyNativeEvidence } from "./evidence-classifier.js";
-import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/paperclip-runner";
+import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@2kfi/paperclip-runner";
 import {
   arbitrateNativeStatus,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -126,7 +126,7 @@ import {
   isNativeRunnerOwnershipHeld,
   nativeRunnerOwnershipNotHeldCondition,
 } from "./native-runner-ownership.js";
-import { crashPoint } from "@paperclipai/shared/crash-points";
+import { crashPoint } from "@2kfi/shared/crash-points";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

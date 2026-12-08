@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentRuntimeState, agents, companies, createDb } from "@paperclipai/db";
-import { readProviderRateLimits, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
+import { agentRuntimeState, agents, companies, createDb } from "@2kfi/db";
+import { readProviderRateLimits, type ProviderRateLimitSnapshot } from "@2kfi/shared";
 import { recordAgentProviderRateLimits, preservedAccountRuntimeState } from "../services/agent-provider-rate-limits.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";

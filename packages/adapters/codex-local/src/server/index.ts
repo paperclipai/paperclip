@@ -63,9 +63,9 @@ export {
   fetchWithTimeout,
   codexHomeDir,
 } from "./quota.js";
-import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
-import { sessionCodec as acpxSessionCodec } from "@paperclipai/adapter-utils/acpx-engine/session-codec";
-import { normalizeAdapterExecutionTargetSessionIdentity } from "@paperclipai/adapter-utils/execution-target";
+import type { AdapterSessionCodec } from "@2kfi/adapter-utils";
+import { sessionCodec as acpxSessionCodec } from "@2kfi/adapter-utils/acpx-engine/session-codec";
+import { normalizeAdapterExecutionTargetSessionIdentity } from "@2kfi/adapter-utils/execution-target";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;

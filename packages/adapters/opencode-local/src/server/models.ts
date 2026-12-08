@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
-import type { AdapterModel } from "@paperclipai/adapter-utils";
+import type { AdapterModel } from "@2kfi/adapter-utils";
 import {
   asString,
   ensurePathInEnv,
   runChildProcess,
-} from "@paperclipai/adapter-utils/server-utils";
+} from "@2kfi/adapter-utils/server-utils";
 import { isValidOpenCodeModelId } from "../index.js";
 import { applyOpenCodeProviderEnvAliases } from "./runtime-config.js";
 

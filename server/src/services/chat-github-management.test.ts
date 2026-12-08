@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { githubBotCredentials } from "./chat-github-client.js";
 import { githubChatManagementService } from "./chat-github-management.js";
@@ -538,7 +538,7 @@ describe("GitHub verification check diagnostics and installation links", () => {
       safeGitHubAppInstallUrl,
       safeGitHubAppUrl,
       safeGitHubInstallationManagementUrl,
-    } = await import("@paperclipai/shared");
+    } = await import("@2kfi/shared");
 
     expect(
       safeGitHubInstallationManagementUrl(

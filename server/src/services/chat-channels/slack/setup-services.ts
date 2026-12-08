@@ -1,5 +1,5 @@
 import { notifyChatCompanyAuthorityChange } from "../../chat-run-milestone-notifications.js";
-import { chatIdentityLinks, chatExternalPrincipals, companyMemberships, toolConnections, type Db } from "@paperclipai/db";
+import { chatIdentityLinks, chatExternalPrincipals, companyMemberships, toolConnections, type Db } from "@2kfi/db";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { conflict, forbidden, notFound } from "../../../errors.js";
 import { slackChatRegistrationService } from "../../chat-slack-registration.js";

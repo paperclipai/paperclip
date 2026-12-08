@@ -3,7 +3,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Issue, IssueDocument } from "@paperclipai/shared";
+import type { Issue, IssueDocument } from "@2kfi/shared";
 import { expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";

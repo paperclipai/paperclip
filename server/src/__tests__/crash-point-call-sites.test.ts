@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { CRASH_POINTS } from "@paperclipai/shared/crash-points";
+import { CRASH_POINTS } from "@2kfi/shared/crash-points";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../../..");

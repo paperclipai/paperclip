@@ -1,6 +1,6 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Check, Copy, Loader2, Plus, X } from "lucide-react";
-import type { AppDefinition, ConnectToolAppResult, GenericMcpProbeResult } from "@paperclipai/shared";
+import type { AppDefinition, ConnectToolAppResult, GenericMcpProbeResult } from "@2kfi/shared";
 import { InlineBanner } from "@/components/InlineBanner";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";

@@ -1,6 +1,6 @@
 import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@2kfi/db";
+import { readRemoteWorkspaceAuthority } from "@2kfi/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";

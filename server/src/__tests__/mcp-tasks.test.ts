@@ -19,7 +19,7 @@ import {
   projects,
   toolInvocations,
   toolMcpTasks,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq, lte, ne } from "drizzle-orm";
 import { MCP_MODERN_PROTOCOL_VERSION, forgetMcpHttpSessions, mcpHttpRequestInit } from "../services/mcp-http.js";
 import {

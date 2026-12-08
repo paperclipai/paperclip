@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
-import { COMPANY_SEARCH_SORTS, type CompanySearchSort } from "@paperclipai/shared";
+import { COMPANY_SEARCH_SORTS, type CompanySearchSort } from "@2kfi/shared";
 import { Button } from "@/components/ui/button";
 import {
   Sheet,

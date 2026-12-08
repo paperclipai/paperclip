@@ -1,6 +1,6 @@
 import { dashboardOwner } from "./responsibility-owner.js";
 import { Router, type Request, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { forbidden } from "../errors.js";
 import { authorizationDeniedDetails, issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";
 import { accessService } from "../services/index.js";

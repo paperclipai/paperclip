@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { agents, companies, companyMemberships, createDb, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, issueComments, issues, issueThreadInteractions } from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -23,8 +23,8 @@ vi.mock("../telemetry.js", () => ({
   },
 }));
 
-vi.mock("@paperclipai/shared/telemetry", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/shared/telemetry")>("@paperclipai/shared/telemetry");
+vi.mock("@2kfi/shared/telemetry", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/shared/telemetry")>("@2kfi/shared/telemetry");
   const record = (event: string) => (_client: unknown, dims: Record<string, unknown>) => {
     // taskId is a Cloud-only context property, not a contract dimension. It is
     // recorded next to the dimensions so emit-site tests can assert on it.

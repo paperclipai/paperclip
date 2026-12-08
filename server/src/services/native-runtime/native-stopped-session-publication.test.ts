@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, agentTaskSessions, companies, createDb, environmentLeases, environments, heartbeatRunEvents,
-  heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+  heartbeatRuns, issues, nativeRunFinalizations } from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 

@@ -1,4 +1,4 @@
-import { toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { toolConnections, toolInvocations, type Db } from "@2kfi/db";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const track = vi.fn();
@@ -26,7 +26,7 @@ const {
   serverDomainForConnection,
   serverDomainForUrl,
 } = await import("./connector-telemetry.js");
-const { AGGREGATOR_APP_CATALOG } = await import("@paperclipai/shared/aggregator-app-catalog");
+const { AGGREGATOR_APP_CATALOG } = await import("@2kfi/shared/aggregator-app-catalog");
 
 type ToolConnectionRow = typeof toolConnections.$inferSelect;
 type ToolInvocationRow = typeof toolInvocations.$inferSelect;

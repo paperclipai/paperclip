@@ -126,14 +126,14 @@ test("ubuntu-latest uses compact hosted matrices in test_selection and on select
   const chatFiles = ["server/src/c0.test.ts"];
   const wsFiles = ["packages/shared/src/a.test.ts"];
   const owners = {
-    "general-server-without-chat": { "@paperclipai/server": files },
-    "general-chat": { "@paperclipai/server": chatFiles },
-    "general-workspaces-b": { "@paperclipai/shared": wsFiles },
-    serialized: { "@paperclipai/server": serialFiles },
+    "general-server-without-chat": { "@2kfi/server": files },
+    "general-chat": { "@2kfi/server": chatFiles },
+    "general-workspaces-b": { "@2kfi/shared": wsFiles },
+    serialized: { "@2kfi/server": serialFiles },
   };
   const graphs = [
-    { project: "@paperclipai/server", inventory: [...files, ...serialFiles, ...chatFiles], selected: [...files, ...serialFiles, ...chatFiles] },
-    { project: "@paperclipai/shared", inventory: wsFiles, selected: wsFiles },
+    { project: "@2kfi/server", inventory: [...files, ...serialFiles, ...chatFiles], selected: [...files, ...serialFiles, ...chatFiles] },
+    { project: "@2kfi/shared", inventory: wsFiles, selected: wsFiles },
   ];
   const hostedRefined = refineTestPlan({ plan: serverPlan, head: "a".repeat(40), owners, graphs, runnerProfile: "hosted" });
   const awsRefined = refineTestPlan({ plan: serverPlan, head: "a".repeat(40), owners, graphs, runnerProfile: "aws" });

@@ -12,7 +12,7 @@ function attestation({ name = "%40paperclipai/shared", commit = sha, path = ".gi
   return { attestations: [{ predicateType, bundle: { dsseEnvelope: { payload: Buffer.from(JSON.stringify(statement)).toString("base64") } } }] };
 }
 
-const check = (doc, packageName = "@paperclipai/shared") => packageProvenance(doc, { packageName, version, sourceSha: sha });
+const check = (doc, packageName = "@2kfi/shared") => packageProvenance(doc, { packageName, version, sourceSha: sha });
 const respond = (body, status = 200) => new Response(JSON.stringify(body), { status });
 const noSleep = async () => {};
 const registry = (byPackage) => async (url) => {
@@ -36,31 +36,31 @@ test("provenance from another commit, workflow, branch, repository or package is
 test("a package published through the transparency-log retry has no provenance, which is allowed beside a match", async () => {
   assert.equal(check({ attestations: [] }), "none");
   assert.equal(check(attestation({ predicateType: "https://github.com/npm/attestation/tree/main/specs/publish/v0.1" })), "none");
-  const result = await verifyCanaryProvenance({ packages: ["@paperclipai/shared", "paperclipai"], version, sourceSha: sha, sleep: noSleep,
+  const result = await verifyCanaryProvenance({ packages: ["@2kfi/shared", "paperclipai"], version, sourceSha: sha, sleep: noSleep,
     fetcher: registry({ paperclipai: respond(attestation({ name: "paperclipai" })) }) });
-  assert.deepEqual(result, { problems: [], matched: 1, withoutProvenance: ["@paperclipai/shared"] });
+  assert.deepEqual(result, { problems: [], matched: 1, withoutProvenance: ["@2kfi/shared"] });
 });
 
 test("packages that all took the retry report no match and no problem, and any mismatch is a problem", async () => {
-  const none = await verifyCanaryProvenance({ packages: ["@paperclipai/shared", "paperclipai"], version, sourceSha: sha, sleep: noSleep, fetcher: registry({}) });
-  assert.deepEqual(none, { problems: [], matched: 0, withoutProvenance: ["@paperclipai/shared", "paperclipai"] });
-  const mixed = await verifyCanaryProvenance({ packages: ["@paperclipai/shared", "paperclipai"], version, sourceSha: sha, sleep: noSleep,
-    fetcher: registry({ "@paperclipai/shared": respond(attestation()), paperclipai: respond(attestation({ name: "paperclipai", commit: "c".repeat(40) })) }) });
+  const none = await verifyCanaryProvenance({ packages: ["@2kfi/shared", "paperclipai"], version, sourceSha: sha, sleep: noSleep, fetcher: registry({}) });
+  assert.deepEqual(none, { problems: [], matched: 0, withoutProvenance: ["@2kfi/shared", "paperclipai"] });
+  const mixed = await verifyCanaryProvenance({ packages: ["@2kfi/shared", "paperclipai"], version, sourceSha: sha, sleep: noSleep,
+    fetcher: registry({ "@2kfi/shared": respond(attestation()), paperclipai: respond(attestation({ name: "paperclipai", commit: "c".repeat(40) })) }) });
   assert.equal(mixed.problems.length, 1);
   assert.match(mixed.problems[0], /^paperclipai@.*provenance does not name/);
 });
 
 test("a brief npm failure is retried, and a lasting or permanent one is a problem", async () => {
   let calls = 0;
-  const flaky = await verifyCanaryProvenance({ packages: ["@paperclipai/shared"], version, sourceSha: sha, sleep: noSleep,
-    fetcher: registry({ "@paperclipai/shared": () => (++calls < 3 ? respond({}, 503) : respond(attestation())) }) });
+  const flaky = await verifyCanaryProvenance({ packages: ["@2kfi/shared"], version, sourceSha: sha, sleep: noSleep,
+    fetcher: registry({ "@2kfi/shared": () => (++calls < 3 ? respond({}, 503) : respond(attestation())) }) });
   assert.deepEqual(flaky.problems, []);
   assert.equal(calls, 3);
-  const lasting = await verifyCanaryProvenance({ packages: ["@paperclipai/shared"], version, sourceSha: sha, sleep: noSleep, attempts: 3,
+  const lasting = await verifyCanaryProvenance({ packages: ["@2kfi/shared"], version, sourceSha: sha, sleep: noSleep, attempts: 3,
     fetcher: async () => { throw new Error("socket hang up"); } });
   assert.match(lasting.problems[0], /attestations unavailable \(socket hang up\)/);
   let forbidden = 0;
-  const permanent = await verifyCanaryProvenance({ packages: ["@paperclipai/shared"], version, sourceSha: sha, sleep: noSleep,
+  const permanent = await verifyCanaryProvenance({ packages: ["@2kfi/shared"], version, sourceSha: sha, sleep: noSleep,
     fetcher: async () => { forbidden += 1; return respond({}, 403); } });
   assert.match(permanent.problems[0], /HTTP 403/);
   assert.equal(forbidden, 1);

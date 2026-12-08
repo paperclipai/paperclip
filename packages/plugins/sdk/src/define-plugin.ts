@@ -1,7 +1,7 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
-import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type { AgentLifecycleRequest, AgentLifecycleResult } from "@2kfi/shared";
+import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@2kfi/shared";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -15,7 +15,7 @@ import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paper
  * @example
  * ```ts
  * // dist/worker.ts
- * import { definePlugin } from "@paperclipai/plugin-sdk";
+ * import { definePlugin } from "@2kfi/plugin-sdk";
  *
  * export default definePlugin({
  *   async setup(ctx) {
@@ -604,7 +604,7 @@ export interface PaperclipPlugin {
  *
  * @example
  * ```ts
- * import { definePlugin } from "@paperclipai/plugin-sdk";
+ * import { definePlugin } from "@2kfi/plugin-sdk";
  *
  * export default definePlugin({
  *   async setup(ctx) {

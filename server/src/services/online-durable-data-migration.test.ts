@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type { StorageService } from "../storage/index.js";
 import { RUNTIME_SKILL_ASSETS_BLOCKER } from "./ephemeral-server-contract.js";
 import { resetOnlineDurableDataMigrationProgressForTests, runOnlineDurableDataMigration } from "./online-durable-data-migration.js";

@@ -11,13 +11,13 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   boardEvents,
   channels,
   issueComments,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   ISSUE_PRIORITIES,
   isUuidLike,
@@ -34,7 +34,7 @@ import {
   type HeadlessIssueView,
   type IssueStatus,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict } from "../errors.js";
 import {
   assertChannelPathWritePreconditions,

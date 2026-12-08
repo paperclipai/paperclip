@@ -24,7 +24,7 @@ import type {
   PaperclipPluginManifestV1,
   PluginUiSlotType,
   PluginLauncherPlacementZone,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 

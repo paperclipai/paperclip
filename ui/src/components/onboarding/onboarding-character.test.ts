@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { appearanceForPalette } from "@paperclipai/shared";
-import { CAP_V1_COLORS } from "@paperclipai/shared/cliplab/palette-tokens";
-import { PAPERCLIP_CHARACTER } from "@paperclipai/shared/cliplab/character";
+import { appearanceForPalette } from "@2kfi/shared";
+import { CAP_V1_COLORS } from "@2kfi/shared/cliplab/palette-tokens";
+import { PAPERCLIP_CHARACTER } from "@2kfi/shared/cliplab/character";
 import exported from "@/assets/cliplab/onboarding.character.json";
 import { colorOnboardingDefinition, resolveOnboardingSequences, sequenceDuration, sequenceLeadIn } from "./onboarding-character";
 

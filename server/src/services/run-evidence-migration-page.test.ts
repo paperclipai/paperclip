@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { migrateRunEvidencePage } from "./run-evidence-migration-page.js";
 import { idleWorkSnapshot } from "./task-admission.js";

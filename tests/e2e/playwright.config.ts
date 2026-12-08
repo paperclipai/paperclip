@@ -38,7 +38,7 @@ const SKIP_UI_BUILD = ["1", "true"].includes(
 if (SKIP_UI_BUILD && !fs.existsSync(UI_DIST_INDEX)) {
   throw new Error(
     `PAPERCLIP_E2E_SKIP_UI_BUILD is enabled, but prebuilt UI assets are missing at ${UI_DIST_INDEX}. ` +
-      "Build @paperclipai/ui into server/ui-dist first or unset PAPERCLIP_E2E_SKIP_UI_BUILD.",
+      "Build @2kfi/ui into server/ui-dist first or unset PAPERCLIP_E2E_SKIP_UI_BUILD.",
   );
 }
 

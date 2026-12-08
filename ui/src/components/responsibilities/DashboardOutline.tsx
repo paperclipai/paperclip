@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { ResponsibilityWithRollup } from "@2kfi/shared";
 import { Plus } from "lucide-react";
 import { authApi } from "@/api/auth";
 import { deriveInitials } from "@/components/Identity";

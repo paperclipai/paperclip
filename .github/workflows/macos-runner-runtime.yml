@@ -57,9 +57,9 @@ jobs:
           path: ${{ runner.temp }}/macos-runner-runtime
       - run: pnpm install --frozen-lockfile
         if: steps.cached.outputs.run_id == ''
-      - run: pnpm --filter @paperclipai/paperclip-runner build:typescript
+      - run: pnpm --filter @2kfi/paperclip-runner build:typescript
         if: steps.cached.outputs.run_id == ''
-      - run: pnpm --filter @paperclipai/paperclip-runner build:binary
+      - run: pnpm --filter @2kfi/paperclip-runner build:binary
         if: steps.cached.outputs.run_id == ''
       - name: Build the pinned native provider pack
         if: steps.cached.outputs.run_id == ''

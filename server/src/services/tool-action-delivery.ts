@@ -22,9 +22,9 @@ import {
   toolConnections,
   toolApplications,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { heartbeatService } from "./heartbeat.js";
-import type { RequestConfirmationResult } from "@paperclipai/shared";
+import type { RequestConfirmationResult } from "@2kfi/shared";
 import {
   githubAccessErrorInstructions,
   isGitHubAccessErrorCode,

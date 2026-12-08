@@ -1,4 +1,4 @@
-import type { Company } from "@paperclipai/shared";
+import type { Company } from "@2kfi/shared";
 
 /**
  * Design exploration only, not a product feature: the Dashboard can compare

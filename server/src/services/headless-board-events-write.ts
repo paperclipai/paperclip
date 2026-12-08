@@ -1,19 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { and, asc, desc, eq, inArray, lt, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   boardEvents,
   channels,
   issueLabels,
   issues,
   labels,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   formatEventCursor,
   type BoardEventType,
   type BoardEventView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 

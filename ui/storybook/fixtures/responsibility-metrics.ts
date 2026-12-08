@@ -4,7 +4,7 @@ import type {
   ResponsibilityMetricSet,
   ResponsibilityMetricView,
   ResponsibilityStatusReportState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { RESPONSIBILITY_FIXTURE_NOW } from "./responsibilities";
 import { BAR_FIXTURE_AGENT_ID, barProposalFixture } from "./responsibility-bars";
 

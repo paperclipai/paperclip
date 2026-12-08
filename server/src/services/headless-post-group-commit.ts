@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -7,7 +7,7 @@ import {
   issues,
   primeDatabaseWorkTransactionId,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   BoardEventView,
   HeadlessIssueView,
@@ -15,7 +15,7 @@ import type {
   IssueScope,
   IssueStatus,
   SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {

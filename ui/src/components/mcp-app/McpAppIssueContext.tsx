@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { McpAppViewSummary } from "@paperclipai/shared";
+import type { McpAppViewSummary } from "@2kfi/shared";
 import { mcpAppsApi } from "@/api/mcpApps";
 import { queryKeys } from "@/lib/queryKeys";
 import { mcpAppViewIndexFor } from "./mcp-app-matching";

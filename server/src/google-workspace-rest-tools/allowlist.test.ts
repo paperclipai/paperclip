@@ -1,4 +1,4 @@
-import { googleWorkspaceToolName, googleWorkspaceToolTarget } from "@paperclipai/shared";
+import { googleWorkspaceToolName, googleWorkspaceToolTarget } from "@2kfi/shared";
 import { describe, expect, it } from "vitest";
 import { GOOGLE_WORKSPACE_REST_SERVICES, listGoogleWorkspaceRestTools } from "./tools.js";
 

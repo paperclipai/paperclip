@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";

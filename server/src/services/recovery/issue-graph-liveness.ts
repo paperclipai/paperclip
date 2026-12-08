@@ -1,4 +1,4 @@
-import { getAgentWorkEligibility, type AgentWorkEligibility } from "@paperclipai/shared";
+import { getAgentWorkEligibility, type AgentWorkEligibility } from "@2kfi/shared";
 import { buildIssueGraphLivenessIncidentKey } from "./origins.js";
 
 export type IssueLivenessSeverity = "warning" | "critical";

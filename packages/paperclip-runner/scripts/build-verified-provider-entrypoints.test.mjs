@@ -39,7 +39,7 @@ test("Copilot metadata probe runs as one standalone bundle in a selected pack la
   const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-copilot-metadata-cli-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "dist/cli"), { recursive: true });
-  await writeFile(join(root, "package.json"), '{"name":"@paperclipai/paperclip-runner","type":"module"}');
+  await writeFile(join(root, "package.json"), '{"name":"@2kfi/paperclip-runner","type":"module"}');
   for (const [name, result] of [["copilot-metadata-probe.js", bundle.result], ["copilot-metadata-probe.cjs", bundle.verifiedResult]]) {
     const entry = join(root, "dist/cli", name);
     await writeFile(entry, result.outputFiles[0].contents);

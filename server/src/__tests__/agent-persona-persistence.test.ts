@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agentConfigRevisions, agents, companies, createDb } from "@paperclipai/db";
-import { agentAppearanceSchema, appearanceForPalette, legacyAgentAppearance } from "@paperclipai/shared";
+import { agentConfigRevisions, agents, companies, createDb } from "@2kfi/db";
+import { agentAppearanceSchema, appearanceForPalette, legacyAgentAppearance } from "@2kfi/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentService } from "../services/agents.js";
 

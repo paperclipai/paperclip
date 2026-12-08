@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NativeProviderTerminalFailure, NativeSessionProtocolIntegrityError, SANDBOX_DISK_FULL_FAILURE_CODE } from "../../vendor/paperclip-runner/index.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@2kfi/plugin-sdk";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "./native-sandbox-disk-full.js";
 import { NativeSessionDiagnostics } from "./native-session-diagnostics.js";
 

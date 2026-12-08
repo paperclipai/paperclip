@@ -1,4 +1,4 @@
-import type { VoiceCallHistoryEntry } from "@paperclipai/shared";
+import type { VoiceCallHistoryEntry } from "@2kfi/shared";
 export const callHistoryFixture: VoiceCallHistoryEntry = {
   session: { id: "call-1", companyId: "company", endpointId: "endpoint", issueId: "task", assignedAgentId: "agent", state: "ended", mode: "outbound_phone", generation: 1, callerAuthority: "member", replyCursor: 1, createdAt: "2026-10-07T17:00:00Z", expiresAt: "2026-10-07T17:10:00Z", endedAt: "2026-10-07T17:02:00Z", errorCode: null },
   report: { status: "available", costMicroUsd: "152340", durationSeconds: 120, updatedAt: "2026-10-07T17:02:05Z", transcript: [

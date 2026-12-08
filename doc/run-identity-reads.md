@@ -26,7 +26,7 @@ five-query reconciliation transaction, checks the unchanged stored run, records
 plans and alternating timings, and measures raw PostgreSQL DataRow bytes:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-run-identity-projections.ts --baseline-ref=623f1dc289a14a699ebbe3f09b94179d38fc2ae2
+pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-run-identity-projections.ts --baseline-ref=623f1dc289a14a699ebbe3f09b94179d38fc2ae2
 ```
 
 The default uses disposable embedded PostgreSQL. `PAPERCLIP_TEST_DATABASE_URL`

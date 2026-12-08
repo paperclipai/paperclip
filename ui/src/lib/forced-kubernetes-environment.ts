@@ -1,4 +1,4 @@
-import type { Environment, InstanceExecutionMode } from "@paperclipai/shared";
+import type { Environment, InstanceExecutionMode } from "@2kfi/shared";
 
 /**
  * Provider key (== plugin driverKey) of the first-party Kubernetes sandbox

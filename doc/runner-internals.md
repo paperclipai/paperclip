@@ -452,7 +452,7 @@ header, is bounded in entries and bytes, and forgets a header that the latest
 probe did not inspect. It loads the secrets key again for each answer it reuses, as a direct read
 does for each header, and refuses the answer when the key is missing or changed. It
 never remembers a header that failed to decrypt. Measure a probe with
-`pnpm --filter @paperclipai/server exec tsx scripts/benchmark-upgrade-readiness.ts --baseline-ref=<pre-fix-commit>`.
+`pnpm --filter @2kfi/server exec tsx scripts/benchmark-upgrade-readiness.ts --baseline-ref=<pre-fix-commit>`.
 The harness runs both revisions over the same PostgreSQL rows, reports bytes
 from the database, decryptions, CPU and sampled allocation per probe, and fails
 unless both give the same answer after a header changes, stops decrypting or is
@@ -674,9 +674,9 @@ successful warm-session retention or admit another provider turn.
 Run the credential-free real-process restart suite with:
 
 ```sh
-pnpm --filter @paperclipai/paperclip-runner run build:runner-binaries
+pnpm --filter @2kfi/paperclip-runner run build:runner-binaries
 pnpm exec vitest run server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts
-pnpm --filter @paperclipai/paperclip-runner exec vitest run src/live/runnerd-codex-transport-adoption.test.ts -t 'adopts a live runner'
+pnpm --filter @2kfi/paperclip-runner exec vitest run src/live/runnerd-codex-transport-adoption.test.ts -t 'adopts a live runner'
 ```
 
 The suite uses isolated PostgreSQL state, isolated `PAPERCLIP_HOME` roots, real

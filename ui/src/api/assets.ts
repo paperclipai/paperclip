@@ -1,4 +1,4 @@
-import { sanitizeAssetNamespace, type AssetImage } from "@paperclipai/shared";
+import { sanitizeAssetNamespace, type AssetImage } from "@2kfi/shared";
 import { api } from "./client";
 
 export const assetsApi = {

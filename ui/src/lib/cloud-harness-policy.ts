@@ -1,5 +1,5 @@
-import { agentRuntimeSettingsHarness } from "@paperclipai/shared";
-import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import { agentRuntimeSettingsHarness } from "@2kfi/shared";
+import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@2kfi/adapter-utils";
 
 /** Deployment policy only restricts choices; adapter availability and qualification still apply. */
 export function createCloudHarnessPolicy(availableHarnesses?: readonly string[]) {

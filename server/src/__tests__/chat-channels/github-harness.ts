@@ -5,7 +5,7 @@ import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { chatActions, chatDeliveries, chatEndpoints, chatSdkState, issues } from "@paperclipai/db";
+import { chatActions, chatDeliveries, chatEndpoints, chatSdkState, issues } from "@2kfi/db";
 import { type ChatChannelServiceOptions, type ChatChannelService } from "../../services/chat-channels.js";
 import type { CreateChatSdkEndpointRuntimeOptions } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.

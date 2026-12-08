@@ -34,7 +34,7 @@ import {
   toolPolicies,
   toolProfileEntries,
   userSecretDefinitions,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { createRuntimeToolsToken, type RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
 import { runtimeConnectionIntentRoutes, wakeConnectionIntentAfterResolution } from "../routes/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";

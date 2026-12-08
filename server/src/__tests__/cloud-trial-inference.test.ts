@@ -8,7 +8,7 @@ import {
   defaultMigrationTargetForProvider,
   parseCloudTrialMigrationTargetsEnv,
   resolveCloudTrialModel,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   CloudTrialExhaustedError,
   CloudTrialWorkRequiresModelError,

@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, isNull, or } from "drizzle-orm";
-import { approvals, decisions, issueApprovals, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { approvals, decisions, issueApprovals, issueThreadInteractions, type Db } from "@2kfi/db";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";

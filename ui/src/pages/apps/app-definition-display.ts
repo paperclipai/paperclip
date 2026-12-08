@@ -1,5 +1,5 @@
-import { aiConnectionSourceSlug, type AppDefinition, type ToolApplication, type ToolConnection } from "@paperclipai/shared";
-import { aiConnectionRouterSlug, aiConnectionRouterPluginKey } from "@paperclipai/shared";
+import { aiConnectionSourceSlug, type AppDefinition, type ToolApplication, type ToolConnection } from "@2kfi/shared";
+import { aiConnectionRouterSlug, aiConnectionRouterPluginKey } from "@2kfi/shared";
 
 export { aiConnectionSourceSlug };
 

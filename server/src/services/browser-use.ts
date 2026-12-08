@@ -18,7 +18,7 @@ import {
   agents,
   companies,
   toolCatalogEntries,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   BROWSER_USE_IDLE_MS,
   type BrowserUseControl,
@@ -29,7 +29,7 @@ import {
   unitsToCents,
   centsToUsd,
   usdToUnits,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   browserUseClient,
   BrowserUseError,

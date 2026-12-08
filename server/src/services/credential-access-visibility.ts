@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { connectionGrants, connectionGrantMembers, heartbeatRuns } from "@paperclipai/db";
+import { connectionGrants, connectionGrantMembers, heartbeatRuns } from "@2kfi/db";
 
 /** Diagnostic names are visible to the affected user and the human grant audience.
  * Callers obtain viewer identity from authentication, never request parameters.

@@ -12,7 +12,7 @@
 // server logs one warning naming the variable, never its value.
 
 import { tracingInstanceHost } from "./tracing-instance-host.js";
-import type { BrowserTracingConfig } from "@paperclipai/shared";
+import type { BrowserTracingConfig } from "@2kfi/shared";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./services/cloud-instance.js";
 
 export const BROWSER_TRACES_DEFAULT_SERVICE_NAME = "paperclip-web";

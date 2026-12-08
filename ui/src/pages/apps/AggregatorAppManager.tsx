@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink } from "lucide-react";
-import type { ToolConnection } from "@paperclipai/shared";
-import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator } from "@paperclipai/shared/aggregator-apps";
-import type { AggregatorAppCatalogEntry } from "@paperclipai/shared/aggregator-app-catalog";
+import type { ToolConnection } from "@2kfi/shared";
+import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator } from "@2kfi/shared/aggregator-apps";
+import type { AggregatorAppCatalogEntry } from "@2kfi/shared/aggregator-app-catalog";
 import { toolsApi } from "@/api/tools";
 import { useAccountIdentity } from "@/api/companies-query";
 import { queryKeys } from "@/lib/queryKeys";

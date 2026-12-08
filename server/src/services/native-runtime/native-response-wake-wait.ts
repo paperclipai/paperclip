@@ -6,7 +6,7 @@ import {
   nativeRunFinalizations,
   statusDecisions,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./status-arbiter.js";
 
 const NATIVE_CONVERSATION_TURN_FINISHED_REASON = "conversation_turn_finished";

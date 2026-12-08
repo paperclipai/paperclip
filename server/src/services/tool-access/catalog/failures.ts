@@ -1,7 +1,7 @@
 import {
   UPSTREAM_MCP_OAUTH_FAILURE_CODES,
   type ToolConnectionHealthStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { HttpError, unprocessable } from "../../../errors.js";
 import { mcpConnectionFailureReason, retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import type { ActorInfo } from "../types.js";

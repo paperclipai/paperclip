@@ -5,11 +5,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents, companies, companyMemberships, createDb, heartbeatRuns, issues, issueThreadInteractions,
   toolAccessAuditEvents, toolActionRequests, toolCallEvents, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileEntries,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   GOOGLE_WORKSPACE_DEFAULT_SELECTION, GOOGLE_WORKSPACE_TOOL_TRANSPORT, googleWorkspaceServiceToolNames,
   type GoogleWorkspaceService, type GoogleWorkspaceToolTransport,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import * as restDispatch from "../services/google-workspace-rest-dispatch.js";
 import { descriptorHash, stableHash } from "../services/tool-catalog-hash.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";

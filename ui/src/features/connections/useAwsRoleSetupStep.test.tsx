@@ -3,7 +3,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AwsConnectionSetup } from "@paperclipai/shared";
+import type { AwsConnectionSetup } from "@2kfi/shared";
 
 const setup = vi.hoisted(() => ({ current: null as AwsConnectionSetup | null }));
 vi.mock("@/api/tools", () => ({ toolsApi: { getAwsSetup: async () => setup.current } }));

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import pc from "picocolors";
 import type { Command } from "commander";
-import { ISSUE_PRIORITIES, type IssuePriority, type IssueStatus } from "@paperclipai/shared";
+import { ISSUE_PRIORITIES, type IssuePriority, type IssueStatus } from "@2kfi/shared";
 import {
   CHANNEL_PATH_REGEX,
   CLAIMABLE_TASK_STATUSES,
@@ -15,7 +15,7 @@ import {
   type TaskClaimAssigneeMode,
   type TaskClaimView,
   type ThreadDetailView,
-} from "@paperclipai/shared/sdk";
+} from "@2kfi/shared/sdk";
 import { registerTaskWorkflowCommands } from "./tasks-workflows.js";
 import {
   addBoardClientOptions,

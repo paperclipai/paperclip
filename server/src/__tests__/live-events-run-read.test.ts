@@ -1,6 +1,6 @@
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
-import { plugins, heartbeatRunEvents } from "@paperclipai/db";
+import { plugins, heartbeatRunEvents } from "@2kfi/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -20,8 +20,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentApiKeys, agents, authUsers, companies, companyMemberships, createDb,
   heartbeatRuns, issueAccessGrants, issueComments, issues, type Db,
-} from "@paperclipai/db";
-import * as schema from "@paperclipai/db/schema/index";
+} from "@2kfi/db";
+import * as schema from "@2kfi/db/schema/index";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";

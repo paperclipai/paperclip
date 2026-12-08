@@ -7,7 +7,7 @@ import {
   issues,
   statusDecisions,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { AttentionReviewLivenessTracer } from "../attention-read-timing.js";
 import { readInheritedGitHubReviewWaits } from "../chat-channels/github/review-wait.js";
 import { authorizeChatConversationsForBoundRuns } from "./chat-attachment-reuse.js";

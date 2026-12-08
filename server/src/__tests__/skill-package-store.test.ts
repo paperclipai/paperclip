@@ -9,9 +9,9 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots as snapshots,
-  skillPackageDeletions, createDb, withDedicatedDbConnection } from "@paperclipai/db";
-import * as dbModule from "@paperclipai/db";
-import type { CompanySkill, CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
+  skillPackageDeletions, createDb, withDedicatedDbConnection } from "@2kfi/db";
+import * as dbModule from "@2kfi/db";
+import type { CompanySkill, CompanySkillVersionFileInventoryEntry } from "@2kfi/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";

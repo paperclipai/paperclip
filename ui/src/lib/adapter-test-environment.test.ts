@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Environment } from "@paperclipai/shared";
+import type { Environment } from "@2kfi/shared";
 
 import {
   ManagedSandboxUnavailableForTestError,

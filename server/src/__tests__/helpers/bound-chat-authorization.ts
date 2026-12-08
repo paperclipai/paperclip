@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agents, companies, createDb, issues, issueComments, toolApplications,
   toolConnections, chatEndpoints, chatEndpointResources, chatConversations,
   chatExternalPrincipals, chatIdentityLinks, companyMemberships, chatDeliveries,
-  chatMessageLinks, type Db } from "@paperclipai/db";
+  chatMessageLinks, type Db } from "@2kfi/db";
 export async function seedBoundChatAuthorization(
   db: Db,
   options?: { issuePrefix?: string; providerAccountId?: string; userId?: string },

@@ -28,8 +28,8 @@ import {
   projects,
   toolApplications,
   toolConnections,
-} from "@paperclipai/db";
-import type { AttentionFeed, AttentionSummary, AttentionTaskIndex, Issue } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { AttentionFeed, AttentionSummary, AttentionTaskIndex, Issue } from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

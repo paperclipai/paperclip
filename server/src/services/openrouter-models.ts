@@ -1,4 +1,4 @@
-import type { AdapterModel } from "@paperclipai/adapter-utils";
+import type { AdapterModel } from "@2kfi/adapter-utils";
 import { HttpError } from "../errors.js";
 import { classifyRemoteConnectionError } from "./remote-connection-failure.js";
 

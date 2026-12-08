@@ -2,17 +2,17 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+import type { RunProcessResult } from "@2kfi/adapter-utils/server-utils";
 import { execute } from "./execute.js";
-import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
+import { createPromptContextFixture } from "@2kfi/adapter-utils/test-fixtures/prompt-context";
 
 const { runProcessMock } = vi.hoisted(() => {
   return { runProcessMock: vi.fn() };
 });
 
-vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>(
-    "@paperclipai/adapter-utils/execution-target",
+vi.mock("@2kfi/adapter-utils/execution-target", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/execution-target")>(
+    "@2kfi/adapter-utils/execution-target",
   );
   return {
     ...actual,

@@ -1,7 +1,7 @@
 import { and, eq, gte, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
-import type { AttentionItem, AttentionSourceKind } from "@paperclipai/shared";
+import { decisionRetention, decisionTriage, type Db } from "@2kfi/db";
+import type { AttentionItem, AttentionSourceKind } from "@2kfi/shared";
 import {
   createIssueReviewPathClassifier,
   type IssueLivenessAgentInput,

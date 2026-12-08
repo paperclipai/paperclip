@@ -9,7 +9,7 @@ import {
   statusDecisions, statusDecisionEffects, workAssessments, heartbeatRunEvents,
   heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions,
   issues, toolApplications, toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 // This owns only fixture data. Each test retains its worker, clock and quiet
 // assertions, and must stop the worker before cleanup.

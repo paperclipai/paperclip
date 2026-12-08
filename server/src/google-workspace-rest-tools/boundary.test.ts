@@ -34,7 +34,7 @@ function disallowedImports(file: string): string[] {
     if (isBuiltin(specifier)) return false;
     if (specifier === "@modelcontextprotocol/sdk" || specifier.startsWith("@modelcontextprotocol/sdk/")) return false;
     if (specifier === "zod") return false;
-    if (isTestSupport(file) && (specifier === "vitest" || specifier === "@paperclipai/shared")) return false;
+    if (isTestSupport(file) && (specifier === "vitest" || specifier === "@2kfi/shared")) return false;
     return true;
   });
 }

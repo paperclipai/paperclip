@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { unprocessable } from "../errors.js";
-import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
 import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
 
 export const MAX_INSTRUCTION_BYTES = 1024 * 1024;

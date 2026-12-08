@@ -1,6 +1,6 @@
 import { is } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
-import { publishDatabaseWorkHint, publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { publishDatabaseWorkHint, publishDatabaseWorkSettled, subscribeDatabaseWork } from "@2kfi/db/work-signals";
 
 export const INSTANCE_SETTINGS_CACHE_TTL_MS = 2_000;
 export const INSTANCE_SETTINGS_CHANGED_TOPIC = "instance-settings-changed";

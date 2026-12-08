@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { IssueComment, IssueQueuedCommentQueue } from "@2kfi/shared";
 
 export {
   queuedCommentIdsFromRunContext,

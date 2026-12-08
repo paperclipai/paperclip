@@ -1,5 +1,5 @@
 import { and, desc, eq, sql, type SQLWrapper } from "drizzle-orm";
-import { activityLog, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@2kfi/db";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { persistActivity } from "./activity-log.js";
 

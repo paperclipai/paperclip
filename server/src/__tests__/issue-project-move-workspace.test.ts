@@ -14,7 +14,7 @@ import {
   projects,
   projectWorkspaces,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { issueService } from "../services/issues.js";

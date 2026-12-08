@@ -1,12 +1,12 @@
 import { and, asc, desc, eq, ne } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   companies,
   issueThreadInteractions,
   issues,
   responsibilities,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   RESPONSIBILITY_BAR_ORIGIN_KIND,
   RESPONSIBILITY_BAR_TEMPLATES,
@@ -26,7 +26,7 @@ import {
   type ProposeResponsibilityBarInteraction,
   type ProposeResponsibilityBarPayload,
   type ResponsibilityBarConversation,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import type { AuthorizationActor } from "./authorization.js";

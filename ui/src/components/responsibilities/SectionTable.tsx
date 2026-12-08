@@ -1,5 +1,5 @@
 import { createContext, useContext, type ReactNode } from "react";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Card } from "@/components/ui/card";
 import { Link } from "@/lib/router";

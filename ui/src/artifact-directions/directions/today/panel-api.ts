@@ -1,4 +1,4 @@
-import { artifactReviewDocumentKey } from "@paperclipai/shared";
+import { artifactReviewDocumentKey } from "@2kfi/shared";
 import type { LabArtifact } from "../../kit";
 import { registerApiRoute } from "../../api-stub";
 import { COMPANY } from "../../fixtures";

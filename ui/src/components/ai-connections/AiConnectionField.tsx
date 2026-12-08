@@ -10,7 +10,7 @@ import {
   type AiConnectionBinding,
   type AiProvider,
   type AiManagedConnectionSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";

@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import type { ResponsibilityHealth } from "@paperclipai/shared";
+import type { ResponsibilityHealth } from "@2kfi/shared";
 import { Clock } from "lucide-react";
 import { RESPONSIBILITY_HEALTH_LABEL, RESPONSIBILITY_HEALTH_STATUS_VAR } from "@/lib/responsibilities";
 import { cn } from "@/lib/utils";

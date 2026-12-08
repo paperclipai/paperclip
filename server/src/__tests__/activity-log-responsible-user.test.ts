@@ -12,7 +12,7 @@ import {
   issues,
   subscribeDatabaseWork,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   createActivityDetailsRedactor,
   logActivitiesBatch,

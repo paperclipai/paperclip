@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { startNativeSessionExecutionLeaseRenewal } from "./native-execution-lease.js";
 import { startServerMetrics, stopServerMetrics } from "../server-metrics.js";
 

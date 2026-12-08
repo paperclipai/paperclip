@@ -1,6 +1,6 @@
-import type { LinkPreviewResult, LinkPreviewTarget } from "@paperclipai/shared";
+import type { LinkPreviewResult, LinkPreviewTarget } from "@2kfi/shared";
 import type { LinkPreviewStore, StoredLinkPreview } from "./link-preview-store.js";
-import { recognizeLinkPreview } from "@paperclipai/shared";
+import { recognizeLinkPreview } from "@2kfi/shared";
 
 export interface LinkPreviewScope { companyId: string; userId: string | null }
 export interface LinkPreviewProvider {

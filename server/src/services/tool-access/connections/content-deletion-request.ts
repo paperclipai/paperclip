@@ -1,10 +1,10 @@
 import { and, eq } from "drizzle-orm";
-import { toolConnectionContentDeletions, type Db } from "@paperclipai/db";
+import { toolConnectionContentDeletions, type Db } from "@2kfi/db";
 import type {
   ToolConnectionContentDeletion,
   ToolConnectionContentDeletionCounts,
   ToolConnectionContentDeletionReason,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 
 export type Phase = "invocations" | "events" | "auditEvents" | "appViews" | "deliveredResults" | "runs" | "done";

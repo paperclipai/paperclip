@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueThreadInteractions, type Db } from "@paperclipai/db";
-import type { IssueComment, IssueQueuedCommentEntry } from "@paperclipai/shared";
+import { agentWakeupRequests, issueThreadInteractions, type Db } from "@2kfi/db";
+import type { IssueComment, IssueQueuedCommentEntry } from "@2kfi/shared";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

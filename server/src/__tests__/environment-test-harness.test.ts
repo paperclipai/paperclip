@@ -8,8 +8,8 @@ import {
   assertWorkspaceRealizationLifecycle,
   assertExecutionLifecycle,
   assertEnvironmentError,
-} from "@paperclipai/plugin-sdk/testing";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+} from "@2kfi/plugin-sdk/testing";
+import type { PaperclipPluginManifestV1 } from "@2kfi/shared";
 
 const FAKE_MANIFEST: PaperclipPluginManifestV1 = {
   id: "test-env-plugin",

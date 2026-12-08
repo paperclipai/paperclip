@@ -1,4 +1,4 @@
-import type { Environment } from "@paperclipai/shared";
+import type { Environment } from "@2kfi/shared";
 
 /**
  * True iff the environment row was provisioned by the platform (the

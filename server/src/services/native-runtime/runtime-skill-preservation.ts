@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { and, asc, eq, gt, or, sql } from "drizzle-orm";
-import { heartbeatRuns, companySkillRepositorySnapshots as snapshots, type Db } from "@paperclipai/db";
+import { heartbeatRuns, companySkillRepositorySnapshots as snapshots, type Db } from "@2kfi/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import type { StorageService } from "../../storage/types.js";
 import { getStorageService } from "../../storage/index.js";

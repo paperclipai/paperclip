@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, inArray, lt, sql, type SQL } from "drizzle-orm";
-import * as schema from "@paperclipai/db";
-import type { Db } from "@paperclipai/db";
+import * as schema from "@2kfi/db";
+import type { Db } from "@2kfi/db";
 import {
   MAX_INSPECTION_SEARCH_RUNS,
   MAX_INSPECTION_SEARCH_SAMPLE_RUNS,
@@ -9,7 +9,7 @@ import {
   type InspectionRunSearchPatternHit,
   type InspectionRunSearchResult,
   type InspectionRunSearchSample,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { notFound } from "../errors.js";
 import { REDACTED_EVENT_VALUE, redactEventPayload } from "../redaction.js";
 import {

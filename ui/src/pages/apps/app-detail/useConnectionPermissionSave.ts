@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { ToolCatalogEntry, ToolConnection, ToolPolicy, ToolProfileConfiguration } from "@paperclipai/shared";
+import type { ToolCatalogEntry, ToolConnection, ToolPolicy, ToolProfileConfiguration } from "@2kfi/shared";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
 import { withoutUnavailableActions } from "./action-permissions";

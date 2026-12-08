@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, companies, createDb } from "@paperclipai/db";
+import { agents, companies, createDb } from "@2kfi/db";
 import { createApp } from "../app.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

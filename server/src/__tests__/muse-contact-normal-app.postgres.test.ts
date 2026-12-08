@@ -10,8 +10,8 @@ import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, checkpointDb, closeRegisteredClients,
   companies, createDb, fileStorageDb, heartbeatRuns, livenessDb, mcpOauthGrants,
-  museAgentBindings, museMailboxItems, museReceiverContactBuckets, subscribeDatabaseWork } from "@paperclipai/db";
-import { MUSE_OAUTH_SCOPES, MUSE_RESOURCE_PATH } from "@paperclipai/shared";
+  museAgentBindings, museMailboxItems, museReceiverContactBuckets, subscribeDatabaseWork } from "@2kfi/db";
+import { MUSE_OAUTH_SCOPES, MUSE_RESOURCE_PATH } from "@2kfi/shared";
 import { resolveExternalTestDatabaseUrl } from "../lib/dedicated-test-database-url.js";
 import { accessService } from "../services/access.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

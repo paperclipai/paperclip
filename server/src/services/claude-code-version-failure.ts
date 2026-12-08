@@ -1,6 +1,6 @@
-import { agents, environments, executionWorkspaces, issues, projects, projectWorkspaces, type Db } from "@paperclipai/db";
-import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
-import { envBindingSchema } from "@paperclipai/shared";
+import { agents, environments, executionWorkspaces, issues, projects, projectWorkspaces, type Db } from "@2kfi/db";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@2kfi/adapter-claude-local";
+import { envBindingSchema } from "@2kfi/shared";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { parseObject } from "../adapters/utils.js";
@@ -135,7 +135,7 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
   const byId = new Map(environmentRows.map(env => [env.id, env]));
   const localEnvironment = environmentRows.find(env => env.driver === "local");
   const { buildClaudeAcpConfig, createLocalClaudeAcpVersionCheck, resolveClaudeExecutionEngine } =
-    await import("@paperclipai/adapter-claude-local/server");
+    await import("@2kfi/adapter-claude-local/server");
   const localCandidates = candidatesWithConfig.flatMap(({ row, failure, issueEnvironmentId }) => {
     const { environmentId } = resolveExecutionWorkspaceEnvironmentId({
       lowTrustIssueEnvironmentId: issueEnvironmentId,

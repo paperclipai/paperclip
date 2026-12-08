@@ -5,7 +5,7 @@ import {
   agents, applyPendingMigrations, authUsers, companies, companyMemberships, createDb,
   dotAgentBindings, dotRunnerAssignments, heartbeatRuns, issues, museAgentBindings,
   museRunnerAssignments, type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { resolveExternalTestDatabaseUrl } from "../../lib/dedicated-test-database-url.js";
 import { accessService } from "../../services/access.js";
 import * as settings from "../../services/instance-settings.js";

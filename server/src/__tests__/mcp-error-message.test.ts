@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { PromptInjectionModelOutcome } from "@paperclipai/shared";
+import type { PromptInjectionModelOutcome } from "@2kfi/shared";
 import { mcpErrorMessage, mcpErrorRequestSecrets } from "../services/mcp-error-message.js";
 
 const fallback = "Remote MCP server returned an error";

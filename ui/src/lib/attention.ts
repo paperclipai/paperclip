@@ -8,7 +8,7 @@ import type {
   AttentionSeverity,
   AttentionSourceKind,
   AttentionWorkspaceRef,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { formatCents } from "./utils";
 
 export type AttentionListOptions = AttentionFeedQuery;

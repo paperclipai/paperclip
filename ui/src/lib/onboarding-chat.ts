@@ -1,5 +1,5 @@
 import { createContext, useLayoutEffect, useRef, useState } from "react";
-import { ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, type IssueThreadInteraction } from "@paperclipai/shared";
+import { ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, type IssueThreadInteraction } from "@2kfi/shared";
 
 export function isOnboardingWelcomeChoice(interaction: IssueThreadInteraction) {
   return interaction.kind === "ask_user_questions"

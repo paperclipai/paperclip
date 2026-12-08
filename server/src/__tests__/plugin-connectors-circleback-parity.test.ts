@@ -24,10 +24,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, companyMemberships, companySecrets, connectionGrants, createDb, heartbeatRuns,
   issues, plugins, toolConnectionInstalls, toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   APP_DEFINITIONS, pluginAppSlug, pluginManifestV1Schema, type AppDefinition, type PaperclipPluginManifestV1,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { toolAccessService, type McpToolDescriptor } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { retirePluginAppConnections } from "../services/plugin-app-catalog.js";
@@ -198,7 +198,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.gallerySlugs()).toContain("circleback");
     expect(await f.gallerySlugs()).not.toContain(PLUGIN_SLUG);
 
-    const [plugin] = await db.insert(plugins).values({ pluginKey: PLUGIN_KEY, packageName: "@paperclipai/test-circleback-parity", version: fixtureManifest.version,
+    const [plugin] = await db.insert(plugins).values({ pluginKey: PLUGIN_KEY, packageName: "@2kfi/test-circleback-parity", version: fixtureManifest.version,
       manifestJson: fixtureManifest, status: "ready" }).returning();
     // Rule 1: enabling the plugin adds the namespaced connector type and nothing else.
     const slugs = await f.gallerySlugs();
@@ -318,7 +318,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await setup();
     const pluginKey = `${PLUGIN_KEY}-race`;
     const slug = pluginAppSlug(pluginKey, "circleback");
-    await db.insert(plugins).values({ pluginKey, packageName: "@paperclipai/test-circleback-race", version: fixtureManifest.version,
+    await db.insert(plugins).values({ pluginKey, packageName: "@2kfi/test-circleback-race", version: fixtureManifest.version,
       manifestJson: { ...fixtureManifest, id: pluginKey }, status: "ready" });
     const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: slug, connectionMethodKey: "mcp-oauth" }, actor);
     await f.service.putConnectionInstalls(connected.connectionId, { installs: [] });
@@ -369,7 +369,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it.skipIf(process.env.PAPERCLIP_CIRCLEBACK_LIVE !== "1")("starts the same real Circleback sign-in for both connectors", async () => {
     const [company] = await db.insert(companies).values({ name: "Circleback live", issuePrefix: `CL${randomUUID().slice(0, 6)}` }).returning();
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
-    const [row] = await db.insert(plugins).values({ pluginKey: `${PLUGIN_KEY}-live-${randomUUID().slice(0, 8)}`, packageName: "@paperclipai/test-circleback-parity",
+    const [row] = await db.insert(plugins).values({ pluginKey: `${PLUGIN_KEY}-live-${randomUUID().slice(0, 8)}`, packageName: "@2kfi/test-circleback-parity",
       version: fixtureManifest.version, manifestJson: fixtureManifest, status: "ready" }).returning();
     const service = toolAccessService(db);
     const signIn = async (galleryKey: string) => {

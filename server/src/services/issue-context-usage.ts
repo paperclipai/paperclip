@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
-import type { IssueContextUsage } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { heartbeatRunEvents, heartbeatRuns } from "@2kfi/db";
+import type { IssueContextUsage } from "@2kfi/shared";
 
 /**
  * Recent runs of the assignee searched for its newest usage report. The

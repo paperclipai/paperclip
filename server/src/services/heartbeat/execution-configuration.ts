@@ -1,15 +1,15 @@
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
-import { agentHarnessType } from "@paperclipai/shared";
-import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
+import { agentHarnessType } from "@2kfi/shared";
+import { observabilitySecretValues } from "@2kfi/adapter-utils/agent-observability";
 import { agentObservabilityService, unavailableAgentObservability, type ResolvedAgentObservability } from "../agent-observability.js";
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import { heartbeatRuns, type Db, type agents, type projects } from "@2kfi/db";
+import type { AiConnectionBinding } from "@2kfi/shared";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
-  writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+  writePaperclipSkillSyncPreference } from "@2kfi/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
@@ -18,7 +18,7 @@ import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-ide
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
-import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
+import { isAgentUsingCloudTrialInference } from "@2kfi/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";

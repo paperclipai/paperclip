@@ -1,6 +1,6 @@
 import { generateKeyPairSync, verify } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { FAST_RESPONSE_DEFAULT_MODEL } from "@paperclipai/shared";
+import { FAST_RESPONSE_DEFAULT_MODEL } from "@2kfi/shared";
 import {
   CLOUD_FAST_RESPONSE_LONG_COOLDOWN_MS,
   CLOUD_FAST_RESPONSE_SHORT_BACKOFF_MS,

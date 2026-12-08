@@ -1,5 +1,5 @@
 import { Router, type Response } from "express";
-import { agents, type Db } from "@paperclipai/db";
+import { agents, type Db } from "@2kfi/db";
 import { and, eq } from "drizzle-orm";
 import {
   createSecretProviderConfigSchema,
@@ -15,7 +15,7 @@ import {
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
   updateUserSecretValueSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
 import { logActivity, secretService } from "../services/index.js";

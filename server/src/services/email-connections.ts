@@ -8,8 +8,8 @@ import {
   connectionGrants,
   companySecrets,
   toolConnectionInstalls,
-} from "@paperclipai/db";
-import type { EmailConnectionInput, EmailCredentialOption } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { EmailConnectionInput, EmailCredentialOption } from "@2kfi/shared";
 import { badRequest, forbidden, HttpError, notFound } from "../errors.js";
 import { secretService } from "./secrets.js";
 import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-access.js";

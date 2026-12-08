@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SubscriptionCostReport } from "@paperclipai/shared";
+import type { SubscriptionCostReport } from "@2kfi/shared";
 import { SubscriptionCostCard } from "./SubscriptionCostCard";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 

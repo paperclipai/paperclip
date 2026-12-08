@@ -1,12 +1,12 @@
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   channels,
   issueRelations,
   issues,
-} from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import {

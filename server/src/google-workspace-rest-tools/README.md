@@ -40,7 +40,7 @@ and the switch stay in the code as the fallback; do not delete them.
 - **Isolated imports, enforced by `boundary.test.ts`.** Source files import
   only files in this folder, Node built-ins, `@modelcontextprotocol/sdk` and
   `zod` (both existing server dependencies). Test files and `fixtures/` may
-  also import `vitest` and `@paperclipai/shared`. Nothing in this folder
+  also import `vitest` and `@2kfi/shared`. Nothing in this folder
   imports other server code. The only server file that imports this folder
   is the gateway adapter `server/src/services/google-workspace-rest-dispatch.ts`,
   through `index.ts`; the test checks that too.

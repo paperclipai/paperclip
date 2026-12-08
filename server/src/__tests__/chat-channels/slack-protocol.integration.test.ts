@@ -5,7 +5,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, eq, like, or, sql } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { activityLog, authUsers, chatActions, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatPublications, chatSdkState, companyMemberships, issueQuestionResponseDeliveries, issueThreadInteractions } from "@paperclipai/db";
+import { activityLog, authUsers, chatActions, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatPublications, chatSdkState, companyMemberships, issueQuestionResponseDeliveries, issueThreadInteractions } from "@2kfi/db";
 import { chatChannelService, type ChatChannelService } from "../../services/chat-channels.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.

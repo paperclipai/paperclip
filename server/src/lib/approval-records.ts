@@ -1,7 +1,7 @@
 import { notifyToolReviewChange } from "../services/tool-review-work-notifications.js";
 import { writeApprovalChange } from "../services/approval-work-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
-import { approvals, type Db } from "@paperclipai/db";
+import { approvals, type Db } from "@2kfi/db";
 import { notFound, unprocessable } from "../errors.js";
 
 export const resolvableApprovalStatuses = ["pending", "revision_requested"];

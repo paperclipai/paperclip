@@ -1,7 +1,7 @@
 {
-  "name": "@paperclipai/adapter-hermes-gateway",
+  "name": "@2kfi/adapter-hermes-gateway",
   "version": "0.1.0",
-  "description": "Deprecated compatibility shim for Hermes Gateway; use @paperclipai/hermes-paperclip-adapter/gateway",
+  "description": "Deprecated compatibility shim for Hermes Gateway; use @2kfi/hermes-paperclip-adapter/gateway",
   "type": "module",
   "license": "MIT",
   "author": "Paperclip",
@@ -67,7 +67,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@paperclipai/hermes-paperclip-adapter": "workspace:*"
+    "@2kfi/hermes-paperclip-adapter": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

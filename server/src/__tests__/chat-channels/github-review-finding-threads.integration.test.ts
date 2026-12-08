@@ -14,7 +14,7 @@ import {
   issues,
   toolInvocations,
   toolPolicies,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { Thread } from "chat";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {

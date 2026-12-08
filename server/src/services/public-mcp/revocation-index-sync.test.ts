@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { mcpOauthGrants as grants, type Db } from "@paperclipai/db";
-import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
+import { mcpOauthGrants as grants, type Db } from "@2kfi/db";
+import { installDatabaseWorkSignals } from "@2kfi/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";

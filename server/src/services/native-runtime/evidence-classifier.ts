@@ -1,5 +1,5 @@
 import { and, eq, or } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
 import { resolveNativeBlockerOwner } from "./blocker-owner.js";
 import {
@@ -11,7 +11,7 @@ import {
   issueAttachments,
   issueThreadInteractions,
   issueWorkProducts,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   normalizePrpResultSignals,
   type PrpIgnoredAttentionRequest,

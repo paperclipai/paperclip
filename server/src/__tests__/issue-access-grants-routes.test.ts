@@ -21,7 +21,7 @@ import {
   issues,
   projectAccessMembers,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

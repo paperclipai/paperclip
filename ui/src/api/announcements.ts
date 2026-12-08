@@ -1,4 +1,4 @@
-import { announcementSchema, type Announcement } from "@paperclipai/shared";
+import { announcementSchema, type Announcement } from "@2kfi/shared";
 import { ApiError } from "./client";
 
 async function request(path: string, init: RequestInit) {

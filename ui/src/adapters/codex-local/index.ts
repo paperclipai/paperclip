@@ -1,5 +1,5 @@
 import type { UIAdapterModule } from "../types";
-import { parseCodexStdoutLine } from "@paperclipai/adapter-codex-local/ui";
+import { parseCodexStdoutLine } from "@2kfi/adapter-codex-local/ui";
 import { CodexLocalConfigFields, buildCodexRunnerConfig } from "./config-fields";
 
 export const codexLocalUIAdapter: UIAdapterModule = {

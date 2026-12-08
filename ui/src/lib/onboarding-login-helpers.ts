@@ -1,4 +1,4 @@
-import { isValidBrowserCode } from "@paperclipai/shared";
+import { isValidBrowserCode } from "@2kfi/shared";
 
 /**
  * Clean up pasted authorization codes from mobile/desktop clipboards:

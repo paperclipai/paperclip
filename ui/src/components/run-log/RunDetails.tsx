@@ -2,12 +2,12 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
-import { redactCommandText as redactCommandSecretText } from "@paperclipai/adapter-utils";
+import { redactCommandText as redactCommandSecretText } from "@2kfi/adapter-utils";
 import { cn, relativeTime } from "../../lib/utils";
 import { ChevronRight } from "lucide-react";
 import { Collapsible, CollapsibleTrigger, CollapsibleContent } from "@/components/ui/collapsible";
-import { type HeartbeatRun, type WorkspaceOperation } from "@paperclipai/shared";
-import { redactHomePathUserSegments, redactHomePathUserSegmentsInValue } from "@paperclipai/adapter-utils";
+import { type HeartbeatRun, type WorkspaceOperation } from "@2kfi/shared";
+import { redactHomePathUserSegments, redactHomePathUserSegmentsInValue } from "@2kfi/adapter-utils";
 import { Badge } from "@/components/ui/badge";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 

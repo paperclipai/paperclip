@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { SecretStatus, UserSecretDefinition } from "@paperclipai/shared";
+import type { SecretStatus, UserSecretDefinition } from "@2kfi/shared";
 import { Pencil, Plus, Trash2, UserRound, Users } from "lucide-react";
 import {
   Dialog,

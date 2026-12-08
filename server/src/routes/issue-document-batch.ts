@@ -1,7 +1,7 @@
 import type { Request, Response, Router } from "express";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
-import { issueDocumentBatchQuerySchema } from "@paperclipai/shared";
+import { issues, type Db } from "@2kfi/db";
+import { issueDocumentBatchQuerySchema } from "@2kfi/shared";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { documentService, ISSUE_DOCUMENT_BATCH_MAX_BYTES } from "../services/documents.js";
 import { assertCompanyAccess } from "./authz.js";

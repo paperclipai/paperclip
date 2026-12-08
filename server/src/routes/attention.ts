@@ -1,7 +1,7 @@
 import { attentionRunHistory } from "../services/attention-provider-limits.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   ATTENTION_SOURCE_KINDS,
   DECISION_HISTORY_SCOPES,
@@ -12,7 +12,7 @@ import {
   type AttentionSortMode,
   type AttentionSourceKind,
   type AttentionTransferResult,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { attentionService } from "../services/attention.js";
 import { createAttentionHistoryTiming, createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { createCompanySearchRateLimiter } from "../services/company-search-rate-limit.js";

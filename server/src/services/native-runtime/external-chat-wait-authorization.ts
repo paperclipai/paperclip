@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
+import { nativeRunFinalizations, statusDecisions, type Db } from "@2kfi/db";
 import { hasNewerIssueRun, type NativeRunBinding as RunBinding } from "./native-run-ownership.js";
 import { EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST } from "./status-arbiter.js";
 

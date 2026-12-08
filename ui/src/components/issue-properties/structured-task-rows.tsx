@@ -17,7 +17,7 @@ import {
   type Issue,
   type IssueComment,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Badge } from "@/components/ui/badge";
 import { ApiError } from "../../api/client";
 import { issuesApi } from "../../api/issues";

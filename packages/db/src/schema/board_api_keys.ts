@@ -1,4 +1,4 @@
-import type { ClientScopes } from "@paperclipai/shared";
+import type { ClientScopes } from "@2kfi/shared";
 import { pgTable, uuid, text, timestamp, index, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
 import { authUsers } from "./auth.js";
 import { companies } from "./companies.js";

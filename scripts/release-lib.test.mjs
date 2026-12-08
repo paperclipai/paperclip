@@ -175,7 +175,7 @@ exec npm "$@"
     ? ""
     : `sleep() { printf 'sleep %s\\n' "$*" >> "$FAKE_CALL_LOG"; }`;
   const packageInfo = (
-    visibilityPackages ?? ["@paperclipai/example"]
+    visibilityPackages ?? ["@2kfi/example"]
   )
     .map((name) => `packages/example\\t${name}\\t1.2.3`)
     .join("\\n");
@@ -188,10 +188,10 @@ ${
     ? `PACKAGE_INFO="$(printf '${packageInfo}')"
 wait_for_npm_package_versions "$VERIFY_ATTEMPTS" "$VERIFY_DELAY_SECONDS" "$PACKAGE_INFO"`
     : waitForRegistry
-      ? `publish_package_to_npm ${distTag} @paperclipai/example 1.2.3 ${publishTool}
+      ? `publish_package_to_npm ${distTag} @2kfi/example 1.2.3 ${publishTool}
 PACKAGE_INFO="$(printf '${packageInfo}')"
 wait_for_npm_package_versions "$VERIFY_ATTEMPTS" "$VERIFY_DELAY_SECONDS" "$PACKAGE_INFO"`
-      : `publish_package_to_npm ${distTag} @paperclipai/example 1.2.3 ${publishTool}`
+      : `publish_package_to_npm ${distTag} @2kfi/example 1.2.3 ${publishTool}`
 }
 `;
 
@@ -335,7 +335,7 @@ test("wait_for_npm_package_versions polls every package concurrently", () => {
   // only concurrent polling converges.
   const result = runPublishHelper({
     pnpmMode: "success",
-    visibilityPackages: ["@paperclipai/alpha", "@paperclipai/beta"],
+    visibilityPackages: ["@2kfi/alpha", "@2kfi/beta"],
     verifyAttempts: 50,
     verifyDelaySeconds: 0.2,
   });
@@ -427,12 +427,12 @@ function canaryNumberFixture({ commits, publishedVersions, shallow = false }) {
     git(dir, "clone", "-q", "--depth", "1", `file://${source}`, repo);
   }
   const versionsFile = join(dir, "versions.json");
-  writeFileSync(versionsFile, JSON.stringify({ "@paperclipai/shared": publishedVersions, paperclipai: publishedVersions }));
+  writeFileSync(versionsFile, JSON.stringify({ "@2kfi/shared": publishedVersions, paperclipai: publishedVersions }));
   return { dir, repo, versionsFile, git };
 }
 
 function nextCanary(fixture, { allowFallback = false, attempt = "1" } = {}) {
-  const script = `source "${repoRoot}/scripts/release-lib.sh"; next_canary_version_from_source "$1" "$2" 2026.1116.0 "$3" @paperclipai/shared paperclipai`;
+  const script = `source "${repoRoot}/scripts/release-lib.sh"; next_canary_version_from_source "$1" "$2" 2026.1116.0 "$3" @2kfi/shared paperclipai`;
   return execFileSync("bash", ["-c", script, "next-canary", fixture.repo, String(allowFallback), attempt], {
     encoding: "utf8", env: { ...process.env, RELEASE_PACKAGE_VERSIONS_FILE: fixture.versionsFile }, stdio: ["ignore", "pipe", "pipe"],
   }).trim();

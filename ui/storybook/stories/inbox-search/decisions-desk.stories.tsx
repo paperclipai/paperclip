@@ -7,7 +7,7 @@ import type {
   AttentionItem,
   AttentionSeverity,
   AttentionSourceKind,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Routes, Route } from "@/lib/router";
 import { Layout } from "@/components/Layout";
 import { CoordinatorNeedsYou } from "@/components/coordinator/CoordinatorNeedsYou";

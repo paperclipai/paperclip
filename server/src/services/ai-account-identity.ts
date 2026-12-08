@@ -1,4 +1,4 @@
-import type { AiConnectionAccountIdentity, AiConnectionMetadata } from "@paperclipai/shared";
+import type { AiConnectionAccountIdentity, AiConnectionMetadata } from "@2kfi/shared";
 import { readUsage } from "./ai-connection-usage.js";
 import { readOpenAiAccountIdentity } from "./openai-account-identity.js";
 

@@ -1,4 +1,4 @@
-import type { ToolCatalogEntry } from "@paperclipai/shared";
+import type { ToolCatalogEntry } from "@2kfi/shared";
 
 export type ActionPermissionSummary = {
   allowedCount: number;

@@ -11,7 +11,7 @@ import {
   instanceUserRoles,
   principalPermissionGrants,
   subscribeDatabaseWork,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   claimBoardOwnership,
   getBoardClaimWarningUrl,

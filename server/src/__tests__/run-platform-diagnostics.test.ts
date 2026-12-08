@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import * as schema from "@paperclipai/db";
-import { detectRunPlatformDiagnostics } from "@paperclipai/shared";
+import * as schema from "@2kfi/db";
+import { detectRunPlatformDiagnostics } from "@2kfi/shared";
 import {
   extractRunPlatformDiagnosticsFromEvent,
   listRunPlatformDiagnostics,

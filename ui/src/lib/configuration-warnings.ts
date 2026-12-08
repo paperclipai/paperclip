@@ -1,4 +1,4 @@
-import type { AgentConfigurationWarning } from "@paperclipai/shared";
+import type { AgentConfigurationWarning } from "@2kfi/shared";
 
 export function configurationWarningMessages(
   result: { configurationWarnings?: AgentConfigurationWarning[] } | null | undefined,

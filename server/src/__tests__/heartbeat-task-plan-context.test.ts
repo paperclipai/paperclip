@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, documents, heartbeatRuns, issueDocuments, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, documents, heartbeatRuns, issueDocuments, issues } from "@2kfi/db";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { documentService } from "../services/documents.js";

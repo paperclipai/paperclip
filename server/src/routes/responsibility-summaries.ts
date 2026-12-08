@@ -1,7 +1,7 @@
 import { dashboardOwner } from "./responsibility-owner.js";
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
-import { listResponsibilitiesQuerySchema } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { listResponsibilitiesQuerySchema } from "@2kfi/shared";
 import { forbidden, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
 import {

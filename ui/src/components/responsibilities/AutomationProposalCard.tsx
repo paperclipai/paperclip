@@ -1,7 +1,7 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Zap } from "lucide-react";
-import type { AcceptedAutomationProposal, AutomationStartKind, ProposeAutomationInteraction } from "@paperclipai/shared";
+import type { AcceptedAutomationProposal, AutomationStartKind, ProposeAutomationInteraction } from "@2kfi/shared";
 import { agentsApi } from "@/api/agents";
 import { automationConversationsApi } from "@/api/automation-conversations";
 import { describeError } from "@/api/errors";

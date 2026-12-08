@@ -1,6 +1,6 @@
 import { and, eq, inArray, ne } from "drizzle-orm";
-import { environments, plugins as pluginsTable, type Db } from "@paperclipai/db";
-import type { AgentConfigurationWarning } from "@paperclipai/shared";
+import { environments, plugins as pluginsTable, type Db } from "@2kfi/db";
+import type { AgentConfigurationWarning } from "@2kfi/shared";
 import { unprocessable } from "../errors.js";
 import { pluginEnvironmentRunnerTaskDriver } from "./plugin-runner-ai-connection.js";
 import { instanceSettingsService } from "./instance-settings.js";

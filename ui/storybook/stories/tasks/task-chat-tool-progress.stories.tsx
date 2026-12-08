@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { ToolCallProgressSnapshot } from "@paperclipai/shared";
+import type { ToolCallProgressSnapshot } from "@2kfi/shared";
 import { TaskChatToolCard } from "@/components/task-chat/TaskChatToolCard";
 import type { TaskChatToolItem } from "@/components/task-chat/task-chat-model";
 

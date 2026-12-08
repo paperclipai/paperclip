@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
-import { chatEndpoints, chatSlackRegistrations, toolConnections, type Db } from "@paperclipai/db";
+import { chatEndpoints, chatSlackRegistrations, toolConnections, type Db } from "@2kfi/db";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 import type { createChatCredentials } from "../credentials.js";

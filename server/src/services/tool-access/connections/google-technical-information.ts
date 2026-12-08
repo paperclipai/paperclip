@@ -9,8 +9,8 @@ import {
   toolConnections,
   toolInvocations,
   type Db,
-} from "@paperclipai/db";
-import { GOOGLE_WORKSPACE_APP_SLUGS, GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { GOOGLE_WORKSPACE_APP_SLUGS, GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from "@2kfi/shared";
 import { toolSourceTemplateKeySql } from "../source-template-key.js";
 import type { IdleDeadlineSnapshot } from "../../idle-deadline-types.js";
 

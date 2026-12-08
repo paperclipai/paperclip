@@ -6,11 +6,11 @@ import request from "supertest";
 import {
   activityLog, agents, chatEndpoints, chatGitHubConfigurations, companies,
   companyMemberships, createDb, instanceUserRoles, principalPermissionGrants, toolApplications, toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   CHAT_PROVIDERS, createChatEndpointSchema, defaultGitHubReviewPolicy,
   updateChatEndpointSchema, type GitHubChatConfiguration,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { githubChatManagementService } from "./chat-github-management.js";
 import { chatChannelRoutes } from "../routes/chat-channels.js";

@@ -1,4 +1,4 @@
-import { googleWorkspaceToolName, googleWorkspaceToolTarget } from "@paperclipai/shared";
+import { googleWorkspaceToolName, googleWorkspaceToolTarget } from "@2kfi/shared";
 import { describe, expect, it, vi } from "vitest";
 import { googleRequestUrl, type GoogleRequest } from "../google-http.js";
 import { googleWorkspaceRestProbeFor, probeGoogleWorkspaceRestService } from "../probe.js";

@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";

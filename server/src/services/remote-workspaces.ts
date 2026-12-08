@@ -8,18 +8,18 @@ import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { crashPoint } from "@paperclipai/shared/crash-points";
+import { crashPoint } from "@2kfi/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { retireFullReusableSandbox } from "./full-reusable-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
   type EnvironmentLease,
-} from "@paperclipai/shared";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+} from "@2kfi/shared";
+import type { AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
@@ -56,7 +56,7 @@ import {
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 
-export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
+export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@2kfi/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
 export { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceWriterById } from "./remote-workspace-unchanged-release.js";

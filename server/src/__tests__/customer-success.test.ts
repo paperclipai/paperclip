@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import * as schema from "@paperclipai/db";
+import * as schema from "@2kfi/db";
 import {
   INSPECTION_AUDIENCE,
   INSPECTION_HEADER,
@@ -17,7 +17,7 @@ import {
   parseInspectionQuery,
   type InspectionQuery,
   type InspectionPermit,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { customerSuccessRunAuthority } from "../services/customer-success-authority.js";
 import {
   readCustomerSuccessResource,

@@ -1,6 +1,6 @@
 import { and, desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { responsibilities, responsibilityMetricReadings, responsibilityMetrics } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { responsibilities, responsibilityMetricReadings, responsibilityMetrics } from "@2kfi/db";
 import {
   RESPONSIBILITY_AUTOMATION_RECENT_DAYS,
   RESPONSIBILITY_METRIC_HISTORY_LIMIT,
@@ -29,7 +29,7 @@ import {
   type ResponsibilityStarterChoice,
   type ResponsibilityWithRollup,
   type SetResponsibilityMetrics,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import { instanceSettingsService } from "./instance-settings.js";

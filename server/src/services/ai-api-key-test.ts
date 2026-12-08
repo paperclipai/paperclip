@@ -1,4 +1,4 @@
-import type { AiProvider } from "@paperclipai/shared";
+import type { AiProvider } from "@2kfi/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { AI_KEY_VERIFICATION_FAILURES, type AiKeyVerificationFailure } from "./ai-api-key-failures.js";

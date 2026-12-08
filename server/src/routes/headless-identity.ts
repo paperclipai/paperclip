@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
-import { agentIdentityPolicySchema, type DeploymentMode } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { agentIdentityPolicySchema, type DeploymentMode } from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import { headlessIdentityService } from "../services/headless-identity.js";
 

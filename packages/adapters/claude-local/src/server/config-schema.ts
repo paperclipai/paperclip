@@ -1,9 +1,9 @@
-import type { AdapterConfigSchema } from "@paperclipai/adapter-utils";
+import type { AdapterConfigSchema } from "@2kfi/adapter-utils";
 import {
   DEFAULT_ACP_ENGINE_MODE,
   DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS,
   DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
-} from "@paperclipai/adapter-utils/acpx-engine/constants";
+} from "@2kfi/adapter-utils/acpx-engine/constants";
 
 const acpVisible = { visibleWhen: { key: "engine", values: ["acp"] } };
 

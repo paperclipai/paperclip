@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const runner = vi.hoisted(() => ({ warn: vi.fn(), start: vi.fn((_home: string, _options?: { onFailure?: (reason: string) => void }) => ({ abort: async () => undefined })) }));
 vi.mock("../middleware/logger.js", () => ({ logger: { warn: runner.warn } }));
 vi.mock("../vendor/paperclip-runner/index.js", () => ({ resolveCodexCommand: vi.fn(), startAntigravityBrowserLogin: runner.start }));
-vi.mock("@paperclipai/adapter-claude-local/server", () => ({ runSetupTokenLogin: vi.fn() }));
-vi.mock("@paperclipai/adapter-codex-local/server", () => ({ runDeviceLogin: vi.fn() }));
+vi.mock("@2kfi/adapter-claude-local/server", () => ({ runSetupTokenLogin: vi.fn() }));
+vi.mock("@2kfi/adapter-codex-local/server", () => ({ runDeviceLogin: vi.fn() }));
 import { startLocalBrowserLogin } from "../services/local-ai-browser-login.js";
 
 afterEach(() => { vi.clearAllMocks(); });

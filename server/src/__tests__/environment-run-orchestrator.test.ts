@@ -1,5 +1,5 @@
 import { RetainedSandboxAbsentError } from "../services/retained-sandbox-absent-error.js";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@2kfi/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import * as remoteWorkspaces from "../services/remote-workspaces.js";
@@ -24,7 +24,7 @@ vi.mock("../services/environment-execution-target.js", () => ({
   resolveEnvironmentExecutionTransport: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
+vi.mock("@2kfi/adapter-utils/execution-target", () => ({
   adapterExecutionTargetToRemoteSpec: mockAdapterExecutionTargetToRemoteSpec,
 }));
 
@@ -73,7 +73,7 @@ import {
   EnvironmentRunError,
 } from "../services/environment-run-orchestrator.ts";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "../services/native-runtime/native-runner-recovery-contract.js";
-import type { Environment, EnvironmentLease, ExecutionWorkspace } from "@paperclipai/shared";
+import type { Environment, EnvironmentLease, ExecutionWorkspace } from "@2kfi/shared";
 import type { RealizedExecutionWorkspace } from "../services/workspace-runtime.ts";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.ts";
 

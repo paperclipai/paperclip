@@ -1,4 +1,4 @@
-import type { SafeChatPublicationPayload } from "@paperclipai/shared";
+import type { SafeChatPublicationPayload } from "@2kfi/shared";
 
 export type SlackSessionStatus =
   "processing" | "active" | "suspended" | "closed";

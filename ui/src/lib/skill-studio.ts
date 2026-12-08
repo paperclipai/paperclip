@@ -10,7 +10,7 @@ import type {
   CompanySkillTestRunTemplate,
   IssueAttachment,
   IssueDocument,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   getIssueOutputs,
   getPromotedOutputAttachmentIds,

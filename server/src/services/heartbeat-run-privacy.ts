@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import { issues, heartbeatRuns } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { issues, heartbeatRuns } from "@2kfi/db";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   canActorReadExecutionWorkspace,

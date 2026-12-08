@@ -1,6 +1,6 @@
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { runAdapterExecutionTargetShellCommand } from "@paperclipai/adapter-utils/execution-target";
-import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import type { AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
+import { runAdapterExecutionTargetShellCommand } from "@2kfi/adapter-utils/execution-target";
+import { shellQuote } from "@2kfi/adapter-utils/ssh";
 
 const program = `
 const fs = require('fs'), path = require('path');

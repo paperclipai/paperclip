@@ -82,7 +82,7 @@ try {
     "pnpm",
     [
       "--filter",
-      "@paperclipai/paperclip-runner",
+      "@2kfi/paperclip-runner",
       "deploy",
       "--prod",
       temporaryRoot,

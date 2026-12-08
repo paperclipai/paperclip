@@ -12,10 +12,10 @@ const cell = runnerMatrix.find(e => e.id === "everyday-workflows.runner-codex.da
 async function fixture(revision = "a".repeat(40)): Promise<UpgradeArtifact> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "upgrade-artifact-"))); roots.push(root);
   const cli = join(root, "node_modules/paperclipai");
-  const server = join(root, "node_modules/@paperclipai/server");
+  const server = join(root, "node_modules/@2kfi/server");
   for (const directory of [cli, server]) await mkdir(join(directory, "dist"), { recursive: true });
   await writeFile(join(cli, "package.json"), JSON.stringify({ name: "paperclipai", version: "1.2.3", type: "module", bin: { paperclipai: "./dist/index.js" } }));
-  await writeFile(join(server, "package.json"), JSON.stringify({ name: "@paperclipai/server", version: "1.2.3", type: "module", exports: { ".": { import: "./dist/index.js" } } }));
+  await writeFile(join(server, "package.json"), JSON.stringify({ name: "@2kfi/server", version: "1.2.3", type: "module", exports: { ".": { import: "./dist/index.js" } } }));
   await writeFile(join(cli, "dist/index.js"), "// public cli");
   await writeFile(join(server, "dist/index.js"), `// public server ${revision}`);
   await writeFile(join(server, "dist/build-info.json"), JSON.stringify({ commit: revision }));

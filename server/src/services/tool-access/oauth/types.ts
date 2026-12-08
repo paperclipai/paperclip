@@ -1,4 +1,4 @@
-import type { ToolConnectionOwnership, ToolConnectionTransport, OAuthEndpointKind } from "@paperclipai/shared";
+import type { ToolConnectionOwnership, ToolConnectionTransport, OAuthEndpointKind } from "@2kfi/shared";
 
 export type OAuthProviderEndpoints = {
   provider: string;

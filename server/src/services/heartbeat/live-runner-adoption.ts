@@ -1,4 +1,4 @@
-import type { heartbeatRuns } from "@paperclipai/db";
+import type { heartbeatRuns } from "@2kfi/db";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 
 /**

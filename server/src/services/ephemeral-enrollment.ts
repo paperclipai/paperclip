@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { companySkillRepositorySnapshots, type Db } from "@paperclipai/db";
+import { companySkillRepositorySnapshots, type Db } from "@2kfi/db";
 import { readBuildCommit } from "../build-commit.js";
 import { loadConfig } from "../config.js";
 import { conflict, unauthorized } from "../errors.js";

@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { RoutineRun } from "@paperclipai/shared";
+import type { RoutineRun } from "@2kfi/shared";
 import { useAccountIdentity } from "@/api/companies-query";
 import { recordStartedRoutineRunTask } from "@/lib/recent-tasks";
 

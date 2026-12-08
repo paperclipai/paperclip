@@ -35,7 +35,7 @@ import {
   chatConversations,
   issues,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { setCloudRuntimeConfigSnapshot } from "../services/cloud-runtime-config-snapshot.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import {

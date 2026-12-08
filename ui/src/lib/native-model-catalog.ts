@@ -1,4 +1,4 @@
-import { aiConnectionBindingSchema, antigravityModelChoice, type Agent } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, antigravityModelChoice, type Agent } from "@2kfi/shared";
 import { COPILOT_MODEL_DISCOVERY_QUERY_OPTIONS, copilotTaskModelCatalogOptions } from "./copilot-task-model-catalog";
 
 /** These ACP catalogs resolve the selected account rather than a generic list. */

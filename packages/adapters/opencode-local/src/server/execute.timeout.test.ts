@@ -2,14 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
-import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+import type { AdapterExecutionContext } from "@2kfi/adapter-utils";
+import type { RunProcessResult } from "@2kfi/adapter-utils/server-utils";
 
 const mocks = vi.hoisted(() => ({
   process: vi.fn(), restore: vi.fn(), stop: vi.fn(),
 }));
-vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@paperclipai/adapter-utils/execution-target")>(),
+vi.mock("@2kfi/adapter-utils/execution-target", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@2kfi/adapter-utils/execution-target")>(),
   ensureAdapterExecutionTargetRuntimeCommandInstalled: vi.fn(),
   ensureAdapterExecutionTargetCommandResolvable: vi.fn(),
   prepareAdapterExecutionTargetRuntime: vi.fn(async () => ({
@@ -21,7 +21,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) =>
   runAdapterExecutionTargetProcess: mocks.process,
 }));
 import { execute } from "./execute.js";
-import { prepareAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
+import { prepareAdapterExecutionTargetRuntime } from "@2kfi/adapter-utils/execution-target";
 
 const rawOutput = "private-output-canary";
 const rawError = "<html>504 Gateway Time-out private-provider-token-canary</html>";
@@ -97,7 +97,7 @@ describe("OpenCode timeout reporting", () => {
   });
 
   it("runs the sandbox CLI through the actual process seam with session dispatch and incremental output", async () => {
-    const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>("@paperclipai/adapter-utils/execution-target");
+    const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/execution-target")>("@2kfi/adapter-utils/execution-target");
     mocks.process.mockImplementation(actual.runAdapterExecutionTargetProcess);
     const logs = vi.fn(async () => {});
     const runner = {
@@ -131,7 +131,7 @@ describe("OpenCode timeout reporting", () => {
   });
 
   it("retains real local deadline and termination behavior without claiming provider origin", async () => {
-    const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>("@paperclipai/adapter-utils/execution-target");
+    const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/execution-target")>("@2kfi/adapter-utils/execution-target");
     mocks.process.mockImplementation(actual.runAdapterExecutionTargetProcess);
     const command = path.join(dir, "fixture-opencode");
     await fs.writeFile(command, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n", { mode: 0o755 });

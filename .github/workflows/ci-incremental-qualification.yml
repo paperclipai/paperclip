@@ -56,9 +56,9 @@ jobs:
           const lanes = JSON.parse(readFileSync('.github/ci-task-matrix.json', 'utf8'));
           const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
           for (const [file, project, related] of [
-            ['ui/src/pages/Auth.tsx', '@paperclipai/ui', 'ui/src/pages/Auth.test.tsx'],
-            ['server/src/middleware/auth.ts', '@paperclipai/server', 'server/src/__tests__/agent-auth-middleware.test.ts'],
-            ['server/src/storage/config.test.ts', '@paperclipai/server', 'server/src/storage/config.test.ts'],
+            ['ui/src/pages/Auth.tsx', '@2kfi/ui', 'ui/src/pages/Auth.test.tsx'],
+            ['server/src/middleware/auth.ts', '@2kfi/server', 'server/src/__tests__/agent-auth-middleware.test.ts'],
+            ['server/src/storage/config.test.ts', '@2kfi/server', 'server/src/storage/config.test.ts'],
           ]) {
             const selected = await createTestSelection(planTasks({ config, lanes, paths: [file, "doc/DEVELOPING.md", "doc/plans/2026-10-30-ci-proof.md"] }), head);
             const graph = selected.graphs.find(graph => graph.project === project);

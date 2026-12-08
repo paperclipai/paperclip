@@ -9,7 +9,7 @@
 // key routes the worker; it confers no command authority. A caller cannot pass a
 // command, so the sandbox pseudo-terminal never runs an arbitrary process.
 
-import { adapterLoginCommandKey, isAdapterLoginCommandKey, type AdapterLoginCommandKey } from "@paperclipai/shared";
+import { adapterLoginCommandKey, isAdapterLoginCommandKey, type AdapterLoginCommandKey } from "@2kfi/shared";
 
 /**
  * The closed set of login command identities. The host resolves the key from the

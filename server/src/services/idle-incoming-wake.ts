@@ -12,7 +12,7 @@ import {
   connectionGrants,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   IdleIncomingWakeCapability,
   VerifiedIdleCapabilities,

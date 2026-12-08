@@ -1,5 +1,5 @@
 import { and, desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   authUsers,
@@ -7,7 +7,7 @@ import {
   responsibilities,
   responsibilityAreas,
   responsibilityMetricReadings,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   RESPONSIBILITY_BAR_ORIGIN_KIND,
   RESPONSIBILITY_BAR_TEMPLATES,
@@ -23,7 +23,7 @@ import {
   type ProposeResponsibilityBarPayload,
   type ResponsibilityBarMetric,
   type ResponsibilityMetricDisplay,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { activeMetricRows } from "./responsibility-metric-store.js";
 
 /**

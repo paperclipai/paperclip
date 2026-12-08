@@ -5,7 +5,7 @@ import {
   activityLog, agents, companies, companySkills, companySkillVersions, companySkillTestRuns,
   completionContracts, createDb, documents, heartbeatRuns, issueDocuments, issues,
   nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "./status-arbiter.js";

@@ -1,5 +1,5 @@
 import { Router, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { z } from "zod";
 import { validate } from "../middleware/validate.js";
 import { workloadIdentityService } from "../services/workload-identity.js";

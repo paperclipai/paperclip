@@ -1,9 +1,9 @@
 import { and, eq, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, type Db } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRuns, type Db } from "@2kfi/db";
 import {
   readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { persistActivity } from "./activity-log.js";

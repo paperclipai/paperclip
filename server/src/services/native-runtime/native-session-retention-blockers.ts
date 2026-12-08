@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 const SESSION_RETENTION_BLOCKERS_SQL = `
 with input as (

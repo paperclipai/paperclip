@@ -4,7 +4,7 @@ import {
   issueComments,
   issues,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { canonicalIssueActivityLogFilter } from "./issue-participation-candidates.js";
 import { parseSqlTimestamp } from "./issue-comment-stats.js";
 

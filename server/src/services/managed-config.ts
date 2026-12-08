@@ -48,7 +48,7 @@ import {
   INSTANCE_FEATURE_CATALOG,
   instanceExperimentalSettingsSchema,
   type ManagedExperimentalFeatureKey,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 export type ManagedConfigEnv = Record<string, string | undefined>;
 

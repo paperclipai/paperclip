@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { describe, expect, it, vi } from "vitest";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 

@@ -6,7 +6,7 @@ import {
   type ResponsibilityRollup,
   type ResponsibilityStatusReportState,
   type ResponsibilityStatusReportStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Loader2, MessageSquare } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";

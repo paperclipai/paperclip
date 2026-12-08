@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
-import { databaseClientOptionsFromEnv, type DatabaseClientOptions } from "@paperclipai/db";
+import { databaseClientOptionsFromEnv, type DatabaseClientOptions } from "@2kfi/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { sortIssues } from "./issue-sort";
 
 const issue = (id: string, updatedAt: string) => ({ id, updatedAt: new Date(updatedAt) }) as Issue;

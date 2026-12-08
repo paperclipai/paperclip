@@ -4,8 +4,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns,
   issueRecoveryActions, issues,
-} from "@paperclipai/db";
-import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+} from "@2kfi/db";
+import { subscribeDatabaseWork } from "@2kfi/db/work-signals";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../services/environment-lease-controller.js";

@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import {
   completeTerminatedRemoteNativeSessionCleanupForTask,
   nativeSessionCleanupBlock,

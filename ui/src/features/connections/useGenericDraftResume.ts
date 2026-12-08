@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef } from "react";
-import type { ConnectionGrantKind, ToolConnection } from "@paperclipai/shared";
+import type { ConnectionGrantKind, ToolConnection } from "@2kfi/shared";
 import {
   resolveGenericDraftResumeId,
   type GenericDraftResumeState,

@@ -6,10 +6,10 @@ import { HttpError } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@paperclipai/db";
+import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@2kfi/db";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { resolveChatQuestionFormOpen, type ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
-import type { IssueThreadInteraction } from "@paperclipai/shared";
+import type { IssueThreadInteraction } from "@2kfi/shared";
 import { chatInteractionForm } from "../../chat-interaction-forms.js";
 import { SlackCloudReceiptError } from "./cloud-event.js";
 import { slackFormSetupRecord, parseSlackFormBinding, parseSlackFormPublicEnrollment, projectSlackIssuedFormGrant,

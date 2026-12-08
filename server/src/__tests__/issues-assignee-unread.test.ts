@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { activityLog, agents, authUsers, issues } from "@paperclipai/db";
+import { activityLog, agents, authUsers, issues } from "@2kfi/db";
 import { issueRoutes } from "../routes/issues.js";
 import { deriveIssueUserContext, issueService } from "../services/issues.js";
 import { describeEmbeddedPostgres, resetCompanyIssueFixtures, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";

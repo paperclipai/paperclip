@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, budgetPolicies, issueComments, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, budgetPolicies, issueComments, issues, type Db } from "@2kfi/db";
 import { isAntigravityAgent } from "./antigravity-swarm-refusal.js";
 import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";

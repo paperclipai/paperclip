@@ -8,7 +8,7 @@ import {
   type Agent,
   type ResponsibilityStatusReportsOverview,
   type ResponsibilityStatusReportStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { ChevronDown, Clock, Plus, UserRound } from "lucide-react";
 import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";

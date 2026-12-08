@@ -1,11 +1,11 @@
-import { agents, plugins, type Db } from "@paperclipai/db";
+import { agents, plugins, type Db } from "@2kfi/db";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { conflict } from "../errors.js";
 import type {
   EnvironmentProbeResult,
   PluginEnvironmentConfig,
   PluginEnvironmentDriverDeclaration,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   PluginEnvironmentExecuteParams,
   PluginEnvironmentExecuteResult,
@@ -21,10 +21,10 @@ import type {
   PluginEnvironmentLease,
   PluginEnvironmentRealizeWorkspaceParams,
   PluginEnvironmentRealizeWorkspaceResult,
-} from "@paperclipai/plugin-sdk";
+} from "@2kfi/plugin-sdk";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
+import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@2kfi/shared";
 import {
   collectSecretRefPaths,
   parseSecretRefBindingObject,

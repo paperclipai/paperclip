@@ -1,4 +1,4 @@
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { and, eq, sql } from "drizzle-orm";
 
 export async function readNativeStopExecutionEvidence(db: Db, companyId: string, runId: string) {

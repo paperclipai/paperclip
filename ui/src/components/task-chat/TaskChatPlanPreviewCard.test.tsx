@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { IssueDocument } from "@paperclipai/shared";
+import type { IssueDocument } from "@2kfi/shared";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 
 const state = vi.hoisted(() => ({ artifactsV1: true, coordinator: false }));

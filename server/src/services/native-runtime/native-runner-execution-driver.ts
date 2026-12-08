@@ -1,14 +1,14 @@
 import { markReattachAuthenticated } from "../heartbeat/run-admission.js";
 import { existsSync } from "node:fs";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { resolvePaperclipRunnerTransport, type PaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
+import type { AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
+import { resolvePaperclipRunnerTransport, type PaperclipRunnerTransport } from "@2kfi/adapter-utils/runner-connectivity";
 import type { RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { nativeRunnerCheckpointRegistration } from "./native-runner-checkpoint.js";
-import { readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@paperclipai/plugin-sdk";
+import { readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@2kfi/plugin-sdk";
 
 export class NativeRunnerIngressAcquisitionError extends Error {
   constructor(readonly failure: PluginEnvironmentRunnerIngressFailure) {

@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { meterDatabaseStatements, type MeteredStatement } from "./database-statement-meter.js";
 
 export type StatementShape = { shape: string; count: number; callers: string[] };

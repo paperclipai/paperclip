@@ -118,7 +118,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import type { Request as ExpressRequest, RequestHandler } from "express";
-import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
+import { warnIfUnsupportedNodeVersion } from "@2kfi/shared/node-version";
 import { and, eq } from "drizzle-orm";
 import {
   createDb,
@@ -138,7 +138,7 @@ import {
   closeCheckpointDb,
   closeFileStorageDb,
   closeDedicatedDbConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
 import { serverDatabaseClientOptions } from "./services/controller-process-identity.js";

@@ -10,15 +10,15 @@ import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace
 import { logger } from "../../middleware/logger.js";
 import fs from "node:fs/promises";
 import { and, desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { pluginWorkspaceParamsSchema } from "@paperclipai/plugin-sdk";
+import type { Db } from "@2kfi/db";
+import { pluginWorkspaceParamsSchema } from "@2kfi/plugin-sdk";
 import {
   executionWorkspaces,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
   workspaceOperations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { workspaceOperationService } from "../workspace-operations.js";
 import { inspectManagedGitWorktreeBranch } from "../workspace-runtime.js";
 import { environmentService } from "../environments.js";

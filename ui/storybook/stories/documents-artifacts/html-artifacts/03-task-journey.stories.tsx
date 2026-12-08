@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, waitFor, within } from "storybook/test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { IssueAttachment } from "@paperclipai/shared";
+import type { IssueAttachment } from "@2kfi/shared";
 import { Routes, Route } from "@/lib/router";
 import { Layout } from "@/components/Layout";
 import { TaskChatBubble } from "@/components/task-chat/TaskChatBubble";

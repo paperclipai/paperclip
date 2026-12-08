@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link2 } from "lucide-react";
-import { hidesCompanySection } from "@paperclipai/shared";
+import { hidesCompanySection } from "@2kfi/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { fastResponsesApi } from "../api/fast-responses";

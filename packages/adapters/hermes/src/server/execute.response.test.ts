@@ -9,8 +9,8 @@ const HERMES_STDOUT = [
   "session_id: 20261103_120000_abcdef",
 ].join("\n");
 
-vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@paperclipai/adapter-utils/server-utils")>();
+vi.mock("@2kfi/adapter-utils/server-utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@2kfi/adapter-utils/server-utils")>();
   return {
     ...actual,
     runChildProcess: vi.fn(async () => ({

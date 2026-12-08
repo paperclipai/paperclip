@@ -45,7 +45,7 @@ import {
   nativeProviderArtifacts,
   nativeProviderArtifactReferences,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { StorageService } from "../../storage/types.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import {

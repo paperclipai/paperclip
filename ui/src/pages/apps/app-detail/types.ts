@@ -6,7 +6,7 @@ import type {
   ToolConnectionLifecycleEvent,
   ToolCatalogEntry,
   ToolConnection,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 export type AccessDraft = { mode: "all" | "specific"; agentIds: Set<string> };
 

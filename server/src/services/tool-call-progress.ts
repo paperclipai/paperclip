@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, gte, isNotNull, isNull } from "drizzle-orm";
-import { toolInvocations, type Db } from "@paperclipai/db";
+import { toolInvocations, type Db } from "@2kfi/db";
 import {
   normalizeToolCallProgress,
   type LiveEventType,
   type ToolCallProgress,
   type ToolCallProgressSnapshot,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 import { assignedToolName } from "./native-runtime/assigned-mcp-tools.js";

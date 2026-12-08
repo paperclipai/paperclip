@@ -2,7 +2,7 @@ import {appendFile} from "node:fs/promises";
 import {performance} from "node:perf_hooks";
 import {eq,sql} from "drizzle-orm";
 import {afterEach,beforeAll,beforeEach,describe,expect,it} from "vitest";
-import {applyPendingMigrations,createDb,instanceSettings,type Db} from "@paperclipai/db";
+import {applyPendingMigrations,createDb,instanceSettings,type Db} from "@2kfi/db";
 import {resolveExternalTestDatabaseUrl} from "../../lib/dedicated-test-database-url.js";
 import {externalBotEnabled} from "../../services/external-bot-authority.js";
 import {instanceSettingsService} from "../../services/instance-settings.js";

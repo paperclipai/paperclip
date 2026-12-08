@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ExternalLink } from "lucide-react";
-import { COMPOSIO_SIGN_IN_LINK_MISSING, type ComposioAppSetupInput, type ComposioAppSetupResult, type ToolConnection } from "@paperclipai/shared";
+import { COMPOSIO_SIGN_IN_LINK_MISSING, type ComposioAppSetupInput, type ComposioAppSetupResult, type ToolConnection } from "@2kfi/shared";
 import { toolsApi } from "@/api/tools";
 import { useAccountIdentity } from "@/api/companies-query";
 import { queryKeys } from "@/lib/queryKeys";

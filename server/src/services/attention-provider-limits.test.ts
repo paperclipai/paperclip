@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 import { groupProviderLimits, providerLimitForHold } from "./attention-provider-limits.js";
 
 const run = { runId: "run-1", taskId: "task-1", agentId: "agent-1", agentName: "Editor", account: "account-1" };

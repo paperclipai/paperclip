@@ -1,5 +1,5 @@
 import {z} from "zod";
-import type {Db} from "@paperclipai/db";
+import type {Db} from "@2kfi/db";
 import {getCloudRuntimeIdentity} from "../cloud-runtime-identity.js";
 import {paperclipCloudConnectorConfigFromEnv} from "../paperclip-cloud-connector.js";
 import {readIdleMcpClientMirror} from "./idle-client-mirror.js";

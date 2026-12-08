@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
-import { NATIVE_FINALIZATION_SCHEMA, type NativeFinalizationResult } from "@paperclipai/shared";
+import { heartbeatRuns, nativeRunResults, type Db } from "@2kfi/db";
+import { NATIVE_FINALIZATION_SCHEMA, type NativeFinalizationResult } from "@2kfi/shared";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
 import { readAcceptedRunUsageCheckpoint } from "../usage-receipts.js";
 import type { NativePostResultFailureDiagnostic } from "./native-post-result-failure.js";

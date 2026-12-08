@@ -4,13 +4,13 @@ import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../../services/delivery-
 import { aiConnectionService } from "../../services/ai-connections.js";
 import { fastResponseService } from "../../services/fast-responses.js";
 import { fastResponseReceipt } from "../../services/fast-response-provider.js";
-import { fastResponseRequests } from "@paperclipai/db";
+import { fastResponseRequests } from "@2kfi/db";
 import { initializeRunIdentity } from "../../services/run-identity.js";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, agentWakeupRequests, activityLog, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issues, executionWorkspaces, projects, toolConnections } from "@paperclipai/db";
+import { agents, agentWakeupRequests, activityLog, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issues, executionWorkspaces, projects, toolConnections } from "@2kfi/db";
 import type { Message } from "chat";
 import { type ChatChannelService } from "../../services/chat-channels.js";
 import type { ChatSdkMessageTrigger } from "../../services/chat-sdk-runtime.js";
@@ -265,7 +265,7 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
   });
 
   it.each(["cancelled", "paused", "blocked", "closed-workspace"] as const)("does not bypass %s task guards from the Slack Board composer or its outbox", async (guard) => {
-    const { issueTreeHolds, issueRelations, executionWorkspaces, projects } = await import("@paperclipai/db");
+    const { issueTreeHolds, issueRelations, executionWorkspaces, projects } = await import("@2kfi/db");
     const fixture = await seedCompany();
     const { callbacks, endpoint, service, wakeup, runtime } = await configuredSlackEndpoint(fixture);
     const channel = makeThread({ channelId: "CGUARD", id: "slack:CGUARD:8100.1", name: "guard" });

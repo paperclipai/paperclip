@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { activityLog, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@2kfi/db";
 import { afterEach, beforeAll, expect, it } from "vitest";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";

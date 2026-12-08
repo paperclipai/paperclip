@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { activityLog, issues } from "@paperclipai/db";
+import { activityLog, issues } from "@2kfi/db";
 import type { AuthorizationActor } from "./authorization.js";
 
 const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation"];

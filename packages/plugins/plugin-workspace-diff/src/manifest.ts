@@ -1,4 +1,4 @@
-import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+import type { PaperclipPluginManifestV1 } from "@2kfi/plugin-sdk";
 
 const PLUGIN_ID = "paperclip.workspace-diff";
 const CHANGES_TAB_SLOT_ID = "workspace-changes-tab";

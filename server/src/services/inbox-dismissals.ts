@@ -1,7 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { inboxDismissals } from "@paperclipai/db";
-import type { InboxDismissalKind } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { inboxDismissals } from "@2kfi/db";
+import type { InboxDismissalKind } from "@2kfi/shared";
 
 export function inboxDismissalService(db: Db) {
   async function upsert(

@@ -19,17 +19,17 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   chatActions,
   chatEndpointResources,
   chatExternalPrincipals,
   chatIdentityLinks,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   ChatProvider,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   conflict,

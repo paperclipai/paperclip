@@ -77,7 +77,7 @@ async function fixture(t, { expectedContent = executable, archive = tarGz(), bas
   const provision = () => provisioner.provisionAntigravityRuntime({
     ...options,
     home,
-    moduleUrl: "file:///consumer/node_modules/@paperclipai/paperclip-runner/dist/cli/provision-antigravity.cjs",
+    moduleUrl: "file:///consumer/node_modules/@2kfi/paperclip-runner/dist/cli/provision-antigravity.cjs",
   });
   return { root, destination, options, api, provision, distribution: await api.antigravityDistribution(platform, architecture) };
 }

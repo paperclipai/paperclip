@@ -1,4 +1,4 @@
-import type { toolPolicies } from "@paperclipai/db";
+import type { toolPolicies } from "@2kfi/db";
 
 type PolicyValues = Pick<typeof toolPolicies.$inferInsert, "name" | "policyType" | "priority" | "selectors" | "conditions" | "config">;
 

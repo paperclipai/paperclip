@@ -6,7 +6,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Writable } from "node:stream";
 import { and, asc, eq, gt, sql } from "drizzle-orm";
-import { companySkillRepositorySnapshots as snapshots, type Db, type SkillPackageStorageReceipt } from "@paperclipai/db";
+import { companySkillRepositorySnapshots as snapshots, type Db, type SkillPackageStorageReceipt } from "@2kfi/db";
 import type { StorageService } from "../storage/index.js";
 import { boundedHashStream } from "./skill-package-files.js";
 import { skillPackageStore } from "./skill-package-store.js";

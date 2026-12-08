@@ -16,7 +16,7 @@ output. Each workload and fault scenario, with its command and oracle, is in
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm --filter @paperclipai/paperclip-runner run build:runner-binaries   # native runner (debug)
+pnpm --filter @2kfi/paperclip-runner run build:runner-binaries   # native runner (debug)
 set -a; source ~/.secrets; set +a                                   # provider keys, process env only
 node cli/node_modules/tsx/dist/cli.mjs tests/restart-chaos/main.ts --env local \
   --adapters codex,claude,opencode --concurrency 4 --tasks 8 --faults K1,K2,K4 --seed 42
@@ -648,7 +648,7 @@ and grades only (no server logs).
    it, the ownable kind ids it affects and the invariants at risk.
 2. Call `crashPoint("<name>")` at the gap: after the first durable write (or
    outside effect) returns and before the next one starts. Server code imports
-   `crashPoint` from `@paperclipai/shared/crash-points`. Controller code in
+   `crashPoint` from `@2kfi/shared/crash-points`. Controller code in
    `packages/paperclip-runner` uses `src/crash-point.ts` (add the name to its
    union too). Do not put a point inside a transaction; the gap is between
    commits.

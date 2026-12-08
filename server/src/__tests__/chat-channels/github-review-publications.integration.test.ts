@@ -10,7 +10,7 @@ import {
   issueComments,
   issues,
   toolPolicies,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   const candidate = process.env.PAPERCLIP_TELEGRAM_STOP_ADAPTER_MODULE;
@@ -97,7 +97,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       const injected = await skill("injected");
       const foreign = await skill("foreign", other.companyId);
       // Use the production link format, including the slash picker identity.
-      const { buildSkillMentionHref } = await import("@paperclipai/shared");
+      const { buildSkillMentionHref } = await import("@2kfi/shared");
       const ref = (s: typeof common) => `[/skill](${buildSkillMentionHref(s.id, s.slug)})`;
       const saved = await f.management.configuration(f.endpoint.id, "owner-user");
       await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision, configuration: {

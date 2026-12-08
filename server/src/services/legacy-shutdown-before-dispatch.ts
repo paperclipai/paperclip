@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;

@@ -1,1 +1,1 @@
-export { formatStdoutEvent } from "@paperclipai/hermes-paperclip-adapter/gateway/cli";
+export { formatStdoutEvent } from "@2kfi/hermes-paperclip-adapter/gateway/cli";

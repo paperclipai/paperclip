@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { onNativeSessionCleanupQuarantined, onNativeSessionCleanupSettled } from "../../vendor/paperclip-runner/index.js";

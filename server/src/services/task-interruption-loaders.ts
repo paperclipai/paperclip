@@ -9,9 +9,9 @@ import {
   nativeRunFinalizations,
   statusDecisions,
   type Db,
-} from "@paperclipai/db";
-import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
-import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
+} from "@2kfi/db";
+import { EXECUTION_RECONCILIATION_CAUSES } from "@2kfi/shared";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@2kfi/adapter-claude-local";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";

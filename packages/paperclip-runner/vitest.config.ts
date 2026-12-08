@@ -31,7 +31,7 @@ function resolveRunnerCiMaxWorkers() {
 export default defineConfig({
   resolve: {
     alias: [
-      { find: "@paperclipai/paperclip-runner/react", replacement: resolve(packageRoot, "src/react/index.ts") },
+      { find: "@2kfi/paperclip-runner/react", replacement: resolve(packageRoot, "src/react/index.ts") },
       { find: "@paperclip-runner-local/capability", replacement: resolve(packageRoot, "src/scenarios/index.ts") },
     ],
   },

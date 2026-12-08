@@ -1,4 +1,4 @@
-import { instanceSettings, plugins, type Db } from "@paperclipai/db";
+import { instanceSettings, plugins, type Db } from "@2kfi/db";
 import { eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import { adapterSettingsService, readLegacyAdapterSettings } from "./adapter-settings.js";
@@ -8,7 +8,7 @@ import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.
 import { cloudConfigurationDigest, externalRegistrationEvidenceSchema, inspectLegacyExternalRegistrations } from "./cloud-configuration-evidence.js";
 import { cloudPackageEvidenceSchema, inspectCloudPackages, qualificationBlockerSchema } from "./cloud-package-qualification.js";
 import type { ResolvedBundledPlugin } from "./bundled-plugins.js";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PaperclipPluginManifestV1 } from "@2kfi/shared";
 
 const RECEIPT_KEY = "cloud-configuration-migration:v1";
 const CONFIGURATION_KEYS = ["adapter-settings:v1", "cloud-runtime-config:v1"];

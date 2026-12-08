@@ -4,9 +4,9 @@ import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignme
 import { deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolPolicy } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@2kfi/db";
+import type { ToolPolicy } from "@2kfi/shared";
 import { defaultConnectionProfileBindingTargets } from "../connection-access-boundary.js";
 
 function asRecord(value: unknown): Record<string, unknown> {

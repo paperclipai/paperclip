@@ -9,7 +9,7 @@ import {
   toolInvocations,
   toolActionDeliveries,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { assertHumanToolReviewResolution } from "./issue-thread-interaction-resolution.js";
 import { emitConnectionInvoked } from "./connector-telemetry.js";

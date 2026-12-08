@@ -15,8 +15,8 @@ import {
   responsibilityLinks,
   responsibilityMetricReadings,
   responsibilityMetrics,
-} from "@paperclipai/db";
-import { RESPONSIBILITY_METRIC_HISTORY_LIMIT } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { RESPONSIBILITY_METRIC_HISTORY_LIMIT } from "@2kfi/shared";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityBarRoutes } from "../routes/responsibility-bars.js";
 import { responsibilityMetricRoutes } from "../routes/responsibility-metrics.js";

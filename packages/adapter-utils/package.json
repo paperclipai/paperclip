@@ -1,5 +1,5 @@
 {
-  "name": "@paperclipai/adapter-utils",
+  "name": "@2kfi/adapter-utils",
   "version": "0.3.1",
   "license": "MIT",
   "homepage": "https://github.com/paperclipai/paperclip",
@@ -43,7 +43,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@paperclipai/shared": "workspace:*",
+    "@2kfi/shared": "workspace:*",
     "acpx": "0.22.0",
     "picocolors": "^1.1.1",
     "smol-toml": "^1.9.1"

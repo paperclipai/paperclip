@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { agentsApi } from "@/api/agents";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { queryKeys } from "@/lib/queryKeys";

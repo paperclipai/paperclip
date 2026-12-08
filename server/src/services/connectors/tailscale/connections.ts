@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gt, isNull } from "drizzle-orm";
-import { tailscaleConnections, type Db } from "@paperclipai/db";
+import { tailscaleConnections, type Db } from "@2kfi/db";
 import { badRequest, notFound, unprocessable } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { secretService } from "../../secrets.js";

@@ -14,7 +14,7 @@
  * database, asserting response parity and capturing EXPLAIN (ANALYZE, BUFFERS),
  * statement counts, and serial DB round-trip waves.
  *
- *   pnpm --filter @paperclipai/server exec tsx scripts/benchmark-live-runs.ts --baseline-ref=origin/master
+ *   pnpm --filter @2kfi/server exec tsx scripts/benchmark-live-runs.ts --baseline-ref=origin/master
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

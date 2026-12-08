@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolRuntimeMetricCounters } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { toolRuntimeMetricCounters } from "@2kfi/db";
 
 export const TOOL_RUNTIME_AUDIT_WRITE_FAILURE_METRIC = "audit_write_failed";
 

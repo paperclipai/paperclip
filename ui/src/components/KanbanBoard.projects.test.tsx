@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { KanbanBoard } from "./KanbanBoard";
 
 vi.mock("@/lib/router", () => ({

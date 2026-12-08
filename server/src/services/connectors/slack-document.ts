@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { chatActions, type Db } from "@paperclipai/db";
+import { chatActions, type Db } from "@2kfi/db";
 import { forbidden } from "../../errors.js";
 import type { SlackTaskAuthority } from "./slack-authority.js";
 import {

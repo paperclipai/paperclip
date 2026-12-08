@@ -7,7 +7,7 @@
  * that the complete service result and the complete positional SQL rows are
  * equal before timing anything.
  *
- *   pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-comment-wake-check.ts --baseline-ref=<commit>
+ *   pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-comment-wake-check.ts --baseline-ref=<commit>
  *
  * Options: --fixture=<name> (repeatable), --samples=<n>.
  */

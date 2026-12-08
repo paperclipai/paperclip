@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, pluginWebhookDeliveries, plugins } from "@paperclipai/db";
+import { createDb, pluginWebhookDeliveries, plugins } from "@2kfi/db";
 import { pluginRoutes, pluginWebhookJsonbValue } from "../routes/plugins.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -51,7 +51,7 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
     await db.insert(plugins).values({
       id,
       pluginKey: key,
-      packageName: `@paperclipai/${key}`,
+      packageName: `@2kfi/${key}`,
       version: "0.0.1",
       apiVersion: 1,
       categories: ["connector"],

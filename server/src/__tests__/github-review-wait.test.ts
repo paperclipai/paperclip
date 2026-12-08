@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, chatActions, chatConversations, chatEndpointResources, chatEndpoints, chatGitHubReviews,
   chatMessageLinks, companies, createDb, heartbeatRuns, issueComments, runIdentityContexts, toolApplications,
-  toolConnections, type Db } from "@paperclipai/db";
+  toolConnections, type Db } from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureReviewWaitQueries, seedGitHubReviewWait, setGitHubReviewAssessment,
   type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";

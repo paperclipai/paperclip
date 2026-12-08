@@ -11,7 +11,7 @@
  * flips the default view in the UI.
  *
  * Run from the repo root (resolves server deps via the server package):
- *   pnpm --filter @paperclipai/server exec tsx ../scripts/count-needs-you-views.ts
+ *   pnpm --filter @2kfi/server exec tsx ../scripts/count-needs-you-views.ts
  *
  * Read-condition note: the feed is listed with no actor, i.e. full board read
  * visibility, which matches the board operator the Needs You page runs as.

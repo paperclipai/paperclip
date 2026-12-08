@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { verifyDocumentAnchorSelector } from "@paperclipai/shared";
+import { verifyDocumentAnchorSelector } from "@2kfi/shared";
 import {
   buildAnchorFromContainerSelection,
   getContainerTextOffset,

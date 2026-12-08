@@ -13,7 +13,7 @@ import {
   GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS,
   GOOGLE_WORKSPACE_SUBMITTED_SCOPES,
   SLACK_MANAGER_SCOPES,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";

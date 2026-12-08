@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb } from "@paperclipai/db";
-import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
+import { createDb } from "@2kfi/db";
+import { sha256HexOfBytes } from "@2kfi/shared/portability-hash";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

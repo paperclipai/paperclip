@@ -1,11 +1,11 @@
 import { isAgentAwaitingSetup, requestAgentLifecycleRecheckInTransaction } from "../modules/agent-lifecycle/index.js";
-import { agents, companies } from "@paperclipai/db";
+import { agents, companies } from "@2kfi/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
 import { and, eq, isNull, lte, asc, inArray, notInArray, or, sql } from "drizzle-orm";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
-import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, type Db } from "@paperclipai/db";
+import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, type Db } from "@2kfi/db";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";

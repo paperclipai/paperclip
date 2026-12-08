@@ -3,7 +3,7 @@ import {
   CONNECTION_INTENT_AGENT_GUIDANCE,
   connectionRequestInputSchema,
   connectionsSearchInputSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 interface RuntimeConnectionOptions {
   retryProviderChoice?: boolean;

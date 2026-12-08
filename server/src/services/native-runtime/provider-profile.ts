@@ -1,5 +1,5 @@
 import { resolveGrokDisableWebSearch } from "../../vendor/paperclip-runner/index.js";
-import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
+import { agentHarnessType, normalizeClaudeRunnerOptions } from "@2kfi/shared";
 import { resolveClaudeEffort, resolveGrokEffort, resolveQualifiedAcpxProfile } from "../../vendor/paperclip-runner/index.js";
 import {
   isPaperclipRunnerProvider,
@@ -9,13 +9,13 @@ import {
   resolvePaperclipRunnerCursorMode,
   resolvePaperclipRunnerPiThinkingLevel,
   type PaperclipRunnerProvider,
-} from "@paperclipai/adapter-utils";
+} from "@2kfi/adapter-utils";
 import {
   codexCliVersionAtLeast,
   codexLocalReasoningEffortsForModel,
   isCodexLocalKnownModel,
   minimumCodexCliVersionForModel,
-} from "@paperclipai/adapter-codex-local";
+} from "@2kfi/adapter-codex-local";
 import {
   AGENTCORE_QUALIFIED_MODEL,
   CLAUDE_MANAGED_QUALIFIED_MODEL,
@@ -27,7 +27,7 @@ import {
   claudeCliVersionAtLeast,
   claudeCodeVersionForAgentSdk,
   minimumClaudeCliVersionForModel,
-} from "@paperclipai/adapter-claude-local/server";
+} from "@2kfi/adapter-claude-local/server";
 import { parseNativeCursorCloudConfig, type NativeCursorCloudConfig } from "../../vendor/paperclip-runner/index.js";
 
 export const QUALIFIED_OPENCODE_RUNNER_VERSION = "1.18.34" as const;

@@ -1,6 +1,6 @@
 import { createPublicKey, verify } from "node:crypto";
 import { Router, type Request as ExpressRequest, type Response as ExpressResponse } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   canonicalJson,
   inspectionReadPath,
@@ -13,7 +13,7 @@ import {
   INSPECTION_HEADER,
   type InspectionPermit,
   type InspectionQuery,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type { StorageService } from "../storage/types.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
 import { customerSuccessRunAuthority, customerSuccessRunLiveness } from "../services/customer-success-authority.js";

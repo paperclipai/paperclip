@@ -1,4 +1,4 @@
-import type { McpAppViewDetail, McpAppViewSummary } from "@paperclipai/shared";
+import type { McpAppViewDetail, McpAppViewSummary } from "@2kfi/shared";
 
 /**
  * A self-contained MCP Apps view that follows the 2026-01-26 protocol by hand:

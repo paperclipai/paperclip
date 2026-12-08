@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { responsibilityDashboardChangeSummary, type ResponsibilityDashboardSnapshot } from "@paperclipai/shared";
+import { responsibilityDashboardChangeSummary, type ResponsibilityDashboardSnapshot } from "@2kfi/shared";
 import { createSizedChanges, smallEditChanges } from "../../storybook/fixtures/responsibility-dashboard";
 import {
   dashboardChangeGroups,

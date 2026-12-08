@@ -5,7 +5,7 @@ import type {
   ResponsibilityDashboardState,
   ResponsibilityDashboardVersionList,
   ResponsibilityDashboardVersionSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Loader2, X } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";

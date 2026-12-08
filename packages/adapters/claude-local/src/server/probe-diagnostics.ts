@@ -1,4 +1,4 @@
-import type { AdapterEnvironmentCheck } from "@paperclipai/adapter-utils";
+import type { AdapterEnvironmentCheck } from "@2kfi/adapter-utils";
 
 /**
  * The fixed label a Test result shows when the probe runs on the local

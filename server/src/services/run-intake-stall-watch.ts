@@ -1,4 +1,4 @@
-import { dedicatedDbConnectionStats, type Db } from "@paperclipai/db";
+import { dedicatedDbConnectionStats, type Db } from "@2kfi/db";
 import { logger } from "../middleware/logger.js";
 import { readDatabaseSessionReport } from "./database-session-waits.js";
 

@@ -8,7 +8,7 @@ import { createEditor, $createParagraphNode, $createTextNode, $createLineBreakNo
 import { registerRichText } from "@lexical/rich-text";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { buildIssueReferenceHref, buildProjectMentionHref, buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
+import { buildIssueReferenceHref, buildProjectMentionHref, buildRoutineMentionHref, buildSkillMentionHref } from "@2kfi/shared";
 import {
   computeMentionMenuPosition,
   findClosestAutocompleteAnchor,

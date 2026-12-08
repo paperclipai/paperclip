@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { COMPOSIO_SIGN_IN_LINK_MISSING, type ToolConnection } from "@paperclipai/shared";
+import { COMPOSIO_SIGN_IN_LINK_MISSING, type ToolConnection } from "@2kfi/shared";
 import { describe, expect, it, vi } from "vitest";
 import { ComposioAppSetup } from "./ComposioAppSetup";
 

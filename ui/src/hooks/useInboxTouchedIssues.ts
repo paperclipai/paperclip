@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, type Issue } from "@paperclipai/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, type Issue } from "@2kfi/shared";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "./useSharedPolling";

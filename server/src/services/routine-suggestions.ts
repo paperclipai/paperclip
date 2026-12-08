@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { issues, projects } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { issues, projects } from "@2kfi/db";
 import {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
@@ -24,8 +24,8 @@ import {
   type RoutineTriggerSecretMaterial,
   type SuggestRoutineInteraction,
   type SuggestRoutinePayload,
-} from "@paperclipai/shared";
-import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared";
+import { trackRoutineCreated } from "@2kfi/shared/telemetry";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";

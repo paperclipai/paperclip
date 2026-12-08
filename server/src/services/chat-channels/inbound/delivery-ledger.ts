@@ -9,7 +9,7 @@ import {
 import {
   chatActions,
   chatDeliveries,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   type ChatProviderLifecycleEffect,

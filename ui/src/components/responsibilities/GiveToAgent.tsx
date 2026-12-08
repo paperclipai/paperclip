@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { Bot } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";

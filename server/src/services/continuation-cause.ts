@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import type { heartbeatRuns } from "@paperclipai/db";
+import type { heartbeatRuns } from "@2kfi/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 
 /**

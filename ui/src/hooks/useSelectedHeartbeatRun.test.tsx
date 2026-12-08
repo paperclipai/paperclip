@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { HeartbeatRun } from "@paperclipai/shared";
+import type { HeartbeatRun } from "@2kfi/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useSelectedHeartbeatRun } from "./useSelectedHeartbeatRun";
 

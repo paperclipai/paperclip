@@ -1,4 +1,4 @@
-import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { FolderListResult, RoutineListItem } from "@2kfi/shared";
 import { describe, expect, it } from "vitest";
 import { selectRoutineRows } from "./routine-list-data";
 import { defaultRoutineView } from "./routine-list-view";

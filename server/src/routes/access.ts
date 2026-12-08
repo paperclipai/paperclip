@@ -19,7 +19,7 @@ import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   assets,
   agentApiKeys,
@@ -32,7 +32,7 @@ import {
   invites,
   joinRequests,
   principalPermissionGrants,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   EXTERNAL_AGENT_TOOL_GUIDANCE,
   acceptInviteSchema,
@@ -53,8 +53,8 @@ import {
   updateUserCompanyAccessSchema,
   PERMISSION_KEYS,
   isUuidLike,
-} from "@paperclipai/shared";
-import type { DeploymentExposure, DeploymentMode, HumanCompanyMembershipRole } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import type { DeploymentExposure, DeploymentMode, HumanCompanyMembershipRole } from "@2kfi/shared";
 import {
   forbidden,
   conflict,

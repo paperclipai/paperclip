@@ -2,7 +2,7 @@ import { nativeChatProgressWork } from "../../services/chat-native-progress-work
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "../../middleware/auth.js";
 import { cloudTenantPrimaryCompanyId } from "../../services/cloud-instance.js";
 import { accessService } from "../../services/access.js";
-import { subscribeDatabaseWork } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@2kfi/db";
 import { notifyChatEndpointConfiguration, notifyChatCompanyConfiguration } from "../../services/chat-channels/configuration-work-notifications.js";
 import { configureAgentLifecycle } from "../../services/agent-lifecycle.js";
 import { deleteCompany } from "../../services/company-deletion.js";
@@ -18,7 +18,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatDiscordCommandOwners, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companySecrets, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatDiscordCommandOwners, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companySecrets, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolConnections } from "@2kfi/db";
 import type { Message, Thread } from "chat";
 import { type ChatChannelServiceOptions, type ChatChannelService } from "../../services/chat-channels.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";

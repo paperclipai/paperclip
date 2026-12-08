@@ -4,8 +4,8 @@ import { createServer } from "node:net";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { Option, type Command } from "commander";
-import { type Company } from "@paperclipai/shared";
-import { paperclip, type ChannelView } from "@paperclipai/shared/sdk";
+import { type Company } from "@2kfi/shared";
+import { paperclip, type ChannelView } from "@2kfi/shared/sdk";
 import { PaperclipApiClient } from "../client/http.js";
 import { readContext, setCurrentProfile, upsertProfile } from "../client/context.js";
 import {

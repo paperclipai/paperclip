@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { object } from "./slack-client.js";
 
 // Event-scoped credentials are deliberately memory-only. Recovery can use the

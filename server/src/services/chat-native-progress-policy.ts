@@ -1,5 +1,5 @@
 import { and, eq, inArray, ne, or, sql, type SQLWrapper } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { slackNativeProgressPolicy } from "./chat-channels/slack/native-progress.js";
 
 export type NativeProgressBase = { createdAt: Date; state: string; redactedError: string | null };

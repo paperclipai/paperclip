@@ -20,7 +20,7 @@ import {
   type FinanceEvent,
   type QuotaWindow,
   type ProviderQuotaResult,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
 import { budgetsApi } from "../api/budgets";
 import { costsApi } from "../api/costs";

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { ArrowUpRight, Check, Plug, TriangleAlert } from "lucide-react";
-import type { ConnectionMethodDef } from "@paperclipai/shared";
+import type { ConnectionMethodDef } from "@2kfi/shared";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "./AppLogo";

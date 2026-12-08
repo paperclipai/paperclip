@@ -1,4 +1,4 @@
-import type { IssueSummary } from "@paperclipai/shared";
+import type { IssueSummary } from "@2kfi/shared";
 import type { LiveRunForIssue } from "../../api/heartbeats";
 export interface ChartTask { id: string; title: string; identifier: string | null; agentIds: string[]; ownerId: string }
 /** Only actual running executions create associations. No inference from reporting lines. */

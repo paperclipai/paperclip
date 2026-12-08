@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent, ResponsibilityDelegationMode, ResponsibilityDelegationResult } from "@paperclipai/shared";
+import type { Agent, ResponsibilityDelegationMode, ResponsibilityDelegationResult } from "@2kfi/shared";
 import { CircleCheck } from "lucide-react";
 import { agentsApi } from "@/api/agents";
 import { responsibilitiesApi } from "@/api/responsibilities";

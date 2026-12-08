@@ -1,4 +1,4 @@
-import type { ImportRecentTasks, RecentTaskList, RecentTaskRecord, RecordRecentTask } from "@paperclipai/shared";
+import type { ImportRecentTasks, RecentTaskList, RecentTaskRecord, RecordRecentTask } from "@2kfi/shared";
 import { api } from "./client";
 
 const base = (companyId: string) => `/companies/${encodeURIComponent(companyId)}/recent-tasks/me`;

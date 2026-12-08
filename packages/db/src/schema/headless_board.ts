@@ -1,4 +1,4 @@
-import type { BoardEventType, SchemaBlock } from "@paperclipai/shared";
+import type { BoardEventType, SchemaBlock } from "@2kfi/shared";
 import { sql } from "drizzle-orm";
 import {
   bigint,

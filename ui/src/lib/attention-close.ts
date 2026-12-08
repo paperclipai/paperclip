@@ -4,7 +4,7 @@ import {
   type AttentionAlreadyClosedDetails,
   type AttentionCloseMode,
   type AttentionItem,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * The Close… menu (PAP-749 plan §2, Rule 6) and the Stale group (§3). Pure

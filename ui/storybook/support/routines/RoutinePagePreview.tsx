@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { RoutineTrigger } from "@paperclipai/shared";
+import type { RoutineTrigger } from "@2kfi/shared";
 import { DesignPageShell } from "@/components/DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout-appearance";

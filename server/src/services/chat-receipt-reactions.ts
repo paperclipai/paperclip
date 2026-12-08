@@ -7,7 +7,7 @@ import {
   chatMessageLinks,
   heartbeatRuns,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   parseGitHubReceiptIdentity,
   type GitHubReceiptIdentity,

@@ -1,5 +1,5 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
-import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, type Db } from "@2kfi/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 

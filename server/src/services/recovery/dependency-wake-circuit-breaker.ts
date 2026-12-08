@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, max, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns, issueRelations, issues, workspaceOperations } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { activityLog, heartbeatRuns, issueRelations, issues, workspaceOperations } from "@2kfi/db";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 
 /**

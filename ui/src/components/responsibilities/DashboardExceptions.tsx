@@ -1,5 +1,5 @@
 import { Fragment, useMemo } from "react";
-import type { ResponsibilityArea } from "@paperclipai/shared";
+import type { ResponsibilityArea } from "@2kfi/shared";
 import { Card } from "@/components/ui/card";
 import { RESPONSIBILITY_HEALTH_LABEL, responsibilityPath } from "@/lib/responsibilities";
 import {

@@ -1,4 +1,4 @@
-import { googleWorkspaceToolTitle, type Agent } from "@paperclipai/shared";
+import { googleWorkspaceToolTitle, type Agent } from "@2kfi/shared";
 import type { CompanyUserProfile } from "./company-members";
 import { formatReviewPolicyValue } from "./review-policy";
 

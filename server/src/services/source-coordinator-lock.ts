@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { nativeRunFinalizations, type Db } from "@2kfi/db";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 
 export const COORDINATOR_BUSY_MESSAGE = "Waiting for the previous run to finish recovery. Your message will start automatically.";

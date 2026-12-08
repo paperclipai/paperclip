@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@2kfi/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { heartbeatService } from "../services/heartbeat.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issues } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { heartbeatRuns, issues } from "@2kfi/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";

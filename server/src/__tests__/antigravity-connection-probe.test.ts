@@ -1,7 +1,7 @@
 import { access, mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
+import type { AdapterEnvironmentTestContext } from "@2kfi/adapter-utils";
 
 const mocks = vi.hoisted(() => ({ probe: vi.fn(), pluginProbe: vi.fn(), admission: vi.fn(), remoteAdmitted: vi.fn(() => false), credentials: vi.fn(), copyBack: vi.fn(), remove: vi.fn(), turn: vi.fn(), warn: vi.fn(),
   shell: vi.fn(), released: false }));
@@ -15,7 +15,7 @@ vi.mock("../vendor/paperclip-runner/index.js", async importOriginal => {
     get: () => mocks.released ? original.QUALIFIED_ACPX_PROFILES.antigravity : pending });
   return { ...original, QUALIFIED_ACPX_PROFILES: profiles, probeNativeRunnerEnvironment: mocks.probe };
 });
-vi.mock("@paperclipai/adapter-utils/execution-target", async importOriginal => ({
+vi.mock("@2kfi/adapter-utils/execution-target", async importOriginal => ({
   ...await importOriginal<object>(), runAdapterExecutionTargetShellCommand: mocks.shell,
 }));
 vi.mock("../services/native-runtime/remote-provider-pack.js", async importOriginal => ({

@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { issueRelations, issues } from "@paperclipai/db";
+import { issueRelations, issues } from "@2kfi/db";
 import { resolvedDependencyCandidate } from "../services/recovery/work.js";
 import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.test-fixture.js";
 

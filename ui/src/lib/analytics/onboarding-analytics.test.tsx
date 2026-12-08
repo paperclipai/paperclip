@@ -8,7 +8,7 @@ import {
   onboardingTelemetryEventSchema,
   type BrowserAnalyticsConfig,
   type OnboardingTelemetryEventInput,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { blocksAgentCreate } from "@/lib/onboarding-connection-test";
 import { isReportableAdapterLoginFailure } from "@/components/AgentConfigForm";
 import {

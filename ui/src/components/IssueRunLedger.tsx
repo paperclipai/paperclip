@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AgentQueueWait } from "./AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "../lib/agent-queue-wait";
-import type { ActivityEvent, Issue, Agent, ProviderTraceMetadata } from "@paperclipai/shared";
+import type { ActivityEvent, Issue, Agent, ProviderTraceMetadata } from "@2kfi/shared";
 import {
   isResponsibleUserDenialCode,
   normalizeRunFailureCause,
   responsibleUserLabel,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
 import { accessApi, type CurrentBoardAccess } from "../api/access";

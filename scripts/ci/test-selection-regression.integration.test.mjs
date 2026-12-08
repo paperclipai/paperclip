@@ -13,7 +13,7 @@ test("selected server tests can launch independent chat runner fixtures", (t) =>
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const manifest = { version: 1,
     head: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
-    lanes: { "general-server-without-chat": { shards: [{ "@paperclipai/server": [
+    lanes: { "general-server-without-chat": { shards: [{ "@2kfi/server": [
       "server/src/__tests__/vitest-chat-shards.test.ts",
     ] }] } },
   };
@@ -41,7 +41,7 @@ test("production runner catches the filesystem regression that raw Vitest select
   write(".gitignore", "node_modules/\nselection.json\n");
   write("package.json", '{"name":"selection-regression","private":true,"type":"module"}');
   write("vitest.config.mjs", 'export default {test:{projects:["ui"]}}');
-  write("ui/vitest.config.mjs", 'export default {test:{name:"@paperclipai/ui",include:["src/**/*.test.mjs"]}}');
+  write("ui/vitest.config.mjs", 'export default {test:{name:"@2kfi/ui",include:["src/**/*.test.mjs"]}}');
   write("ui/src/leaf.mjs", "export const value = 42;\n");
   write("ui/src/import.test.mjs", 'import {test,expect} from "vitest"; import {value} from "./leaf.mjs"; test("value",()=>{expect(value).toBe(42); expect(process.env.PAPERCLIP_CI_TEST_SELECTION).toBeUndefined(); expect(process.env.PAPERCLIP_CI_SELECTION_HASH).toBeUndefined();});');
   write("ui/src/import.test.mjs.test.mjs", 'throw new Error("UNSELECTED_FILE: substring filters must not execute this file");');
@@ -51,7 +51,7 @@ test("production runner catches the filesystem regression that raw Vitest select
   commit();
   const run = (files) => {
     const manifest = { version: 1, head: git("rev-parse", "HEAD"), lanes: {
-      "general-workspaces-a": { shards: [{ "@paperclipai/ui": files }] },
+      "general-workspaces-a": { shards: [{ "@2kfi/ui": files }] },
     } };
     write("selection.json", JSON.stringify(manifest));
     return spawnSync(process.execPath, [path.join(repo, "scripts/run-vitest-stable.mjs"), "--mode", "general", "--group", "general-workspaces-a", "--shard-index", "0", "--shard-count", "1"], {
@@ -67,7 +67,7 @@ test("production runner catches the filesystem regression that raw Vitest select
   assert.match(missing.stdout + missing.stderr, /Selected files must match/);
   write("ui/src/leaf.mjs", `${readFileSync(path.join(root, "ui/src/leaf.mjs"), "utf8")}// FORBIDDEN_MARKER\n`);
   commit();
-  const graph = await selectProjectTests({ root, project: "@paperclipai/ui", changed: ["ui/src/leaf.mjs"] });
+  const graph = await selectProjectTests({ root, project: "@2kfi/ui", changed: ["ui/src/leaf.mjs"] });
   assert.deepEqual(graph.related, ["ui/src/import.test.mjs"]);
   const raw = run(graph.related);
   assert.equal(raw.status, 0, raw.stdout + raw.stderr);

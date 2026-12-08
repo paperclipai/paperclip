@@ -1,4 +1,4 @@
-import { isProviderRateLimitNotice } from "@paperclipai/shared";
+import { isProviderRateLimitNotice } from "@2kfi/shared";
 
 /** Internal provider bookkeeping belongs in run logs, including older notice records. */
 export function isRunLogOnlyProviderEvent(

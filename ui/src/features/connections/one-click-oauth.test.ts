@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AppDefinition } from "@paperclipai/shared";
-import { getAppStoreDefinition } from "@paperclipai/shared";
+import type { AppDefinition } from "@2kfi/shared";
+import { getAppStoreDefinition } from "@2kfi/shared";
 import { isOneClickOAuthApp, releaseOneClickPopup, reserveOneClickPopup, takeOneClickPopup } from "./one-click-oauth";
 
 function fakeWindow() {

@@ -1,4 +1,4 @@
-import type { AgentIdentityPolicy, InteractionResolverGovernance } from "@paperclipai/shared";
+import type { AgentIdentityPolicy, InteractionResolverGovernance } from "@2kfi/shared";
 import { sql } from "drizzle-orm";
 import { check, numeric, pgTable, uuid, text, integer, timestamp, boolean, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
 

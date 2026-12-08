@@ -2,9 +2,9 @@ import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventO
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, count, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, type Db } from "@paperclipai/db";
+import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, type Db } from "@2kfi/db";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
-import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { ISSUE_STATUSES } from "@2kfi/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../activity-log.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";

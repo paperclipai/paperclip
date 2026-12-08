@@ -5,12 +5,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { S3Client, CreateBucketCommand, DeleteBucketCommand } from "@aws-sdk/client-s3";
-import { companies, createDb, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { companies, createDb, startEmbeddedPostgresTestDatabase } from "@2kfi/db";
 import { createStorageService } from "../src/storage/service.js";
 import { createS3StorageProvider } from "../src/storage/s3-provider.js";
 import { skillPackagePaths, skillPackageStore } from "../src/services/skill-package-store.js";
 import { skillSnapshotHash } from "../src/services/skill-snapshot.js";
-import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
+import type { CompanySkillVersionFileInventoryEntry } from "@2kfi/shared";
 
 const endpoint = process.env.PAPERCLIP_SKILL_PACKAGE_TEST_S3_ENDPOINT;
 assert.ok(endpoint, "Set PAPERCLIP_SKILL_PACKAGE_TEST_S3_ENDPOINT to a disposable loopback S3 server");

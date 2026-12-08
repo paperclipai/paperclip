@@ -1,4 +1,4 @@
-import type { Issue, Project } from "@paperclipai/shared";
+import type { Issue, Project } from "@2kfi/shared";
 import {
   createIssue,
   storybookAuthSession,

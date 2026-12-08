@@ -355,8 +355,8 @@ export function selectTestProjects(changedFiles, projects = PROJECTS, { root = R
 
 // The same steps as the server's typecheck script.
 export const PREPARE_STEPS = [
-  ["--filter", "@paperclipai/paperclip-runner", "run", "build:typescript"],
-  ["--filter", "@paperclipai/plugin-sdk", "ensure-build-deps"],
+  ["--filter", "@2kfi/paperclip-runner", "run", "build:typescript"],
+  ["--filter", "@2kfi/plugin-sdk", "ensure-build-deps"],
 ];
 
 /**

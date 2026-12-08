@@ -10,7 +10,7 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   assertCurrentWakeCommentsRead,

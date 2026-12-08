@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues,
-  nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+  nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";

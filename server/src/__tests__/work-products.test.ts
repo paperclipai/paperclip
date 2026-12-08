@@ -1,4 +1,4 @@
-import { issues } from "@paperclipai/db";
+import { issues } from "@2kfi/db";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";

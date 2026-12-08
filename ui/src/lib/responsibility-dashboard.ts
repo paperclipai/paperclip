@@ -3,7 +3,7 @@ import {
   dashboardChangesKeptWith,
   type ResponsibilityDashboardChange,
   type ResponsibilityDashboardVersionSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * Derivations for the Dashboard's edit module and the proposed-changes card

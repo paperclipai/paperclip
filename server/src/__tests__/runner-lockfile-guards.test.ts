@@ -50,7 +50,7 @@ describe("application image lockfile check", () => {
 
   it("asks pnpm the question the release and publication checks ask", () => {
     const args = pnpmArguments();
-    expect(args.at(-1)).toBe("@paperclipai/paperclip-runner...");
+    expect(args.at(-1)).toBe("@2kfi/paperclip-runner...");
     const command = ["pnpm", ...args.slice(0, -1), `'${args.at(-1)}'`].join(" ");
     expect(stage).toContain(`RUN ${command} > /tmp/runner-lockfile.log 2>&1 \\\n`);
     expect(stageBody("runner-artifacts-build")).toContain(`pnpm install --frozen-lockfile --filter '${args.at(-1)}'`);

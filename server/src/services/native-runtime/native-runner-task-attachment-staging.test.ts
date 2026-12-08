@@ -7,8 +7,8 @@ import path from "node:path";
 
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
-import { agents, assets, companies, createDb, heartbeatRuns, issueAttachments, issues } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@2kfi/shared";
+import { agents, assets, companies, createDb, heartbeatRuns, issueAttachments, issues } from "@2kfi/db";
 
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";

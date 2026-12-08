@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { issueComments, issueReadStates, issues } from "@paperclipai/db";
+import { issueComments, issueReadStates, issues } from "@2kfi/db";
 import { directHumanCommentCondition } from "./issue-participation.js";
 
 /**

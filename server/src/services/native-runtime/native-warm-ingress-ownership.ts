@@ -1,7 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@2kfi/db";
+import { readRemoteWorkspaceAuthority } from "@2kfi/shared";
+import type { AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
 export type NativeWarmIngressIdentity = {

@@ -3,8 +3,8 @@ import { notifyChatVerificationWork } from "../../../chat-work-notifications.js"
 import { createAgentAvatarPool } from "../../../agent-avatar-pool.js";
 import type { AgentAvatarRequest } from "../../../agent-avatars.js";
 import { and, eq } from "drizzle-orm";
-import { agents, chatEndpoints, chatSlackRegistrations, toolConnections, type Db } from "@paperclipai/db";
-import { slackRegistrationErrorMessage, type SlackRegistrationState, type SlackAvatarState, type SlackAccountState, isProvisionedSlackSetup } from "@paperclipai/shared";
+import { agents, chatEndpoints, chatSlackRegistrations, toolConnections, type Db } from "@2kfi/db";
+import { slackRegistrationErrorMessage, type SlackRegistrationState, type SlackAvatarState, type SlackAccountState, isProvisionedSlackSetup } from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../../../errors.js";
 import { accessService } from "../../../access.js";
 import { logActivity } from "../../../activity-log.js";

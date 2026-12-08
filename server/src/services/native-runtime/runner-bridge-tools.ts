@@ -4,7 +4,7 @@ import { constants, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
+import { resolvePaperclipSkillReference } from "@2kfi/adapter-utils/server-utils";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";

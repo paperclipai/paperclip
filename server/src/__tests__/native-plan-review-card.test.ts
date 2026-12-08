@@ -15,7 +15,7 @@ import {
   issueDocuments,
   issueThreadInteractions,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { ensureNativePlanReviewCard, planReviewCardIdempotencyKey } from "../services/native-runtime/native-plan-review-card.js";
 import { synchronizeCompletedProviderPlan } from "../services/native-runtime/native-session-executor.js";
 import { documentService } from "../services/documents.js";

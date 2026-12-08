@@ -5,7 +5,7 @@ import type {
   ResponsibilityMetricSet as MetricSet,
   ResponsibilityMetricSummary,
   ResponsibilityMetricView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Info, X } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { responsibilityMetricsApi } from "@/api/responsibility-metrics";

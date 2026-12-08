@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
+import type { BrowserAnalyticsConfig } from "@2kfi/shared";
 import {
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,

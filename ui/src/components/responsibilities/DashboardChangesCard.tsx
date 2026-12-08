@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ProposeDashboardChangesInteraction, ResponsibilityDashboardChange } from "@paperclipai/shared";
+import type { ProposeDashboardChangesInteraction, ResponsibilityDashboardChange } from "@2kfi/shared";
 import { Check, Loader2, X } from "lucide-react";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";

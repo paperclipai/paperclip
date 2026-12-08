@@ -1,7 +1,7 @@
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
-import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
+import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@2kfi/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 
 const decision = alias(statusDecisions, "decision");

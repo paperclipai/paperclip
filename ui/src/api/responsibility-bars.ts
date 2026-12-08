@@ -2,7 +2,7 @@ import type {
   ProposeResponsibilityBarInteraction,
   ResponsibilityBarConversation,
   ResponsibilityWithRollup,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 
 /** Setting a responsibility's bar by talking to an agent (experimental `enableResponsibilities`). */

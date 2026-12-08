@@ -12,9 +12,9 @@ import {
   costEvents,
   createDb,
   responsibilitySummaryInvocations,
-} from "@paperclipai/db";
-import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
-import type { ResponsibilityOverview } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { startEmbeddedPostgresTestDatabase } from "@2kfi/db/test-embedded-postgres";
+import type { ResponsibilityOverview } from "@2kfi/shared";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseReceipt, type FastResponseOutcome } from "../services/fast-response-provider.js";
 import { fastResponseService } from "../services/fast-responses.js";

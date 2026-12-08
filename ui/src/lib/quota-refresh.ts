@@ -1,4 +1,4 @@
-import type { ProviderQuotaResult } from "@paperclipai/shared";
+import type { ProviderQuotaResult } from "@2kfi/shared";
 
 const invalidCredentials = new Set([
   "credentials_unavailable",

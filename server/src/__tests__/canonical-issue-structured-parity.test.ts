@@ -22,7 +22,7 @@ import {
   issueRelations,
   issues,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";

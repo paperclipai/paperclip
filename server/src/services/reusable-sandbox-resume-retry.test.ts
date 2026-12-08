@@ -1,4 +1,4 @@
-import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { environmentResumeErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@2kfi/plugin-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { readTransientEnvironmentProviderFailure } from "./environment-provider-unavailable-error.js";
 import { retryTransientResumeCall, transientSandboxResumeFailure } from "./reusable-sandbox-resume-replacement.js";

@@ -1,4 +1,4 @@
-import type { Agent, CompanySecret, UserSecretDefinition } from "@paperclipai/shared";
+import type { Agent, CompanySecret, UserSecretDefinition } from "@2kfi/shared";
 import { agentsApi } from "../../api/agents";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../../lib/secret-delivery";
 

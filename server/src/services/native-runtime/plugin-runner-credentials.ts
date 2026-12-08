@@ -1,11 +1,11 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
-import { hasUsableGrokAuthValue, parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
+import { copyBackCodexAuth } from "@2kfi/adapter-codex-local/server";
+import { hasUsableGrokAuthValue, parseGrokAuthPayload } from "@2kfi/adapter-grok-local/server";
 import {
   ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS, environmentTaskCredentialSchema,
   type PluginEnvironmentTaskCredential, type PluginEnvironmentTaskCredentialProvider,
-} from "@paperclipai/plugin-sdk";
+} from "@2kfi/plugin-sdk";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { sanitizeAntigravityCredential } from "../../vendor/paperclip-runner/index.js";
 

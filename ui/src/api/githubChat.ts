@@ -5,7 +5,7 @@ import type {
   GitHubAppRegistrationInput, GitHubAppWizardState,
   GitHubVerificationCheck,
   GitHubRepositoryPage,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 import type { ChatEndpoint, ChatEndpointResource } from "./chatEndpoints";
 export type GitHubConfigurationRecord = {

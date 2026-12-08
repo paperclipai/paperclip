@@ -13,7 +13,7 @@ import {
   toolApplications,
   toolCatalogEntries,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { composioAddAccountLink, composioAppSetupResult } from "../services/composio-app-setup.js";

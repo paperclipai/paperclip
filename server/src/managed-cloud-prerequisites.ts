@@ -1,7 +1,7 @@
 import { isCloudManagedInstance } from "./services/cloud-instance.js";
 import { parseManagedConfigEnv, type ManagedConfigEnv } from "./services/managed-config.js";
 import { isValidLocalEncryptedMasterKey } from "./secrets/local-encrypted-provider.js";
-import type { StorageProvider } from "@paperclipai/shared";
+import type { StorageProvider } from "@2kfi/shared";
 
 interface ManagedCloudPrerequisites {
   storageProvider: StorageProvider;

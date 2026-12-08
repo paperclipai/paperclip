@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { StatusCardUpdate } from "@paperclipai/shared";
+import type { StatusCardUpdate } from "@2kfi/shared";
 
 import {
   estimateStatusCardCost,

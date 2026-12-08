@@ -1,4 +1,4 @@
-import type { Approval, ApprovalComment, Issue } from "@paperclipai/shared";
+import type { Approval, ApprovalComment, Issue } from "@2kfi/shared";
 import { api, type RequestOptions } from "./client";
 
 export const approvalsApi = {

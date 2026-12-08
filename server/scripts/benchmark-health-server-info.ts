@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 const argument = (name: string) => process.argv.find((value) => value.startsWith(`${name}=`))?.slice(name.length + 1);
 const requests = Number(argument("--requests") ?? 200);

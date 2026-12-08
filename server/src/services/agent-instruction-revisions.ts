@@ -1,5 +1,5 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { extractAgentMentionIds } from "@paperclipai/shared";
+import { extractAgentMentionIds } from "@2kfi/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
@@ -16,14 +16,14 @@ import {
   agentInstructionRevisions as revisions,
   fileStorageDb,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   AgentInstructionCommitReceipt,
   AgentInstructionDiff,
   AgentInstructionHistory,
   AgentInstructionSnapshot,
   AgentInstructionSource,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   agentInstructionsBundleMode,

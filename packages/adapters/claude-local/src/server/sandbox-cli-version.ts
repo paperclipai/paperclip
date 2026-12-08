@@ -1,6 +1,6 @@
-import type { AdapterEnvironmentCheck } from "@paperclipai/adapter-utils";
-import { maybeRunSandboxInstallCommand, type AdapterSandboxInstallCommandCheck } from "@paperclipai/adapter-utils/execution-target";
-import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import type { AdapterEnvironmentCheck } from "@2kfi/adapter-utils";
+import { maybeRunSandboxInstallCommand, type AdapterSandboxInstallCommandCheck } from "@2kfi/adapter-utils/execution-target";
+import { shellQuote } from "@2kfi/adapter-utils/ssh";
 import path from "node:path";
 import { claudeCliVersionAtLeast, readClaudeCommandVersion } from "./cli-capabilities.js";
 

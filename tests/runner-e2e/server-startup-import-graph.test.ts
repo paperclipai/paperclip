@@ -8,7 +8,7 @@ const repositoryRoot = path.resolve(import.meta.dirname, "../..");
 // before it starts Paperclip. Its own static imports load before that build, so they must
 // never reach a workspace package whose entry point is generated output. When they did,
 // every paid source cell failed with ERR_MODULE_NOT_FOUND before any test ran.
-const BUILT_ONLY_PACKAGES = ["@paperclipai/plugin-sdk"];
+const BUILT_ONLY_PACKAGES = ["@2kfi/plugin-sdk"];
 
 async function staticImportPath(entry: string, target: string) {
   const reached = new Map<string, string>();
@@ -16,7 +16,7 @@ async function staticImportPath(entry: string, target: string) {
     name: "external-bare",
     setup(context) {
       context.onResolve({ filter: /^[^./]/ }, args => {
-        if (args.path.startsWith("@paperclipai/") && !BUILT_ONLY_PACKAGES.some(name => args.path === name || args.path.startsWith(`${name}/`))) return undefined;
+        if (args.path.startsWith("@2kfi/") && !BUILT_ONLY_PACKAGES.some(name => args.path === name || args.path.startsWith(`${name}/`))) return undefined;
         if (args.path === target || args.path.startsWith(`${target}/`)) reached.set(args.path, args.importer);
         return { path: args.path, external: true };
       });

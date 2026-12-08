@@ -1,7 +1,7 @@
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ResponsibilityArea, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { ResponsibilityArea, ResponsibilityWithRollup } from "@2kfi/shared";
 import { Plus } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";

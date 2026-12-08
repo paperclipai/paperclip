@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
-import type { AiConnectionUsage, AiConnectionUsageLimit, AiManagedConnectionSummary } from "@paperclipai/shared";
-import { supportsAiConnectionUsage } from "@paperclipai/shared";
+import type { AiConnectionUsage, AiConnectionUsageLimit, AiManagedConnectionSummary } from "@2kfi/shared";
+import { supportsAiConnectionUsage } from "@2kfi/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";

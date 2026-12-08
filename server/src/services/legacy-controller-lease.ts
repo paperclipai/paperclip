@@ -1,6 +1,6 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { and, eq, gt, isNull, lte, sql, type SQL } from "drizzle-orm";
-import { controllerLeaseDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { controllerLeaseDb, heartbeatRuns, type Db } from "@2kfi/db";
 import type { LegacyControllerLeaseLossCause, LegacyControllerLeaseLossTiming } from "./run-cancellation.js";
 import { randomUUID } from "node:crypto";
 import {

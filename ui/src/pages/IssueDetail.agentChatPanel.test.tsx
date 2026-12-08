@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, Issue } from "@2kfi/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
 import { PanelProvider } from "../context/PanelContext";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attentionReceiptText, type AttentionItem, type DecisionHistoryItem } from "@paperclipai/shared";
+import { attentionReceiptText, type AttentionItem, type DecisionHistoryItem } from "@2kfi/shared";
 import {
   COORDINATOR_RECENT_DECISION_MS,
   DECISION_HISTORY_OUTCOME_OPTIONS,

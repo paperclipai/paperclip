@@ -1,6 +1,6 @@
 import { setTimeout } from "node:timers/promises";
 import { sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 export async function withWorkspaceLockKeepalive<T>(
   lock: Pick<Db, "execute">,

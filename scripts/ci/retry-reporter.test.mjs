@@ -16,7 +16,7 @@ function testCase({ state = "passed", retryCount = 0, file = path.join(root, "se
   return {
     fullName: name,
     module: { moduleId: file },
-    project: { name: "@paperclipai/server" },
+    project: { name: "@2kfi/server" },
     location: line === undefined ? undefined : { line, column: 3 },
     result: () => ({ state }),
     diagnostic: () => ({ retryCount }),
@@ -56,7 +56,7 @@ test("only passes that needed a retry are flaky records", () => {
   assert.equal(flakyRecord(testCase({ state: "failed", retryCount: 1 })), null);
   assert.equal(flakyRecord(testCase({ state: "skipped", retryCount: 1 })), null);
   assert.deepEqual(flakyRecord(testCase({ retryCount: 1, line: 12 })), {
-    file: "server/src/a.test.ts", line: 12, name: "suite > case", project: "@paperclipai/server", retries: 1,
+    file: "server/src/a.test.ts", line: 12, name: "suite > case", project: "@2kfi/server", retries: 1,
   });
 });
 
@@ -165,11 +165,11 @@ test("run-vitest-stable passes --retry to vitest run only in the PR workflow", (
       return readFileSync(argsFile, "utf8").trim().split("\n");
     };
     assert.deepEqual(invoke({ ...pr, PAPERCLIP_VITEST_RETRY: "" }),
-      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--retry=1", "--project", "@paperclipai/db"]);
+      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--retry=1", "--project", "@2kfi/db"]);
     assert.deepEqual(invoke({ ...pr, PAPERCLIP_VITEST_RETRY: "0" }),
-      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--project", "@paperclipai/db"]);
+      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--project", "@2kfi/db"]);
     assert.deepEqual(invoke({ GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "Cloud readiness", PAPERCLIP_VITEST_RETRY: "" }),
-      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--project", "@paperclipai/db"]);
+      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--project", "@2kfi/db"]);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

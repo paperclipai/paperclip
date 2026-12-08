@@ -1,7 +1,7 @@
 import { useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Target } from "lucide-react";
-import { RESPONSIBILITY_METRIC_DISPLAY_LABEL, type ProposeResponsibilityBarInteraction } from "@paperclipai/shared";
+import { RESPONSIBILITY_METRIC_DISPLAY_LABEL, type ProposeResponsibilityBarInteraction } from "@2kfi/shared";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";

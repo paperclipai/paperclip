@@ -1,5 +1,5 @@
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@2kfi/db";
+import type { IssueQueuedCommentQueue } from "@2kfi/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";

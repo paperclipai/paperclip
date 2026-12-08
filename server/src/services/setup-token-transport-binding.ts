@@ -38,16 +38,16 @@ import { secretService } from "./secrets.js";
 import type { environmentService } from "./environments.js";
 import type { environmentRuntimeService } from "./environment-runtime.js";
 import { buildLoginLeaseAcquireArgs, loginLeaseBoundsDeadline } from "./adapter-login-lease.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   createLoginPtyTransport,
   type LoginPtySession,
   type LoginPtySessionOpener,
-} from "@paperclipai/adapter-utils/login-pty-transport";
+} from "@2kfi/adapter-utils/login-pty-transport";
 import {
   runSetupTokenLogin,
   CLAUDE_SETUP_TOKEN_COMMAND,
-} from "@paperclipai/adapter-claude-local/server";
+} from "@2kfi/adapter-claude-local/server";
 import { randomUUID } from "node:crypto";
 import {
   deriveLoginSessionHome,

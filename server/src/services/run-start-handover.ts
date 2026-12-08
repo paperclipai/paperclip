@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
-import { controllerLeaseDb, type Db } from "@paperclipai/db";
-import { notifyDatabaseWorkOnCommit } from "@paperclipai/db/work-signals";
+import { controllerLeaseDb, type Db } from "@2kfi/db";
+import { notifyDatabaseWorkOnCommit } from "@2kfi/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId, currentProcessSpaceHash } from "./controller-process-identity.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";

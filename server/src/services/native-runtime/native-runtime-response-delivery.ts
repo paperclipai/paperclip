@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, nativeRunFinalizations, type Db } from "@2kfi/db";
 import type { HarnessRuntimeRequestResolution } from "../../vendor/paperclip-runner/index.js";
 import { accessService } from "../access.js";
 import { loadConfig } from "../../config.js";

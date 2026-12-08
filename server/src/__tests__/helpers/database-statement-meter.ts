@@ -1,5 +1,5 @@
 import net from "node:net";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 export type MeteredStatement = { sql: string; parameters: number; rows: number; ms: number; inTransaction: boolean; stack?: string };
 

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, databaseStatementCount,
-  instanceUserRoles } from "@paperclipai/db";
+  instanceUserRoles } from "@2kfi/db";
 import { createApp } from "../app.js";
 import { activeServerMetrics, recordMissedLeaseRenewal, recordRunEventCommitted } from "../services/server-metrics.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";

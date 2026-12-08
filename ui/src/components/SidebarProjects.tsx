@@ -42,7 +42,7 @@ import {
   type ProjectSidebarSortMode,
   writeProjectSortMode,
 } from "../lib/project-order";
-import type { Project } from "@paperclipai/shared";
+import type { Project } from "@2kfi/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 type ProjectSidebarSlot = ReturnType<typeof usePluginSlots>["slots"][number];

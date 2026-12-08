@@ -1,4 +1,4 @@
-import { definePlugin, PluginEnvironmentCreationCleanupError, runWorker } from "@paperclipai/plugin-sdk";
+import { definePlugin, PluginEnvironmentCreationCleanupError, runWorker } from "@2kfi/plugin-sdk";
 
 function failure(params) {
   const cleanup = {

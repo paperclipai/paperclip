@@ -9,8 +9,8 @@ import type {
   IssueExecutionStagePrincipal,
   IssueExecutionState,
   IssueMonitorScheduledBy,
-} from "@paperclipai/shared";
-import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@2kfi/shared";
 import { unprocessable } from "../errors.js";
 
 type AssigneeLike = {

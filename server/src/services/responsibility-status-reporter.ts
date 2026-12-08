@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   issues,
@@ -8,7 +8,7 @@ import {
   responsibilityLinks,
   responsibilityStatusReports,
   routines,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   chooseResponsibilityReporter,
@@ -16,7 +16,7 @@ import {
   type ResponsibilityReporterAgent,
   type ResponsibilityReporterBasis,
   type ResponsibilityReporterCandidate,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * Row reads behind agent-written responsibility status (experimental

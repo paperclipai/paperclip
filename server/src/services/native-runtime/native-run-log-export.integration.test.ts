@@ -6,7 +6,7 @@ import {
   heartbeatRuns,
   agentIdentityKeys,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   S3Client,

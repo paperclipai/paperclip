@@ -24,7 +24,7 @@ import {
   toolGatewaySessions,
   toolInvocations,
   toolPolicies,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type { PluginToolDispatcher } from "../../services/plugin-tool-dispatcher.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import {

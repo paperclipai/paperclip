@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { githubLatestTaskResponseUrl, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
 import { FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";

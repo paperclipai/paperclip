@@ -1,6 +1,6 @@
 import {
   buildSandboxNpmInstallCommand,
-} from "@paperclipai/adapter-utils";
+} from "@2kfi/adapter-utils";
 
 export const type = "gemini_local";
 export const label = "Gemini CLI";

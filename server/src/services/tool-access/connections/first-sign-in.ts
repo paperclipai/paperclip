@@ -1,7 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { connectionGrants, toolConnections, toolOauthStates } from "@paperclipai/db";
-import type { ToolConnection, ToolConnectionRemovalResult } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { connectionGrants, toolConnections, toolOauthStates } from "@2kfi/db";
+import type { ToolConnection, ToolConnectionRemovalResult } from "@2kfi/shared";
 import { conflict, notFound } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { asRecord, oauthConfig } from "../oauth/metadata.js";

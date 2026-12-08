@@ -6,7 +6,7 @@ import {
   type DocumentAnnotationAnchorSelector,
   type DocumentTextProjection,
   type DocumentTextRange,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 export interface ContainerTextOffset {
   /** Byte offset of the selection start within the flattened container text. */

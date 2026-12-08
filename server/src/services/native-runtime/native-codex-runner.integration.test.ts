@@ -17,7 +17,7 @@ import {
   issues,
   nativeRunFinalizations,
   nativeRunResults,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   getEmbeddedPostgresTestSupport,

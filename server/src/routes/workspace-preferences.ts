@@ -1,7 +1,7 @@
 import { Router } from "express";
-import { companies, type Db } from "@paperclipai/db";
+import { companies, type Db } from "@2kfi/db";
 import { eq } from "drizzle-orm";
-import { updateWorkspacePreferenceSchema } from "@paperclipai/shared";
+import { updateWorkspacePreferenceSchema } from "@2kfi/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { workspacePreferenceService } from "../services/workspace-preferences.js";

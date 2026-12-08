@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import type { RoutineTrigger } from "@paperclipai/shared";
+import type { RoutineTrigger } from "@2kfi/shared";
 import { describeError } from "@/api/errors";
 import { routinesApi } from "@/api/routines";
 import type { RoutineWebhookDialogProps, WebhookSender } from "./RoutineWebhookDialog";

@@ -3,7 +3,7 @@ import { Plus, UserRound } from "lucide-react";
 import {
   aiConnectionCatalogSlug,
   type AiConnectionBinding,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   Select,
   SelectContent,

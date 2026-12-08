@@ -14,7 +14,7 @@ import {
   statusDecisionEffects,
   workAssessments,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { nativeSha256 } from "./canonical.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";

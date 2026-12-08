@@ -1,4 +1,4 @@
-import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
+import { prepareSshConversationState } from "@2kfi/adapter-utils/ssh-conversation-state";
 
 export async function prepareCodexSshSessionState(input: {
   remoteRoot: string;

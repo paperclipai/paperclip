@@ -1,7 +1,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";

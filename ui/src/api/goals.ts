@@ -1,4 +1,4 @@
-import type { Goal } from "@paperclipai/shared";
+import type { Goal } from "@2kfi/shared";
 import { api } from "./client";
 
 export const goalsApi = {

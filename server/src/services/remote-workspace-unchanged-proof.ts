@@ -2,8 +2,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunnerCheckpoints,
   nativeRunResults, workspaceOperations, type Db,
-} from "@paperclipai/db";
-import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@2kfi/shared";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";

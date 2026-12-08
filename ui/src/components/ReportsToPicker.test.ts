@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { reportsToPickerRows } from "./ReportsToPicker";
 
 function agent(id: string, name: string, status: Agent["status"] = "idle"): Agent {

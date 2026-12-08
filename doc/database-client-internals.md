@@ -142,7 +142,7 @@ JavaScript heap. `packages/db/src/postgres-receive-buffer.test.ts` checks that
 the buffer is released. It also checks that results are reassembled correctly
 when socket chunks end exactly at message boundaries, when they split messages
 in the middle, and when the operating system chooses the chunks. Measure it with
-`pnpm --filter @paperclipai/db exec node --expose-gc --import tsx scripts/benchmark-postgres-receive-buffer.ts`
+`pnpm --filter @2kfi/db exec node --expose-gc --import tsx scripts/benchmark-postgres-receive-buffer.ts`
 (`CONNECTIONS` and `ROW_BYTES` are optional).
 
 The patch also keeps the driver's connection queues proportional to the
@@ -157,7 +157,7 @@ than queued connections. It also searches only the queued connections.
 `packages/db/src/postgres-queue.test.ts` checks the queue order and the work per
 query, and `packages/db/src/postgres-queue-pool.test.ts` checks a real pool.
 Measure it with
-`pnpm --filter @paperclipai/db exec tsx scripts/benchmark-postgres-queue.ts`
+`pnpm --filter @2kfi/db exec tsx scripts/benchmark-postgres-queue.ts`
 (`SIMULATED_QUERIES` and `QUERIES` are optional).
 
 ## Relational queries inside transactions

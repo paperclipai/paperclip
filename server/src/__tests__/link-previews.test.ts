@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLinkPreviewService, type LinkPreviewProvider } from "../services/link-previews.js";
 import type { StoredLinkPreview } from "../services/link-preview-store.js";
-import { recognizeLinkPreview } from "@paperclipai/shared";
+import { recognizeLinkPreview } from "@2kfi/shared";
 
 const scope = { companyId: "company-a", userId: "alice" };
 const url = "https://github.com/acme/web/pull/42";
@@ -137,7 +137,7 @@ describe("demand-driven link preview cache", () => {
     vi.useFakeTimers();
     let finish!: () => void;
     const write = vi.fn(async () => {}).mockImplementationOnce(() => new Promise<void>(done => { finish = done; }));
-    const resolve = vi.fn(async (target: import("@paperclipai/shared").LinkPreviewTarget) => ({ preview: { target, title: "Known", state: "open" as const, author: null, updatedAt: null }, maxAgeMs: 60_000 }));
+    const resolve = vi.fn(async (target: import("@2kfi/shared").LinkPreviewTarget) => ({ preview: { target, title: "Known", state: "open" as const, author: null, updatedAt: null }, maxAgeMs: 60_000 }));
     const service = createLinkPreviewService([{ key: "github", resolve }], {
       store: { read: async () => new Map(), write }, timeoutMs: 20, maxConcurrent: 1,
     });
@@ -154,7 +154,7 @@ describe("demand-driven link preview cache", () => {
     vi.useFakeTimers();
     let finishWrite!: () => void;
     const write = vi.fn(async () => {}).mockImplementationOnce(() => new Promise<void>(done => { finishWrite = done; }));
-    const resolve = vi.fn(async (_target: import("@paperclipai/shared").LinkPreviewTarget, _scope: import("../services/link-previews.js").LinkPreviewScope, signal: AbortSignal) => unavailable)
+    const resolve = vi.fn(async (_target: import("@2kfi/shared").LinkPreviewTarget, _scope: import("../services/link-previews.js").LinkPreviewScope, signal: AbortSignal) => unavailable)
       .mockImplementationOnce((_target, _scope, signal) => new Promise((_done, reject) => signal.addEventListener("abort", () => reject(new Error("timeout")))));
     const service = createLinkPreviewService([{ key: "github", resolve }], { store: { read: async () => new Map(), write }, timeoutMs: 20, maxConcurrent: 1 });
     const first = service.get(scope, url);

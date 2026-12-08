@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
 import { kimiMetadataProbeDigest, kimiMetadataProbeNodeDigest, probeKimiMetadata, validateKimiMetadata } from "../vendor/paperclip-runner/live/index.js";
 import { unprocessable } from "../errors.js";
-import { createSshCommandManagedRuntimeRunner, runSshCommand } from "@paperclipai/adapter-utils/ssh";
+import { createSshCommandManagedRuntimeRunner, runSshCommand } from "@2kfi/adapter-utils/ssh";
 import { QUALIFIED_ACPX_PROFILES } from "../vendor/paperclip-runner/index.js";
 import { resolveKimiCandidateAdmission } from "./native-runtime/acpx-qualification.js";
 

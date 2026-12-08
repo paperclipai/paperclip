@@ -23,7 +23,7 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   chatActions,
@@ -33,7 +33,7 @@ import {
   chatPublications,
   issueThreadInteractions,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   type ChatSdkCallbackEvent,
@@ -184,7 +184,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
                 runtimeContext,
               });
             },
-            afterResolveInTransaction: async (tx: DbTransaction, resolved: import("@paperclipai/shared").IssueThreadInteraction) => {
+            afterResolveInTransaction: async (tx: DbTransaction, resolved: import("@2kfi/shared").IssueThreadInteraction) => {
               await notifyChatConfirmationWork(tx, { companyId: action.companyId, issueId: conversation.issueId });
               const [owned] = await tx
                 .update(chatActions)

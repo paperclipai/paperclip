@@ -4,14 +4,14 @@ import {
   PAPERCLIP_EVENTS,
   type TelemetryDimensions,
   type TelemetryEvent,
-} from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared/telemetry";
 import {
   DEFAULT_ONBOARDING_VARIANT,
   FREE_INFERENCE_ONBOARDING_VARIANT,
   ONBOARDING_FLOW_FLAG_KEY,
   normalizeOnboardingVariant,
   type OnboardingVariant,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   CLOUD_TRIAL_INFERENCE_FLAG_KEY,
   cloudTrialInferenceCohort,

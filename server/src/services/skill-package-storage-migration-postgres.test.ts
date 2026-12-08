@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, companySkillRepositorySnapshots as snapshots, createDb } from "@paperclipai/db";
+import { companies, companySkillRepositorySnapshots as snapshots, createDb } from "@2kfi/db";
 import type { StorageService } from "../storage/index.js";
 import { migrateLocalSkillPackageObjects } from "./skill-package-storage-migration.js";
 import {

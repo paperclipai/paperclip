@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
-import type { ResponsibilityOverview, ResponsibilityStatusReportsOverview } from "@paperclipai/shared";
+import type { ResponsibilityOverview, ResponsibilityStatusReportsOverview } from "@2kfi/shared";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { DASHBOARD_VIEW_STORAGE_KEY } from "@/lib/responsibility-views";
 import { Route, Routes } from "@/lib/router";

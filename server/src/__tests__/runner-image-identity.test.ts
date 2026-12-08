@@ -378,7 +378,7 @@ describe("Runner image stages", () => {
     ]);
     const build = runner.find((stage) => stage.name === "runner-artifacts-build")!.lines.join("\n");
     for (const step of ["node scripts/record-build-inputs.mjs --begin;", "pnpm run build:typescript;", "pnpm run build:binary;",
-      "node scripts/record-build-inputs.mjs --finish;", "pnpm install --frozen-lockfile --filter '@paperclipai/paperclip-runner...'"]) {
+      "node scripts/record-build-inputs.mjs --finish;", "pnpm install --frozen-lockfile --filter '@2kfi/paperclip-runner...'"]) {
       expect(build).toContain(step);
     }
   });

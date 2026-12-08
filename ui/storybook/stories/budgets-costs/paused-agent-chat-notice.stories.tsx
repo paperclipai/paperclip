@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { Agent, BudgetIncident } from "@paperclipai/shared";
+import type { Agent, BudgetIncident } from "@2kfi/shared";
 import { expect, userEvent, within } from "storybook/test";
 import { IssueAssigneePausedNotice } from "@/components/IssueAssigneePausedNotice";
 import { BudgetIncidentCard } from "@/components/BudgetIncidentCard";

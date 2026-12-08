@@ -17,7 +17,7 @@ It does **not** modify or ship inside Paperclip's permanent React UI (`ui/`). In
 2. Build the workspace SDK (once per checkout) and launch the experimental viewer:
 
    ```sh
-   pnpm --filter @paperclipai/shared build && pnpm --filter paperclipai build
+   pnpm --filter @2kfi/shared build && pnpm --filter paperclipai build
    ./tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs --as julian
    ```
 

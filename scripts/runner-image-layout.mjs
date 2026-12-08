@@ -273,7 +273,7 @@ export function writeRunnerImageManifest({
   // cannot be trusted to match the identity.
   const stampSource = resolveIn(workspaceRoot, WORKSPACE_SOURCES.runnerBuildStamp);
   if (!existsSync(stampSource)) {
-    throw new Error("the Runner build recorded no build stamp; run `pnpm --filter @paperclipai/paperclip-runner build` first");
+    throw new Error("the Runner build recorded no build stamp; run `pnpm --filter @2kfi/paperclip-runner build` first");
   }
   const stamp = JSON.parse(readFileSync(stampSource, "utf8"));
   if (stamp.digest !== identity.buildInputs.digest) {

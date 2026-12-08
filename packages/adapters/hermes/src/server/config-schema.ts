@@ -1,4 +1,4 @@
-import type { AdapterConfigSchema } from "@paperclipai/adapter-utils";
+import type { AdapterConfigSchema } from "@2kfi/adapter-utils";
 
 import {
   DEFAULT_GRACE_SEC,

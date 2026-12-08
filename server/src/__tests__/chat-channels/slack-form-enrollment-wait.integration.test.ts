@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { chatActions, chatEndpoints, chatPublications } from "@paperclipai/db";
+import { chatActions, chatEndpoints, chatPublications } from "@2kfi/db";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { registerChatDeliveryWork } from "../../services/chat-delivery-work.js";

@@ -1,6 +1,6 @@
-import type { Db } from "@paperclipai/db";
-import { agents } from "@paperclipai/db";
-import { getAgentWorkEligibility, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { agents } from "@2kfi/db";
+import { getAgentWorkEligibility, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@2kfi/shared";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
 
 type AgentStatus = (typeof agents.$inferSelect)["status"];

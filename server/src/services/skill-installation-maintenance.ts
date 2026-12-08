@@ -1,8 +1,8 @@
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
-import { companySkills, companySkillVersions, type Db } from "@paperclipai/db";
-import { parseFrontmatterMarkdown, type CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
+import { companySkills, companySkillVersions, type Db } from "@2kfi/db";
+import { parseFrontmatterMarkdown, type CompanySkillVersionFileInventoryEntry } from "@2kfi/shared";
 import { HttpError } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { classifyInventoryKind, companySkillService, REMOTE_SKILL_SOURCE_UNAVAILABLE, RemoteSkillSourceUnavailableError,

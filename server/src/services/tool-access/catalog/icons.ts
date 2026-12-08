@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNotNull, ne } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
-import { readMcpIcons, type ProviderToolIconEntry } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { toolApplications, toolCatalogEntries, toolConnections } from "@2kfi/db";
+import { readMcpIcons, type ProviderToolIconEntry } from "@2kfi/shared";
 import { connectionToolNamespace, slugSegment } from "../../tool-gateway.js";
 import { assignedToolName } from "../../native-runtime/assigned-mcp-tools.js";
 

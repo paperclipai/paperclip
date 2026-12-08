@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
-import type { EnvironmentLease } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import type { EnvironmentLease } from "@2kfi/shared";
 import { isRemoteWorkspaceRestoreDiskFull, RemoteWorkspaceOperationError } from "./remote-workspace-transport.js";
 import { retireFullReusableSandbox } from "./full-reusable-sandbox.js";
 

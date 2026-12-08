@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   agentApiKeys,
@@ -11,13 +11,13 @@ import {
   companies,
   companyMemberships,
   instanceUserRoles,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   AGENT_ROLES,
   deriveAgentUrlKey,
   type AgentRole,
   type ClientScopes,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";

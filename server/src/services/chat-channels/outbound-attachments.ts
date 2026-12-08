@@ -7,16 +7,16 @@ import {
   inArray,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   assets,
   chatPublications,
   issueAttachments,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   SafeChatPublicationPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   isAllowedContentType,

@@ -12,8 +12,8 @@ import {
   issueComments,
   issues,
   projects,
-} from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@2kfi/shared";
 import { documentService } from "../services/documents.js";
 import { issueService } from "../services/issues.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";

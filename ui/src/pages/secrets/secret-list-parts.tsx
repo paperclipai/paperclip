@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 import { Building2, ChevronRight, CircleHelp, Users } from "lucide-react";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";

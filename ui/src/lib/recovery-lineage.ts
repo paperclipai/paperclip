@@ -1,4 +1,4 @@
-import type { IssueRecoveryAction, IssueScheduledRetry } from "@paperclipai/shared";
+import type { IssueRecoveryAction, IssueScheduledRetry } from "@2kfi/shared";
 import { formatMonitorOffset } from "./issue-monitor";
 
 /**

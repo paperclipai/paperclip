@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import type { HeartbeatRunEvent } from "@2kfi/shared";
 import { nativeRunEventsToTranscript } from "@/components/transcript/native-run-events";
 import { TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
@@ -151,7 +151,7 @@ function buildRunEvents(startMs: number): HeartbeatRunEvent[] {
     }, { itemId: "sleep-1" }),
     ...command("c3", "node --test server/src/export/worker.test.ts", "✔ parses calendar dates\n✔ parses ISO week dates\n\n6 passed"),
     verification("v1", "passed", "node --test server/src/export/worker.test.ts", "6 tests passed"),
-    verification("v2", "failed", "pnpm --filter @paperclipai/server typecheck", "2 errors in src/export/worker.ts"),
+    verification("v2", "failed", "pnpm --filter @2kfi/server typecheck", "2 errors in src/export/worker.ts"),
     verification("v3", "not_run", "pnpm test:e2e", "Browser suite not needed for a parser change"),
     message("final", "Week-date strings like `2026-W45-4` now parse to the matching calendar day. The worker tests pass; typecheck still reports two errors in the worker that predate this change.", "final"),
   ];

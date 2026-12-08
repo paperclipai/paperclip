@@ -5,8 +5,8 @@ import type {
   ResponsibilityDetail,
   ResponsibilityHealth,
   ResponsibilitySkillSummary,
-} from "@paperclipai/shared";
-import { RESPONSIBILITY_ARTIFACT_COUNT_LIMIT } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { RESPONSIBILITY_ARTIFACT_COUNT_LIMIT } from "@2kfi/shared";
 import {
   CircleAlert,
   CircleCheck,

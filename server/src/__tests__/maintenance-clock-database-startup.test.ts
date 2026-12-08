@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { databasePort, trackDatabaseConnectionStartup } from "./helpers/maintenance/database-startup.js";
 
-const databaseRequire = createRequire(createRequire(import.meta.url).resolve("@paperclipai/db"));
+const databaseRequire = createRequire(createRequire(import.meta.url).resolve("@2kfi/db"));
 type PostgresClient = {
   (strings: TemplateStringsArray): { simple(): { execute(): Promise<unknown[]> } };
   end(options: { timeout: number }): Promise<void>;

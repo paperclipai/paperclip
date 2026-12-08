@@ -1,6 +1,6 @@
-import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
-import type { Db } from "@paperclipai/db";
-import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
+import type { AdapterEnvironmentTestResult } from "@2kfi/adapter-utils";
+import type { Db } from "@2kfi/db";
+import { isAgentUsingCloudTrialInference } from "@2kfi/shared";
 import { parseEnvironmentDriverConfig } from "./environment-config.js";
 
 /**

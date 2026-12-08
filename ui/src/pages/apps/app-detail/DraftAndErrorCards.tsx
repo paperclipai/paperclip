@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
-import type { ToolConnection } from "@paperclipai/shared";
+import type { ToolConnection } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { AgentSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
 import { Button } from "@/components/ui/button";

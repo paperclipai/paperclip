@@ -17,8 +17,8 @@ import {
   companyMemberships,
   createDb,
   type Db,
-} from "@paperclipai/db";
-import { paperclip } from "@paperclipai/shared/sdk";
+} from "@2kfi/db";
+import { paperclip } from "@2kfi/shared/sdk";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";

@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, generateKeyPair, randomUUID, sign, type JsonWebKey, type KeyObject } from "node:crypto";
-import type { toolConnections } from "@paperclipai/db";
+import type { toolConnections } from "@2kfi/db";
 import { asRecord, normalizeOauthScopes, oauthConfig } from "./metadata.js";
 
 /**

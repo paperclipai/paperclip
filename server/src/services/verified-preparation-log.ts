@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike } from "@2kfi/shared";
 import { getRunLogStore } from "./run-log-store.js";
 
 const MAX_BYTES = 2048;

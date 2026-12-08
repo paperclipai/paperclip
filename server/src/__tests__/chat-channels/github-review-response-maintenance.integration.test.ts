@@ -12,7 +12,7 @@ import {
   chatMessageLinks,
   heartbeatRuns,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   const candidate = process.env.PAPERCLIP_TELEGRAM_STOP_ADAPTER_MODULE;

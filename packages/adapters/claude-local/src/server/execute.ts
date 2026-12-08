@@ -1,13 +1,13 @@
-import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
-import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
-import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
-import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
+import { isOpenRouterUrl, openRouterClaudeHeaders } from "@2kfi/shared/openrouter-attribution";
+import { applyObservabilityEnvironment } from "@2kfi/adapter-utils/agent-observability";
+import { createProviderStoppedBoundary } from "@2kfi/adapter-utils/provider-stopped-boundary";
+import { createUsageCheckpointLog } from "@2kfi/adapter-utils/usage-checkpoint";
+import { prepareSshConversationState } from "@2kfi/adapter-utils/ssh-conversation-state";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
-import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "@2kfi/adapter-utils";
+import type { RunProcessResult } from "@2kfi/adapter-utils/server-utils";
 import {
   managedRemoteHomeEnvironment,
   adapterExecutionTargetIsRemote,
@@ -30,7 +30,7 @@ import {
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
-} from "@paperclipai/adapter-utils/execution-target";
+} from "@2kfi/adapter-utils/execution-target";
 import {
   asString,
   asNumber,
@@ -58,15 +58,15 @@ import {
   shapePaperclipWorkspaceEnvForExecution,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
-} from "@paperclipai/adapter-utils/server-utils";
-import { buildSkillLibraryManifestMarkdown } from "@paperclipai/adapter-utils/skill-library-manifest";
+} from "@2kfi/adapter-utils/server-utils";
+import { buildSkillLibraryManifestMarkdown } from "@2kfi/adapter-utils/skill-library-manifest";
 import {
   parseLocalProcessFilesystemScope,
   parseLocalProcessSandboxExtraPaths,
   parseLocalProcessNetworkAllowlist,
   parseLocalProcessNetworkScope,
   type LocalProcessSandboxOptions,
-} from "@paperclipai/adapter-utils/local-process-sandbox";
+} from "@2kfi/adapter-utils/local-process-sandbox";
 import {
   claudeModelUsageTotals,
   claudeModelReceipts,

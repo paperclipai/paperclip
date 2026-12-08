@@ -2,12 +2,12 @@ import { useEffect, useState, type ComponentProps, type ReactNode } from "react"
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { addons } from "storybook/preview-api";
 import { expect, userEvent, within } from "storybook/test";
-import { CONNECTABLE_APP_DEFINITIONS, type ToolCatalogEntry } from "@paperclipai/shared";
+import { CONNECTABLE_APP_DEFINITIONS, type ToolCatalogEntry } from "@2kfi/shared";
 import { ConnectionSetupFlow, OAuthConnectStateScreen } from "@/features/connections/ConnectionSetupFlow";
 import { ConnectorCard } from "@/pages/apps/Browse";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { ActionsSection } from "@/pages/apps/app-detail/PermissionsPanel";
-import type { RoutineTrigger } from "@paperclipai/shared";
+import type { RoutineTrigger } from "@2kfi/shared";
 import { RoutineWebhookDialog } from "@/components/routine-page/RoutineWebhookDialog";
 import { Button } from "@/components/ui/button";
 import { useNavigate } from "@/lib/router";

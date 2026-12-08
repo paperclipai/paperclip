@@ -1,4 +1,4 @@
-import type { Agent, CompactIssue, IssueSummary } from "@paperclipai/shared";
+import type { Agent, CompactIssue, IssueSummary } from "@2kfi/shared";
 import { describe, expect, it } from "vitest";
 import { derivePausedAgentBanner, recentTaskIndexRows, withTaskSummaries } from "./Dashboard";
 

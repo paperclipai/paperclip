@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { applyPendingMigrations, companies, createDb, plugins, pluginState, type Db } from "@paperclipai/db";
+import { applyPendingMigrations, companies, createDb, plugins, pluginState, type Db } from "@2kfi/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pluginStateStore } from "../services/plugin-state-store.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";

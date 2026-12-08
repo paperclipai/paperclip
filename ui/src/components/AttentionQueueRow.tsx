@@ -9,7 +9,7 @@ import {
   Loader2,
   UserRound,
 } from "lucide-react";
-import { type Agent, type AttentionDetailImage, type AttentionItem } from "@paperclipai/shared";
+import { type Agent, type AttentionDetailImage, type AttentionItem } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { approvalsApi } from "../api/approvals";

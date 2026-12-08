@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { CommandManagedRuntimeRunner } from "@2kfi/adapter-utils/command-managed-runtime";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import type { NativeProviderArtifactSource } from "./native-provider-artifacts.js";
 import { NativeExecutionContext } from "./native-execution-context.js";

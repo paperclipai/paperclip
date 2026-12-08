@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
-import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
-import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
+import { agents as agentsTable, heartbeatRuns, type Db } from "@2kfi/db";
+import { agentAvatarUrl, resolveAgentAppearance } from "@2kfi/shared";
 import type { AuthorizationActor } from "./authorization.js";
 import type { executionProjectionsForRuns } from "./execution-projection.js";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "./heartbeat-run-privacy.js";

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type {
   GitHubAppWizardState,
   GitHubVerificationCheckCode,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   deriveGitHubVerifyView,
   shouldPollGitHubVerify,

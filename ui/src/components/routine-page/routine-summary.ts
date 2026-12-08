@@ -1,4 +1,4 @@
-import type { RoutineDetail, RoutineTrigger } from "@paperclipai/shared";
+import type { RoutineDetail, RoutineTrigger } from "@2kfi/shared";
 import { describeSchedule } from "@/components/ScheduleEditor";
 
 export type RoutineAutomationState = "active" | "paused" | "draft" | "archived";

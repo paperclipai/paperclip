@@ -12,7 +12,7 @@ import {
   type ResponsibilityAutomationOverview,
   type ResponsibilityAutomationStalled,
   type ResponsibilityWithRollup,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Bot, CirclePause, Hand, MessagesSquare, Pause, Play, Repeat, Repeat1, Trash2, Wrench, X, type LucideIcon } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";

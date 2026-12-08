@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, type Db } from "@paperclipai/db";
+import { createDb, type Db } from "@2kfi/db";
 import { nativeProgressPageQuery, nativeProgressPageStatement } from "../services/chat-native-progress.js";
 import { stallWaiterPageQuery, stallWaiterPageStatement } from "../services/recovery/blocker-stall-wakeups.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";

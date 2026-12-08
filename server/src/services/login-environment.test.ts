@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, environmentLeases, environments, type Db } from "@paperclipai/db";
+import { agents, companies, createDb, environmentLeases, environments, type Db } from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertLoginEnvironmentTarget, resolveLoginEnvironmentTarget } from "./login-environment.js";

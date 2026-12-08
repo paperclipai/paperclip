@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { ResponsibilityRecentRuns } from "@paperclipai/shared";
+import type { ResponsibilityRecentRuns } from "@2kfi/shared";
 import { responsibilityRunsApi } from "@/api/responsibility-runs";
 import { queryKeys } from "@/lib/queryKeys";
 

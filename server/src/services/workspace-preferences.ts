@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
-import { userWorkspacePreferences, type Db } from "@paperclipai/db";
-import type { UpdateWorkspacePreference, WorkspacePreference } from "@paperclipai/shared";
+import { userWorkspacePreferences, type Db } from "@2kfi/db";
+import type { UpdateWorkspacePreference, WorkspacePreference } from "@2kfi/shared";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 

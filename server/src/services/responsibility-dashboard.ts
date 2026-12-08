@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   companies,
@@ -7,7 +7,7 @@ import {
   issues,
   responsibilities,
   responsibilityAreas,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   createDashboardChangeSetSchema,
@@ -19,7 +19,7 @@ import {
   type ResponsibilityDashboardChange,
   type ResponsibilityDashboardMode,
   type ResponsibilityDashboardState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import type { AuthorizationActor } from "./authorization.js";

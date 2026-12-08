@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { documentService, extractLegacyPlanBody } from "../services/documents.js";
 
 describe("extractLegacyPlanBody", () => {

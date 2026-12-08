@@ -21,8 +21,8 @@ import {
   type ScopeKey,
   type ToolResult,
   type ToolRunContext,
-} from "@paperclipai/plugin-sdk";
-import type { Goal, Issue } from "@paperclipai/shared";
+} from "@2kfi/plugin-sdk";
+import type { Goal, Issue } from "@2kfi/shared";
 import {
   DEFAULT_CONFIG,
   JOB_KEYS,

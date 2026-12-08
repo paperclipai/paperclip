@@ -1,4 +1,4 @@
-import type { AiConnectionAccountIdentity } from "@paperclipai/shared";
+import type { AiConnectionAccountIdentity } from "@2kfi/shared";
 import { readUsage } from "./ai-connection-usage.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

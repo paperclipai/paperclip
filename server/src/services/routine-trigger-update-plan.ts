@@ -1,4 +1,4 @@
-import type { RoutineWebhookDelivery, UpdateRoutineTrigger } from "@paperclipai/shared";
+import type { RoutineWebhookDelivery, UpdateRoutineTrigger } from "@2kfi/shared";
 
 /** The trigger fields a plan reads, as stored. */
 export interface TriggerUpdatePlanState {

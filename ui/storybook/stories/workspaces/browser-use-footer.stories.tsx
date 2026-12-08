@@ -5,7 +5,7 @@ import type {
   BrowserUseControl,
   BrowserUseViewportPreset,
   TaskBrowser,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { TaskBrowserFooter } from "@/components/task-side-panel/TaskBrowserFooter";
 import { browserFixture } from "../../fixtures/browser-use";
 const now = Date.parse("2026-09-29T16:00:00Z");

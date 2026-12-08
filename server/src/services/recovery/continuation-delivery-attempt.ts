@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agents, issueRecoveryActions, type Db } from "@2kfi/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";

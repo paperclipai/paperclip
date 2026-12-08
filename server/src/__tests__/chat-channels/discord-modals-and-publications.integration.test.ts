@@ -5,7 +5,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { assets, authUsers, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatPublications, chatSdkState, companyMemberships, heartbeatRuns, issueComments, issueAttachments, issueWorkProducts, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
+import { assets, authUsers, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatPublications, chatSdkState, companyMemberships, heartbeatRuns, issueComments, issueAttachments, issueWorkProducts, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@2kfi/db";
 import type { Attachment, Message, Thread } from "chat";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
 import { createChatSdkEndpointRuntime } from "../../services/chat-sdk-runtime.js";

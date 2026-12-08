@@ -22,7 +22,7 @@ describe("bundleRuntime", () => {
   beforeEach(() => {
     root = realpathSync(mkdtempSync(path.join(tmpdir(), "paperclip-bundle-runtime-")));
     const pkg = path.join(root, "packages", "fixture");
-    write(path.join(pkg, "package.json"), JSON.stringify({ name: "@paperclipai/fixture", type: "module", exports: { ".": "./src/index.ts" } }));
+    write(path.join(pkg, "package.json"), JSON.stringify({ name: "@2kfi/fixture", type: "module", exports: { ".": "./src/index.ts" } }));
     write(path.join(pkg, "src", "asset.txt"), "asset beside its source\n");
     write(path.join(pkg, "src", "helper.ts"), "export const double = (value: number): number => value * 2;\n");
     write(path.join(pkg, "src", "index.ts"), [
@@ -53,9 +53,9 @@ describe("bundleRuntime", () => {
       write(path.join(store, "index.js"), `export const flavor = ${JSON.stringify(flavor)};\n`);
     }
     symlinkSync(path.join(root, "node_modules", ".pnpm", "server-dep@1"), path.join(server, "node_modules", "server-dep"), "dir");
-    write(path.join(server, "dist", "late.js"), "import { values } from \"@paperclipai/fixture\";\nexport const late = () => values.doubled + 1;\n");
+    write(path.join(server, "dist", "late.js"), "import { values } from \"@2kfi/fixture\";\nexport const late = () => values.doubled + 1;\n");
     write(path.join(server, "dist", "index.js"), [
-      "import { asset, location, values } from \"@paperclipai/fixture\";",
+      "import { asset, location, values } from \"@2kfi/fixture\";",
       "import { flavor } from \"server-dep\";",
       "import { pathToFileURL } from \"node:url\";",
       "const { late } = await import(\"./late.js\");",
@@ -73,7 +73,7 @@ describe("bundleRuntime", () => {
 
   it("packages a maintenance entry without starting the application or needing a TypeScript loader", async () => {
     const maintenanceEntry = path.join(root, "server", "dist", "maintenance.js");
-    write(maintenanceEntry, 'import { asset } from "@paperclipai/fixture"; console.log(JSON.stringify({ asset, phase: process.argv.at(-1) }));');
+    write(maintenanceEntry, 'import { asset } from "@2kfi/fixture"; console.log(JSON.stringify({ asset, phase: process.argv.at(-1) }));');
     const outdir = path.join(root, "server", "dist-runtime");
     await bundleRuntime({ entry: path.join(root, "server", "dist", "index.js"), outdir, maintenanceEntry });
     const { stdout } = await execFileAsync(process.execPath, [path.join(outdir, "agent-files.mjs"), "--phase=eligibility"], { timeout: 30_000 });
@@ -82,7 +82,7 @@ describe("bundleRuntime", () => {
 
   it("packages standalone enrollment without starting the app", async () => {
     const ephemeralMigrationEntry = path.join(root, "server", "dist", "migration.js");
-    write(ephemeralMigrationEntry, 'import { values } from "@paperclipai/fixture"; console.log(JSON.stringify({ migrated: values.doubled }));');
+    write(ephemeralMigrationEntry, 'import { values } from "@2kfi/fixture"; console.log(JSON.stringify({ migrated: values.doubled }));');
     const outdir = path.join(root, "server", "dist-runtime");
     await bundleRuntime({ entry: path.join(root, "server", "dist", "index.js"), outdir, ephemeralMigrationEntry });
     const { stdout } = await execFileAsync(process.execPath, [path.join(outdir, "ephemeral-migration.mjs")], { timeout: 30_000 });
@@ -91,7 +91,7 @@ describe("bundleRuntime", () => {
 
   it("packages online harness preparation as a standalone plain-Node entry", async () => {
     const nativeHarnessPrestageEntry = path.join(root, "server", "dist", "prestage.js");
-    write(nativeHarnessPrestageEntry, 'import { values } from "@paperclipai/fixture"; console.log(JSON.stringify({ copied: values.doubled, enrollmentReady: false }));');
+    write(nativeHarnessPrestageEntry, 'import { values } from "@2kfi/fixture"; console.log(JSON.stringify({ copied: values.doubled, enrollmentReady: false }));');
     const outdir = path.join(root, "server", "dist-runtime");
     await bundleRuntime({ entry: path.join(root, "server", "dist", "index.js"), outdir, nativeHarnessPrestageEntry });
     const { stdout } = await execFileAsync(process.execPath, [path.join(outdir, "native-harness-prestage.mjs")], { timeout: 30_000 });
@@ -100,7 +100,7 @@ describe("bundleRuntime", () => {
 
   it("packages the finite online workspace entry without starting the app", async () => {
     const onlineWorkspaceMigrationEntry = path.join(root, "server", "dist", "online.js");
-    write(onlineWorkspaceMigrationEntry, 'import { values } from "@paperclipai/fixture"; console.log(JSON.stringify({ migrated: values.doubled, enrollmentReady: false }));');
+    write(onlineWorkspaceMigrationEntry, 'import { values } from "@2kfi/fixture"; console.log(JSON.stringify({ migrated: values.doubled, enrollmentReady: false }));');
     const outdir = path.join(root, "server", "dist-runtime");
     await bundleRuntime({ entry: path.join(root, "server", "dist", "index.js"), outdir, onlineWorkspaceMigrationEntry });
     const { stdout } = await execFileAsync(process.execPath, [path.join(outdir, "online-workspace-migration.mjs")], { timeout: 30_000 });

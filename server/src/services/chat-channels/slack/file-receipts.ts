@@ -21,7 +21,7 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   chatActions,
@@ -30,11 +30,11 @@ import {
   chatEndpoints,
   chatMessageLinks,
   chatPublications,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   isUuidLike,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   type SlackFileUploadAcceptedReceipt,

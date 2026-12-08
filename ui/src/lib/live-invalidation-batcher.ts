@@ -1,5 +1,5 @@
 import type { InvalidateOptions, InvalidateQueryFilters, QueryClient } from "@tanstack/react-query";
-import type { LiveEvent } from "@paperclipai/shared";
+import type { LiveEvent } from "@2kfi/shared";
 import {
   classifyInboxMineActivityRefresh,
   classifyInboxMineHeartbeatRefresh,

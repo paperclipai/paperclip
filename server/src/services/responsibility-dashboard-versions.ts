@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agents, companySkills, issues, projects, responsibilities, responsibilityAreas, responsibilityDashboardVersions, responsibilityLinks, routines } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agents, companySkills, issues, projects, responsibilities, responsibilityAreas, responsibilityDashboardVersions, responsibilityLinks, routines } from "@2kfi/db";
 import {
   RESPONSIBILITY_DASHBOARD_UNDO_HOURS,
   RESPONSIBILITY_DASHBOARD_VERSION_LIMIT,
@@ -13,7 +13,7 @@ import {
   type ResponsibilityDashboardVersionCause,
   type ResponsibilityDashboardVersionList,
   type ResponsibilityDashboardVersionSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { notFound } from "../errors.js";
 import { skillAccessService } from "./skill-access.js";
 

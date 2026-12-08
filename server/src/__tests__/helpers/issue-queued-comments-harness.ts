@@ -16,7 +16,7 @@ import {
   nativeRunFinalizations,
   nativeRunResults,
   runIdentityContexts,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { runningProcesses } from "../../adapters/index.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";

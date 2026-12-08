@@ -1,5 +1,5 @@
 {
-  "name": "@paperclipai/mcp-server",
+  "name": "@2kfi/mcp-server",
   "version": "0.1.0",
   "license": "MIT",
   "homepage": "https://github.com/paperclipai/paperclip",
@@ -44,7 +44,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.31.0",
-    "@paperclipai/shared": "workspace:*",
+    "@2kfi/shared": "workspace:*",
     "zod": "^4.6.6"
   },
   "devDependencies": {

@@ -3,7 +3,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq as equals } from "drizzle-orm";
-import { authUsers, companyMemberships, instanceUserRoles, issues, projects } from "@paperclipai/db";
+import { authUsers, companyMemberships, instanceUserRoles, issues, projects } from "@2kfi/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";

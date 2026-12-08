@@ -1,5 +1,5 @@
-import { aggregatorContinuationInstruction, type Agent, type ToolConnection } from "@paperclipai/shared";
-import type { AggregatorAppRoute } from "@paperclipai/shared/aggregator-app-catalog";
+import { aggregatorContinuationInstruction, type Agent, type ToolConnection } from "@2kfi/shared";
+import type { AggregatorAppRoute } from "@2kfi/shared/aggregator-app-catalog";
 import { isAgentTaskTarget } from "./company-members";
 
 // Connect consumer accounts live in For You, separately from developer projects.

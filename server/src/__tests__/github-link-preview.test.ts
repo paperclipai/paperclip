@@ -1,6 +1,6 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { recognizeLinkPreview } from "@paperclipai/shared";
+import { recognizeLinkPreview } from "@2kfi/shared";
 import { createGitHubLinkPreviewProvider, resolveLinkPreviewGitHubCredential } from "../services/github-link-preview.js";
 import { resolveGitHubApiCredential, resolveManagedGitHubCredential } from "../services/git-credentials.js";
 

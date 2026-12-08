@@ -3,7 +3,7 @@ import type {
   ResponsibilityDetail,
   ResponsibilityRecentRun,
   ResponsibilityRecentRuns,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   areaFundraising,
   fundraisingDetail,

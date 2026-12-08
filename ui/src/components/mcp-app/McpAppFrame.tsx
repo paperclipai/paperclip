@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { McpAppCallToolResult, McpAppModelContext, McpAppResource } from "@paperclipai/shared";
+import type { McpAppCallToolResult, McpAppModelContext, McpAppResource } from "@2kfi/shared";
 import { cn } from "@/lib/utils";
 import {
   createMcpAppHost,

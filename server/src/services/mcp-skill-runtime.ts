@@ -10,8 +10,8 @@ import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
   type PaperclipSkillEntry,
-} from "@paperclipai/adapter-utils/server-utils";
-import { mcpSkillRelativePath, mcpSkillRequestedTools, stringifyFrontmatter } from "@paperclipai/shared";
+} from "@2kfi/adapter-utils/server-utils";
+import { mcpSkillRelativePath, mcpSkillRequestedTools, stringifyFrontmatter } from "@2kfi/shared";
 import type { McpSkillRow } from "./mcp-skills.js";
 import { materializeAsset } from "./native-runtime/runtime-context.js";
 

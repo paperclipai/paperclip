@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import type { Agent, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { Agent, ResponsibilityWithRollup } from "@2kfi/shared";
 import { ChevronRight, Plus } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";

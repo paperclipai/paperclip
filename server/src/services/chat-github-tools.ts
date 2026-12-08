@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { githubReviewAssessmentSchema } from "@paperclipai/shared";
+import { githubReviewAssessmentSchema } from "@2kfi/shared";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   chatDeliveries,
@@ -16,7 +16,7 @@ import {
   toolProfileEntries,
   toolProfiles,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   ToolGatewayDescriptor,
   ToolGatewaySession,

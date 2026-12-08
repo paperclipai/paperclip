@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { AttentionItem, AttentionProviderLimit } from "@paperclipai/shared";
+import type { AttentionItem, AttentionProviderLimit } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { formatDateTime } from "@/lib/utils";

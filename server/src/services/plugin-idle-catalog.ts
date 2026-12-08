@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PaperclipPluginManifestV1 } from "@2kfi/shared";
 export interface IdlePluginCatalogEntry { pluginId: string; manifestGeneration: string }
 export function pluginIdleManifestGeneration(manifest: PaperclipPluginManifestV1): string {
   const ordered = (value: unknown): unknown => Array.isArray(value) ? value.map(ordered)

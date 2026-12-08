@@ -14,7 +14,7 @@ import {
   nativeHarnessBackups,
   nativeProviderArtifactReferences,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { logger } from "../../middleware/logger.js";
 import { assessSessionRetention } from "./native-session-retention-blockers.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";

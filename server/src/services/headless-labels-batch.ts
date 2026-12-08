@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -10,7 +10,7 @@ import {
   issues,
   primeDatabaseWorkTransactionId,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   applyKvLabelMutation,
   KvLabelMutationSchema,
@@ -19,7 +19,7 @@ import {
   type BatchCreateIssuesResult,
   type BoardEventView,
   type IssueScope,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, unprocessable } from "../errors.js";
 import {
   createActivityDetailsRedactor,

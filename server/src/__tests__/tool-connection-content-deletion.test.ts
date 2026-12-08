@@ -31,7 +31,7 @@ import {
   toolConnections,
   toolInvocations,
   toolMcpAppViews,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createConnectionContentDeletion, initialContentDeletionProgress, requestConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 import { forgetHandoffAfterDeletedRuns } from "../services/tool-access/connections/run-copies.js";

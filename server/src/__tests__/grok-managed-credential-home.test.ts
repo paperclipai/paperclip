@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { connectionGrants } from "@paperclipai/db";
+import { connectionGrants } from "@2kfi/db";
 
 const mocks = vi.hoisted(() => ({
   select: vi.fn(),
@@ -47,8 +47,8 @@ vi.mock("../services/local-ai-credential-file.js", () => ({
   readLocalAiCredentialFile: mocks.readLocalCredential,
 }));
 
-vi.mock("@paperclipai/adapter-grok-local/server", async importActual => {
-  const actual = await importActual<typeof import("@paperclipai/adapter-grok-local/server")>();
+vi.mock("@2kfi/adapter-grok-local/server", async importActual => {
+  const actual = await importActual<typeof import("@2kfi/adapter-grok-local/server")>();
   return {
     ...actual,
     resolveManagedGrokHomeDir: mocks.resolveGrokHome,

@@ -6,7 +6,7 @@ import {
   companyMemberships,
   issues,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { describe, expect, it } from "vitest";
 import { canPublishIssueToChatAudience } from "../services/authorization.js";
 

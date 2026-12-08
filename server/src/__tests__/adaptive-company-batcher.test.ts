@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import {
   createAdaptiveCompanyBatcher,
   type PendingEntry,

@@ -1,6 +1,6 @@
 import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
+import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@2kfi/db";
+import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@2kfi/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import { attentionIssueCondition } from "./issue-visibility.js";

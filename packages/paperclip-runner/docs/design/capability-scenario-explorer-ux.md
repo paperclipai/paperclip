@@ -46,7 +46,7 @@ Package-local Vite entry `examples/scenario-explorer/` with script
 `demo:scenarios` (default port 4183; 4182 belongs to the Standalone demo). It runs
 from static assets plus checked-in fixtures with **no Paperclip services and
 no network dependency** in fake-agent mode. Reuse the frozen `0.1.2` SDK
-surface (`@paperclipai/paperclip-runner/react` + `./styles.css`) through its
+surface (`@2kfi/paperclip-runner/react` + `./styles.css`) through its
 five approved extension points; do not fork the token layer.
 
 Desktop layout (≥ 64rem), one React tree (SDK finding — never render two
@@ -340,7 +340,7 @@ Determinism contract for screenshot/CI use:
   `RunnerConsoleApp` is *not* the shell (this is not a chat console);
   compose `conversation`, `message`, `tool-item`, `tabs`, `card`, `badge`,
   `banner`, `menu`, `dialog`, `tooltip`, `replay-controls` from
-  `@paperclipai/paperclip-runner/react`. Semantic call detail uses the
+  `@2kfi/paperclip-runner/react`. Semantic call detail uses the
   item-body renderer (ext point 1); control-plane detail uses the
   request-detail renderer contract (ext point 2); theming via scoped
   `--pcr-*` overrides (ext point 4). Do not add SDK exports or break the

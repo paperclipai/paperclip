@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, ne, notLike, or } from "drizzle-orm";
-import { dedicatedDbConnectionStats, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { dedicatedDbConnectionStats, heartbeatRuns, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { readDatabaseSessionWaits } from "../database-session-waits.js";
 import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";

@@ -9,8 +9,8 @@ import type {
   ResponsibilityStatus,
   ResponsibilityTaskSummary,
   ResponsibilityWorkSignal,
-} from "@paperclipai/shared";
-import { RESPONSIBILITY_DETAIL_TASK_LIMIT } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { RESPONSIBILITY_DETAIL_TASK_LIMIT } from "@2kfi/shared";
 import { ChevronDown, FolderOpen, MoreHorizontal, Repeat, SquarePen, X } from "lucide-react";
 import { EntityRow } from "@/components/EntityRow";
 import { InlineEditor } from "@/components/InlineEditor";

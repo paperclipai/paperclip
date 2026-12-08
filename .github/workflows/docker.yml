@@ -187,7 +187,7 @@ jobs:
   #
   # This was one job building linux/amd64,linux/arm64 together on an x86
   # runner. The arm64 half is emulated there, and it did not merely run slow:
-  # it wedged, every time, in `RUN pnpm --filter @paperclipai/server build`,
+  # it wedged, every time, in `RUN pnpm --filter @2kfi/server build`,
   # emitting nothing for 38-45 minutes until `timeout-minutes: 60` killed the
   # job. Verified across three consecutive runs on 2026-09-04; the amd64 half
   # reached `production 5/5` minutes earlier in every one.

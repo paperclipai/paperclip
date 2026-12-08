@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import { cases, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { cases, heartbeatRuns, issues, type Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { forbidden, notFound } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";

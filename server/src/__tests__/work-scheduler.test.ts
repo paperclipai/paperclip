@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { installDatabaseWorkSignals, signalDatabaseWork } from "@paperclipai/db/work-signals";
+import { installDatabaseWorkSignals, signalDatabaseWork } from "@2kfi/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createWorkScheduler } from "../services/work-scheduler.js";

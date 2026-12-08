@@ -42,7 +42,7 @@ keys, and its "work" is a timer. The steps take about 10 minutes.
 1. Start the demo app:
 
    ```sh
-   pnpm --filter @paperclipai/kv-demo-mcp-server build
+   pnpm --filter @2kfi/kv-demo-mcp-server build
    node packages/kv-demo-mcp-server/dist/tasks/main.js
    ```
 

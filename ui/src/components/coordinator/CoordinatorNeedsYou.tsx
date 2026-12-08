@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMous
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
-import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView } from "@paperclipai/shared";
+import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView } from "@2kfi/shared";
 import { accessApi } from "@/api/access";
 import { attentionApi } from "@/api/attention";
 import { agentsApi } from "@/api/agents";

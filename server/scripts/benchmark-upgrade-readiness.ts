@@ -14,7 +14,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { eq, inArray } from "drizzle-orm";
 import { agentTaskSessions, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations,
-  nativeRunnerCheckpoints, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
+  nativeRunnerCheckpoints, startEmbeddedPostgresTestDatabase, type Db } from "@2kfi/db";
 import { createLocalEncryptedCipher } from "../src/secrets/local-encrypted-provider.js";
 import { createAgentLifecycle } from "../src/services/agent-lifecycle.js";
 import { readUpgradeReadiness } from "../src/services/heartbeat/upgrade-readiness.js";

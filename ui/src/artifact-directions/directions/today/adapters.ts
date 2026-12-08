@@ -1,4 +1,4 @@
-import type { IssueDocument, IssueWorkProduct } from "@paperclipai/shared";
+import type { IssueDocument, IssueWorkProduct } from "@2kfi/shared";
 import type { CompanyArtifact, CompanyArtifactGroup } from "@/api/artifacts";
 import type { AttachmentRef } from "@/components/task-chat/task-chat-attachments";
 import type { LabArtifact, LabGroup } from "../../kit";

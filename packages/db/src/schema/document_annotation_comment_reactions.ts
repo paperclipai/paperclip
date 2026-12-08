@@ -1,4 +1,4 @@
-import type { DocumentAnnotationCommentReactionName } from "@paperclipai/shared";
+import type { DocumentAnnotationCommentReactionName } from "@2kfi/shared";
 import { sql } from "drizzle-orm";
 import { check, index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";

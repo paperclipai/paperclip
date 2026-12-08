@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   approvals,
@@ -18,7 +18,7 @@ import {
   issues,
   projectWorkspaces,
   projects,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   deriveProjectUrlKey,
   type AttentionDetailImage,
@@ -26,7 +26,7 @@ import {
   type AttentionProjectRef,
   type AttentionWorkspaceRef,
   type IssueReviewPolicy,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";

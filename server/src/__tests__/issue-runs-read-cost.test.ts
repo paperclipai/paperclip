@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, applyPendingMigrations, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, applyPendingMigrations, companies, createDb, heartbeatRuns, issues } from "@2kfi/db";
 import { errorHandler } from "../middleware/index.js";
 import { activityRoutes } from "../routes/activity.js";
 import { activityService } from "../services/activity.js";

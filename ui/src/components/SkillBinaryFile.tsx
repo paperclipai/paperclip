@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CompanySkillFileDetail } from '@paperclipai/shared';
+import type { CompanySkillFileDetail } from '@2kfi/shared';
 import { Button } from './ui/button';
 export function SkillBinaryFile({ file }: { file: CompanySkillFileDetail }) {
   const [url, setUrl] = useState('');

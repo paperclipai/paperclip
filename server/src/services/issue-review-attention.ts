@@ -14,11 +14,11 @@ import {
   toolActionDeliveries,
   toolActionRequests,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   IssueReviewAttention,
   IssueReviewAttentionPath,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   AttentionReadSpanAttributes,
   AttentionReviewLivenessSubPhase,

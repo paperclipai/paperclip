@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { issueComments, issues, issueThreadInteractions } from "@2kfi/db";
 
 const cloudEvents = vi.hoisted(() => [] as Array<{ event: string; properties: unknown; context: unknown }>);
 

@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
-import type { PaperclipQuestionSetPayload, PaperclipQuestionSetQuestion } from "@paperclipai/shared";
+import type { PaperclipQuestionSetPayload, PaperclipQuestionSetQuestion } from "@2kfi/shared";
 import { redactSensitiveText } from "../redaction.js";
 
 /**

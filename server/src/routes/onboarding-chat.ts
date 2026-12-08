@@ -1,5 +1,5 @@
 import { Router, type RequestHandler } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { forbidden, notFound } from "../errors.js";
 import { agentService } from "../services/agents.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

@@ -1,4 +1,4 @@
-import type { AggregatorAppCatalogEntry } from "@paperclipai/shared/aggregator-app-catalog";
+import type { AggregatorAppCatalogEntry } from "@2kfi/shared/aggregator-app-catalog";
 import type { PluginCategoryId } from "./PluginMarketplace";
 
 /** Arcade's own category names, mapped onto the Plugins categories. */

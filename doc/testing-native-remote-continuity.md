@@ -603,7 +603,7 @@ must close before a distinct parent session binds in that allocation. The child'
 accepted result stays unchanged.
 
 ```sh
-pnpm --filter @paperclipai/server exec vitest run \
+pnpm --filter @2kfi/server exec vitest run \
   src/services/native-runtime/native-session-executor.test.ts \
   -t 'retires the completed child listener'
 ```

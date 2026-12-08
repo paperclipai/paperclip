@@ -1,5 +1,5 @@
 import { onTestFinished } from "vitest";
-import { GOOGLE_WORKSPACE_TOOL_TRANSPORT, type GoogleWorkspaceService } from "@paperclipai/shared";
+import { GOOGLE_WORKSPACE_TOOL_TRANSPORT, type GoogleWorkspaceService } from "@2kfi/shared";
 
 export function useGoogleMcpTransport() {
   const saved = { ...GOOGLE_WORKSPACE_TOOL_TRANSPORT };

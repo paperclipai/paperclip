@@ -30,7 +30,7 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import {
   chatActions,
@@ -43,13 +43,13 @@ import {
   chatPublications,
   issues,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   ChatAdapterCapabilities,
   ChatProvider,
   SafeChatPublicationPayload,
   IssueThreadInteraction,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   readTelegramCallbackProvenance,

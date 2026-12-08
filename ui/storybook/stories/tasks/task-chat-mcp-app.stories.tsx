@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useQueryClient } from "@tanstack/react-query";
-import type { McpAppCallToolResult } from "@paperclipai/shared";
+import type { McpAppCallToolResult } from "@2kfi/shared";
 import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { McpAppViewContent, type McpAppMessageProposal } from "@/components/mcp-app/McpAppView";

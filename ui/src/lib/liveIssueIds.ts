@@ -1,4 +1,4 @@
-import type { ExecutionAgentQueue, IssueStatus } from "@paperclipai/shared";
+import type { ExecutionAgentQueue, IssueStatus } from "@2kfi/shared";
 import { agentQueueWaitOf, isWaitingToStart } from "./agent-queue-wait";
 import type { LiveRunForIssue } from "../api/heartbeats";
 

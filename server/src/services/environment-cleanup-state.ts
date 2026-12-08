@@ -1,5 +1,5 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, sandboxCreationOperations, type Db } from "@2kfi/db";
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";

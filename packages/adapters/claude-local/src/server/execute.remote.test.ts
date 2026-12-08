@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+import type { RunProcessResult } from "@2kfi/adapter-utils/server-utils";
 
 const {
   runChildProcess,
@@ -33,7 +33,7 @@ const {
     pid: 123,
     startedAt: new Date().toISOString(),
   })),
-  ensureCommandResolvable: vi.fn<typeof import("@paperclipai/adapter-utils/server-utils").ensureCommandResolvable>(async () => undefined),
+  ensureCommandResolvable: vi.fn<typeof import("@2kfi/adapter-utils/server-utils").ensureCommandResolvable>(async () => undefined),
   resolveCommandForLogs: vi.fn(async () => "ssh://fixture@127.0.0.1:2222/remote/workspace :: claude"),
   prepareWorkspaceForSshExecution: vi.fn(async () => ({ gitBacked: false })),
   restoreWorkspaceFromSshExecution: vi.fn(async () => undefined),
@@ -54,9 +54,9 @@ vi.mock("./acp.js", async (importOriginal) => {
   return { ...actual, createClaudeAcpExecutor: () => executeAcp };
 });
 
-vi.mock("@paperclipai/adapter-utils/server-utils", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/server-utils")>(
-    "@paperclipai/adapter-utils/server-utils",
+vi.mock("@2kfi/adapter-utils/server-utils", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/server-utils")>(
+    "@2kfi/adapter-utils/server-utils",
   );
   return {
     ...actual,
@@ -66,9 +66,9 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async () => {
   };
 });
 
-vi.mock("@paperclipai/adapter-utils/ssh", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/ssh")>(
-    "@paperclipai/adapter-utils/ssh",
+vi.mock("@2kfi/adapter-utils/ssh", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/ssh")>(
+    "@2kfi/adapter-utils/ssh",
   );
   return {
     ...actual,
@@ -79,9 +79,9 @@ vi.mock("@paperclipai/adapter-utils/ssh", async () => {
   };
 });
 
-vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>(
-    "@paperclipai/adapter-utils/execution-target",
+vi.mock("@2kfi/adapter-utils/execution-target", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/execution-target")>(
+    "@2kfi/adapter-utils/execution-target",
   );
   return {
     ...actual,
@@ -89,7 +89,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
-import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
+import { createPromptContextFixture } from "@2kfi/adapter-utils/test-fixtures/prompt-context";
 import { execute } from "./execute.js";
 import { sessionCodec } from "./index.js";
 import { resetClaudeCliCapabilitiesCacheForTests } from "./cli-capabilities.js";
@@ -125,7 +125,7 @@ describe("claude remote execution", () => {
     "admits managed SSH ACP through the public execution entry (engine=$engine, workspace=$mode)", async ({ engine, mode }) => {
     const ctx = managedSshAcpContext(engine);
     ctx.executionTarget.workspaceRealization.mode = mode;
-    const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/server-utils")>("@paperclipai/adapter-utils/server-utils");
+    const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/server-utils")>("@2kfi/adapter-utils/server-utils");
     const bin = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-client-probe-"));
     cleanupDirs.push(bin);
     await writeFile(path.join(bin, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
@@ -164,7 +164,7 @@ describe("claude remote execution", () => {
       const bin = await mkdtemp(path.join(os.tmpdir(), "paperclip-no-ssh-client-"));
       cleanupDirs.push(bin);
       process.env.PATH = bin;
-      const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/server-utils")>("@paperclipai/adapter-utils/server-utils");
+      const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/server-utils")>("@2kfi/adapter-utils/server-utils");
       ensureCommandResolvable.mockImplementationOnce(actual.ensureCommandResolvable);
     }
     try {

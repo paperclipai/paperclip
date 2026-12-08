@@ -1,4 +1,4 @@
-import type { Issue, RoutineDetail, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { Issue, RoutineDetail, RoutineTrigger, RoutineVariable } from "@2kfi/shared";
 import type { RoutinePerson } from "@/components/routine-page/RoutinePage";
 import { ROUTINE_HISTORY_PAGE_SIZE } from "@/pages/RoutineDetail";
 import { createIssue, storybookAgents, storybookProjects } from "../../fixtures/paperclipData";

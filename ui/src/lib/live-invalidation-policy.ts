@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot } from "@2kfi/shared";
 import { toCompanyRelativePath } from "./company-routes";
 import { isLiveReconciledQuery, startsWithQueryKey } from "./live-reconcile";
 import { parseMineOlderPageKey, queryKeys } from "./queryKeys";

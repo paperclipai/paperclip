@@ -15,7 +15,7 @@
 // See doc/browser-performance-tracing.md.
 
 import type { QueryClient } from "@tanstack/react-query";
-import type { BrowserTracingConfig } from "@paperclipai/shared";
+import type { BrowserTracingConfig } from "@2kfi/shared";
 import { whenPageSettles } from "@/lib/when-page-settles";
 import { readPageContentGates } from "./page-content-gates";
 import { createPageLoadRecorder, PAGE_LOAD_TIMEOUT_MS, type PageLoadRecorder } from "./page-load-recorder";

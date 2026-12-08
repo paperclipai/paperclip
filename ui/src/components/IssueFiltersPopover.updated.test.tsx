@@ -3,7 +3,7 @@
 import { act, useMemo, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { IssueFiltersPopover } from "./IssueFiltersPopover";
 import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
 import {

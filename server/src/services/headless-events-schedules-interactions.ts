@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -14,7 +14,7 @@ import {
   issueThreadInteractions,
   projects,
   scheduledBoardPosts,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   deriveAgentUrlKey,
   isUuidLike,
@@ -35,7 +35,7 @@ import {
   type RequestConfirmationResult,
   type SchemaBlock,
   type ScheduleView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";

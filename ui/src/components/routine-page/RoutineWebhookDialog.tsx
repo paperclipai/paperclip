@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { RoutineTrigger } from "@paperclipai/shared";
+import type { RoutineTrigger } from "@2kfi/shared";
 import { AlertCircle, Check, CheckCircle2, GitBranch, Globe, PauseCircle, Radio } from "lucide-react";
 import { webhookAgentInstructions, webhookInstructionSigningMode } from "@/components/routine-triggers/webhook-instructions";
 import { AgentInstructions, CopyField } from "@/components/routine-triggers/WebhookFields";

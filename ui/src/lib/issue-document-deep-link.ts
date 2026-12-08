@@ -1,4 +1,4 @@
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@2kfi/shared";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "./document-annotation-hash";
 
 const ISSUE_DETAIL_PATH = /^(?:\/([^/]+))?\/issues\/([^/]+)\/?$/;

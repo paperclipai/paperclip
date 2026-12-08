@@ -31,8 +31,8 @@ const benchmark = String.raw`  it("measures equivalent completed accepted-respon
     const output = process.env.PAPERCLIP_PRESENTATION_BENCHMARK_OUTPUT;
     if (!output) throw new Error("Benchmark output directory is required");
     const { nativeResponsePresentationWork: baselineWork } = await import("../../services/native-runtime/native-response-presentation-work.baseline.js");
-    const { createDatabaseResponseCapture, installDatabaseResponseCapture } = await import("@paperclipai/db/response-capture");
-    const schema = await import("@paperclipai/db");
+    const { createDatabaseResponseCapture, installDatabaseResponseCapture } = await import("@2kfi/db/response-capture");
+    const schema = await import("@2kfi/db");
     appendFileSync(output + "/child-runtime.jsonl",
       JSON.stringify({ version: process.version, execPath: process.execPath }) + "\n");
     expect(process.version).toBe("v24.22.2");
@@ -114,7 +114,7 @@ try {
   writeFileSync(path.join(root, integration), original.replace(anchor, benchmark + anchor));
   const log = openSync(path.join(output, "vitest.log"), "wx");
   try {
-    const result = spawnSync("pnpm", ["exec", "vitest", "run", "--project", "@paperclipai/server", integration,
+    const result = spawnSync("pnpm", ["exec", "vitest", "run", "--project", "@2kfi/server", integration,
       "-t", "measures equivalent completed accepted-response work without artificial sleeps"],
       { cwd: root, env, stdio: ["ignore", log, log] });
     if (result.error) throw result.error;

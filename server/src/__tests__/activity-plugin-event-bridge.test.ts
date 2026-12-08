@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, companies, createDb } from "@paperclipai/db";
-import type { PluginEvent } from "@paperclipai/plugin-sdk";
+import { activityLog, companies, createDb } from "@2kfi/db";
+import type { PluginEvent } from "@2kfi/plugin-sdk";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

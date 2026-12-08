@@ -1,5 +1,5 @@
 import { Building2, UserRound } from "lucide-react";
-import { aiConnectionCatalogSlug } from "@paperclipai/shared";
+import { aiConnectionCatalogSlug } from "@2kfi/shared";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import {
   AI_PROVIDERS,

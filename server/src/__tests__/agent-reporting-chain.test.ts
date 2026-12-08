@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { agents, companies } from "@paperclipai/db";
-import { getAgentWorkEligibility } from "@paperclipai/shared";
+import { agents, companies } from "@2kfi/db";
+import { getAgentWorkEligibility } from "@2kfi/shared";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
 import { evaluateAgentInvokability, evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../services/agent-invokability.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";

@@ -1,4 +1,4 @@
-import { antigravityApiKeyModels } from "@paperclipai/shared";
+import { antigravityApiKeyModels } from "@2kfi/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ managed: vi.fn(), discover: vi.fn(), cleanup: vi.fn(),
   warn: vi.fn(),

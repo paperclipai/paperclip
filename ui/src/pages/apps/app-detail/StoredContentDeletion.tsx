@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
-import type { ToolConnectionStoredContent } from "@paperclipai/shared";
+import type { ToolConnectionStoredContent } from "@2kfi/shared";
 import { toolsApi } from "@/api/tools";
 import { describeError } from "@/api/errors";
 import { Button, buttonVariants } from "@/components/ui/button";

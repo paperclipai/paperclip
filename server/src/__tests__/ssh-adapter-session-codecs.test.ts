@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { adapterExecutionTargetSessionIdentity, adapterExecutionTargetSessionMatches, type AdapterSshExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { adapterExecutionTargetSessionIdentity, adapterExecutionTargetSessionMatches, type AdapterSshExecutionTarget } from "@2kfi/adapter-utils/execution-target";
 import { getServerAdapter } from "../adapters/index.js";
 
 describe("SSH adapter saved session identity", () => {

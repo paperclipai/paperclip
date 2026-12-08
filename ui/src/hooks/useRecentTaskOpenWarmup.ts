@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
+import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@2kfi/shared";
 import { scheduleBackgroundIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useWarmTaskDetailCode } from "./useWarmTaskDetailCode";
 

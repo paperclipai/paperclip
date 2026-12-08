@@ -1,5 +1,5 @@
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { agents, heartbeatRuns, type Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import { and, eq, notInArray, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 

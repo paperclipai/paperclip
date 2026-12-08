@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { McpAppViewSummary } from "@paperclipai/shared";
+import type { McpAppViewSummary } from "@2kfi/shared";
 import { createMcpAppViewIndex, mcpAppViewIndexFor } from "./mcp-app-matching";
 import { mcpAppToolDisplayName } from "./McpAppTurnViews";
 

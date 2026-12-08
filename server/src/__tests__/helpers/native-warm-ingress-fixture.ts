@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import * as tables from "@paperclipai/db";
-import type { NativeExecutionInputV1, NativeExecutionInputV3 } from "@paperclipai/paperclip-runner";
+import * as tables from "@2kfi/db";
+import type { NativeExecutionInputV1, NativeExecutionInputV3 } from "@2kfi/paperclip-runner";
 import { startRecoveryPostgres } from "./recovery-postgres.js";
 import { prepareNativeHeartbeatRun } from "../../services/native-runtime/prepare-native-run.js";
 import { buildNativeCompletionContract } from "../../services/native-runtime/completion-contracts.js";

@@ -1,5 +1,5 @@
-import { issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { issueRecoveryActions, issues, type Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 
 export const ISSUE_MONITOR_DEFERRAL_BASE_DELAY_MS = 30_000;

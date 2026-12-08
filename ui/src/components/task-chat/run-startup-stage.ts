@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { RunStartupStage } from "@paperclipai/shared";
+import type { RunStartupStage } from "@2kfi/shared";
 
 /** The startup step a claimed run is on, in the words the board shows. */
 export const RUN_STARTUP_STAGE_LABELS: Readonly<Record<RunStartupStage, string>> = {

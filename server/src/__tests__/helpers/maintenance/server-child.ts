@@ -1,6 +1,6 @@
 import { channel } from "node:diagnostics_channel";
 import { mock } from "node:test";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type { Socket } from "node:net";
 import { databasePort, trackDatabaseConnectionStartup } from "./database-startup.js";
 import { observeMaintenanceIncomingHttp } from "./incoming-http-observation.js";
@@ -44,7 +44,7 @@ channel("undici:request:create").subscribe(observeRequest);
 channel("http.client.request.start").subscribe(observeRequest);
 
 let workCapture: Awaited<ReturnType<typeof import('./idle-work-capture.js')['installMaintenanceIdleWorkCapture']>> | undefined;
-let databaseCapture: ReturnType<typeof import('@paperclipai/db/response-capture')['databaseResponseCaptureFromEnv']>;
+let databaseCapture: ReturnType<typeof import('@2kfi/db/response-capture')['databaseResponseCaptureFromEnv']>;
 let incomingHttp: ReturnType<typeof observeMaintenanceIncomingHttp> | undefined;
 try {
   // Must precede the announcement wrapper's first import of the real app graph.
@@ -57,7 +57,7 @@ try {
   const { idleWorkSnapshot, startTaskDrain, stopTaskDrain } = await import("../../../services/task-admission.js");
   const { getStartupRecoveryState } = await import("../../../startup-recovery-state.js");
   const server = await startServer();
-  if (workCapture) databaseCapture = (await import('@paperclipai/db/response-capture')).databaseResponseCaptureFromEnv();
+  if (workCapture) databaseCapture = (await import('@2kfi/db/response-capture')).databaseResponseCaptureFromEnv();
   const managedObservation = process.env.PAPERCLIP_MAINTENANCE_MANAGED_TENANT === '1' ? await (async () => {
     const { loadConfig } = await import('../../../config.js');
     const { isCloudManagedInstance } = await import('../../../services/cloud-instance.js');
@@ -109,7 +109,7 @@ try {
         process.send?.({ id: message.id, kind: "traceEnded" });
       } else if (message.command === "createOrphanLease") {
         if (!message.orphanLease) throw new Error("Missing orphan lease fixture");
-        const { environmentLeases } = await import("@paperclipai/db");
+        const { environmentLeases } = await import("@2kfi/db");
         const { writeEnvironmentCleanup } = await import("../../../services/environment-cleanup-notifications.js");
         const old = new Date(Date.now() - 6 * 60_000);
         const companyId = message.orphanLease.companyId;
@@ -157,7 +157,7 @@ try {
   if (workCapture) {
     try {
       // Existing bounded DB capture performs no SQL while flushing metadata.
-      databaseCapture ??= (await import('@paperclipai/db/response-capture')).databaseResponseCaptureFromEnv();
+      databaseCapture ??= (await import('@2kfi/db/response-capture')).databaseResponseCaptureFromEnv();
       databaseCapture?.flush();
       await (await import('node:fs/promises')).writeFile((await import('node:path')).join(process.env.PAPERCLIP_HOME!, 'idle-work-capture-startup-failure.json'), JSON.stringify(workCapture.summary(), null, 2));
     } catch { console.warn('Passive startup evidence could not be persisted; original error preserved'); }

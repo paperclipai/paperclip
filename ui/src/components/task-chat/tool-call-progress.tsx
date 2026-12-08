@@ -5,7 +5,7 @@ import {
   normalizeToolCallProgress,
   toolCallProgressFraction,
   type ToolCallProgressSnapshot,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { mcpAppsApi } from "@/api/mcpApps";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { useCompanyLiveEvent } from "@/context/LiveUpdatesProvider";

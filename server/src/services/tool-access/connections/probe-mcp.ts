@@ -1,4 +1,4 @@
-import type { GenericMcpProbeResult } from "@paperclipai/shared";
+import type { GenericMcpProbeResult } from "@2kfi/shared";
 import { unprocessable } from "../../../errors.js";
 import {
   McpHttpInitializationError,

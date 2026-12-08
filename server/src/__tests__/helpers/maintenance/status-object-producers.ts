@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { INSTANCE_FEATURE_CATALOG, PAPERCLIP_CLOUD_MANAGED_BY, type InstanceExperimentalSettingsWithManaged } from '@paperclipai/shared';
+import { INSTANCE_FEATURE_CATALOG, PAPERCLIP_CLOUD_MANAGED_BY, type InstanceExperimentalSettingsWithManaged } from '@2kfi/shared';
 import { createServer } from 'node:http';
 import { writeFile, rename } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';

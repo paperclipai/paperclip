@@ -23,9 +23,9 @@
  */
 
 import { and, eq, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { companies, environments } from "@paperclipai/db";
-import type { PluginEnvironmentConfig } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { companies, environments } from "@2kfi/db";
+import type { PluginEnvironmentConfig } from "@2kfi/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { normalizeEnvironmentConfig } from "./environment-config.js";
 import { validatePluginEnvironmentDriverConfig } from "./plugin-environment-driver.js";

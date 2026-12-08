@@ -7,7 +7,7 @@ import {
   type ResponsibilityStatusReportsOverview,
   type ResponsibilityStatusReportSummary,
   type ResponsibilityWithRollup,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { describeMetricReading, groupByArea, RESPONSIBILITY_HEALTH_LABEL } from "./responsibilities";
 
 /**

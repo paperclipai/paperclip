@@ -1,5 +1,5 @@
-import { containsSigV4PresignedUrl } from "@paperclipai/adapter-utils/command-redaction";
-import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@paperclipai/shared";
+import { containsSigV4PresignedUrl } from "@2kfi/adapter-utils/command-redaction";
+import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@2kfi/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { deriveLocalEncryptedInstanceSecret, type LocalEncryptedKeyEnv } from "../secrets/local-encrypted-provider.js";

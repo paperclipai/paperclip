@@ -1,5 +1,5 @@
 import { AlertTriangle } from "lucide-react";
-import type { ToolProfileListItem } from "@paperclipai/shared";
+import type { ToolProfileListItem } from "@2kfi/shared";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,

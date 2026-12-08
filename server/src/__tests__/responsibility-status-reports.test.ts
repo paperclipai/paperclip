@@ -15,11 +15,11 @@ import {
   projects,
   responsibilityLinks,
   responsibilityStatusReports,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { responsibilityStatusReportRoutes } from "../routes/responsibility-status-reports.js";

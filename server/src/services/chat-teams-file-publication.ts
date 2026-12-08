@@ -1,7 +1,7 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { CHAT_FILE_TRANSFER_PHASES } from "@paperclipai/shared";
+import { CHAT_FILE_TRANSFER_PHASES } from "@2kfi/shared";
 import {
   chatActions,
   chatConversations,
@@ -13,7 +13,7 @@ import {
   issueComments,
   issues,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { projectChatFileTransfer } from "./chat-publication-batches.js";
 import type { TeamsFileTransferSummary } from "./chat-teams-file-transfers.js";
 

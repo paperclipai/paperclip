@@ -5,7 +5,7 @@ import { CaseDetail } from "@/pages/CaseDetail";
 import { CaseFieldsPanel, CaseFieldsTable } from "@/components/CaseFieldsPanel";
 import { IssueCasesPanel } from "@/components/IssueCasesPanel";
 import { PluginLauncherProvider } from "@/plugins/launchers";
-import { instanceExperimentalSettingsSchema } from "@paperclipai/shared";
+import { instanceExperimentalSettingsSchema } from "@2kfi/shared";
 import { expect, within } from "storybook/test";
 import {
   caseDetail,

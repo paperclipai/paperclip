@@ -1,6 +1,6 @@
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { and, eq, inArray, isNull, isNotNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { issueLabels, issues, labels } from "@paperclipai/db";
+import { issueLabels, issues, labels } from "@2kfi/db";
 import {
   ISSUE_SCOPES,
   isReservedKvLabelKey,
@@ -9,7 +9,7 @@ import {
   MAX_ISSUE_KV_LABELS,
   type IssueScope,
   type LabelFilterExpr,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, unprocessable } from "../errors.js";
 import { pendingUserRequestCondition } from "./issue-participation.js";
 

@@ -1,8 +1,8 @@
 import { writeToolReviewChange } from "../../tool-review-work-notifications.js";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolApplications, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations } from "@paperclipai/db";
-import type { ToolActionRequestListItem, ToolActionRequestStatus } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { toolApplications, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations } from "@2kfi/db";
+import type { ToolActionRequestListItem, ToolActionRequestStatus } from "@2kfi/shared";
 import { readSignedToolArgumentsPayload, TOOL_ACTION_REQUEST_SIGNING_GRACE_MS } from "../../tool-content-guards.js";
 import { toToolActionRequest } from "./projection.js";
 import { googleWorkspaceCatalogToolTitle } from "../../google-workspace-rest-dispatch.js";

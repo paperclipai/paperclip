@@ -11,8 +11,8 @@ import {
   heartbeatRuns,
   issueApprovals,
   issues,
-} from "@paperclipai/db";
-import type { AttentionAudience, AttentionItem, AttentionSourceKind } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { AttentionAudience, AttentionItem, AttentionSourceKind } from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

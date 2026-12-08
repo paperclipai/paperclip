@@ -28,7 +28,7 @@ test("release package list publishes the installable channel entrypoint last", (
   const enabledPackages = getReleasePackages();
 
   assert.equal(enabledPackages.at(-1)?.name, "paperclipai");
-  assert.ok(enabledPackages.slice(0, -1).some((pkg) => pkg.name === "@paperclipai/server"));
+  assert.ok(enabledPackages.slice(0, -1).some((pkg) => pkg.name === "@2kfi/server"));
 });
 
 test("release package list keeps runtime workspace dependencies ahead of consumers", () => {
@@ -53,8 +53,8 @@ test("release package list keeps runtime workspace dependencies ahead of consume
 
 test("Hermes release surface publishes the unified built-in package and keeps gateway as a shim", () => {
   const packages = buildReleasePackagePlan();
-  const hermes = packages.find((pkg) => pkg.name === "@paperclipai/hermes-paperclip-adapter");
-  const gatewayShim = packages.find((pkg) => pkg.name === "@paperclipai/adapter-hermes-gateway");
+  const hermes = packages.find((pkg) => pkg.name === "@2kfi/hermes-paperclip-adapter");
+  const gatewayShim = packages.find((pkg) => pkg.name === "@2kfi/adapter-hermes-gateway");
 
   assert.equal(hermes?.dir, "packages/adapters/hermes");
   assert.equal(hermes?.publishFromCi, true);
@@ -68,11 +68,11 @@ test("release package configuration validates successfully", () => {
 
 test("guard flags a publishFromCi:true package depending on a publishFromCi:false package", () => {
   const problems = findUnpublishableWorkspaceEdges([
-    pkg("@paperclipai/server", {
+    pkg("@2kfi/server", {
       publishFromCi: true,
-      dependencies: { "@paperclipai/skills-catalog": "workspace:*" },
+      dependencies: { "@2kfi/skills-catalog": "workspace:*" },
     }),
-    pkg("@paperclipai/skills-catalog", { publishFromCi: false }),
+    pkg("@2kfi/skills-catalog", { publishFromCi: false }),
   ]);
 
   assert.equal(problems.length, 1);
@@ -82,13 +82,13 @@ test("guard flags a publishFromCi:true package depending on a publishFromCi:fals
 
 test("guard inspects optional and peer dependency sections too", () => {
   const problems = findUnpublishableWorkspaceEdges([
-    pkg("@paperclipai/server", {
+    pkg("@2kfi/server", {
       publishFromCi: true,
-      optionalDependencies: { "@paperclipai/opt": "workspace:^" },
-      peerDependencies: { "@paperclipai/peer": "workspace:*" },
+      optionalDependencies: { "@2kfi/opt": "workspace:^" },
+      peerDependencies: { "@2kfi/peer": "workspace:*" },
     }),
-    pkg("@paperclipai/opt", { publishFromCi: false }),
-    pkg("@paperclipai/peer", { publishFromCi: false }),
+    pkg("@2kfi/opt", { publishFromCi: false }),
+    pkg("@2kfi/peer", { publishFromCi: false }),
   ]);
 
   assert.equal(problems.length, 2);
@@ -96,9 +96,9 @@ test("guard inspects optional and peer dependency sections too", () => {
 
 test("guard treats a workspace dep on an unknown @paperclipai package as unpublishable", () => {
   const problems = findUnpublishableWorkspaceEdges([
-    pkg("@paperclipai/server", {
+    pkg("@2kfi/server", {
       publishFromCi: true,
-      dependencies: { "@paperclipai/private-internal": "workspace:*" },
+      dependencies: { "@2kfi/private-internal": "workspace:*" },
     }),
   ]);
 
@@ -107,11 +107,11 @@ test("guard treats a workspace dep on an unknown @paperclipai package as unpubli
 
 test("guard allows true->true workspace edges", () => {
   const problems = findUnpublishableWorkspaceEdges([
-    pkg("@paperclipai/server", {
+    pkg("@2kfi/server", {
       publishFromCi: true,
-      dependencies: { "@paperclipai/shared": "workspace:*" },
+      dependencies: { "@2kfi/shared": "workspace:*" },
     }),
-    pkg("@paperclipai/shared", { publishFromCi: true }),
+    pkg("@2kfi/shared", { publishFromCi: true }),
   ]);
 
   assert.deepEqual(problems, []);
@@ -119,19 +119,19 @@ test("guard allows true->true workspace edges", () => {
 
 test("guard ignores non-workspace specs, non-internal deps, and edges from off-train packages", () => {
   const problems = findUnpublishableWorkspaceEdges([
-    pkg("@paperclipai/server", {
+    pkg("@2kfi/server", {
       publishFromCi: true,
       dependencies: {
-        "@paperclipai/pinned": "0.3.1",
+        "@2kfi/pinned": "0.3.1",
         zod: "^3.0.0",
       },
     }),
-    pkg("@paperclipai/pinned", { publishFromCi: false }),
-    pkg("@paperclipai/offtrain", {
+    pkg("@2kfi/pinned", { publishFromCi: false }),
+    pkg("@2kfi/offtrain", {
       publishFromCi: false,
-      dependencies: { "@paperclipai/also-off": "workspace:*" },
+      dependencies: { "@2kfi/also-off": "workspace:*" },
     }),
-    pkg("@paperclipai/also-off", { publishFromCi: false }),
+    pkg("@2kfi/also-off", { publishFromCi: false }),
   ]);
 
   assert.deepEqual(problems, []);

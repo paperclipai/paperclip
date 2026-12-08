@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { heartbeatRuns } from "@paperclipai/db";
+import type { heartbeatRuns } from "@2kfi/db";
 import {
   classifyWorkspaceRestorationError,
   GIT_CACHE_RESTORATION_FAILED_CODE,

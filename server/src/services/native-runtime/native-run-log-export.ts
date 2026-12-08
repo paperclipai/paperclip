@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gt, isNotNull, lte, not, or, sql } from "drizzle-orm";
 import { StringDecoder } from "node:string_decoder";
-import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, type Db } from "@2kfi/db";
 import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import type { RunLogHandle, RunLogStore } from "../run-log-store.js";

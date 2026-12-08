@@ -1,4 +1,4 @@
-import type { RequestConfirmationResult } from "@paperclipai/shared";
+import type { RequestConfirmationResult } from "@2kfi/shared";
 
 export const GITHUB_ACCESS_DENIED_ERROR_CODE = "github_access_denied" as const;
 export const GITHUB_APP_INSTALLATION_SUSPENDED_ERROR_CODE = "github_app_installation_suspended" as const;

@@ -6,7 +6,7 @@ import type {
   ResponsibilityDashboardState,
   ResponsibilityDashboardVersionList,
   ResponsibilityDashboardVersionSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { RESPONSIBILITY_FIXTURE_COMPANY_ID, RESPONSIBILITY_FIXTURE_OWNER_ID } from "./responsibilities";
 
 /** Synthetic dashboard conversations, proposals and versions, for stories and UI tests. */

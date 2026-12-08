@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
+import type { BudgetIncident, BudgetPolicySummary } from "@2kfi/shared";
 import { AlertOctagon, AlertTriangle, ArrowUpRight } from "lucide-react";
 import { formatCents } from "../lib/utils";
 import { Badge } from "@/components/ui/badge";

@@ -5,7 +5,7 @@ import type {
   ResponsibilityDetail,
   ResponsibilityHealthOverride,
   UpdateResponsibility,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { ChevronDown, Loader2, MessageSquare, Pencil } from "lucide-react";
 import { activityApi } from "@/api/activity";
 import { authApi } from "@/api/auth";

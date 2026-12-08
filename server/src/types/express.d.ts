@@ -1,6 +1,6 @@
 export {};
 
-import type { AgentApiKeyScope, ClientScopes } from "@paperclipai/shared";
+import type { AgentApiKeyScope, ClientScopes } from "@2kfi/shared";
 
 declare global {
   namespace Express {

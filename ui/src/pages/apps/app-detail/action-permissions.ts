@@ -1,4 +1,4 @@
-import { googleWorkspaceToolTitle, isCatalogEntryOffered, type ToolCatalogEntry } from "@paperclipai/shared";
+import { googleWorkspaceToolTitle, isCatalogEntryOffered, type ToolCatalogEntry } from "@2kfi/shared";
 
 export function withoutUnavailableActions(
   ids: Iterable<string>,

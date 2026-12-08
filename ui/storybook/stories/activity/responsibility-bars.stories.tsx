@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
-import type { ResponsibilityHealth, ResponsibilityMetricKind } from "@paperclipai/shared";
+import type { ResponsibilityHealth, ResponsibilityMetricKind } from "@2kfi/shared";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { MetricGlance } from "@/components/responsibilities/MetricGlance";
 import { ResponsibilityBarFields } from "@/components/responsibilities/ResponsibilityBarFields";

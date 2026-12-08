@@ -1,5 +1,5 @@
 import express from "express";
-import { agents, authUsers, issueComments, issueWorkProducts, issues, projects, type Db } from "@paperclipai/db";
+import { agents, authUsers, issueComments, issueWorkProducts, issues, projects, type Db } from "@2kfi/db";
 import { actorMiddleware } from "../../middleware/auth.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { activityRoutes } from "../../routes/activity.js";

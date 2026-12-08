@@ -1,4 +1,4 @@
-import type { StatusCard, StatusCardRefreshPolicy } from "@paperclipai/shared";
+import type { StatusCard, StatusCardRefreshPolicy } from "@2kfi/shared";
 
 /**
  * The lifecycle states a status card renders as on the board (plan §7,

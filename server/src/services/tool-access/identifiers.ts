@@ -1,4 +1,4 @@
-import type { toolConnections } from "@paperclipai/db";
+import type { toolConnections } from "@2kfi/db";
 
 
 export function normalizeKey(input: string) {

@@ -134,7 +134,7 @@ async function loadEmbeddedPostgresCtor(): Promise<EmbeddedPostgresCtor> {
     return typeof loaded === "function" ? loaded : loaded.default;
   });
   if (!mod) {
-    throw new Error("Failed to load embedded-postgres constructor from @paperclipai/db");
+    throw new Error("Failed to load embedded-postgres constructor from @2kfi/db");
   }
   await prepareEmbeddedPostgresNativeRuntime();
   return mod;

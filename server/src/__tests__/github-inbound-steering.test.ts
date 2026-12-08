@@ -5,14 +5,14 @@ import {
   agents, agentWakeupRequests, authUsers, chatActions, chatConversations, chatDeliveries,
   chatEndpoints, chatExternalPrincipals, chatGitHubReviews, chatMessageLinks, companies, companyMemberships, createDb,
   heartbeatRuns, heartbeatRunEvents, issueAttachments, issueComments, issues, runIdentityContexts, toolApplications, toolConnections, assets,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { NativeSessionSteeringError } from "../services/native-runtime/native-session-executor.js";
 import { chatWakeAuthorityDenied } from "../services/chat-channels/inbound/wakeup-authorization-error.js";
-import { defaultGitHubReviewPolicy, type GitHubReviewEventContext } from "@paperclipai/shared";
+import { defaultGitHubReviewPolicy, type GitHubReviewEventContext } from "@2kfi/shared";
 import { resumeDeferredChatWake } from "../services/durable-chat-wakeup.js";
 
 const steer = vi.hoisted(() => vi.fn());

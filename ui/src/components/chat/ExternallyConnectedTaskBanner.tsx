@@ -6,7 +6,7 @@ import type {
   ChatPublicationState,
   ChatFileTransferPhase,
   IssueAttachment,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   chatEndpointsApi,
   type ChatProvider,

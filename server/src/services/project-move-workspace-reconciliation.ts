@@ -5,8 +5,8 @@ import {
   projects,
   projectWorkspaces,
   type Db,
-} from "@paperclipai/db";
-import type { TaskWorkspaceIntent } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { TaskWorkspaceIntent } from "@2kfi/shared";
 import { HttpError } from "../errors.js";
 import {
   defaultIssueExecutionWorkspaceSettingsForProject,

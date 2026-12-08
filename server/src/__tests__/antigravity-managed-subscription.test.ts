@@ -2,7 +2,7 @@ import { access, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 const account = vi.hoisted(() => ({
   credential: "", epoch: 4, version: 8, status: "active",
@@ -35,7 +35,7 @@ vi.mock("../services/quota-credential-recovery.js", () => ({
     constructor(cause: unknown) { super("The selected account credential is awaiting durable recovery. Retry shortly.", { cause }); }
   },
 }));
-vi.mock("@paperclipai/adapter-codex-local/server", () => ({
+vi.mock("@2kfi/adapter-codex-local/server", () => ({
   decideCodexAuthMerge: vi.fn(), withAccountHomeSecretMutationLock: async (_environment: unknown, _companyId: unknown, work: () => Promise<void>) => work(),
 }));
 import { prepareManagedAiRuntime, withManagedAiProbe } from "../services/ai-connection-runtime.js";

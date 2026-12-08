@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { CURSOR_CLOUD_DEFAULT_TIMEOUT_MS, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { createCapabilityRunnerdProviderEnvironment } from "@paperclipai/paperclip-runner/live";
+import { createCapabilityRunnerdProviderEnvironment } from "@2kfi/paperclip-runner/live";
 import { prepareCursorCloudRuntime, resolveCursorCloudPublicOrigin } from "./cursor-cloud-runtime.js";
 import { forwardRemoteMcpRequest } from "./remote-mcp-relay.js";
 

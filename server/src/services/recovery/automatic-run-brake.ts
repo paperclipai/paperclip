@@ -1,5 +1,5 @@
 import { eq, sql } from "drizzle-orm";
-import { automaticRunBrakes, type Db } from "@paperclipai/db";
+import { automaticRunBrakes, type Db } from "@2kfi/db";
 import { logger } from "../../middleware/logger.js";
 import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
 import { isPersonOwnedFailureCode, isRecoveryRun, isRestartClassFailureCode } from "../continuation-cause.js";

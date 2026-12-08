@@ -1,5 +1,5 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { inspectUnclaimedBootstrapState, parseNativeExecutionInput,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";

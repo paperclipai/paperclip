@@ -38,7 +38,7 @@ import {
   sql,
 } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   createDurableChatWakeupRequest,
   assertDurableChatWakeupReceipt,
@@ -63,15 +63,15 @@ import {
   issueThreadInteractions,
   issueQuestionResponseDeliveries,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   ChatProvider,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   isAgentStatusInvokable,
   CHAT_PROVIDERS,
   isUuidLike,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 import {
   nativeFailedRunRetryStateIsSafe,

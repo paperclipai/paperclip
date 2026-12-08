@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, Folder, Lock } from "lucide-react";
-import type { ChatExecutionDefaults as Defaults, Project, TaskWorkspaceSelection } from "@paperclipai/shared";
+import type { ChatExecutionDefaults as Defaults, Project, TaskWorkspaceSelection } from "@2kfi/shared";
 import { executionWorkspacesApi } from "@/api/execution-workspaces";
 import { InlineEntitySelector, type InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Button } from "@/components/ui/button";

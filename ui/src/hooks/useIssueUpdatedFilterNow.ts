@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { nextIssueUpdatedFilterExpiryMs, type IssueUpdatedWithin } from "../lib/issue-filters";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;

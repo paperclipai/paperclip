@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { TailscaleConnection } from "@paperclipai/shared";
+import type { TailscaleConnection } from "@2kfi/shared";
 import { tailscaleApi } from "@/api/tailscale";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";

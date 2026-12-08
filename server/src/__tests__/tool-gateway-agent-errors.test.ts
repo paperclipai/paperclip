@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { mcpErrorMessage } from "../services/mcp-error-message.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
+import type { GitConnectionFailure } from "@2kfi/adapter-utils/connection-failure";
 import {
   classifyGitCloneFailure,
   GitConnectionFailureError,

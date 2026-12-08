@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues } from "@2kfi/db";
 import { antigravitySwarmRequestText } from "../../../packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-runtime.js";
 import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { recordAntigravitySwarmRequest, resolveAntigravitySwarmRun, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";

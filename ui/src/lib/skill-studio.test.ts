@@ -7,7 +7,7 @@ import type {
   IssueAttachment,
   IssueDocument,
   IssueWorkProduct,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   buildReRunRequest,
   buildCreateRunRequest,

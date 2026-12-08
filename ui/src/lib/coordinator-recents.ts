@@ -1,4 +1,4 @@
-import type { Agent, Issue, Project } from "@paperclipai/shared";
+import type { Agent, Issue, Project } from "@2kfi/shared";
 import { parseRecentActivityTimestamp, type RecentTaskEntry } from "./recent-tasks";
 
 export interface CoordinatorProjectVisits {

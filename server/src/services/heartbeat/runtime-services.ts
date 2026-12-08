@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
-import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { heartbeatRuns, type Db } from "@2kfi/db";
+import type { AdapterExecutionResult } from "@2kfi/adapter-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { assertLowTrustRuntimeServicesAllowed } from "../low-trust-runtime-containment.js";
 import {

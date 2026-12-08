@@ -8,7 +8,7 @@ import {
   PaperclipError,
 } from "./index.js";
 
-describe("@paperclipai/sdk", () => {
+describe("@2kfi/sdk", () => {
   it("resolves default company lazily and supports prefix or UUID", async () => {
     const mem = createInMemoryPaperclipBackend({ companyPrefix: "PAP" });
 

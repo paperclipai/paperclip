@@ -12,8 +12,8 @@ import {
   getEmbeddedPostgresTestSupport,
   projects,
   startEmbeddedPostgresTestDatabase,
-} from "@paperclipai/db";
-import { PaperclipError, paperclip } from "@paperclipai/shared/sdk";
+} from "@2kfi/db";
+import { PaperclipError, paperclip } from "@2kfi/shared/sdk";
 import { createApp } from "../app.js";
 import type { StorageService } from "../storage/types.js";
 

@@ -8,10 +8,10 @@ import { PUBLIC_INSTALL_ROOTS, publicInstallClosure, publicRegistryDependencies 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 
 test('the closure starts at the server and the CLI and follows only workspace specs', () => {
-  assert.deepEqual(PUBLIC_INSTALL_ROOTS, ['@paperclipai/server', 'paperclipai']);
+  assert.deepEqual(PUBLIC_INSTALL_ROOTS, ['@2kfi/server', 'paperclipai']);
   const { packages, needed } = publicInstallClosure(repo);
   const order = [...needed];
-  assert.equal(order[0], '@paperclipai/server');
+  assert.equal(order[0], '@2kfi/server');
   assert.ok(needed.has('paperclipai'));
   for (const name of needed) {
     const { manifest } = packages.get(name);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals,
-  chatIdentityLinks, chatMessageLinks, companyMemberships, createDb, issueComments, toolApplications, toolConnections, type Db } from "@paperclipai/db";
+  chatIdentityLinks, chatMessageLinks, companyMemberships, createDb, issueComments, toolApplications, toolConnections, type Db } from "@2kfi/db";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { authorizeChatConversationForBoundRun, authorizeChatConversationsForBoundRuns,

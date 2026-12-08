@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PAPERCLIP_ENUM_DESCRIPTIONS, type TelemetryEvent } from "@paperclipai/shared/telemetry";
+import { PAPERCLIP_ENUM_DESCRIPTIONS, type TelemetryEvent } from "@2kfi/shared/telemetry";
 import golden from "../services/posthog-direct/__fixtures__/loader-golden.json" with { type: "json" };
 import { UNKNOWN_ENUM_FALLBACKS } from "../services/posthog-direct/enum-fallbacks.generated.js";
 import {

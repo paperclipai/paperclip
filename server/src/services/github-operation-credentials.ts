@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike } from "@2kfi/shared";
 import {
   agents,
   companyMemberships,
@@ -15,7 +15,7 @@ import {
   toolConnectionInstalls,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { forbidden } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";

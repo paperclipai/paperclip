@@ -1,14 +1,14 @@
 import { and, asc, desc, eq, inArray, isNull, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agents, issues, routineRuns, routineTriggers, routines } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agents, issues, routineRuns, routineTriggers, routines } from "@2kfi/db";
 import {
   reportStandingCheckSchema,
   type ReportStandingCheck,
   type StandingCheckLastResult,
   type StandingCheckOutcome,
   type StandingCheckReported,
-} from "@paperclipai/shared";
-import { trackRoutineRun } from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared";
+import { trackRoutineRun } from "@2kfi/shared/telemetry";
 import { asBoolean, asNumber, parseObject } from "../adapters/utils.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";

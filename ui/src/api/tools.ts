@@ -1,7 +1,7 @@
-import type { AggregatorAppsResponse, ArcadeDiscoverySetupInput } from "@paperclipai/shared/aggregator-apps";
-import type { ProviderToolIconsResponse } from "@paperclipai/shared";
-import { setPluginAppDefinitions } from "@paperclipai/shared";
-import type { ComposioAppAccountInput, ComposioAppSetupInput, ComposioAppSetupResult, ComposioAppSnapshot, ComposioAppsResponse } from "@paperclipai/shared";
+import type { AggregatorAppsResponse, ArcadeDiscoverySetupInput } from "@2kfi/shared/aggregator-apps";
+import type { ProviderToolIconsResponse } from "@2kfi/shared";
+import { setPluginAppDefinitions } from "@2kfi/shared";
+import type { ComposioAppAccountInput, ComposioAppSetupInput, ComposioAppSetupResult, ComposioAppSnapshot, ComposioAppsResponse } from "@2kfi/shared";
 import type {
   ToolApplication,
   ConfigureRailwaySsh,
@@ -73,7 +73,7 @@ import type {
   ConnectionGrantsResponse,
   ToolConnectionCreateCapabilities,
   ToolAppMetadataPreflightResult,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
 
 /**
@@ -178,7 +178,7 @@ export interface CreateToolConnectionInput {
 }
 
 export interface UpdateToolConnectionInput {
-  agentInstructions?: import("@paperclipai/shared").ConnectionAgentInstructions | null;
+  agentInstructions?: import("@2kfi/shared").ConnectionAgentInstructions | null;
   name?: string;
   status?: ToolConnection["status"];
   config?: Record<string, unknown>;
@@ -328,31 +328,31 @@ export const toolsApi = {
   connectApp: (companyId: string, input: ConnectToolApp) =>
     api.post<ConnectToolAppResult>(`/companies/${companyId}/tools/apps/connect`, input),
   probeGenericMcp: (companyId: string, input: { link: string }) =>
-    api.post<import("@paperclipai/shared").GenericMcpProbeResult>(
+    api.post<import("@2kfi/shared").GenericMcpProbeResult>(
       `/companies/${companyId}/tools/apps/probe-mcp`,
       input,
     ),
-  createMachineSignIn: (companyId: string, input: import("@paperclipai/shared").CreateMachineSignIn) =>
-    api.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/companies/${companyId}/tools/machine-sign-in`, input),
+  createMachineSignIn: (companyId: string, input: import("@2kfi/shared").CreateMachineSignIn) =>
+    api.post<import("@2kfi/shared").MachineSignInSetupResult>(`/companies/${companyId}/tools/machine-sign-in`, input),
   getAwsSetup: (connectionId: string, accessLevel?: "read_only" | "full") =>
-    api.get<import("@paperclipai/shared").AwsConnectionSetup>(
+    api.get<import("@2kfi/shared").AwsConnectionSetup>(
       `/tool-connections/${connectionId}/aws-setup${accessLevel ? `?accessLevel=${accessLevel}` : ""}`,
     ),
   getMachineSignIn: (connectionId: string) =>
-    api.get<import("@paperclipai/shared").MachineSignInStatus>(`/tool-connections/${connectionId}/machine-sign-in`),
-  testMachineSignIn: (connectionId: string, input: import("@paperclipai/shared").TestMachineSignIn) =>
+    api.get<import("@2kfi/shared").MachineSignInStatus>(`/tool-connections/${connectionId}/machine-sign-in`),
+  testMachineSignIn: (connectionId: string, input: import("@2kfi/shared").TestMachineSignIn) =>
     api.post<ConnectToolAppResult>(`/tool-connections/${connectionId}/machine-sign-in/test`, input),
-  rotateMachineSignIn: (connectionId: string, input: import("@paperclipai/shared").RotateMachineSignIn) =>
-    api.post<import("@paperclipai/shared").MachineSignInSetupResult & { completed: boolean }>(`/tool-connections/${connectionId}/machine-sign-in/rotate`, input),
+  rotateMachineSignIn: (connectionId: string, input: import("@2kfi/shared").RotateMachineSignIn) =>
+    api.post<import("@2kfi/shared").MachineSignInSetupResult & { completed: boolean }>(`/tool-connections/${connectionId}/machine-sign-in/rotate`, input),
   completeMachineSignInRotation: (connectionId: string) =>
-    api.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/tool-connections/${connectionId}/machine-sign-in/rotate/complete`, {}),
+    api.post<import("@2kfi/shared").MachineSignInSetupResult>(`/tool-connections/${connectionId}/machine-sign-in/rotate/complete`, {}),
   startOAuth: (
     connectionId: string,
     input: {
       asCurrentUser?: boolean;
       asAgentId?: string;
       interactionId?: string;
-      workspaceServices?: import("@paperclipai/shared").GoogleWorkspaceServiceSelection;
+      workspaceServices?: import("@2kfi/shared").GoogleWorkspaceServiceSelection;
     } = {},
   ) =>
     api.post<ToolOAuthStartResult>(`/tools/oauth/${connectionId}/start`, input),
@@ -369,7 +369,7 @@ export const toolsApi = {
     enabledCatalogEntryIds: string[];
     askFirstCatalogEntryIds: string[];
     reviewedCatalogEntryIds?: string[];
-    agentInstructions?: import("@paperclipai/shared").ConnectionAgentInstructions | null;
+    agentInstructions?: import("@2kfi/shared").ConnectionAgentInstructions | null;
     access: "all_agents" | { agentIds: string[] };
   }) =>
     api.post<FinishToolAppResult>(

@@ -5,7 +5,7 @@
  * final workspace save see what a full sandbox returns, and leaves every decision after that to
  * the product: the save's own failure handling, finalization, saved-work recovery and Retry.
  *
- * Arming (test mode only), in the same style as `@paperclipai/shared/crash-points`:
+ * Arming (test mode only), in the same style as `@2kfi/shared/crash-points`:
  *
  *   PAPERCLIP_DISK_FULL_FAULT_CONTROL=<file>  each final save reads this file. A line that equals
  *                                             the save's issue id or run id arms that save. No file,

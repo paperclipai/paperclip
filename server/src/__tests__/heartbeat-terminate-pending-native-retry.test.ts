@@ -12,7 +12,7 @@ import {
   issues,
   nativeRunFinalizations,
   plugins,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
@@ -49,7 +49,7 @@ describeEmbeddedPostgres("terminating an agent whose failed run has a scheduled 
     const environmentId = randomUUID(), leaseId = randomUUID(), pluginId = randomUUID();
     const providerLeaseId = `sandbox-${randomUUID()}`;
     const pluginKey = `paperclip.pending-retry-${pluginId.slice(0, 8)}`;
-    await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@paperclipai/plugin-fake-sandbox", version: "1.0.0",
+    await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@2kfi/plugin-fake-sandbox", version: "1.0.0",
       apiVersion: 1, categories: ["automation"], status: "ready", installOrder: 1, updatedAt: new Date(),
       manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Fake sandbox", description: "Test provider",
         author: "Paperclip", categories: ["automation"], capabilities: ["environment.drivers.register"],

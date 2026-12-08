@@ -1,6 +1,6 @@
 import { and, Column, desc, eq, inArray, is, sql, type AnyColumn, type SQL } from "drizzle-orm";
-import { executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionBlocker, type RemoteWorkspaceRunReference } from "@paperclipai/shared";
+import { executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@2kfi/db";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionBlocker, type RemoteWorkspaceRunReference } from "@2kfi/shared";
 import { z } from "zod";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readNativeWorkspaceSyncReference, type NativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";

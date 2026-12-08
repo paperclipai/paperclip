@@ -10,7 +10,7 @@ import type {
   EnvBinding,
   SecretProvider,
   SecretProviderDescriptor,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   addCommonClientOptions,
   apiPath,

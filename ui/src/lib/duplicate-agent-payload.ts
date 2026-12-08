@@ -1,4 +1,4 @@
-import type { AgentDetail } from "@paperclipai/shared";
+import type { AgentDetail } from "@2kfi/shared";
 
 const INSTRUCTION_CONFIG_KEYS = [
   "instructionsBundleMode",

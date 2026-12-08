@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Sparkles } from "lucide-react";
-import type { ResponsibilitySummary as Narrative } from "@paperclipai/shared";
+import type { ResponsibilitySummary as Narrative } from "@2kfi/shared";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { queryKeys } from "@/lib/queryKeys";
 import { summaryAttribution, summaryRefetchDelay } from "@/lib/responsibility-summary";

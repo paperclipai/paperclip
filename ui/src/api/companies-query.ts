@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { BoardBootstrap, Company } from "@paperclipai/shared";
+import type { BoardBootstrap, Company } from "@2kfi/shared";
 import { authApi } from "./auth";
 import { companiesApi } from "./companies";
 import { ApiError } from "./client";

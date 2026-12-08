@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { AdapterModel } from "./types.js";
-import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
+import { models as codexFallbackModels } from "@2kfi/adapter-codex-local";
 import { readConfigFile } from "../config-file.js";
 
 const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";

@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import type { ResponsibilityWorkSignal } from "@paperclipai/shared";
+import type { ResponsibilityWorkSignal } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { RESPONSIBILITY_SIGNAL_TONE_VAR, signalHref } from "@/lib/responsibilities";
 import { cn } from "@/lib/utils";

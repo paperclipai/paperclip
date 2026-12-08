@@ -1,4 +1,4 @@
-import type { ChannelQueueConfig, ChannelVisibility } from "@paperclipai/shared";
+import type { ChannelQueueConfig, ChannelVisibility } from "@2kfi/shared";
 import { sql } from "drizzle-orm";
 import {
   check,

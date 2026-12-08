@@ -1,7 +1,7 @@
-import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, pluginLoginChoices, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { AI_CONNECTION_CAPABILITIES, adapterLoginCommandKey, pluginLoginChoices, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@2kfi/shared";
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
+import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@2kfi/shared";
 import { AccountProviderTiles } from "../onboarding/ModelSourceTiles";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { AgentProviderConnection } from "@/components/new-agent/AgentProviderConnection";

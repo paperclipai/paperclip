@@ -15,7 +15,7 @@ import {
   normalizeOnboardingVariant,
   type BrowserAnalyticsConfig,
   type OnboardingVariant,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { isCloudStagingInstance, type CloudInstanceEnv } from "./cloud-instance.js";
 import { resolveCloudPostHogConfig, type CloudPostHogConfig } from "./cloud-posthog-config.js";
 

@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { tooManyRequests } from "../errors.js";
 
 export const MAX_COALESCED_BATCH_SIZE = 64;

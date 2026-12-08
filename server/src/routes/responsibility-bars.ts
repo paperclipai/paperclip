@@ -1,13 +1,13 @@
 import { dashboardOwner } from "./responsibility-owner.js";
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   acceptResponsibilityBarProposalSchema,
   createResponsibilityBarProposalSchema,
   declineResponsibilityBarProposalSchema,
   startResponsibilityBarConversationSchema,
   type ProposeResponsibilityBarInteraction,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { authorizationDeniedDetails, issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";

@@ -1,5 +1,5 @@
 import type { QueryFunctionContext } from "@tanstack/react-query";
-import type { LinkPreviewResult, LinkPreviewTarget } from "@paperclipai/shared";
+import type { LinkPreviewResult, LinkPreviewTarget } from "@2kfi/shared";
 import { queryKeys } from "./queryKeys";
 
 export interface LinkPreviewLoader {

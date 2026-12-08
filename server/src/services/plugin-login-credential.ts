@@ -1,5 +1,5 @@
-import type { Db } from "@paperclipai/db";
-import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, isAdapterLoginCommandKey, type Environment, type EnvironmentLease } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, isAdapterLoginCommandKey, type Environment, type EnvironmentLease } from "@2kfi/shared";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { pluginSupportsLoginPty } from "./plugin-environment-driver.js";

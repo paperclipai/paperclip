@@ -4,7 +4,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Approval, HeartbeatRun, InboxDismissal, Issue } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, InboxDismissal, Issue } from "@2kfi/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import * as inboxLib from "@/lib/inbox";
 import * as liveInvalidationPolicy from "@/lib/live-invalidation-policy";

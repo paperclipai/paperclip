@@ -1,4 +1,4 @@
-import { agents } from "@paperclipai/db";
+import { agents } from "@2kfi/db";
 import { asBoolean, parseObject } from "../adapters/utils.js";
 
 /** Runner work needs a task; unscoped heartbeats (timer or manual) have no task owner.

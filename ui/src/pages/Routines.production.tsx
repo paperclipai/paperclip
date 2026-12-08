@@ -42,8 +42,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { RoutinesToolbar, type RoutineGroupBy } from "@/components/RoutinesToolbar";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
-import type { RoutineListItem } from "@paperclipai/shared";
-import type { FolderListItem } from "@paperclipai/shared";
+import type { RoutineListItem } from "@2kfi/shared";
+import type { FolderListItem } from "@2kfi/shared";
 import {
   AllUnfiledBanner,
   BulkBar,

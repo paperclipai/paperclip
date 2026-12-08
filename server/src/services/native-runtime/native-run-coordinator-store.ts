@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 
 import { and, desc, eq, inArray, lt } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
   heartbeatRunEvents,
@@ -17,7 +17,7 @@ import {
   issues,
   nativeRunFinalizations,
   nativeRunResults,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   NativeSessionProtocolIntegrityError,
   type PrpEvent,

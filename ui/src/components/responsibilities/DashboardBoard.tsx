@@ -1,5 +1,5 @@
 import { memo, useMemo } from "react";
-import type { ResponsibilityHealth, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { ResponsibilityHealth, ResponsibilityWithRollup } from "@2kfi/shared";
 import { Clock } from "lucide-react";
 import {
   RESPONSIBILITY_HEALTH_LABEL,

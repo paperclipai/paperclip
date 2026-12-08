@@ -18,7 +18,7 @@ const stub = `
 `;
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "@paperclipai/db") {
+    if (specifier === "@2kfi/db") {
       return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true };
     }
     return nextResolve(specifier, context);

@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { ExecutionAgentQueue, ExecutionProjection, Issue } from "@paperclipai/shared";
+import type { ExecutionAgentQueue, ExecutionProjection, Issue } from "@2kfi/shared";
 import { expect, within } from "storybook/test";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { InboxIssueMetaLeading } from "@/components/IssueColumns";

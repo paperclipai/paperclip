@@ -5,8 +5,8 @@ import type {
   ConnectionGrant,
   ConnectionGrantsResponse,
   ToolConnectionCredentialPolicy,
-} from "@paperclipai/shared";
-import { DEDICATED_ACCOUNT_SHARE_LIMIT } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { DEDICATED_ACCOUNT_SHARE_LIMIT } from "@2kfi/shared";
 import { Button } from "@/components/ui/button";
 import { Identity } from "@/components/Identity";
 import { GithubIcon } from "@/components/icons/github-icon";

@@ -1,14 +1,14 @@
 import { chatInboundWakeNoticeWork } from "../../services/chat-inbound-wake-notice-work.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { reconcileTaskChatRetryReceipts } from "../../services/task-retry.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companies, companyMemberships, heartbeatRuns, issueComments, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companies, companyMemberships, heartbeatRuns, issueComments, issueThreadInteractions, issues } from "@2kfi/db";
 import { type ChatChannelService } from "../../services/chat-channels.js";
 import { createChatSdkEndpointRuntime } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.

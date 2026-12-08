@@ -11,7 +11,7 @@ import { selectTestPrograms } from "./typecheck-test-programs.mjs";
 import { PROJECTS, orderProjectsLpt, selectTestProjects } from "./typecheck-test-projects.mjs";
 
 export const SERIAL_BUILD_GAPS = [];
-const RUNNER_PACKAGE_NAME = "@paperclipai/paperclip-runner";
+const RUNNER_PACKAGE_NAME = "@2kfi/paperclip-runner";
 export const BACKGROUND_PRIORITY = 10;
 export const DEFAULT_MAX_CONCURRENCY = 3;
 export const DEFAULT_TEST_PROGRAMS_CONCURRENCY = 3;
@@ -139,7 +139,7 @@ export function selectBuildGapPackages(buildGapPackages, changedFiles) {
   if (!Array.isArray(changedFiles)) return [...buildGapPackages];
   if (changedFiles.some(isGlobalTypecheckInput)) return [...buildGapPackages];
   return buildGapPackages.filter((name) => {
-    if (name === "@paperclipai/paperclip-runner") {
+    if (name === "@2kfi/paperclip-runner") {
       return hasPrefix(changedFiles, [
         "packages/paperclip-runner/",
         "packages/paperclip-eval-kernel/",
@@ -147,7 +147,7 @@ export function selectBuildGapPackages(buildGapPackages, changedFiles) {
         "packages/adapter-utils/",
       ]);
     }
-    if (name === "@paperclipai/ui") {
+    if (name === "@2kfi/ui") {
       return hasPrefix(changedFiles, [
         "ui/",
         "packages/shared/",
@@ -169,14 +169,14 @@ export function selectBuildGapPackages(buildGapPackages, changedFiles) {
         "packages/adapters/",
       ]);
     }
-    if (name === "@paperclipai/plugin-llm-wiki") {
+    if (name === "@2kfi/plugin-llm-wiki") {
       return hasPrefix(changedFiles, [
         "packages/plugins/plugin-llm-wiki/",
         "packages/plugins/sdk/",
         "packages/shared/",
       ]);
     }
-    if (name === "@paperclipai/plugin-authoring-smoke-example") {
+    if (name === "@2kfi/plugin-authoring-smoke-example") {
       return hasPrefix(changedFiles, [
         "packages/plugins/examples/plugin-authoring-smoke-example/",
         "packages/plugins/sdk/",
@@ -327,7 +327,7 @@ export function planLane({
   const programSelection = selectTestPrograms(changedFiles);
 
   const typecheckPackage = (name, background, needs) => {
-    if (name === "@paperclipai/ui") {
+    if (name === "@2kfi/ui") {
       return {
         name: `typecheck ${name}`,
         command: "node",
@@ -340,7 +340,7 @@ export function planLane({
       };
     }
     const args =
-      name === "@paperclipai/paperclip-runner" && !runRunnerRust
+      name === "@2kfi/paperclip-runner" && !runRunnerRust
         ? ["--filter", name, "run", "typecheck:typescript"]
         : ["--filter", name, "typecheck"];
     return {
@@ -382,7 +382,7 @@ export function planLane({
       {
         name: PREPARE_RUNNER_VENDOR,
         command: "pnpm",
-        args: ["--filter", "@paperclipai/server", "run", "prepare:runner-vendor"],
+        args: ["--filter", "@2kfi/server", "run", "prepare:runner-vendor"],
       },
       {
         name: SERVER_DECLARATIONS,
@@ -401,16 +401,16 @@ export function planLane({
   tasks.push({
     name: CLI_GUIDANCE_SAFETY,
     command: "pnpm",
-    args: ["exec", "vitest", "run", "--project", "@paperclipai/server", "server/src/__tests__/cli-invocation-safety.test.ts"],
+    args: ["exec", "vitest", "run", "--project", "@2kfi/server", "server/src/__tests__/cli-invocation-safety.test.ts"],
   });
 
   if (runReleaseRegistry) {
     tasks.push({ name: "release registry tests", command: "pnpm", args: ["run", "test:release-registry"] });
   }
 
-  if (selectedBuildGaps.includes("@paperclipai/ui")) {
+  if (selectedBuildGaps.includes("@2kfi/ui")) {
     // Schedule UI right at t=0 alongside prepare runner vendor / release registry instead of behind small plugins.
-    tasks.push(typecheckPackage("@paperclipai/ui", true));
+    tasks.push(typecheckPackage("@2kfi/ui", true));
   }
 
   if (selectedBuildGaps.includes(RUNNER_PACKAGE_NAME)) {
@@ -483,7 +483,7 @@ export function planLane({
       {
         name: BUILD_SERVER_EMIT_ONLY,
         command: "pnpm",
-        args: ["--filter", "@paperclipai/server", "build"],
+        args: ["--filter", "@2kfi/server", "build"],
         env: {
           [EMIT_ONLY_VARIABLE]: "1",
           PAPERCLIP_RUNNER_VENDOR_REQUIRE_CURRENT: "1",
@@ -502,7 +502,7 @@ export function planLane({
 
   tasks.push(
     ...selectedBuildGaps
-      .filter((name) => !SERIAL_BUILD_GAPS.includes(name) && name !== "@paperclipai/ui" && name !== RUNNER_PACKAGE_NAME)
+      .filter((name) => !SERIAL_BUILD_GAPS.includes(name) && name !== "@2kfi/ui" && name !== RUNNER_PACKAGE_NAME)
       .map((name) =>
         typecheckPackage(name, true, runServer && name === "paperclipai" ? needsRunnerVendor : undefined),
       ),

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { requestAgentHireInTransaction } from "../src/services/agent-lifecycle.js";
 import { and, eq } from "drizzle-orm";
 import { agents, agentRuntimeState, approvals, closeRegisteredClients, companies, companyMemberships, createDb, getPostgresDataDirectory,
-  type Db, heartbeatRunEvents, heartbeatRuns, inboxDismissals, issueRecoveryActions, issues } from "@paperclipai/db";
+  type Db, heartbeatRunEvents, heartbeatRuns, inboxDismissals, issueRecoveryActions, issues } from "@2kfi/db";
 
 const phase = process.argv[2] ?? "reset";
 const chainPhases = ["chains", "chains-repeat", "chains-exhausted", "chains-recovered"];

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+import type { RunProcessResult } from "@2kfi/adapter-utils/server-utils";
 
 const { runAdapterExecutionTargetProcess } = vi.hoisted(() => ({
   runAdapterExecutionTargetProcess: vi.fn(),
@@ -10,9 +10,9 @@ vi.mock("./acp.js", () => ({
   resolveClaudeExecutionEngineForRun: async () => ({ engine: "cli", explicit: true }),
 }));
 
-vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>(
-    "@paperclipai/adapter-utils/execution-target",
+vi.mock("@2kfi/adapter-utils/execution-target", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/execution-target")>(
+    "@2kfi/adapter-utils/execution-target",
   );
   return {
     ...actual,

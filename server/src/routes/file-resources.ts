@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { Router, type Request, type Response } from "express";
 import { ZodError } from "zod";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   workspaceFileAvailabilityRequestSchema,
   workspaceFileListQuerySchema,
@@ -11,7 +11,7 @@ import {
   type WorkspaceFileAvailabilityResponse,
   type WorkspaceFileContent,
   type WorkspaceFileListResponse,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { workspaceFileResourceService } from "../services/workspace-file-resources.js";

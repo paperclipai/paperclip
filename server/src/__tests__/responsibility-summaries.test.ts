@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type {
   ResponsibilityDetail,
   ResponsibilityHealth,
   ResponsibilityOverview,
   ResponsibilityWithRollup,
   ResponsibilityWorkSignal,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   acceptGeneratedSummary,
   AFFECTING_THE_NUMBER_SYSTEM,

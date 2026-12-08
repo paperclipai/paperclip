@@ -15,7 +15,7 @@ import {
   responsibilities,
   responsibilityAreas,
   responsibilityLinks,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { errorHandler } from "../middleware/index.js";
 import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { responsibilitySummaryRoutes } from "../routes/responsibility-summaries.js";

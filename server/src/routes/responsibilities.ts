@@ -1,6 +1,6 @@
 import { agentMayReportFor, dashboardOwner } from "./responsibility-owner.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   createResponsibilitySchema,
   delegateResponsibilitySchema,
@@ -16,7 +16,7 @@ import {
   type ResponsibilityFileItemKind,
   type ResponsibilityArea,
   type ResponsibilityLinkLookupQuery,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
 import { responsibilityAreaService, type ResponsibilityAreaCreateActor } from "../services/responsibility-areas.js";

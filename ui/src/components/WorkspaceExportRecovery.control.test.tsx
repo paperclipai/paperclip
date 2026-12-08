@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { IssueRecoveryAction } from "@paperclipai/shared";
+import type { IssueRecoveryAction } from "@2kfi/shared";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import { writePendingSend } from "../lib/pending-send";

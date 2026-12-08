@@ -1,7 +1,7 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
-import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, issueRelations, issues } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agentWakeupRequests, issueRelations, issues } from "@2kfi/db";
 import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";

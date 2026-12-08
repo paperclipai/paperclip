@@ -1,18 +1,18 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   parseSchemaRef,
   validateAgainstJsonSchema,
   type ParsedSchemaRef,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { getCompanySchema } from "../headless-schemas.js";
 import {
   isLowTrustQuarantined,

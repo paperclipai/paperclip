@@ -1,11 +1,11 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { plugins, pluginState } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { plugins, pluginState } from "@2kfi/db";
 import type {
   PluginStateScopeKind,
   SetPluginState,
   ListPluginState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, notFound } from "../errors.js";
 
 // ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ import {
   safeGitHubInstallationManagementUrl,
   type GitHubAppWizardState,
   type GitHubVerificationCheck,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Link } from "@/lib/router";
 
 export type GitHubVerifyBotContext = {

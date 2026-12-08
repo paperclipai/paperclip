@@ -227,8 +227,8 @@ export function selectTestPrograms(changedFiles, programs = PROGRAMS) {
 }
 
 const PREPARE_STEPS = [
-  ["--filter", "@paperclipai/plugin-sdk", "ensure-build-deps"],
-  ["--filter", "@paperclipai/paperclip-runner", "run", "ensure:eval-build-deps"],
+  ["--filter", "@2kfi/plugin-sdk", "ensure-build-deps"],
+  ["--filter", "@2kfi/paperclip-runner", "run", "ensure:eval-build-deps"],
 ];
 // Replacing a provider's standalone node_modules would otherwise ask for confirmation.
 const INSTALL_ARGS = ["install", "--frozen-lockfile", "--ignore-scripts", "--prefer-offline", "--config.confirmModulesPurge=false"];
@@ -478,8 +478,8 @@ export function prepareTestPrograms({
   logError = console.error,
 }) {
   const steps = PREPARE_STEPS.filter((args) => {
-    if (!includePluginSdk && args.includes("@paperclipai/plugin-sdk")) return false;
-    if (!includeRunnerEval && args.includes("@paperclipai/paperclip-runner")) return false;
+    if (!includePluginSdk && args.includes("@2kfi/plugin-sdk")) return false;
+    if (!includeRunnerEval && args.includes("@2kfi/paperclip-runner")) return false;
     return true;
   });
   for (const args of steps) {

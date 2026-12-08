@@ -3,17 +3,17 @@ import { readAiConnectionConfigurationFailure } from "./ai-connection-configurat
 import { logger } from "../middleware/logger.js";
 import { createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, companies, companySecrets, type Db } from "@paperclipai/db";
-import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
+import { agents, companies, companySecrets, type Db } from "@2kfi/db";
+import type { AdapterEnvironmentTestResult } from "@2kfi/adapter-utils";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   aiRuntimeConnectionBindingSchema,
   isAgentUsingCloudTrialInference,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { HttpError } from "../errors.js";
-import { isForbiddenConfigEnvKey, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { isForbiddenConfigEnvKey, parseObject } from "@2kfi/adapter-utils/server-utils";
 import { requireServerAdapter } from "../adapters/index.js";
 import { agentEnvironmentTestService } from "./agent-environment-test.js";
 import { aiConnectionRouterService } from "./ai-connection-router.js";

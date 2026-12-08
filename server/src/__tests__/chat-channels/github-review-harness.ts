@@ -8,7 +8,7 @@ import {
   chatGitHubReviews,
   chatIdentityLinks,
   heartbeatRuns,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { githubChatManagementService } from "../../services/chat-github-management.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";

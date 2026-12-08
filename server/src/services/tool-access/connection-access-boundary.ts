@@ -1,11 +1,11 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   toolConnectionInstalls,
   toolConnections,
   toolProfileBindings,
   toolProfiles,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { isConnectionAccessProfile } from "../tool-profile-binding-precedence.js";
 
 type ReadDb = Pick<Db, "select">;

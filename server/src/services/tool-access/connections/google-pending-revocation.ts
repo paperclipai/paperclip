@@ -8,8 +8,8 @@ import {
   toolAccessAuditEvents,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
-import type { ManagedGoogleRevocationOutcome } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { ManagedGoogleRevocationOutcome } from "@2kfi/shared";
 import { logger } from "../../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../../activity-log.js";

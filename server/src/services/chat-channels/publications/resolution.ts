@@ -2,8 +2,8 @@ import { notifyVoicePublication } from "../../voice/voice-reply-notifications.js
 import { providerEffectPayload } from "../provider-effects.js";
 import { notifyChatDeliveryWork, notifyChatPublicationWork, notifyChatActionWork } from "../../chat-work-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { chatActions, chatConversations, chatDeliveries, chatEndpoints, chatPublications, chatTeamsFileTransfers, issueThreadInteractions } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { chatActions, chatConversations, chatDeliveries, chatEndpoints, chatPublications, chatTeamsFileTransfers, issueThreadInteractions } from "@2kfi/db";
 import { conflict, notFound } from "../../../errors.js";
 import { logActivity } from "../../activity-log.js";
 import type { EndpointRecord } from "../runtime-types.js";
@@ -145,7 +145,7 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
     action: "mark_delivered" | "retry_anyway" | "cancel",
     userId: string,
     fileTransfer?: {
-      phase: import("@paperclipai/shared").ChatFileTransferPhase;
+      phase: import("@2kfi/shared").ChatFileTransferPhase;
       version: number;
     },
   ) {

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { authUsers, companies, companyMemberships, issueRelations, issues } from "@paperclipai/db";
+import { authUsers, companies, companyMemberships, issueRelations, issues } from "@2kfi/db";
 import { boardSessionApp, seedBoardRouteFixture } from "./helpers/route-census-fixture.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 import { createStatementCensus, formatStatementCensus } from "./helpers/statement-census.js";

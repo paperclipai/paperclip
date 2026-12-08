@@ -1,4 +1,4 @@
-import type { Approval, InboxDismissal, JoinRequest } from "@paperclipai/shared";
+import type { Approval, InboxDismissal, JoinRequest } from "@2kfi/shared";
 import { isApprovalVisibleInMine, type InboxIssueColumn } from "./inbox";
 
 /**

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { Routine } from "@paperclipai/shared";
+import type { Routine } from "@2kfi/shared";
 import { describeError } from "@/api/errors";
 import { routinesApi } from "@/api/routines";
 import { useToastActions } from "@/context/ToastContext";

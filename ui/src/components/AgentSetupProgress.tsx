@@ -1,12 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
+import { AGENT_SETUP_PROGRESS_LIMITS } from "@2kfi/shared";
 import type {
   AgentSetupProgress,
   AgentSetupProgressHandoff,
   AgentSetupProgressItemStatus,
   CreateAgentSetupProgress,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { agentSetupProgressApi } from "@/api/agentSetupProgress";
 import { useAccountIdentity } from "@/api/companies-query";
 import { describeError } from "@/api/errors";

@@ -5,7 +5,7 @@ import type {
   IssueCommentPresentation,
   SchemaBlock,
   SourceTrustMetadata,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { sql } from "drizzle-orm";
 import { pgTable, uuid, text, timestamp, index, jsonb, unique, integer, boolean } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";

@@ -58,7 +58,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent } from "@2kfi/shared";
 
 /**
  * When no agent is running, the sidebar falls back to showing at most this many

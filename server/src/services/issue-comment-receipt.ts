@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import { activityLog, issueComments, issues, type Db } from "@paperclipai/db";
-import type { IssueRelatedWorkSummary } from "@paperclipai/shared";
+import { activityLog, issueComments, issues, type Db } from "@2kfi/db";
+import type { IssueRelatedWorkSummary } from "@2kfi/shared";
 import { notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import type { issueReferenceService } from "./issue-references.js";

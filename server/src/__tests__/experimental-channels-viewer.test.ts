@@ -8,8 +8,8 @@ import {
   createDb,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
-} from "@paperclipai/db";
-import * as sdkModule from "@paperclipai/shared/sdk";
+} from "@2kfi/db";
+import * as sdkModule from "@2kfi/shared/sdk";
 import { createApp } from "../app.js";
 import type { StorageService } from "../storage/types.js";
 import { parseViewerCliArgs } from "../../../tools/experimental/channels-viewer/bin/paperclip-channels-viewer.mjs";

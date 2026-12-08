@@ -1,12 +1,12 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { heartbeatRunEvents, heartbeatRuns } from "@2kfi/db";
 import {
   detectRunPlatformDiagnostics,
   isRunPlatformDiagnosticCode,
   RUN_PLATFORM_DIAGNOSTIC_CODES,
   type RunPlatformDiagnosticCode,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logger } from "../middleware/logger.js";
 

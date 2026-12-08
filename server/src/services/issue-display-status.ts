@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
-import { issues, issueThreadInteractions } from "@paperclipai/db";
-import { EXECUTION_RECONCILIATION_CAUSES, PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type IssueDisplayStatus } from "@paperclipai/shared";
+import { issues, issueThreadInteractions } from "@2kfi/db";
+import { EXECUTION_RECONCILIATION_CAUSES, PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type IssueDisplayStatus } from "@2kfi/shared";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 

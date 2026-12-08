@@ -5,14 +5,14 @@ import {
   connectionGrants,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   defaultMigrationTargetForProvider,
   isAgentUsingCloudTrialInference,
   type MigrateCloudTrialAgentsInput,
   type MigrateCloudTrialAgentsResult,
   type MigratedCloudTrialAgentSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import type { AuthorizationActor } from "./authorization.js";

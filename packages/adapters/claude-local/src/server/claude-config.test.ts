@@ -2,8 +2,8 @@ import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runAdapterExecutionTargetShellCommand } from "@paperclipai/adapter-utils/execution-target";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { runAdapterExecutionTargetShellCommand } from "@2kfi/adapter-utils/execution-target";
+import type { AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
 
 // A shared handle so the managed-config test can force the runtime preparation
 // step to throw an error that carries untrusted markers.
@@ -11,9 +11,9 @@ const { prepareAdapterExecutionTargetRuntime } = vi.hoisted(() => ({
   prepareAdapterExecutionTargetRuntime: vi.fn(),
 }));
 
-vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
-  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>(
-    "@paperclipai/adapter-utils/execution-target",
+vi.mock("@2kfi/adapter-utils/execution-target", async () => {
+  const actual = await vi.importActual<typeof import("@2kfi/adapter-utils/execution-target")>(
+    "@2kfi/adapter-utils/execution-target",
   );
   return {
     ...actual,

@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { describe, expect, it, vi } from "vitest";
 
 const tracked = vi.hoisted(() => [] as Array<{ runId: string; stage: string; label: string }>);

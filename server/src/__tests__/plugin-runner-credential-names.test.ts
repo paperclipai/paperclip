@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { OPENCODE_CREDENTIAL_ENV_KEYS } from "@paperclipai/shared";
-import { ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS } from "@paperclipai/plugin-sdk";
+import { OPENCODE_CREDENTIAL_ENV_KEYS } from "@2kfi/shared";
+import { ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS } from "@2kfi/plugin-sdk";
 import {
   PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS,
   configuredEnvironmentProjection,

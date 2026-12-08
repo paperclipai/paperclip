@@ -5,7 +5,7 @@ import type {
   RunnerGoalPendingAction,
   RunnerGoalProjection,
   RunnerGoalStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   RunnerGoalWidget,
   type RunnerGoalControl,

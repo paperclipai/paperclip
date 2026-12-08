@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
-import type { connectionGrants, toolConnections } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import type { connectionGrants, toolConnections } from "@2kfi/db";
 import { createOAuthGrantRefresh } from "./grant-refresh.js";
 
 type ConnectionRow = typeof toolConnections.$inferSelect;

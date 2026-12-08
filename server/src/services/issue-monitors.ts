@@ -1,5 +1,5 @@
-import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
-import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
+import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@2kfi/shared";
+import { agentWakeupRequests, issues, type Db } from "@2kfi/db";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";

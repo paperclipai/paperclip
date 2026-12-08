@@ -1,7 +1,7 @@
 import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
-import type { CreateToolConnection } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@2kfi/db";
+import type { CreateToolConnection } from "@2kfi/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo } from "../types.js";

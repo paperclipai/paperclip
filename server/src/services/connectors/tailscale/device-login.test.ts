@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { companies, createDb, tailscaleConnections, type Db } from "@paperclipai/db";
+import { companies, createDb, tailscaleConnections, type Db } from "@2kfi/db";
 import { eq } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createIsolatedTestHome } from "../../../__tests__/helpers/isolated-test-home.js";

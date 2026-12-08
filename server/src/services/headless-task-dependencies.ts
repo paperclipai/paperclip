@@ -1,18 +1,18 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   activityLog,
   channels,
   issueComments,
   issueRelations,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   TaskDependenciesMutationSchema,
   type IssueStatus,
   type TaskDependenciesView,
   type TaskDependencyItemView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, notFound } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";

@@ -3,7 +3,7 @@ import { appendFile, link, mkdir, readFile, rm, symlink, writeFile } from "node:
 import { dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@2kfi/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../__tests__/helpers/native-restart.js";
 import { createMaintenanceS3Boundary } from "../__tests__/helpers/maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server-harness.js";

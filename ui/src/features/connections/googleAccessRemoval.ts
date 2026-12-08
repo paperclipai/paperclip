@@ -1,4 +1,4 @@
-import type { AiSignInRemoval, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
+import type { AiSignInRemoval, ManagedGoogleAccessRemoval } from "@2kfi/shared";
 import type { ToastAction, ToastInput, ToastTone } from "../../context/ToastContext";
 
 export const GOOGLE_THIRD_PARTY_ACCESS_URL = "https://myaccount.google.com/connections";

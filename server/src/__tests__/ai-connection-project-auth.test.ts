@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import * as executionTarget from "@paperclipai/adapter-utils/execution-target";
+import * as executionTarget from "@2kfi/adapter-utils/execution-target";
 import { assertManagedAiProjectAuth } from "../services/ai-connection-runtime.js";
 
 let root: string;

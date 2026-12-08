@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { PaperclipError } from "@paperclipai/shared/sdk";
+import { PaperclipError } from "@2kfi/shared/sdk";
 import { resolvePaperclipHomeDir } from "../../config/home.js";
 import { detectGitWorkspaceInfo } from "../git-workspace.js";
 

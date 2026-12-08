@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   authUsers,
@@ -12,7 +12,7 @@ import {
   routineRuns,
   routines,
   routineTriggers,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   COMPANY_ARTIFACTS_MAX_LIMIT,
   RESPONSIBILITY_ARTIFACT_COUNT_LIMIT,
@@ -74,7 +74,7 @@ import {
   responsibilityKindHasTarget,
   responsibilityStatusRule,
   responsibilityStatusSentence,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { companyArtifactsService } from "./company-artifacts.js";

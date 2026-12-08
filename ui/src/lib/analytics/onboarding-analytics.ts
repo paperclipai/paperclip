@@ -13,7 +13,7 @@ import {
   type OnboardingOpenSource,
   type OnboardingTelemetryEventInput,
   type OnboardingWorkspaceSkipReason,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { captureProductAnalyticsEvent } from "./product-analytics";
 
 export const ONBOARDING_ANALYTICS_EVENTS = ONBOARDING_TELEMETRY_EVENTS;

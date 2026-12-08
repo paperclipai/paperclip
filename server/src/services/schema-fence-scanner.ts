@@ -3,7 +3,7 @@ import {
   parseSchemaRef,
   type ParsedSchemaRef,
   type SchemaBlock,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { unprocessable } from "../errors.js";
 
 export const MAX_SCANNED_MARKDOWN_CHARS = 512 * 1024;

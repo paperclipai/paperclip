@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { ResponsibilityHealth } from "@paperclipai/shared";
+import type { ResponsibilityHealth } from "@2kfi/shared";
 import { Bot } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { agentPoweredShare, RESPONSIBILITY_HEALTH_LABEL, RESPONSIBILITY_HEALTH_ORDER } from "@/lib/responsibilities";

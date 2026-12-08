@@ -1,8 +1,8 @@
-import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+import { withAccountHomeSecretMutationLock } from "@2kfi/adapter-codex-local/server";
 import { projectInstanceSecretService, type ProjectSecretSnapshot } from "./project-instance-secrets.js";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
-import { pluginCompanySettings, pluginLifecycleAcknowledgments, pluginLifecycleResourceCursors, plugins, resourceLifecycleEvents, type Db } from "@paperclipai/db";
-import type { ResourceLifecycleEvent } from "@paperclipai/plugin-sdk";
+import { pluginCompanySettings, pluginLifecycleAcknowledgments, pluginLifecycleResourceCursors, plugins, resourceLifecycleEvents, type Db } from "@2kfi/db";
+import type { ResourceLifecycleEvent } from "@2kfi/plugin-sdk";
 import { z } from "zod";
 import { and, asc, eq, sql, type SQL } from "drizzle-orm";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";

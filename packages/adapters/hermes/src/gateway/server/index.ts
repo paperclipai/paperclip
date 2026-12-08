@@ -1,4 +1,4 @@
-import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
+import type { AdapterSessionCodec } from "@2kfi/adapter-utils";
 
 export { execute, resolveSessionKey, parseSseFramesForTest, mapFinalResultForTest } from "./execute.js";
 export { hasHermesGatewayTerminalStopProof } from "./terminal-failure.js";

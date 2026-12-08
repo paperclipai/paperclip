@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 import { attentionRecordQueryKeys, invalidateInteractionRecordViews } from "./attention-record-views";
 import { queryKeys } from "./queryKeys";
 

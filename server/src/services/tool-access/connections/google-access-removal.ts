@@ -1,7 +1,7 @@
-import type { Db } from "@paperclipai/db";
-import { companySecrets, connectionGrants, googlePendingRevocations, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { companySecrets, connectionGrants, googlePendingRevocations, toolAccessAuditEvents, toolConnections } from "@2kfi/db";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import type { ManagedGoogleAccessRemoval, ManagedGoogleRevocationOutcome } from "@paperclipai/shared";
+import type { ManagedGoogleAccessRemoval, ManagedGoogleRevocationOutcome } from "@2kfi/shared";
 import { logger } from "../../../middleware/logger.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";

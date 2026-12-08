@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { LiveEvent } from "@paperclipai/shared";
+import type { LiveEvent } from "@2kfi/shared";
 
 import { createRunPreparationTiming } from "./execution-preparation-timing.js";
 import { decorateHeartbeatRunRuntimeStatus } from "./heartbeat/run-lifecycle.js";

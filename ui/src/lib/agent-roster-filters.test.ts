@@ -1,4 +1,4 @@
-import type { Agent, AiConnectionList } from "@paperclipai/shared";
+import type { Agent, AiConnectionList } from "@2kfi/shared";
 import { describe, expect, it } from "vitest";
 import { buildAgentRosterIndex, emptyAgentRosterFilters, matchesAgentRosterFilters } from "./agent-roster-filters";
 

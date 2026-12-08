@@ -2,7 +2,7 @@ import { startNativeSessionExecutionLeaseRenewal } from "./native-execution-leas
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import { checkpointDb, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
+import { checkpointDb, livenessDb, nativeRunFinalizations } from "@2kfi/db";
 import { beforeAll, expect } from "vitest";
 import { createRunnerdCodexTransport, DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";

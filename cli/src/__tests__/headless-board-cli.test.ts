@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createInMemoryPaperclipBackend,
   type InMemoryPaperclipBackend,
-} from "@paperclipai/shared/sdk";
+} from "@2kfi/shared/sdk";
 import { readContext } from "../client/context.js";
 import { registerAccessCommands } from "../commands/client/access.js";
 import { registerAgentCommands } from "../commands/client/agent.js";

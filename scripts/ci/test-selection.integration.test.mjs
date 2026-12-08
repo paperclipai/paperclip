@@ -126,8 +126,8 @@ function fixturePlan() {
     general_tests: { run: true, matrix: { include: entries }, selected: 2, total: 2 },
     verify_serialized_server: { run: false, matrix: { include: [{ task: "ci:serialized" }] } },
   } };
-  const owners = { "general-workspaces-a": { "@paperclipai/ui": files } };
-  const graphs = [{ project: "@paperclipai/ui", inventory: files, selected: [files[1]] }];
+  const owners = { "general-workspaces-a": { "@2kfi/ui": files } };
+  const graphs = [{ project: "@2kfi/ui", inventory: files, selected: [files[1]] }];
   return { files, ...refineTestPlan({ plan, head, owners, graphs }) };
 }
 
@@ -148,13 +148,13 @@ test("runner consumes the exact manifest, and rejects stale, missing, or mismatc
   assert.deepEqual(JSON.parse(result.stdout).selection, manifest.lanes["general-workspaces-a"].shards[0]);
   assert.notEqual(run({ ...manifest, head: "0".repeat(40) }).status, 0);
   assert.notEqual(run(manifest, "bad-hash").status, 0);
-  assert.throws(() => selectedShard(manifest, { mode: "general", group: "general-workspaces-a", shardCount: 2 }, ["@paperclipai/ui"]));
-  assert.throws(() => selectedShard(manifest, { mode: "general", group: "general-workspaces-a", shardCount: 1 }, ["@paperclipai/server"]));
+  assert.throws(() => selectedShard(manifest, { mode: "general", group: "general-workspaces-a", shardCount: 2 }, ["@2kfi/ui"]));
+  assert.throws(() => selectedShard(manifest, { mode: "general", group: "general-workspaces-a", shardCount: 1 }, ["@2kfi/server"]));
   const duplicate = structuredClone(manifest);
   duplicate.lanes["general-workspaces-a"].shards.push(duplicate.lanes["general-workspaces-a"].shards[0]);
   assert.throws(() => validateSelection(duplicate), /assigned twice/);
   const wrongLane = { version: 1, head, lanes: { "general-server-without-chat": {
-    shards: [{ "@paperclipai/server": ["server/src/__tests__/issues-service.test.ts"] }],
+    shards: [{ "@2kfi/server": ["server/src/__tests__/issues-service.test.ts"] }],
   } } };
   writeFileSync(file, JSON.stringify(wrongLane));
   const misplaced = spawnSync(process.execPath, ["scripts/run-vitest-stable.mjs", "--mode", "general", "--group", "general-server-without-chat", "--shard-index", "0", "--shard-count", "1", "--dry-run"], {
@@ -253,14 +253,14 @@ test("refineTestPlan applies nightly exclusions before partitioning while keepin
       verify_serialized_server: { run: false, matrix: { include: [{ task: "ci:serialized" }] } },
     },
   };
-  const owners = { "general-server-without-chat": { "@paperclipai/server": [nightlySuite, fastSuite] } };
-  const graphs = [{ project: "@paperclipai/server", inventory: [nightlySuite, fastSuite], selected: [nightlySuite, fastSuite] }];
+  const owners = { "general-server-without-chat": { "@2kfi/server": [nightlySuite, fastSuite] } };
+  const graphs = [{ project: "@2kfi/server", inventory: [nightlySuite, fastSuite], selected: [nightlySuite, fastSuite] }];
 
   const prRefined = refineTestPlan({ plan, head, owners, graphs, excludedSuites: new Set([nightlySuite]) });
-  const prFiles = prRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);
+  const prFiles = prRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@2kfi/server"]);
   assert.deepEqual(prFiles, [fastSuite], "PR selection must exclude nightly-only suites before partitioning");
 
   const fullRefined = refineTestPlan({ plan, head, owners, graphs });
-  const fullFiles = fullRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);
+  const fullFiles = fullRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@2kfi/server"]);
   assert.deepEqual(fullFiles.sort(), [fastSuite, nightlySuite].sort(), "full selection must retain nightly-only suites");
 });

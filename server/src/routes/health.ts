@@ -2,10 +2,10 @@ import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/l
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { onboardingModels } from "../services/onboarding-models.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
-import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+import { heartbeatRuns, instanceUserRoles, invites } from "@2kfi/db";
+import type { DeploymentExposure, DeploymentMode } from "@2kfi/shared";
 import {
   readPersistedDevServerStatus,
   removeDevServerRestartRequest,

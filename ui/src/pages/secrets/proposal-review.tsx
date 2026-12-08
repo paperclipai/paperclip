@@ -7,7 +7,7 @@ import type {
   CompanySecretProviderConfig,
   SecretProposalAgentRef,
   SecretProposalView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

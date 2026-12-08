@@ -1,4 +1,4 @@
-import type { ExternalObjectSummary } from "@paperclipai/shared";
+import type { ExternalObjectSummary } from "@2kfi/shared";
 import {
   dominantExternalObjectTone,
   externalObjectCategoryLabel,

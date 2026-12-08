@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { AutomationCandidate } from "@paperclipai/shared";
+import type { AutomationCandidate } from "@2kfi/shared";
 import { ArrowUpRight, CircleAlert, MessagesSquare, Pencil, Repeat, Wrench } from "lucide-react";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { Button } from "@/components/ui/button";

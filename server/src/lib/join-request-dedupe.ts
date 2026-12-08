@@ -1,4 +1,4 @@
-import { joinRequests } from "@paperclipai/db";
+import { joinRequests } from "@2kfi/db";
 
 type JoinRequestLike = Pick<
   typeof joinRequests.$inferSelect,

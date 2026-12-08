@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
-import type { AgentInstructionsFileDetail } from "@paperclipai/shared";
+import type { AgentInstructionsFileDetail } from "@2kfi/shared";
 import { agentsApi } from "../api/agents";
 import { describeError } from "../api/errors";
 import { Button } from "./ui/button";

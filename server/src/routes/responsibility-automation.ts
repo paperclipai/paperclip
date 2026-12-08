@@ -1,6 +1,6 @@
 import { dashboardOwner } from "./responsibility-owner.js";
 import { Router, type Request } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   acceptAutomationProposalSchema,
   createAutomationProposalSchema,
@@ -10,7 +10,7 @@ import {
   startAutomationConversationSchema,
   type AcceptedAutomationProposal,
   type ProposeAutomationInteraction,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { forbidden, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
 import { validate } from "../middleware/validate.js";

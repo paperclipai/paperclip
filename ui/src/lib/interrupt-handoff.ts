@@ -1,4 +1,4 @@
-import { parseAgentMentionHref } from "@paperclipai/shared";
+import { parseAgentMentionHref } from "@2kfi/shared";
 
 /**
  * Shared logic for the "interrupt handoff" UX clarity surfaces (PAP-10669).

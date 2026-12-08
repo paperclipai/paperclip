@@ -17,14 +17,14 @@ import {
   paperclipDefinedTool,
   shippedPaperclipSchemaHashes,
 } from "../../connectors/paperclip-defined-tools.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@2kfi/shared";
 import { retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
-import { isRemoteMcpConnectorMethod } from "@paperclipai/shared";
+import { isRemoteMcpConnectorMethod } from "@2kfi/shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { connectionGrants, toolApplications, toolCatalogEntries, toolConnections, toolRuntimeSlots } from "@paperclipai/db";
-import type { ToolCatalogRefreshResult } from "@paperclipai/shared";
-import { getConnectableAppDefinition, isGoogleWorkspaceConnectorProfileId } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { connectionGrants, toolApplications, toolCatalogEntries, toolConnections, toolRuntimeSlots } from "@2kfi/db";
+import type { ToolCatalogRefreshResult } from "@2kfi/shared";
+import { getConnectableAppDefinition, isGoogleWorkspaceConnectorProfileId } from "@2kfi/shared";
 import { isGoogleWorkspaceConnection } from "../connections/google-content-retention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { HttpError, unprocessable } from "../../../errors.js";

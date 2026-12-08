@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { tailscaleConnectionService } from "./connectors/tailscale/connections.js";
 import { randomUUID } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type {
   Environment,
   EnvironmentDriver,
@@ -13,7 +13,7 @@ import type {
   SecretProvider,
   SecretVersionSelector,
   SshEnvironmentConfig,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
 import { secretService } from "./secrets.js";

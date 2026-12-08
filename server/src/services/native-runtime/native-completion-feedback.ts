@@ -28,7 +28,7 @@ import {
   issueThreadInteractions,
   issues,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   normalizePrpResultSignals,
   type PrpStructuredRunResult,

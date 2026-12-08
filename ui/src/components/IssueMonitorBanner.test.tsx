@@ -3,7 +3,7 @@ import type { ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Issue, IssueWorkProduct } from "@paperclipai/shared";
+import type { Issue, IssueWorkProduct } from "@2kfi/shared";
 import {
   hasVisibleMonitorSurface,
   IssueMonitorBanner,

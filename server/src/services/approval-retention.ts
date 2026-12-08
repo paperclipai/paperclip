@@ -1,6 +1,6 @@
 import { approvalExecutionIssueCondition } from "./approval-visibility.js";
 import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
-import { approvals, companies, decisionRetention, type Db } from "@paperclipai/db";
+import { approvals, companies, decisionRetention, type Db } from "@2kfi/db";
 import { DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
 import { createDecisionRetentionSweep } from "./decision-retention-sweep.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";

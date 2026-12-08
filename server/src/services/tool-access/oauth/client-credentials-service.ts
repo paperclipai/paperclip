@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+import { withAccountHomeSecretMutationLock } from "@2kfi/adapter-codex-local/server";
 import { and, eq, ne, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { connectionGrants, toolApplications, toolConnections } from "@2kfi/db";
 import type {
   ConnectToolAppResult,
   ToolCatalogRefreshResult,
@@ -14,7 +14,7 @@ import type {
   RotateMachineSignIn,
   TestMachineSignIn,
   ToolCredentialSecretRef,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, conflict, HttpError, unprocessable } from "../../../errors.js";
 import { writeConnectionCredential } from "../../connection-credentials.js";
 import { emitConnectionCreated, emitConnectionUpdated } from "../../connector-telemetry.js";

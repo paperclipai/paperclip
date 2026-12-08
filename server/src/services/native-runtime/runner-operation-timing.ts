@@ -1,5 +1,5 @@
 import { trace, SpanStatusCode, type Context, type Span } from "@opentelemetry/api";
-import { getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import { getActiveStepContext, runWithRuntimeParent } from "@2kfi/adapter-utils/acpx-engine/startup-timing";
 
 const phases = new Set(["runner.transport.cold_start", "runner.transport.resume", "runner.transport.attach", "runner.transport.prepare",
   "runner.transport.turn_start", "runner.transport.started_event", "runner.transport.command_ack", "runner.transport.registration", "runner.transport.provider_identity"]);

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
-import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@2kfi/db";
+import { ISSUE_STATUSES } from "@2kfi/shared";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";

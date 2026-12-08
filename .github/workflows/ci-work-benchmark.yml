@@ -151,7 +151,7 @@ jobs:
             pnpm install --frozen-lockfile
           fi
           pnpm run preflight:workspace-links
-          pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+          pnpm --filter @2kfi/plugin-sdk ensure-build-deps
 
       - name: Compare complete commands and executed case inventories
         if: steps.test_scope.outputs.run == 'true'
@@ -163,7 +163,7 @@ jobs:
 
       - name: Exercise restored dependencies for cache-only changes
         if: steps.test_scope.outputs.run != 'true' && steps.qualification.outputs.cacheable == 'true'
-        run: pnpm exec vitest run --project @paperclipai/shared
+        run: pnpm exec vitest run --project @2kfi/shared
 
       - name: Retain timings, inventories and failure logs
         if: always()

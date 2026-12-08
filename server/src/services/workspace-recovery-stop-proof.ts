@@ -1,6 +1,6 @@
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { logger } from "../middleware/logger.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity, publishActivity } from "./activity-log.js";

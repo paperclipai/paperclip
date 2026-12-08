@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError } from "@2kfi/plugin-sdk";
 import { errorHandler } from "../middleware/error-handler.js";
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());

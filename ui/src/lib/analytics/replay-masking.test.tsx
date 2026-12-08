@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import type { ConnectionGrant, DocumentRevision } from "@paperclipai/shared";
+import type { ConnectionGrant, DocumentRevision } from "@2kfi/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountQuotaPanels } from "@/components/AccountQuotaPanels";
 import { AgentSetupPrompt } from "@/components/AgentSetupPrompt";

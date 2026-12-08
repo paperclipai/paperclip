@@ -18,14 +18,14 @@ import {
   aiConnectionRouterBindingSchema,
   aiConnectionSourceSlug,
   isAgentUsingCloudTrialInference,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
   isGitHubWorkspaceCloneAuthFailure,
 } from "./git-auth-connection-detection.js";
 import { and, eq, desc, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   aiConnectionTaskPins,
@@ -44,7 +44,7 @@ import {
   issueThreadInteractions,
   issueComments,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   APP_STORE_DEFINITIONS,
   isUuidLike,
@@ -68,7 +68,7 @@ import {
   type ToolConnection,
   type AiConnectionAttribution,
   type AiConnectionBinding,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { createNativeConnectorYield } from "./connection-native-yield.js";
 import { HttpError, conflict, forbidden, notFound, unprocessable } from "../errors.js";

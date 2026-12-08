@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SETTINGS_OPERATOR_MANAGED_ERROR_CODE } from "@paperclipai/shared";
+import { SETTINGS_OPERATOR_MANAGED_ERROR_CODE } from "@2kfi/shared";
 
 const COMPANY_ID = "11111111-2222-4333-8444-555555555555";
 const OTHER_COMPANY_ID = "22222222-3333-4444-8555-666666666666";

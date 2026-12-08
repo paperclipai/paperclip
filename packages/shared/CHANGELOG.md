@@ -1,4 +1,4 @@
-# @paperclipai/shared
+# @2kfi/shared
 
 ## 0.3.1
 

@@ -1,7 +1,7 @@
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
+import type { Agent, DecisionHistoryScope } from "@2kfi/shared";
 import { attentionApi } from "@/api/attention";
 import { projectsApi } from "@/api/projects";
 import { useNavigate } from "@/lib/router";

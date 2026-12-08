@@ -14,7 +14,7 @@ import {
   issueRelations,
   issues,
   issueThreadInteractions,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   CapabilitySemanticDispatcher,
   createCapabilityFixtureState,

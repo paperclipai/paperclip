@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, issueConnectionContentDeletions, issues, toolAccessAuditEvents, toolCallEvents, toolInvocations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueConnectionContentDeletions, issues, toolAccessAuditEvents, toolCallEvents, toolInvocations, type Db } from "@2kfi/db";
 import { initialContentDeletionProgress, runUsedToolsSql, settledRunSql, uuidList } from "./content-deletion.js";
 import { requestIssueAttachmentObjectDeletion } from "./stored-object-deletion.js";
 

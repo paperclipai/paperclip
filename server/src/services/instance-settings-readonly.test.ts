@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { instanceSettingsService } from "./instance-settings.js";
 function fixture(rows: Array<{ experimental: unknown }> = []) {
   const mutation = vi.fn(() => { throw new Error("read-only settings inspection mutated state"); });

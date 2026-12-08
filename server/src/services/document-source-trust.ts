@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { documents, heartbeatRuns } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { documents, heartbeatRuns } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
 import { HttpError } from "../errors.js";
 import {
   buildLowTrustSourceTrust,

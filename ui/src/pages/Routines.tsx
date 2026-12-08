@@ -43,8 +43,8 @@ import { auditSectionHref } from "./audit/audit-navigation";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import type { RoutineListItem } from "@paperclipai/shared";
-import type { FolderListItem } from "@paperclipai/shared";
+import type { RoutineListItem } from "@2kfi/shared";
+import type { FolderListItem } from "@2kfi/shared";
 import { Tabs } from "@/components/ui/tabs";
 import {
   AllUnfiledBanner,

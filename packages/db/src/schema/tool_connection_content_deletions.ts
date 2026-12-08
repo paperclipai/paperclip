@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { toolConnections } from "./tool_access.js";
-import type { ToolConnectionContentDeletionReason } from "@paperclipai/shared";
+import type { ToolConnectionContentDeletionReason } from "@2kfi/shared";
 
 export const toolConnectionContentDeletions = pgTable(
   "tool_connection_content_deletions",

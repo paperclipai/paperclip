@@ -32,25 +32,25 @@ const serverSrcDir = path.join(repoRoot, "server", "src");
 const serverTestsDir = path.join(repoRoot, "server", "src", "__tests__");
 const serverScriptsDir = path.join(repoRoot, "server", "scripts");
 const nonServerProjects = [
-  "@paperclipai/shared",
-  "@paperclipai/skills-catalog",
-  "@paperclipai/db",
-  "@paperclipai/adapter-utils",
-  "@paperclipai/adapter-claude-local",
-  "@paperclipai/adapter-codex-local",
-  "@paperclipai/adapter-cursor-cloud",
-  "@paperclipai/adapter-cursor-local",
-  "@paperclipai/adapter-gemini-local",
-  "@paperclipai/adapter-grok-local",
-  "@paperclipai/hermes-paperclip-adapter",
-  "@paperclipai/adapter-kimi-local",
-  "@paperclipai/adapter-openclaw-gateway",
-  "@paperclipai/adapter-opencode-local",
-  "@paperclipai/adapter-pi-local",
-  "@paperclipai/plugin-daytona",
-  "@paperclipai/plugin-sdk",
-  "@paperclipai/create-paperclip-plugin",
-  "@paperclipai/ui",
+  "@2kfi/shared",
+  "@2kfi/skills-catalog",
+  "@2kfi/db",
+  "@2kfi/adapter-utils",
+  "@2kfi/adapter-claude-local",
+  "@2kfi/adapter-codex-local",
+  "@2kfi/adapter-cursor-cloud",
+  "@2kfi/adapter-cursor-local",
+  "@2kfi/adapter-gemini-local",
+  "@2kfi/adapter-grok-local",
+  "@2kfi/hermes-paperclip-adapter",
+  "@2kfi/adapter-kimi-local",
+  "@2kfi/adapter-openclaw-gateway",
+  "@2kfi/adapter-opencode-local",
+  "@2kfi/adapter-pi-local",
+  "@2kfi/plugin-daytona",
+  "@2kfi/plugin-sdk",
+  "@2kfi/create-paperclip-plugin",
+  "@2kfi/ui",
   "paperclipai",
 ];
 const routeTestPattern = /[^/]*(?:route|routes|authz)[^/]*\.test\.ts$/;
@@ -212,7 +212,7 @@ function excludedServerSuites(groupName) {
 const generalWorkspacesAGroupName = "general-workspaces-a";
 const generalWorkspacesBGroupName = "general-workspaces-b";
 const generalWorkspacesCGroupName = "general-workspaces-c";
-const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai"];
+const generalWorkspacesAProjects = ["@2kfi/ui", "paperclipai"];
 // The db project runs in its own lane. Its vitest invocation took 168-250s
 // of a 436-513s workspaces-b job (PR runs 38084171761, 38083084276 and
 // 38083020834, 2026-10-10), which made workspaces-b the slowest check once
@@ -222,7 +222,7 @@ const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai"];
 // slow suites on one runner. Splitting by project is deterministic and
 // leaves the remaining projects at ~265-275s of vitest time, roughly level
 // with this lane.
-const generalWorkspacesCProjects = ["@paperclipai/db"];
+const generalWorkspacesCProjects = ["@2kfi/db"];
 const generalWorkspacesBProjects = nonServerProjects.filter(
   (project) => !generalWorkspacesAProjects.includes(project) && !generalWorkspacesCProjects.includes(project),
 );
@@ -538,7 +538,7 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
 
 function groupUsesPostgres(opts, sel) {
   if (sel) {
-    return Boolean(sel["@paperclipai/server"]?.length || sel["@paperclipai/db"]?.length);
+    return Boolean(sel["@2kfi/server"]?.length || sel["@2kfi/db"]?.length);
   }
   if (opts.mode === serializedModeName || opts.mode === allModeName) {
     return true;
@@ -593,7 +593,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
       ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
       : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`];
     await runVitest(
-      ["--project", "@paperclipai/server", ...parallelArgs, ...shardFiles],
+      ["--project", "@2kfi/server", ...parallelArgs, ...shardFiles],
       `general-chat${shardSuffix}`,
     );
     return;
@@ -610,7 +610,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
       `\n[test:run] general-server-native-runner${shardSuffix} running ${suites.length} of ${allNativeSuites.length} suites`,
     );
     await runVitest(
-      ["--project", "@paperclipai/server",
+      ["--project", "@2kfi/server",
         // Each file owns its database, home, and processes. Keep cases serial,
         // but overlap long real lease windows across isolated fork workers.
         ...(hasSharedTestDatabase ? serializedServerVitestArgs
@@ -641,7 +641,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
       await runVitest(
         [
           "--project",
-          "@paperclipai/server",
+          "@2kfi/server",
           // Files have separate fork processes, isolated homes/configs, and
           // disposable per-file databases on the shared test PostgreSQL server.
           // Keep each file's cases serial; overlap independent files across workers.
@@ -670,7 +670,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     await runVitest(
       [
         "--project",
-        "@paperclipai/server",
+        "@2kfi/server",
         ...serializedServerVitestArgs,
         ...excludeRouteArgs,
       ],
@@ -727,7 +727,7 @@ async function runSerializedSuites(suites, shardIndex, shardCount) {
     await runVitest(
       [
         "--project",
-        "@paperclipai/server",
+        "@2kfi/server",
         ...shardTests.map((test) => test.repoPath),
         "--pool=forks",
         "--isolate",
@@ -746,7 +746,7 @@ async function runSerializedSuites(suites, shardIndex, shardCount) {
     await runVitest(
       [
         "--project",
-        "@paperclipai/server",
+        "@2kfi/server",
         ...parallelTests.map((test) => test.repoPath),
         "--pool=forks",
         "--isolate",
@@ -761,7 +761,7 @@ async function runSerializedSuites(suites, shardIndex, shardCount) {
     await runVitest(
       [
         "--project",
-        "@paperclipai/server",
+        "@2kfi/server",
         ...serialOnlyTests.map((test) => test.repoPath),
         "--pool=forks",
         "--isolate",
@@ -811,13 +811,13 @@ const selectionProjects =
   options.mode === serializedModeName ||
   generalServerGroups.includes(options.group) ||
   options.group === generalChatGroupName
-    ? ["@paperclipai/server"]
+    ? ["@2kfi/server"]
     : options.group === generalWorkspacesAGroupName ? generalWorkspacesAProjects
       : options.group === generalWorkspacesBGroupName ? generalWorkspacesBProjects
         : options.group === generalWorkspacesCGroupName ? generalWorkspacesCProjects : [];
 const selection = process.env.PAPERCLIP_CI_TEST_SELECTION
   ? selectedShard(loadSelection(), options, selectionProjects) : null;
-if (selection?.["@paperclipai/server"]) {
+if (selection?.["@2kfi/server"]) {
   const owned = new Set(
     options.mode === serializedModeName
       ? routeTests.map((test) => test.repoPath)
@@ -825,7 +825,7 @@ if (selection?.["@paperclipai/server"]) {
         ? chatSuites
         : generalServerTestFiles.filter((file) => !baseExcludedServerSuites(options.group).includes(file)),
   );
-  for (const file of selection["@paperclipai/server"]) {
+  for (const file of selection["@2kfi/server"]) {
     if (!owned.has(file)) fail(`Selected test belongs to another server lane: ${file}`);
   }
 }
@@ -947,7 +947,7 @@ try {
   } else if (selection) {
     for (const [project, files] of Object.entries(selection)) {
       if (files.length === 0) continue;
-      const serverArgs = project !== "@paperclipai/server" ? []
+      const serverArgs = project !== "@2kfi/server" ? []
         : hasSharedTestDatabase
           ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
           : options.mode === serializedModeName

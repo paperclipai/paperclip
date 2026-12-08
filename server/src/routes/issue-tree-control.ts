@@ -3,7 +3,7 @@ import type { Request, Response } from "express";
 import {
   issues as issueRows,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
@@ -14,7 +14,7 @@ import {
   isUuidLike,
   previewIssueTreeControlSchema,
   releaseIssueTreeHoldSchema,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import {
   accessService,

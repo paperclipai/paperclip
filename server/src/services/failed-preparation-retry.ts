@@ -1,4 +1,4 @@
-import type { heartbeatRuns } from "@paperclipai/db";
+import type { heartbeatRuns } from "@2kfi/db";
 import { parseObject } from "../adapters/utils.js";
 import { isResolvedInteractionContinuationWakeContext } from "../modules/run-dispatch/index.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";

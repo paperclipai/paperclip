@@ -8,7 +8,7 @@ import {
   type FastResponseTestResult,
   type UpdateFastResponse,
   type AiProvider,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { fastResponsesApi } from "@/api/fast-responses";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";

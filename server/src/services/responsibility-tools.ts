@@ -7,7 +7,7 @@ import type {
   ResponsibilityArea,
   ResponsibilityStatusReportState,
   ResponsibilityWithRollup,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { fetchPaperclipApi } from "./paperclip-api-loopback.js";

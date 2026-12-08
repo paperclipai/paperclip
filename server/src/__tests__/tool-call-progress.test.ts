@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TOOL_CALL_PROGRESS_MESSAGE_MAX_LENGTH } from "@paperclipai/shared";
+import { TOOL_CALL_PROGRESS_MESSAGE_MAX_LENGTH } from "@2kfi/shared";
 import {
   createToolCallProgressReporter,
   TOOL_CALL_PROGRESS_PUBLISH_INTERVAL_MS,

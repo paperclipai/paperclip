@@ -8,8 +8,8 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, companyMemberships, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls,
-} from "@paperclipai/db";
-import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@2kfi/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";

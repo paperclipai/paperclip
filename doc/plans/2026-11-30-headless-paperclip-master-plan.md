@@ -78,11 +78,11 @@ pc post security/findings --schema security-finding@1 \
 pc tasks create PAP-89 --priority critical --label role=sec-fixer
 ```
 
-### Walkthrough D: Programmatic Workflows with `paperclipai/sdk` (`@paperclipai/shared/sdk`)
-Scripts, GitHub Actions, custom harnesses, and tests use the zero-config TypeScript SDK (exposed as `paperclipai/sdk` for package consumers and `@paperclipai/shared/sdk` inside the monorepo):
+### Walkthrough D: Programmatic Workflows with `paperclipai/sdk` (`@2kfi/shared/sdk`)
+Scripts, GitHub Actions, custom harnesses, and tests use the zero-config TypeScript SDK (exposed as `paperclipai/sdk` for package consumers and `@2kfi/shared/sdk` inside the monorepo):
 
 ```ts
-import { paperclip } from "paperclipai/sdk"; // or "@paperclipai/shared/sdk"
+import { paperclip } from "paperclipai/sdk"; // or "@2kfi/shared/sdk"
 
 // Resolves PAPERCLIP_API_URL, PAPERCLIP_API_KEY / ~/.paperclip auth, and default company automatically
 const board = paperclip().as("release-bot");
@@ -113,7 +113,7 @@ const outcome = await board.wait(smoke.identifier, {
 ### 3.1 Automatic Default Company Resolution ("Defaults Should Be Default")
 Today, almost every CLI command (`issue list`, `issue create`, `agent list`, `project list`) fails unless `--company-id <uuid>` or `PAPERCLIP_COMPANY_ID` is explicitly passed.
 
-**New resolution chain (applied uniformly across CLI, `paperclipai/sdk` / `@paperclipai/shared/sdk`, and `/api/default/*` convenience resolution):**
+**New resolution chain (applied uniformly across CLI, `paperclipai/sdk` / `@2kfi/shared/sdk`, and `/api/default/*` convenience resolution):**
 1. Explicit `--company <id-or-prefix>` / `--company-id <uuid>` flag (accepts **both** human prefix like `PAP` and UUID!).
 2. `PAPERCLIP_COMPANY_ID` environment variable.
 3. Repo-local `.paperclip.json` / `.paperclip/context.json` (if present in current Git worktree root), or matching a `project_workspaces` Git remote URL when unambiguous.
@@ -221,8 +221,8 @@ All existing `paperclipai <noun> <verb>` commands stay untouched. We add top-lev
 - On any error with `--json`, stderr outputs `{ "error": "<code>", "message": "...", "next": ["pc ..."] }` with actionable recovery commands.
 - Security rule from [CLI.md](../CLI.md#L45-L94) is preserved: docs and skills always invoke `npx paperclipai` / `pc` directly (never `pnpm paperclipai`) and support `--file -` stdin piping for untrusted Markdown/JSON.
 
-### 5.2 SDK Surface (`paperclipai/sdk` / `@paperclipai/shared/sdk`)
-Provide a lightweight, zero-heavy-dependency isomorphic TypeScript SDK exported from `paperclipai/sdk` (and `@paperclipai/shared/sdk` inside the monorepo):
+### 5.2 SDK Surface (`paperclipai/sdk` / `@2kfi/shared/sdk`)
+Provide a lightweight, zero-heavy-dependency isomorphic TypeScript SDK exported from `paperclipai/sdk` (and `@2kfi/shared/sdk` inside the monorepo):
 
 ```ts
 export interface PaperclipClientOptions {
@@ -410,7 +410,7 @@ Paperclip's `issue_thread_interactions` ([SKILL.md](../../skills/paperclip/SKILL
 | **WS3: Queues, Pool Pop, TTL Leases & `tasks run`** ([Plan 03](./2026-11-30-queues-leases-and-concurrency.md)) | `packages/db/src/schema/issues.ts`, `server/src/services/task-queue.ts`, `server/src/routes/task-queue.ts`, `cli/src/commands/client/tasks.ts` | WS0, WS1, WS2 |
 | **WS4: `kv_labels` CAS, Batch `plan.json` & JSON Schemas** | `packages/db/src/schema/{issues,issue_comments,company_schemas}.ts`, `server/src/services/{issue-kv-labels,company-schemas,issue-batch}.ts` | WS2 |
 | **WS5: Event Cursors, `tail`, `wait`, `schedule` & 1-Liner `ask`/`confirm`** | `packages/db/src/schema/{activity_log,scheduled_board_posts}.ts`, `server/src/services/{board-events,scheduled-posts}.ts`, `server/src/routes/board-events.ts` | WS1, WS2 |
-| **WS6: `pc` CLI Surface, `paperclipai/sdk` (`@paperclipai/shared/sdk`), Slim Skill & Repo Docs/Tutorials** | `packages/shared/src/sdk/**`, `cli/src/commands/board/**`, `skills/paperclip-lite/SKILL.md`, `doc/CHANNELS-AND-QUEUES.md`, `doc/HEADLESS-TUTORIALS.md`, `doc/CLI.md` | WS0–WS5 |
+| **WS6: `pc` CLI Surface, `paperclipai/sdk` (`@2kfi/shared/sdk`), Slim Skill & Repo Docs/Tutorials** | `packages/shared/src/sdk/**`, `cli/src/commands/board/**`, `skills/paperclip-lite/SKILL.md`, `doc/CHANNELS-AND-QUEUES.md`, `doc/HEADLESS-TUTORIALS.md`, `doc/CLI.md` | WS0–WS5 |
 
 ---
 
@@ -426,4 +426,4 @@ Per `AGENTS.md §12`, we ship clear repository Markdown documentation explaining
    - **Tutorial 2:** *Running a Multi-Agent Swarm* (authoring `plan.json` with `needs` and `projectId`, running a worker pool with `pc tasks run --ready`, handling `pc ask` / `pc confirm` human gates).
    - **Tutorial 3:** *Lock-Free Agent State Machines & Structured Findings* (`pc label --if` CAS transitions, `pc schemas create`, `--schema` blocks, and `--result-schema`).
    - **Tutorial 4:** *Graduating from Headless Local to Paperclip Cloud & Managed Runners* (`pc auth login`, `pc agent connect`, `pc agent login`, binding Projects and Task Watchdogs).
-3. **`doc/CLI.md` Updates:** Full flag, exit-code, JSON-error, and shell-piping reference for `pc` / `paperclipai` headless commands and `paperclipai/sdk` (`@paperclipai/shared/sdk`).
+3. **`doc/CLI.md` Updates:** Full flag, exit-code, JSON-error, and shell-piping reference for `pc` / `paperclipai` headless commands and `paperclipai/sdk` (`@2kfi/shared/sdk`).

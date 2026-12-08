@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mcpOauthClientMirrorState as state, mcpOauthClients as clients, mcpOauthClientChanges as changes, mcpOauthDeviceRequests as devices, type Db } from "@paperclipai/db";
-import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
+import { mcpOauthClientMirrorState as state, mcpOauthClients as clients, mcpOauthClientChanges as changes, mcpOauthDeviceRequests as devices, type Db } from "@2kfi/db";
+import { installDatabaseWorkSignals } from "@2kfi/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
 import { mcpClientMirrorGeneration, type McpClientMirrorReceipt, type McpClientMirrorRequest } from "./client-mirror-contract.js";

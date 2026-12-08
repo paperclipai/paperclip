@@ -12,7 +12,7 @@
  * database, alternating order, asserting exact deep equality of responses, and
  * capturing EXPLAIN (ANALYZE, BUFFERS) plans for every executed SQL statement.
  *
- *   pnpm --filter @paperclipai/server exec tsx scripts/benchmark-issue-summaries-navigation.ts --baseline-ref=<pre-fix commit>
+ *   pnpm --filter @2kfi/server exec tsx scripts/benchmark-issue-summaries-navigation.ts --baseline-ref=<pre-fix commit>
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

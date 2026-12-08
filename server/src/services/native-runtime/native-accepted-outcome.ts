@@ -1,6 +1,6 @@
 import { sql, type SQL, type AnyColumn } from "drizzle-orm";
 import type { PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
-import type { ProviderFailure } from "@paperclipai/shared";
+import type { ProviderFailure } from "@2kfi/shared";
 import { nativeAcceptedResultOutlivesProviderFailure } from "./native-provider-failure.js";
 
 /** Saved beside the raw terminal, which stays unchanged because the result's integrity digest covers it. */

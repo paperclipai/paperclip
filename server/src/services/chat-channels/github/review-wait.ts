@@ -12,7 +12,7 @@ import {
   heartbeatRuns,
   toolConnections,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 export async function hasPublishedGitHubReview(db: Db, binding: {
   companyId: string;

@@ -1,4 +1,4 @@
-import type { AdapterRegistryEntryParsed } from "@paperclipai/shared";
+import type { AdapterRegistryEntryParsed } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { listServerAdapters } from "../adapters/registry.js";
 export { parseAdapterRegistryEnv, type AdapterRegistryEnv } from "./adapter-registry-config.js";

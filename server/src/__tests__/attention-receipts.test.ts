@@ -16,8 +16,8 @@ import {
   issueApprovals,
   issueThreadInteractions,
   issues,
-} from "@paperclipai/db";
-import { attentionReceiptText } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { attentionReceiptText } from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

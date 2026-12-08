@@ -4,9 +4,9 @@ import { descriptorHash } from "../../tool-catalog-hash.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { desc, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { toolCatalogEntries, toolConnections } from "@paperclipai/db";
-import type { ToolCatalogEntry } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { toolCatalogEntries, toolConnections } from "@2kfi/db";
+import type { ToolCatalogEntry } from "@2kfi/shared";
 
 import { isConnectionAwaitingFirstSignIn } from "../connections/first-sign-in.js";
 import type { RefreshConnectionCatalog } from "./contracts.js";

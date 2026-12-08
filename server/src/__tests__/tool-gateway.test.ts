@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
 import { and, desc, eq, sql } from "drizzle-orm";
-import type { LiveEvent } from "@paperclipai/shared";
-import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
+import type { LiveEvent } from "@2kfi/shared";
+import { requestConfirmationPayloadSchema } from "@2kfi/shared";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { assignedToolName as nativeAssignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
 import request from "supertest";
@@ -51,10 +51,10 @@ import {
   secretAccessEvents,
   userSecretDeclarations,
   userSecretDefinitions,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
-import type { ToolMcpGatewayTokenAction } from "@paperclipai/shared";
+import type { ToolMcpGatewayTokenAction } from "@2kfi/shared";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { issueRoutes } from "../routes/issues.js";

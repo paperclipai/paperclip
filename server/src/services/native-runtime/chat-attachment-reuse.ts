@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 
 import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import type { SelectedFields } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   assets,
   agents,
@@ -22,7 +22,7 @@ import {
   issues,
   issueWorkProducts,
   runIdentityContexts,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   isAllowedContentType,

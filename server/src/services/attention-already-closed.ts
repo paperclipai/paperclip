@@ -1,4 +1,4 @@
-import type { AttentionAlreadyClosedDetails, AttentionSourceKind } from "@paperclipai/shared";
+import type { AttentionAlreadyClosedDetails, AttentionSourceKind } from "@2kfi/shared";
 import { conflict } from "../errors.js";
 
 /**

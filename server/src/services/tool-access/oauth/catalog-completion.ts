@@ -1,10 +1,10 @@
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo } from "../types.js";
-import { isPluginAppSlug, isRemoteMcpConnectorMethod } from "@paperclipai/shared";
+import { isPluginAppSlug, isRemoteMcpConnectorMethod } from "@2kfi/shared";
 import { and, eq } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { issueThreadInteractions, toolConnectionInstalls, toolConnections, toolProfiles } from "@paperclipai/db";
-import type { ConnectToolAppResult, FinishToolApp, ToolCatalogEntry } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { issueThreadInteractions, toolConnectionInstalls, toolConnections, toolProfiles } from "@2kfi/db";
+import type { ConnectToolAppResult, FinishToolApp, ToolCatalogEntry } from "@2kfi/shared";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { hasAgentAccessConfiguredMarker } from "../connection-access-boundary.js";

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { toolConnections } from "@paperclipai/db";
-import { APP_DEFINITIONS, LINKEDIN_CONNECTOR_SCOPES } from "@paperclipai/shared";
+import type { toolConnections } from "@2kfi/db";
+import { APP_DEFINITIONS, LINKEDIN_CONNECTOR_SCOPES } from "@2kfi/shared";
 import {
   configuredOAuthClientForConnection,
   managedConnectorIssuer,

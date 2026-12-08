@@ -1,5 +1,5 @@
-import { agentAppearanceSchema } from "@paperclipai/shared";
-import { approvals, type Db } from "@paperclipai/db";
+import { agentAppearanceSchema } from "@2kfi/shared";
+import { approvals, type Db } from "@2kfi/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../../../errors.js";
 import { approvalResolutionRecords, resolvableApprovalStatuses } from "../../../lib/approval-records.js";

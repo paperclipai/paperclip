@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { eq } from "drizzle-orm";
-import { companies, type Db } from "@paperclipai/db";
+import { companies, type Db } from "@2kfi/db";
 import { z } from "zod";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";

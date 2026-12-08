@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, createDb, closeRegisteredClients, companies, authUsers, mcpOauthGrants } from "@paperclipai/db";
+import { applyPendingMigrations, createDb, closeRegisteredClients, companies, authUsers, mcpOauthGrants } from "@2kfi/db";
 import { resolveExternalTestDatabaseUrl } from "../../lib/dedicated-test-database-url.js";
 import { accessService } from "../../services/access.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";

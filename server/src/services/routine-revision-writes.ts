@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import { routineRevisions, routines, type Db } from "@paperclipai/db";
-import type { RoutineRevisionSnapshotV1 } from "@paperclipai/shared";
+import { routineRevisions, routines, type Db } from "@2kfi/db";
+import type { RoutineRevisionSnapshotV1 } from "@2kfi/shared";
 
 type RoutineRow = typeof routines.$inferSelect;
 type RevisionWriter = Pick<Db, "insert" | "update">;

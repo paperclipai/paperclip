@@ -1,4 +1,4 @@
-import type { AgentSetupProgress, AgentSetupProgressHandoff, CreateAgentSetupProgress } from "@paperclipai/shared";
+import type { AgentSetupProgress, AgentSetupProgressHandoff, CreateAgentSetupProgress } from "@2kfi/shared";
 import { api } from "./client";
 
 /** Checklists a person's own agent fills in while it sets something up (see AgentSetupProgressPanel). */

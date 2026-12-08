@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { resolveAgentAppearance, type CharacterState } from "@paperclipai/shared";
+import { resolveAgentAppearance, type CharacterState } from "@2kfi/shared";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { cn } from "@/lib/utils";
 import { characterSlot, orgChartCharacterSlots } from "@/lib/agent-character-slot";
 import { AgentAvatar, avatarSizeClasses, type AgentAvatarProps } from "./AgentAvatar";
-import type { createCharacter } from "@paperclipai/shared/cliplab/runtime";
+import type { createCharacter } from "@2kfi/shared/cliplab/runtime";
 
 type Player = ReturnType<typeof createCharacter>;
-let characterModules: Promise<[typeof import("@paperclipai/shared/cliplab/runtime"), typeof import("@paperclipai/shared/cliplab/definition")]> | undefined;
+let characterModules: Promise<[typeof import("@2kfi/shared/cliplab/runtime"), typeof import("@2kfi/shared/cliplab/definition")]> | undefined;
 function loadCharacterModules() {
-  return characterModules ??= Promise.all([import("@paperclipai/shared/cliplab/runtime"), import("@paperclipai/shared/cliplab/definition")]).catch(error => {
+  return characterModules ??= Promise.all([import("@2kfi/shared/cliplab/runtime"), import("@2kfi/shared/cliplab/definition")]).catch(error => {
     characterModules = undefined;
     throw error;
   });

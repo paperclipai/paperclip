@@ -1,4 +1,4 @@
-import type { AgentAppearance } from "@paperclipai/shared";
+import type { AgentAppearance } from "@2kfi/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import type { MouseEvent, ReactNode } from "react";
 import { MoreHorizontal, Play, LoaderCircle } from "lucide-react";

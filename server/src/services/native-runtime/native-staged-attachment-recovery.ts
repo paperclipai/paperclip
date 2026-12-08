@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@2kfi/db";
 import {
   inspectDurablePrpCheckpointHeader,
   inspectStagedRunAttachmentHeader,

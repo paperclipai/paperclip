@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PluginEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
+import { PluginEnvironmentCreationCleanupError } from "@2kfi/plugin-sdk";
 import { acquireDaytonaLeaseWithCleanup } from "../../scripts/agent-commentary-daytona.js";
 
 const scope = { companyId: "company", environmentId: "environment", runId: "run" };

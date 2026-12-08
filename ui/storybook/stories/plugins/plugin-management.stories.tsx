@@ -50,7 +50,7 @@ async function install() {
   );
   await userEvent.type(
     await c.findByRole("textbox"),
-    "@paperclipai/storybook-fixture",
+    "@2kfi/storybook-fixture",
     { delay: 15 },
   );
   await userEvent.click(c.getByRole("button", { name: "Install" }));

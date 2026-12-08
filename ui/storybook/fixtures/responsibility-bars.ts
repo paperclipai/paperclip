@@ -3,7 +3,7 @@ import type {
   ProposeResponsibilityBarPayload,
   ResponsibilityMetricKind,
   ResponsibilityMetricSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { metricFixture, RESPONSIBILITY_FIXTURE_COMPANY_ID } from "./responsibilities";
 
 /** Synthetic bar proposals and one metric of each bar template, for stories and UI tests. */

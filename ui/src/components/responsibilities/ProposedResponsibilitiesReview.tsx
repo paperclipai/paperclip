@@ -5,8 +5,8 @@ import type {
   ResponsibilityOverview,
   ResponsibilityWithRollup,
   UpdateResponsibility,
-} from "@paperclipai/shared";
-import { responsibilityHasMetric } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { responsibilityHasMetric } from "@2kfi/shared";
 import { Check, Pencil, Sparkles, X } from "lucide-react";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { describeError } from "@/api/errors";

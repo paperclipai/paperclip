@@ -396,7 +396,7 @@ the Runner's `ensure:eval-build-deps`, `build:rust`, `build` and
 - **install** is skipped when the lockfile, every `package.json`, `patches/`, Node
   and pnpm match this worktree's last install.
 - **plugin SDK build** runs `scripts/ensure-plugin-build-deps.mjs`, which builds
-  `@paperclipai/plugin-sdk` and its `@paperclipai/shared` dependency and skips
+  `@2kfi/plugin-sdk` and its `@2kfi/shared` dependency and skips
   them when their content fingerprints match the last build. Like the Runner and
   the eval kernel, the SDK is imported through its built `dist` (plugin workers
   load it under plain Node), so the server and the restart-chaos harness cannot
@@ -567,7 +567,7 @@ pnpm storybook
 pnpm build-storybook
 ```
 
-These run the `@paperclipai/ui` Storybook on port `6006` and build the static output to `ui/storybook-static/`.
+These run the `@2kfi/ui` Storybook on port `6006` and build the static output to `ui/storybook-static/`.
 
 Run one story suite's browser checks against a running Storybook with:
 

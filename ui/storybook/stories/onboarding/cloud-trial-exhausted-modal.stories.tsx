@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, screen, userEvent, waitFor } from "storybook/test";
-import type { CloudTrialInferenceStatus } from "@paperclipai/shared";
+import type { CloudTrialInferenceStatus } from "@2kfi/shared";
 import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
 

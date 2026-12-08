@@ -6,8 +6,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, environments,
   environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
-  nativeRunResults, projects, projectWorkspaces, statusDecisions, workspaceOperations } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+  nativeRunResults, projects, projectWorkspaces, statusDecisions, workspaceOperations } from "@2kfi/db";
+import { readRemoteWorkspaceAuthority } from "@2kfi/shared";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { createReusableLeaseHandoff } from "../services/environment-lease-handoff.js";

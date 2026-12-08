@@ -1,4 +1,4 @@
-import type { AgentSetupProgressHandoff } from "@paperclipai/shared";
+import type { AgentSetupProgressHandoff } from "@2kfi/shared";
 
 /**
  * The agent setup handoff (checklist id, token and URLs) for one setup, kept in

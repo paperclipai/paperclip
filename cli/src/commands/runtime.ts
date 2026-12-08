@@ -13,7 +13,7 @@ async function resolveVendoredProvisioner(serverUrl: string, file: string, label
   const root = resolve(dirname(entry), "..");
   const manifest = join(root, "package.json");
   const info = await lstat(manifest);
-  if (!info.isFile() || info.isSymbolicLink() || info.size > 65536 || JSON.parse(await readFile(manifest, "utf8")).name !== "@paperclipai/server") throw new Error(`${label} setup server package identity is invalid`);
+  if (!info.isFile() || info.isSymbolicLink() || info.size > 65536 || JSON.parse(await readFile(manifest, "utf8")).name !== "@2kfi/server") throw new Error(`${label} setup server package identity is invalid`);
   const provisioner = join(root, "dist/vendor/paperclip-runner/cli", file);
   if (await realpath(provisioner) !== provisioner || !(await lstat(provisioner)).isFile()) throw new Error(`${label} setup entrypoint escapes its server package`);
   return provisioner;
@@ -62,7 +62,7 @@ export function buildPiSetupEnvironment(source: NodeJS.ProcessEnv = process.env)
 export async function setupPiRuntime(): Promise<void> {
   // Only explicit setup downloads. Enable Node's proxy handling for the helper;
   // provider keys, npm configuration, HOME and Node injection remain excluded.
-  await runProvisioner(["--use-env-proxy", await resolvePiProvisioner(import.meta.resolve("@paperclipai/server"))], buildPiSetupEnvironment(),
+  await runProvisioner(["--use-env-proxy", await resolvePiProvisioner(import.meta.resolve("@2kfi/server"))], buildPiSetupEnvironment(),
     "Pi setup did not finish. Review its error; an existing invalid installation is never replaced automatically.");
 }
 
@@ -71,7 +71,7 @@ export function resolveCursorProvisioner(serverUrl: string): Promise<string> {
 }
 
 export async function setupCursorRuntime(): Promise<void> {
-  await runProvisioner([await resolveCursorProvisioner(import.meta.resolve("@paperclipai/server"))], { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" },
+  await runProvisioner([await resolveCursorProvisioner(import.meta.resolve("@2kfi/server"))], { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" },
     "Cursor setup did not finish. Review its error; an invalid installation is never replaced automatically.");
 }
 
@@ -83,7 +83,7 @@ export function resolveAntigravityProvisioner(serverUrl: string): Promise<string
 export async function setupAntigravityRuntime(): Promise<void> {
   // Setup only downloads public assets. Reuse the existing network allowlist;
   // runtime credentials and process-loader settings never reach this child.
-  await runProvisioner(["--use-env-proxy", await resolveAntigravityProvisioner(import.meta.resolve("@paperclipai/server"))], buildPiSetupEnvironment(),
+  await runProvisioner(["--use-env-proxy", await resolveAntigravityProvisioner(import.meta.resolve("@2kfi/server"))], buildPiSetupEnvironment(),
     "Antigravity setup did not finish. Review its error; an invalid installation is never replaced automatically.");
 }
 
@@ -93,7 +93,7 @@ export function resolveAntigravityCliProvisioner(serverUrl: string): Promise<str
 }
 
 export async function setupAntigravityCliRuntime(): Promise<void> {
-  await runProvisioner(["--use-env-proxy", await resolveAntigravityCliProvisioner(import.meta.resolve("@paperclipai/server"))], buildPiSetupEnvironment(),
+  await runProvisioner(["--use-env-proxy", await resolveAntigravityCliProvisioner(import.meta.resolve("@2kfi/server"))], buildPiSetupEnvironment(),
     "Antigravity CLI setup did not finish. Review its error above; nothing unverified was installed.");
 }
 
@@ -102,7 +102,7 @@ export function resolveKimiProvisioner(serverUrl: string): Promise<string> {
 }
 
 export async function setupKimiRuntime(): Promise<void> {
-  await runProvisioner(["--use-env-proxy", await resolveKimiProvisioner(import.meta.resolve("@paperclipai/server"))], buildPiSetupEnvironment(),
+  await runProvisioner(["--use-env-proxy", await resolveKimiProvisioner(import.meta.resolve("@2kfi/server"))], buildPiSetupEnvironment(),
     "Kimi setup did not finish. Review its error; an invalid installation is never replaced automatically.");
 }
 
@@ -112,7 +112,7 @@ export function registerRuntimeCommands(program: Command): void {
     .description("Import a verified Linux Pi companion into the installed server (no downloads)")
     .requiredOption("--sha256 <digest>", "SHA256 of companion.json from the trusted release")
     .action(async (directory: string, options: { sha256: string }) => {
-      const modulePath = await resolveRemoteCompanionImporter(import.meta.resolve("@paperclipai/server"));
+      const modulePath = await resolveRemoteCompanionImporter(import.meta.resolve("@2kfi/server"));
       const importer = await import(pathToFileURL(modulePath).href) as { importRemotePiCompanion(input: { directory: string; sha256: string; checkCancelled: () => void }): Promise<unknown> };
       let cancelled = false;
       const cancel = () => { cancelled = true; };

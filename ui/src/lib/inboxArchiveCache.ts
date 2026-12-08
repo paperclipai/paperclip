@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { queryKeys } from "./queryKeys";
 
 export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";

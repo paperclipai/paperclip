@@ -3,12 +3,12 @@ import express from "express";
 import request from "supertest";
 import { and, eq, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import * as schema from "@paperclipai/db/schema/index";
+import * as schema from "@2kfi/db/schema/index";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   activityLog, agents, chatConversations, chatEndpoints, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issueRelations, issues, issueThreadInteractions, routineRuns, routines, toolApplications, toolConnections,
-} from "@paperclipai/db";
-import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { ISSUE_SUMMARIES_MAX_IDS } from "@2kfi/shared";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";

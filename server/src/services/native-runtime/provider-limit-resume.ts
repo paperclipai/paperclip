@@ -6,8 +6,8 @@ import {
   issueRecoveryActions,
   issues,
   type Db,
-} from "@paperclipai/db";
-import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { readProviderFailure, type ProviderFailure } from "@2kfi/shared";
 import { HttpError } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { logger } from "../../middleware/logger.js";

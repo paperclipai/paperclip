@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, completionContracts, createDb, heartbeatRuns, issues } from "@2kfi/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";

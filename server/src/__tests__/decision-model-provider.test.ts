@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { DECISION_MODELS, DECISION_TEST_REQUEST, decisionProviderForConnection } from "@paperclipai/shared";
+import { DECISION_MODELS, DECISION_TEST_REQUEST, decisionProviderForConnection } from "@2kfi/shared";
 import { decisionReceipt, runDecisionProvider } from "../services/decision-model-provider.js";
 
 function openaiResponse() {

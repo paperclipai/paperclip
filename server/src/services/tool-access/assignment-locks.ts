@@ -1,7 +1,7 @@
 import { currentPluginInteractionOrigin } from "../plugin-interaction-context.js";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { agents, toolApplications, toolCatalogEntries, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
-import type { CreateToolProfileEntryForProfile } from "@paperclipai/shared";
+import { agents, toolApplications, toolCatalogEntries, toolConnections, toolPolicies, toolProfiles } from "@2kfi/db";
+import type { CreateToolProfileEntryForProfile } from "@2kfi/shared";
 import type { ToolAccessMutationDb } from "./types.js";
 export async function lockConnectionManagedProfiles(client: ToolAccessMutationDb, companyId: string, connectionId: string) {
   await client.select({ id: toolProfiles.id }).from(toolProfiles)

@@ -1,5 +1,5 @@
 import { and, eq, isNotNull, not, notInArray, sql } from "drizzle-orm";
-import { agentInstructionWorkingCopies as copies, type Db } from "@paperclipai/db";
+import { agentInstructionWorkingCopies as copies, type Db } from "@2kfi/db";
 
 /** Terminal run status does not settle private edits. Only the copy owner's
  * save/resolution or confirmed stopped no-save cleanup releases local bytes. */

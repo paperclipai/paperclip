@@ -12,8 +12,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { companySkills, toolApplications, toolConnections, toolMcpSkillFiles, toolMcpSkills } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { companySkills, toolApplications, toolConnections, toolMcpSkillFiles, toolMcpSkills } from "@2kfi/db";
 import {
   checkMcpSkillEntry,
   parseFrontmatterMarkdown,
@@ -24,7 +24,7 @@ import {
   type McpSkillResource,
   type McpSkillStatus,
   type McpSkillStatusReason,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 

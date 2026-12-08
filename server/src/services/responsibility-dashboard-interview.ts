@@ -1,4 +1,4 @@
-import { askUserQuestionsPayloadSchema, type AskUserQuestionsPayload } from "@paperclipai/shared";
+import { askUserQuestionsPayloadSchema, type AskUserQuestionsPayload } from "@2kfi/shared";
 
 /**
  * The interview a Create conversation opens with (experimental

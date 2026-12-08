@@ -1,16 +1,16 @@
 import { eq } from "drizzle-orm";
-import { toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { toolConnections, toolInvocations, type Db } from "@2kfi/db";
 import { isIP } from "node:net";
 import { parse as parseHostname } from "tldts";
-import { getConnectableAppDefinition, isPluginAppSlug } from "@paperclipai/shared";
-import { resolveAggregatorApp, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
+import { getConnectableAppDefinition, isPluginAppSlug } from "@2kfi/shared";
+import { resolveAggregatorApp, type AppCatalogAggregator } from "@2kfi/shared/aggregator-app-catalog";
 import {
   trackConnectionCreated,
   trackConnectionUpdated,
   trackConnectionInvoked,
   trackConnectionAppLinked,
   trackConnectionAppRequested,
-} from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared/telemetry";
 import { remoteEndpointValue } from "./tool-access/connection-methods.js";
 import { composioAddOutcomes } from "./composio-app-setup.js";
 import { logger } from "../middleware/logger.js";

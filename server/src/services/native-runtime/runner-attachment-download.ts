@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { and, eq, isNull } from "drizzle-orm";
-import { assets, heartbeatRuns, issueAttachments, type Db } from "@paperclipai/db";
+import { assets, heartbeatRuns, issueAttachments, type Db } from "@2kfi/db";
 import { z } from "zod";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import type { StorageService } from "../../storage/types.js";

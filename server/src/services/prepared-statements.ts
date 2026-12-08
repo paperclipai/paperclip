@@ -1,5 +1,5 @@
 import { Param, sql, type DriverValueEncoder } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 export function preparedStatements<Shape extends string, Statement>(prepare: (db: Db, shape: Shape) => Statement) {
   const statements = new WeakMap<Db, Map<Shape, Statement>>();

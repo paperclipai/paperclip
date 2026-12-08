@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@2kfi/db";
 import { parseObject } from "../../adapters/utils.js";
 import { AGENT_TOOL_CALL_LOOP } from "../native-runtime/repeated-tool-failure-guard.js";
 import { ISSUE_CONTINUATION_NEEDED_WAKE_REASON } from "./queued-run-dispatch-order.js";

@@ -1,4 +1,4 @@
-import type { DeploymentMode, DeploymentExposure } from "@paperclipai/shared";
+import type { DeploymentMode, DeploymentExposure } from "@2kfi/shared";
 
 export type LocalAiLoginPolicyOptions = {
   deploymentMode?: DeploymentMode;

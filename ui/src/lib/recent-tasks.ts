@@ -1,5 +1,5 @@
-import type { Issue, IssueStatus, IssueSummary, RecentTaskRecord } from "@paperclipai/shared";
-import { RECENT_TASKS_MAX_ENTRIES } from "@paperclipai/shared";
+import type { Issue, IssueStatus, IssueSummary, RecentTaskRecord } from "@2kfi/shared";
+import { RECENT_TASKS_MAX_ENTRIES } from "@2kfi/shared";
 import { recentTasksApi } from "@/api/recentTasks";
 
 /**

@@ -7,7 +7,7 @@ import {
   PaperclipError,
   type CompanyResolutionView,
   type PaperclipHandle,
-} from "@paperclipai/shared/sdk";
+} from "@2kfi/shared/sdk";
 import { getStoredBoardCredential } from "../../client/board-auth.js";
 import { readContext, resolveProfile } from "../../client/context.js";
 import { ApiRequestError } from "../../client/http.js";

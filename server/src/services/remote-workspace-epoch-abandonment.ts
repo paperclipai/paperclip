@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { executionWorkspaces, type Db } from "@2kfi/db";
+import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@2kfi/shared";
 import { persistActivity } from "./activity-log.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];

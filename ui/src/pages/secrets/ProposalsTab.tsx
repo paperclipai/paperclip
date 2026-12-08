@@ -6,7 +6,7 @@ import type {
   CompanySecretProviderConfig,
   SecretProposalStatus,
   SecretProposalView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";

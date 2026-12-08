@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { Badge } from "@paperclipai/paperclip-runner/react";
+import { Badge } from "@2kfi/paperclip-runner/react";
 import type {
   CapabilityChatSessionArtifact,
   CapabilityChatTurn,

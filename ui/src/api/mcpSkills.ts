@@ -1,4 +1,4 @@
-import type { ApproveCompanyMcpSkillRequest, CompanyMcpSkill } from "@paperclipai/shared";
+import type { ApproveCompanyMcpSkillRequest, CompanyMcpSkill } from "@2kfi/shared";
 import { api } from "./client";
 
 /** Skills that connected apps publish over MCP, for board review. */

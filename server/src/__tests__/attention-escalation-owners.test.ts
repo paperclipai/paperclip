@@ -14,8 +14,8 @@ import {
   issueThreadInteractions,
   issues,
   projects,
-} from "@paperclipai/db";
-import type { AttentionFeedView } from "@paperclipai/shared";
+} from "@2kfi/db";
+import type { AttentionFeedView } from "@2kfi/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

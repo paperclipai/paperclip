@@ -25,11 +25,11 @@ import type {
   DecisionHistoryItem,
   ConversationTaskHandoff,
   AttentionItem,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   PaperclipQuestionResponse,
   PaperclipQuestionSet,
-} from "@paperclipai/adapter-utils";
+} from "@2kfi/adapter-utils";
 
 export type { PaperclipQuestionResponse, PaperclipQuestionSet };
 
@@ -136,7 +136,7 @@ export interface TaskChatMessageItem {
   isCurrentUser?: boolean;
   actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
   kvLabels?: Record<string, string> | null;
-  schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
+  schemaBlocks?: readonly import("@2kfi/shared").SchemaBlock[] | null;
   text: string;
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";

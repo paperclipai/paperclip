@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
-import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import type { Db } from "@2kfi/db";
+import { renderPaperclipWakePrompt } from "@2kfi/adapter-utils/server-utils";
 import { buildPaperclipWakePayload } from "./run-preparation.js";
 
 const COMPANY = "company-1";

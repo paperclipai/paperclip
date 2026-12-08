@@ -6,7 +6,7 @@ import {
   type ConnectionGrantStatus,
   type ToolConnection,
   type ToolConnectionCredentialPolicy,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 /**
  * Canonical user-facing vocabulary for connection identity (PAP-17835).

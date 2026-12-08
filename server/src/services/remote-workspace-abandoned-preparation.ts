@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceRunReference } from "@paperclipai/shared";
+import { executionWorkspaces, heartbeatRuns, type Db } from "@2kfi/db";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceRunReference } from "@2kfi/shared";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
 import { readUnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 

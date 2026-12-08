@@ -7,7 +7,7 @@ import {
   type AttentionPersonalView,
   type AttentionReceipt,
   type AttentionViewCounts,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type { CurrentBoardAccess } from "@/api/access";
 
 /**

@@ -13,7 +13,7 @@ import {
   agentSessionGoalActions,
   agents,
   activityLog,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   type IssueExecutionMonitorPolicy,
   type IssueExecutionMonitorClearReason,
@@ -21,7 +21,7 @@ import {
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   EXECUTION_RECONCILIATION_CAUSES,
   isUuidLike,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   and,
   eq,
@@ -59,7 +59,7 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retries.js";

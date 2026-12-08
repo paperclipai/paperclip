@@ -1,4 +1,4 @@
-import type { McpAppViewSummary } from "@paperclipai/shared";
+import type { McpAppViewSummary } from "@2kfi/shared";
 
 export interface McpAppViewIndex {
   /** The views a run recorded, oldest first. */

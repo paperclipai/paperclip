@@ -29,7 +29,7 @@ import {
   workspaceOperations,
   toolApplications,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -41,7 +41,7 @@ import {
   type IssueThreadInteractionPayload,
   type RequestCheckboxConfirmationPayload,
   type RequestItemVerdictsPayload,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import * as productTelemetry from "../services/product-telemetry.js";

@@ -1,6 +1,6 @@
 import { and, eq, inArray, like, or, sql, type SQL } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, workspaceOperations, workspaceRestoreFailureCodesSql, type Db } from "@paperclipai/db";
-import { hasWorkspaceRestoreFailure, readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, workspaceOperations, workspaceRestoreFailureCodesSql, type Db } from "@2kfi/db";
+import { hasWorkspaceRestoreFailure, readRemoteWorkspaceAuthority } from "@2kfi/shared";
 import type { OwnerProof } from "../owner-proof.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";

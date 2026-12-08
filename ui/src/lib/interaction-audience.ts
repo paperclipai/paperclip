@@ -24,7 +24,7 @@ import {
   type IssueThreadInteractionEffectiveResolverPolicySource,
   type IssueThreadInteractionResolverPolicy,
   type IssueThreadInteractionResolverPolicyProvenance,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type { IssueThreadInteraction } from "./issue-thread-interactions";
 
 /**

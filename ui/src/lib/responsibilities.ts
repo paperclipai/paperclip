@@ -15,14 +15,14 @@ import type {
   ResponsibilityWithRollup,
   ResponsibilityWorkSignal,
   ResponsibilityWorkSignalTone,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   RESPONSIBILITY_BAR_TEMPLATES,
   resolveResponsibilityMetricKind,
   responsibilityBarMissingForActive,
   responsibilityStatusRule,
   type ResponsibilityMetricKind,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { ApiError } from "@/api/client";
 
 /** Display order for status everywhere: what needs you first. */

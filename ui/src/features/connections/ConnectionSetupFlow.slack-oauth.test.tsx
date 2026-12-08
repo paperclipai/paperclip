@@ -4,7 +4,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getConnectableAppDefinition, type ToolApplication, type ToolConnection } from "@paperclipai/shared";
+import { getConnectableAppDefinition, type ToolApplication, type ToolConnection } from "@2kfi/shared";
 import { ConnectionSetupFlow } from "./ConnectionSetupFlow";
 
 const fixture = vi.hoisted(() => ({

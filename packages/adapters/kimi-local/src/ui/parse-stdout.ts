@@ -1,5 +1,5 @@
-import type { TranscriptEntry } from "@paperclipai/adapter-utils";
-import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
+import type { TranscriptEntry } from "@2kfi/adapter-utils";
+import { parseAcpxStdoutLine } from "@2kfi/adapter-utils/acpx-engine/ui";
 
 function safeJsonParse(text: string): unknown {
   try {

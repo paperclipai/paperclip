@@ -14,7 +14,7 @@ import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { useTaskReferenceLabel, withTaskReference } from "./task-reference";
 import { ProviderToolIcon, useProviderToolIcons } from "@/components/ProviderToolIcon";
-import type { ToolCallProgressSnapshot } from "@paperclipai/shared";
+import type { ToolCallProgressSnapshot } from "@2kfi/shared";
 import { TaskChatToolProgress, useToolCallProgress } from "./tool-call-progress";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 

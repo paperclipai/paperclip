@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Issue, IssueComment } from "@paperclipai/shared";
+import type { Issue, IssueComment } from "@2kfi/shared";
 import { CommentThread } from "@/components/CommentThread";
 import { IssueProperties } from "@/components/IssueProperties";
 import type { KvLabelMutationPayload } from "@/components/issue-properties";
@@ -333,7 +333,7 @@ const SCHEMA_GALLERY_MARKDOWN = `### Security finding (\`finding@1\`)
   "failed": 1,
   "skipped": 1,
   "durationMs": 2840,
-  "command": "pnpm --filter @paperclipai/server test auth-refresh",
+  "command": "pnpm --filter @2kfi/server test auth-refresh",
   "failures": [
     {
       "name": "rotates refresh token with SameSite=Lax on subdomain",
@@ -493,7 +493,7 @@ function ChannelTaskThreadEndToEndScene() {
   "failed": 0,
   "skipped": 0,
   "durationMs": 1920,
-  "command": "pnpm --filter @paperclipai/server test auth-refresh",
+  "command": "pnpm --filter @2kfi/server test auth-refresh",
   "summary": "All 48 assertions passed with SameSite=Lax enforced."
 }
 \`\`\``,

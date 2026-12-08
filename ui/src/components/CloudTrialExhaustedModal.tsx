@@ -11,7 +11,7 @@ import {
 import type {
   AiConnectionBinding,
   MigrateCloudTrialAgentsResult,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { cloudInferenceApi } from "@/api/cloud-inference";
 import { describeError } from "@/api/errors";
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";

@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@2kfi/db";
 import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";

@@ -13,9 +13,9 @@ import {
   principalPermissionGrants,
   toolApplications,
   toolConnections,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { DEDICATED_ACCOUNT_SHARE_LIMIT, replaceDedicatedAccountAgentsSchema } from "@paperclipai/shared";
+import { DEDICATED_ACCOUNT_SHARE_LIMIT, replaceDedicatedAccountAgentsSchema } from "@2kfi/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import { errorHandler } from "../middleware/index.js";

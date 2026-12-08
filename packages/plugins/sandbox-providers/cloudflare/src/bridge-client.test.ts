@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudflareDriverConfig } from "./types.js";
-import { environmentResumeErrorData } from "@paperclipai/plugin-sdk";
+import { environmentResumeErrorData } from "@2kfi/plugin-sdk";
 import { CloudflareBridgeTimeoutError, createCloudflareBridgeClient, resolveRequestTimeoutMs } from "./bridge-client.js";
 
 const baseConfig: CloudflareDriverConfig = {

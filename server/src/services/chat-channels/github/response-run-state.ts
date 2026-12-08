@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
+import { chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@2kfi/db";
 import type { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
 import { continuesAutomaticallySql } from "../../continuation-cause.js";

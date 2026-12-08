@@ -1,8 +1,8 @@
 import { Router, type Request, type Response } from "express";
 import { and, eq, inArray } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { issues } from "@paperclipai/db";
-import { importRecentTasksSchema, recordRecentTaskSchema } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { issues } from "@2kfi/db";
+import { importRecentTasksSchema, recordRecentTaskSchema } from "@2kfi/shared";
 import { validate } from "../middleware/validate.js";
 import { forbidden } from "../errors.js";
 import { accessService, logActivity, recentTaskService } from "../services/index.js";

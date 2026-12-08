@@ -1,11 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createDb, environments, companies, instanceSettings, type Db } from "@paperclipai/db";
+import { createDb, environments, companies, instanceSettings, type Db } from "@2kfi/db";
 import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createStatementCensus } from "./helpers/statement-census.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { INSTANCE_SETTINGS_CACHE_TTL_MS, INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateInstanceSettingsCache, readThroughInstanceSettings } from "../services/instance-settings-cache.js";
-import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@2kfi/db/work-signals";
 import { fillUnsetInstanceDefault } from "../services/managed-instance-default.js";
 
 const support = await getEmbeddedPostgresTestSupport();

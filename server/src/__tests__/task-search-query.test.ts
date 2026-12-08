@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
+import { COMPANY_SEARCH_MAX_TOKENS } from "@2kfi/shared";
 import { parseTaskSearch } from "../services/task-search.js";
 
 describe("task search query intent", () => {

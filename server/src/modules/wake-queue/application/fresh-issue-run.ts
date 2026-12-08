@@ -1,4 +1,4 @@
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike } from "@2kfi/shared";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,

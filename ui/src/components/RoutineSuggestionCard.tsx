@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Repeat } from "lucide-react";
-import type { SuggestRoutineInteraction } from "@paperclipai/shared";
+import type { SuggestRoutineInteraction } from "@2kfi/shared";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { routineSuggestionsApi } from "@/api/routine-suggestions";

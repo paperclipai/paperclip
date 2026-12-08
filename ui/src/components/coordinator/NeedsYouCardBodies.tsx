@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
-import type { Agent, AttentionItem } from "@paperclipai/shared";
+import type { Agent, AttentionItem } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";

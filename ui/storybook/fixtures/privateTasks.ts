@@ -4,7 +4,7 @@ import type {
   IssueAccessGrant,
   Project,
   ProjectAccessMember,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type { CurrentBoardAccess } from "@/api/access";
 import {
   storybookAgents,

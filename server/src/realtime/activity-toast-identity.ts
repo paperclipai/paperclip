@@ -1,6 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
-import { agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@paperclipai/db";
-import { isUuidLike, type LiveEvent } from "@paperclipai/shared";
+import { agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@2kfi/db";
+import { isUuidLike, type LiveEvent } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { redactActivityDetails } from "../services/activity-log.js";

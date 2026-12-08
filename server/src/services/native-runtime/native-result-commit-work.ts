@@ -1,6 +1,6 @@
 import { and, asc, eq, exists, gt, not, notInArray, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations,
-  type Db } from "@paperclipai/db";
+  type Db } from "@2kfi/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeResultCommitScope } from "../native-result-commit-notifications.js";

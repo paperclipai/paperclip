@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { HttpError } from "../../errors.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, providerToolSchemaShapeIssues } from "../../vendor/paperclip-runner/index.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";

@@ -1,4 +1,4 @@
-import type { ExecutionAgentQueue } from "@paperclipai/shared";
+import type { ExecutionAgentQueue } from "@2kfi/shared";
 import { Hourglass } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentQueueConfigureHref, agentQueueWaitParts } from "@/lib/agent-queue-wait";

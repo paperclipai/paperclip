@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Approval, InboxDismissal, JoinRequest } from "@paperclipai/shared";
+import type { Approval, InboxDismissal, JoinRequest } from "@2kfi/shared";
 import type { InboxIssueColumn } from "./inbox";
 import {
   buildMineRevealSources,

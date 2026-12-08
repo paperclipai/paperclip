@@ -1,5 +1,5 @@
 import { ArrowUpRight, Check, Hand, UserRound } from "lucide-react";
-import { type Agent, type AttentionItem, type AttentionReceipt, type AttentionSubject } from "@paperclipai/shared";
+import { type Agent, type AttentionItem, type AttentionReceipt, type AttentionSubject } from "@2kfi/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";

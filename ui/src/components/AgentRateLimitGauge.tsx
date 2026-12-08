@@ -4,7 +4,7 @@ import {
   summarizeProviderRateLimits,
   type ProviderRateLimitSnapshot,
   type ProviderRateLimitSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Link } from "@/lib/router";
 import { cn, formatDateTime } from "@/lib/utils";

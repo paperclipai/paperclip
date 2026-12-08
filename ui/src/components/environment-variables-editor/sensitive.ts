@@ -1,4 +1,4 @@
-import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { looksLikeCredentialToken } from "@2kfi/shared";
 
 export { looksLikeCredentialToken };
 

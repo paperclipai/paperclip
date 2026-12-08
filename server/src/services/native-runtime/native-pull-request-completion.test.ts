@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectionGrants, createDb, heartbeatRuns, heartbeatRunEvents, issueComments, issues, issueWorkProducts, runIdentityContexts } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { connectionGrants, createDb, heartbeatRuns, heartbeatRunEvents, issueComments, issues, issueWorkProducts, runIdentityContexts } from "@2kfi/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@2kfi/shared";
 import { githubCredentialsFixture } from "../../__tests__/helpers/github-credentials-fixture.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import * as githubFetch from "../github-fetch.js";

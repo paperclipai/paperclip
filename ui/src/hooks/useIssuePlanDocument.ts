@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { IssueDocument } from "@paperclipai/shared";
+import type { IssueDocument } from "@2kfi/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";

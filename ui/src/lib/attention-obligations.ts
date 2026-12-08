@@ -1,4 +1,4 @@
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 import { attentionDetailLine, sourceMeta } from "./attention";
 
 /**

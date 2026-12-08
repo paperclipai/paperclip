@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { livenessDb, type Db } from "@paperclipai/db";
+import { livenessDb, type Db } from "@2kfi/db";
 
 export type DatabaseSessionWait = {
   pid: number;

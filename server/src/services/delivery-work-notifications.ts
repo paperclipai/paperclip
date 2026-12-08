@@ -1,4 +1,4 @@
-import { signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { signalDatabaseWork, subscribeDatabaseWork } from "@2kfi/db/work-signals";
 
 /** Topics for existing durable queues; register intent before their writes. */
 export const DELIVERY_QUEUES = {

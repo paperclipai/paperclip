@@ -1,7 +1,7 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
-import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
+import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@2kfi/db";
+import { ISSUE_SUMMARIES_MAX_IDS } from "@2kfi/shared";
 import {
   directHumanCommentCondition,
   humanCreatedIssueCondition,

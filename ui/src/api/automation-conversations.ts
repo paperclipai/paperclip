@@ -2,7 +2,7 @@ import type {
   AcceptedAutomationProposal,
   AutomationConversation,
   ProposeAutomationInteraction,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 
 /** Turning a manual task into an automation by talking to an agent (experimental `enableResponsibilities`). */

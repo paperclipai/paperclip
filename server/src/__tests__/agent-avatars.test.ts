@@ -9,7 +9,7 @@ import express from "express";
 import type { Server } from "node:http";
 import pino from "pino";
 import sharp from "sharp";
-import { AGENT_PALETTE_IDS, appearanceForPalette, PAPERCLIP_DARK_AVATAR_BACKGROUND } from "@paperclipai/shared";
+import { AGENT_PALETTE_IDS, appearanceForPalette, PAPERCLIP_DARK_AVATAR_BACKGROUND } from "@2kfi/shared";
 import { idleAdmissionMiddleware } from "../middleware/idle-admission.js";
 import { createHttpLogger } from "../middleware/logger.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";

@@ -1,5 +1,5 @@
 import { and, eq, or } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, type Db } from "@2kfi/db";
 import { hasRemoteTerminationReceipt, remoteExecutionHasStopped } from "./remote-execution-termination.js";
 
 /** The first check that refused a retained plugin task resume, named in the error. */

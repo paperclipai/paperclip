@@ -7,7 +7,7 @@ import { createHeartbeatRunPreparation } from "../services/heartbeat/run-prepara
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { reconcileTaskChatRetryReceipts } from "../services/task-retry.js";
-import { chatActions } from "@paperclipai/db";
+import { chatActions } from "@2kfi/db";
 import { createChatPublicationResolution } from "../services/chat-channels/publications/resolution.js";
 import { createChatPublicationTaskControl } from "../services/chat-channels/publications/task-control.js";
 import { chatCredentialMutationLease } from "../services/chat-credential-mutation-lease.js";
@@ -34,14 +34,14 @@ import {
   chatMessageLinks, chatPublications, companies, createDb, heartbeatRuns, issueApprovals,
   issueComments, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations,
   toolApplications, toolConnections, subscribeDatabaseWork, type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { pendingExternalConversationSettlement, externalConversationSettlementCandidates, settleSlackConversation } from "../services/slack-conversation-lifecycle.js";
 import { externalConversationStateSql, resumeExternalConversation } from "../services/slack-conversation-state.js";
 import { executionIssueCondition } from "../services/issue-visibility.js";
 import { dashboardService } from "../services/dashboard.js";
 import { attentionService } from "../services/attention.js";
-import { companySearchQuerySchema } from "@paperclipai/shared";
+import { companySearchQuerySchema } from "@2kfi/shared";
 import { companySearchService } from "../services/company-search.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";

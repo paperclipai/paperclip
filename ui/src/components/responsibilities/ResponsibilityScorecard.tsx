@@ -1,6 +1,6 @@
 import { Fragment, useMemo, type ReactNode } from "react";
-import type { ResponsibilityDetail } from "@paperclipai/shared";
-import { RESPONSIBILITY_ARTIFACT_COUNT_LIMIT } from "@paperclipai/shared";
+import type { ResponsibilityDetail } from "@2kfi/shared";
+import { RESPONSIBILITY_ARTIFACT_COUNT_LIMIT } from "@2kfi/shared";
 import { Card } from "@/components/ui/card";
 import { skillRoute } from "@/lib/company-skill-routes";
 import { describeMetricReading, describeStale } from "@/lib/responsibilities";

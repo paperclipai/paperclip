@@ -3,7 +3,7 @@ import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createOAuthClientProtocol } from "../services/tool-access/oauth/client.js";
-import { setPluginAppDefinitions, type AppDefinition } from "@paperclipai/shared";
+import { setPluginAppDefinitions, type AppDefinition } from "@2kfi/shared";
 import { oauthProviderFailureConnector } from "../services/tool-access/oauth/client-registration.js";
 import {
   addOAuthProviderFailureConnector,

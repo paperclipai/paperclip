@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { CommandManagedRuntimeRunner } from "@2kfi/adapter-utils/command-managed-runtime";
 import { describe, expect, it, vi } from "vitest";
 import { SANDBOX_DISK_FULL_FAILURE_CODE, isSandboxDiskFullFailure } from "../../vendor/paperclip-runner/index.js";
 import { createRemoteRunnerProcessLauncher, stageRemoteRunnerFile } from "./native-session-executor.js";

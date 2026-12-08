@@ -1,5 +1,5 @@
-import { agents, type Db } from "@paperclipai/db";
-import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
+import { agents, type Db } from "@2kfi/db";
+import { isUuidLike, normalizeAgentUrlKey } from "@2kfi/shared";
 import { and, eq, ne } from "drizzle-orm";
 
 /**

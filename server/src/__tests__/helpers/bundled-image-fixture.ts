@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PaperclipPluginManifestV1 } from "@2kfi/shared";
 import { BUNDLED_PLUGIN_CATALOG, resolveBundledPluginInstalls } from "../../services/bundled-plugins.js";
 import { distributionBundleDigest, readDistributionPluginCatalog } from "../../services/distribution-plugin-catalog.js";
 import { derivePluginDatabaseNamespace } from "../../services/plugin-database.js";
@@ -17,7 +17,7 @@ export function bundledImageFixture(manifestOverrides: Partial<PaperclipPluginMa
   };
   mkdirSync(path.join(packageRoot, "dist", "ui"), { recursive: true });
   writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({
-    name: "@paperclipai/plugin-image-fixture", version: manifest.version, type: "module",
+    name: "@2kfi/plugin-image-fixture", version: manifest.version, type: "module",
     paperclipPlugin: { manifest: "dist/manifest.js", ...manifest.entrypoints },
   }));
   writeFileSync(path.join(packageRoot, "dist", "manifest.js"), `export default ${JSON.stringify(manifest)};`);
@@ -46,6 +46,6 @@ else {
   const catalog = readDistributionPluginCatalog(root, BUNDLED_PLUGIN_CATALOG);
   const installs = resolveBundledPluginInstalls(["fixture"], { catalogRoot: root, enforceCatalogRoot: true, env: {}, distributionPlugins: catalog });
   const resolver = createBundledPluginPackageResolver(installs);
-  const registration = { pluginKey: manifest.id, packageName: "@paperclipai/plugin-image-fixture", version: manifest.version, manifestJson: manifest };
+  const registration = { pluginKey: manifest.id, packageName: "@2kfi/plugin-image-fixture", version: manifest.version, manifestJson: manifest };
   return { root, packageRoot, manifest, catalog, installs, resolver, registration };
 }

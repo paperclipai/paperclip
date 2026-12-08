@@ -17,8 +17,8 @@ import {
   responsibilityLinks,
   routineTriggers,
   routines,
-} from "@paperclipai/db";
-import { ROUTINE_FROM_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { ROUTINE_FROM_TASK_ORIGIN_KIND } from "@2kfi/shared";
 import { errorHandler } from "../middleware/index.js";
 import { routineSuggestionRoutes } from "../routes/routine-suggestions.js";
 import { instanceSettingsService } from "../services/instance-settings.js";

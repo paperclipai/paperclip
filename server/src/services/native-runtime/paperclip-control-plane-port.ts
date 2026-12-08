@@ -6,7 +6,7 @@ import { readPersistedNativeFailureEvidence } from "./native-provider-failure-ev
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { and, asc, eq, gt, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
@@ -15,7 +15,7 @@ import {
   nativeRunResults,
   nativeRunnerCheckpoints,
   toolInvocations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   CompleteControlPlaneRunInput,
   ControlPlanePort,
@@ -42,7 +42,7 @@ import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransac
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import { lockNativeRunnerCheckpointOwner, nativeRunnerCheckpointOwnerLock, validateNativeRunnerCheckpointOwner, inspectNativeRunnerUpgradeHeader, type NativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
-import { crashPoint } from "@paperclipai/shared/crash-points";
+import { crashPoint } from "@2kfi/shared/crash-points";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { recordRunEventCommitted } from "../server-metrics.js";
 import {

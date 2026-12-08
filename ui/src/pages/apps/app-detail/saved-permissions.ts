@@ -1,4 +1,4 @@
-import type { Agent, ToolCatalogEntry, ToolPolicy, ToolProfileConfiguration, ToolRiskLevel } from "@paperclipai/shared";
+import type { Agent, ToolCatalogEntry, ToolPolicy, ToolProfileConfiguration, ToolRiskLevel } from "@2kfi/shared";
 import type { InstallState } from "@/lib/tool-installs";
 import type { AccessDraft } from "./types";
 

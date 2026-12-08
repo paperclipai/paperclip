@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { agents, companies, issueThreadInteractions, issues, projects, responsibilities } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { agents, companies, issueThreadInteractions, issues, projects, responsibilities } from "@2kfi/db";
 import {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   ROUTINE_FROM_TASK_ORIGIN_KIND,
@@ -18,7 +18,7 @@ import {
   type ProposeAutomationInteraction,
   type ProposeAutomationPayload,
   type RoutineTriggerSecretMaterial,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import type { AuthorizationActor } from "./authorization.js";

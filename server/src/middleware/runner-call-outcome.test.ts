@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 const persistActivity = vi.hoisted(() => vi.fn(async () => ({})));
 vi.mock("../services/activity-log.js", () => ({ persistActivity }));

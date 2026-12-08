@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { trackAgentTaskRun, trackArtifactCreated, trackCompanyImported, trackInteractionCreated, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackPlanCreated, trackTaskBlocked, trackTaskCompleted, trackTaskCreated, type TelemetryClient } from "@paperclipai/shared/telemetry";
+import { trackAgentTaskRun, trackArtifactCreated, trackCompanyImported, trackInteractionCreated, trackRoutineCreated, trackRoutineRun, trackPlanApproved, trackPlanCreated, trackTaskBlocked, trackTaskCompleted, trackTaskCreated, type TelemetryClient } from "@2kfi/shared/telemetry";
 
 const hoisted = vi.hoisted(() => ({ instanceRoot: "", posthogNodeLoads: 0 }));
 

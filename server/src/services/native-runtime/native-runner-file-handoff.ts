@@ -16,7 +16,7 @@ import path from "node:path";
 
 import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   assets,
@@ -25,7 +25,7 @@ import {
   issueComments,
   issues,
   issueWorkProducts,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 
 import {
   isAllowedContentType,

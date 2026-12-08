@@ -1,4 +1,4 @@
-import type { ResponsibilityRecentRuns } from "@paperclipai/shared";
+import type { ResponsibilityRecentRuns } from "@2kfi/shared";
 import { api } from "./client";
 
 /** The recent agent runs on the work under a responsibility (experimental `enableResponsibilities`). */

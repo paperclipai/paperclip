@@ -17,7 +17,7 @@ import {
   issues,
   workspaceOperations,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "../services/native-runtime/native-agent-blocker.js";
 import { taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "../services/remote-workspace-snapshot-archive.js";

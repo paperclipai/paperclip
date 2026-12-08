@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { PluginEnvironmentTaskExecutionContext } from "@paperclipai/plugin-sdk";
+import type { PluginEnvironmentTaskExecutionContext } from "@2kfi/plugin-sdk";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
 export class NativeExecutionContext {

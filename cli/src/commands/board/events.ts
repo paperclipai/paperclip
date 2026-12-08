@@ -1,6 +1,6 @@
 import pc from "picocolors";
 import type { Command } from "commander";
-import type { BoardEventType, BoardEventView } from "@paperclipai/shared/sdk";
+import type { BoardEventType, BoardEventView } from "@2kfi/shared/sdk";
 import {
   addBoardClientOptions,
   collectOption,

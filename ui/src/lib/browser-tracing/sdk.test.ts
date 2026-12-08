@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-web";
-import type { BrowserTracingConfig } from "@paperclipai/shared";
+import type { BrowserTracingConfig } from "@2kfi/shared";
 import { createPageLoadRecorder, type PageLoadRecorder } from "./page-load-recorder";
 import { honeycombSampleRate, nonApiUrlPattern, pageLoadAttributes, startTracingSdk } from "./sdk";
 import {

@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
-import { companySecretBindings, environments, projects, routines, type Db } from "@paperclipai/db";
-import { isUuidLike, secretRuntimeBindingPath } from "@paperclipai/shared";
+import { companySecretBindings, environments, projects, routines, type Db } from "@2kfi/db";
+import { isUuidLike, secretRuntimeBindingPath } from "@2kfi/shared";
 import { detachDeletedSecretFromAgentConfig } from "../modules/agent-lifecycle/index.js";
 import { reviseRoutineAfterSecretRemoval } from "./routine-revision-writes.js";
 

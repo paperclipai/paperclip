@@ -1,4 +1,4 @@
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@2kfi/plugin-sdk";
 import { isPluginWorkspaceReplay } from "../services/plugin-workspace-replay-context.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { randomUUID } from "node:crypto";
@@ -15,7 +15,7 @@ import {
   issueWorkProducts,
   plugins,
   pluginCompanySettings,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   callWorkspaceProvider,
   preparePluginWorkspace,

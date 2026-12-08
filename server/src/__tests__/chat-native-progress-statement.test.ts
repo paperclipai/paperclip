@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, fillPlaceholders } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { chatConversations, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
+import { chatConversations, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns } from "@2kfi/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.js";

@@ -1,6 +1,6 @@
 import { z } from "zod";
-import type { Db } from "@paperclipai/db";
-import { emailSendSchema } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { emailSendSchema } from "@2kfi/shared";
 import { emailChannelService } from "../email-channels.js";
 import { forbidden, notFound } from "../../errors.js";
 

@@ -20,7 +20,7 @@ it("runs every split chat integration suite exactly once through the real chat s
       JSON.stringify({ private: true, ...(rootPkg.packageManager ? { packageManager: rootPkg.packageManager } : {}) }),
     );
     writeFileSync(path.join(root, "vitest.config.mjs"), `export default {
-      test: { projects: [{ test: { name: "@paperclipai/server", root: ${JSON.stringify(path.join(root, "server"))},
+      test: { projects: [{ test: { name: "@2kfi/server", root: ${JSON.stringify(path.join(root, "server"))},
         include: ["src/**/*.test.ts"], pool: "forks", maxWorkers: 1 } }] }
     };`);
     const trace = path.join(root, "executed.jsonl");

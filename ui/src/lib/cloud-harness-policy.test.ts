@@ -69,8 +69,8 @@ describe("configured Cloud harness choices", () => {
 
   it("offers a released Antigravity profile on Cloud without nativeRunnerEnabled or candidateHarnesses", async () => {
     vi.resetModules();
-    vi.doMock("@paperclipai/adapter-utils", async importOriginal => {
-      const actual = await importOriginal<typeof import("@paperclipai/adapter-utils")>();
+    vi.doMock("@2kfi/adapter-utils", async importOriginal => {
+      const actual = await importOriginal<typeof import("@2kfi/adapter-utils")>();
       return {
         ...actual,
         PAPERCLIP_RUNNER_ACPX_PROFILES: actual.PAPERCLIP_RUNNER_ACPX_PROFILES.map(profile =>
@@ -93,7 +93,7 @@ describe("configured Cloud harness choices", () => {
         runnerProvider: "antigravity",
       })).toBe(false);
     } finally {
-      vi.doUnmock("@paperclipai/adapter-utils");
+      vi.doUnmock("@2kfi/adapter-utils");
       vi.resetModules();
     }
   });

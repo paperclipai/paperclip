@@ -9,7 +9,7 @@
  * not optimise it. When a classification rule changes on purpose, make the same
  * change here.
  */
-import { getAgentWorkEligibility, isAgentInvokable } from "@paperclipai/shared";
+import { getAgentWorkEligibility, isAgentInvokable } from "@2kfi/shared";
 import { buildIssueGraphLivenessIncidentKey } from "../../services/recovery/origins.js";
 import type {
   IssueGraphLivenessInput,

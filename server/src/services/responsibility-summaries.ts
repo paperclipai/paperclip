@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, type Db } from "@paperclipai/db";
+import { agents, type Db } from "@2kfi/db";
 import {
   RESPONSIBILITY_RECENTLY_COMPLETED_DAYS,
   formatResponsibilityReading,
@@ -12,7 +12,7 @@ import {
   type ResponsibilitySummary,
   type ResponsibilityWithRollup,
   type ResponsibilityWorkSignal,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";

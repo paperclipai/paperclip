@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@2kfi/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
 const UNSTARTED_SUPERSEDED_RUN_CODES = [

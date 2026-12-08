@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assertEnvironmentEventOrder,
   createEnvironmentTestHarness,
-} from "@paperclipai/plugin-sdk/testing";
+} from "@2kfi/plugin-sdk/testing";
 import manifest from "./manifest.js";
 import plugin from "./plugin.js";
 

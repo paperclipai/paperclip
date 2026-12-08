@@ -1,5 +1,5 @@
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
+import type { AdapterExecutionTarget } from "@2kfi/adapter-utils/execution-target";
+import { runAdapterExecutionTargetProcess } from "@2kfi/adapter-utils/execution-target";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";

@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent, CompanySecret, Project } from "@paperclipai/shared";
+import type { Agent, CompanySecret, Project } from "@2kfi/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { responsibilitiesApi } from "@/api/responsibilities";

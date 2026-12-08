@@ -1,6 +1,6 @@
 import { Router } from "express";
-import type { Db } from "@paperclipai/db";
-import { LINK_PREVIEW_BATCH_LIMIT } from "@paperclipai/shared";
+import type { Db } from "@2kfi/db";
+import { LINK_PREVIEW_BATCH_LIMIT } from "@2kfi/shared";
 import { createLinkPreviewStore } from "../services/link-preview-store.js";
 import { badRequest, tooManyRequests } from "../errors.js";
 import { createInviteRateLimiter, type InviteRateLimiter } from "../services/invite-rate-limit.js";

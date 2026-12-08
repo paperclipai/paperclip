@@ -7,7 +7,7 @@ import {
   getConnectableAppDefinition,
   isPluginAppSlug,
   type AppDefinition,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 export function appSupportsToolCatalogSetup(entry: AppDefinition | null | undefined): boolean {
   return Boolean(

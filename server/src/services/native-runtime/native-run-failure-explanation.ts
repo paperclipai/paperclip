@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRuns } from "@2kfi/db";
 import type { NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 
 /** Used when a native run reaches `failed` and no writer recorded a more specific cause. */

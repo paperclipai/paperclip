@@ -4,7 +4,7 @@ import {
   type AttentionPersonalView,
   type AttentionReceipt,
   type AttentionViewCounts,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";

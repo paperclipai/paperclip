@@ -6,7 +6,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
-import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
+import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@2kfi/db";
 import { HttpError } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";

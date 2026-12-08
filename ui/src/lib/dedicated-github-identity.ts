@@ -1,4 +1,4 @@
-import type { ConnectionGrant, ToolConnection } from "@paperclipai/shared";
+import type { ConnectionGrant, ToolConnection } from "@2kfi/shared";
 
 export interface GitHubIdentityRow {
   connection: ToolConnection;

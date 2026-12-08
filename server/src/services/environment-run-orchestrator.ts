@@ -1,5 +1,5 @@
 import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
-import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
+import { freshWorkspaceSchema } from "@2kfi/plugin-sdk";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
 /**
  * Centralized environment run orchestrator.
@@ -18,7 +18,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  * and transport logic.
  */
 
-import { environmentLeases, type Db } from "@paperclipai/db";
+import { environmentLeases, type Db } from "@2kfi/db";
 import { and, eq } from "drizzle-orm";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
@@ -34,7 +34,7 @@ import type {
   ExecutionWorkspace,
   ExecutionWorkspaceConfig,
   IssueExecutionWorkspaceSettings,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   resolveRunnerEnvironmentForRun,
   resolveRunnerReconnectGraceMsForRun,
@@ -63,8 +63,8 @@ import {
   type AdapterRemoteExecutionSpec,
   type AdapterWorkspaceRealization,
   type SandboxLeaseAcquisition,
-} from "@paperclipai/adapter-utils/execution-target";
-import type { DuplexObservabilityRecorder } from "@paperclipai/adapter-utils/duplex-observability";
+} from "@2kfi/adapter-utils/execution-target";
+import type { DuplexObservabilityRecorder } from "@2kfi/adapter-utils/duplex-observability";
 import { buildWorkspaceRealizationRequest } from "./workspace-realization.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { logActivity } from "./activity-log.js";

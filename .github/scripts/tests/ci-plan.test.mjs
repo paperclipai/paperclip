@@ -224,7 +224,7 @@ test("PR workflow keeps Build fast and passes PR-mode context to typecheck and V
   const build = workflow.split("\n  build:\n")[1].split("\n  verify_serialized_server:\n")[0];
   assert.ok(!build.includes("node scripts/verify-grok-npm-install.mjs"), "PR Build must not run the 4-min public npm install verifier");
   assert.ok(!build.includes("warm-public-install-npm-cache.mjs"), "PR Build must not warm the unused public npm install cache");
-  assert.ok(build.includes("pnpm --filter @paperclipai/server build:runtime"), "PR Build still verifies production runtime bundle");
+  assert.ok(build.includes("pnpm --filter @2kfi/server build:runtime"), "PR Build still verifies production runtime bundle");
   assert.match(build, /PAPERCLIP_TSC_EMIT_ONLY: \$\{\{ !\(contains\(github\.event\.pull_request\.labels\.\*\.name, 'full-ci'\) \|\| vars\.CI_INCREMENTAL_MODE == 'full'\) && '1' \|\| '' \}\}\n\s+run: pnpm build/, "ordinary PR Build should use emit-only server compile while full-ci and CI_INCREMENTAL_MODE=full clear PAPERCLIP_TSC_EMIT_ONLY");
   assert.match(build, /if \[ "\$\{PAPERCLIP_CI_FULL:-\}" = "1" \]; then\n\s+scripts\/server-boot-smoke\.sh/);
   const runnerSupport = workflow.split("\n  verify_runner_e2e_support:\n")[1].split("\n  verify:\n")[0];
@@ -295,13 +295,13 @@ test("repository-wide guidance guards run uncached for every scanned UI file typ
   for (const command of [
     "pnpm run typecheck:build-gaps",
     "node scripts/typecheck-test-programs.mjs --low-memory",
-    "pnpm --filter @paperclipai/server typecheck",
+    "pnpm --filter @2kfi/server typecheck",
     "node scripts/typecheck-test-projects.mjs --low-memory --reuse-declarations",
     "server/src/__tests__/cli-invocation-safety.test.ts",
     "pnpm run test:release-registry",
   ]) assert.ok(fallback.includes(command), command);
   const guidance = planLane({ buildGapPackages: [], testLayers: [] }).tasks.find((task) => task.name === "CLI guidance safety");
-  assert.deepEqual(guidance.args, ["exec", "vitest", "run", "--project", "@paperclipai/server", "server/src/__tests__/cli-invocation-safety.test.ts"]);
+  assert.deepEqual(guidance.args, ["exec", "vitest", "run", "--project", "@2kfi/server", "server/src/__tests__/cli-invocation-safety.test.ts"]);
   assert.ok(!job.includes("uses: ./.github/actions/run-ci-task"));
 });
 
@@ -339,7 +339,7 @@ test("sandbox provider tests run only for the providers, the plugin SDK, and wha
   const sdk = JSON.parse(readFileSync(new URL("packages/plugins/sdk/package.json", root), "utf8"));
   const workspace = Object.entries({ ...sdk.dependencies, ...sdk.peerDependencies })
     .filter(([, version]) => String(version).startsWith("workspace:")).map(([name]) => name);
-  assert.deepEqual(workspace, ["@paperclipai/shared"]);
+  assert.deepEqual(workspace, ["@2kfi/shared"]);
   const shared = JSON.parse(readFileSync(new URL("packages/shared/package.json", root), "utf8"));
   assert.deepEqual(Object.values({ ...shared.dependencies, ...shared.peerDependencies })
     .filter((version) => String(version).startsWith("workspace:")), []);

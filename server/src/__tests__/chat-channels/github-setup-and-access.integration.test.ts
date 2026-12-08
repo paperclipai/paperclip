@@ -2,7 +2,7 @@ import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { notifyChatEndpointConfiguration } from "../../services/chat-channels/configuration-work-notifications.js";
 import { conflict } from "../../errors.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { registerChatActionWork } from "../../services/chat-action-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
@@ -11,7 +11,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatSdkState, companySecrets, companies, companyMemberships, issueComments, issues, projects, projectWorkspaces, toolConnections } from "@paperclipai/db";
+import { agents, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatSdkState, companySecrets, companies, companyMemberships, issueComments, issues, projects, projectWorkspaces, toolConnections } from "@2kfi/db";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.

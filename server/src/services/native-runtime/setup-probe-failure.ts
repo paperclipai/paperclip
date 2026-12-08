@@ -1,5 +1,5 @@
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
-import type { AdapterEnvironmentCheck } from "@paperclipai/adapter-utils";
+import type { AdapterEnvironmentCheck } from "@2kfi/adapter-utils";
 
 export function setupProbeFailure(error: unknown): AdapterEnvironmentCheck {
   const failure = providerFailureFromError(error);

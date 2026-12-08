@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
+import type { Agent, BudgetIncident, BudgetPolicySummary } from "@2kfi/shared";
 import { MemoryRouter } from "@/lib/router";
 import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
 import { BudgetIncidentCard } from "./BudgetIncidentCard";

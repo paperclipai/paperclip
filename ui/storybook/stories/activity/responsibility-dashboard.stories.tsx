@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
-import type { ResponsibilityDashboardState } from "@paperclipai/shared";
+import type { ResponsibilityDashboardState } from "@2kfi/shared";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
 import { DashboardEditModuleView, DashboardVersionList } from "@/components/responsibilities/DashboardEditModule";
 import {

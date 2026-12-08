@@ -22,7 +22,7 @@ import { PROJECTS, orderProjectsLpt, selectTestProjects } from "../typecheck-tes
 
 const plan = () =>
   planLane({
-    buildGapPackages: ["paperclipai", "@paperclipai/paperclip-runner", "@paperclipai/ui"],
+    buildGapPackages: ["paperclipai", "@2kfi/paperclip-runner", "@2kfi/ui"],
     testLayers: ["tests", "test-tree-0"],
   });
 
@@ -47,7 +47,7 @@ test("the shared outputs are written before dependent checks start, while emit-o
     assert.ok(prepare.some((task) => task.name === `typecheck ${name}`), name);
     assert.ok(!tasks.some((task) => task.name === `typecheck ${name}`), name);
   }
-  const runnerTypecheck = byName.get("typecheck @paperclipai/paperclip-runner");
+  const runnerTypecheck = byName.get("typecheck @2kfi/paperclip-runner");
   assert.ok(runnerTypecheck);
   assert.deepEqual(runnerTypecheck.needs, [PREPARE_RUNNER_VENDOR]);
   assert.equal(runnerTypecheck.background, true);
@@ -60,14 +60,14 @@ test("the shared outputs are written before dependent checks start, while emit-o
   assert.ok(programs.args.includes("--skip-prepare"));
   assert.deepEqual(programs.needs, [PREPARE_RUNNER_VENDOR]);
   for (const task of tasks) {
-    assert.ok(!(task.args.includes("@paperclipai/server") && task.args.includes("typecheck")), task.name);
+    assert.ok(!(task.args.includes("@2kfi/server") && task.args.includes("typecheck")), task.name);
   }
 });
 
 test("every check of the sequential job is planned with exact DAG dependencies", () => {
   const { tasks } = plan();
   const byName = new Map(tasks.map((task) => [task.name, task]));
-  assert.deepEqual(byName.get(PREPARE_RUNNER_VENDOR).args, ["--filter", "@paperclipai/server", "run", "prepare:runner-vendor"]);
+  assert.deepEqual(byName.get(PREPARE_RUNNER_VENDOR).args, ["--filter", "@2kfi/server", "run", "prepare:runner-vendor"]);
   assert.equal(byName.get(PREPARE_RUNNER_VENDOR).needs, undefined);
   assert.deepEqual(byName.get("server declarations").args, [
     "server/scripts/typecheck-layers.mjs",
@@ -87,12 +87,12 @@ test("every check of the sequential job is planned with exact DAG dependencies",
     assert.ok(task.args.includes("--checkers"));
     assert.deepEqual(task.needs, ["server declarations"]);
   }
-  for (const name of ["paperclipai", "@paperclipai/ui"]) assert.ok(byName.has(`typecheck ${name}`), name);
+  for (const name of ["paperclipai", "@2kfi/ui"]) assert.ok(byName.has(`typecheck ${name}`), name);
   assert.deepEqual(byName.get("typecheck paperclipai").needs, [PREPARE_RUNNER_VENDOR]);
-  assert.equal(byName.get("typecheck @paperclipai/ui").needs, undefined);
-  assert.equal(byName.get("typecheck @paperclipai/ui").command, "node");
-  assert.deepEqual(byName.get("typecheck @paperclipai/ui").args, ["scripts/ci-typecheck-lane.mjs", "--typecheck-ui"]);
-  assert.deepEqual(byName.get("typecheck @paperclipai/ui").env, { GOMAXPROCS: "2" });
+  assert.equal(byName.get("typecheck @2kfi/ui").needs, undefined);
+  assert.equal(byName.get("typecheck @2kfi/ui").command, "node");
+  assert.deepEqual(byName.get("typecheck @2kfi/ui").args, ["scripts/ci-typecheck-lane.mjs", "--typecheck-ui"]);
+  assert.deepEqual(byName.get("typecheck @2kfi/ui").env, { GOMAXPROCS: "2" });
   assert.deepEqual(byName.get("release registry tests").args, ["run", "test:release-registry"]);
   assert.equal(byName.get("release registry tests").needs, undefined);
   assert.ok(byName.has("CLI guidance safety"));
@@ -103,7 +103,7 @@ test("every check of the sequential job is planned with exact DAG dependencies",
   assert.equal(declarationReaders[2].name, "server layer test-tree-0");
   // UI starts ahead of smaller build-gap packages so it overlaps with prepare runner vendor from t=0.
   assert.ok(
-    tasks.findIndex((t) => t.name === "typecheck @paperclipai/ui") <
+    tasks.findIndex((t) => t.name === "typecheck @2kfi/ui") <
       tasks.findIndex((t) => t.name === "typecheck paperclipai"),
   );
 });
@@ -151,13 +151,13 @@ test("computeResourceProfile scales concurrency, checkers, and UI GOMAXPROCS acr
   });
 
   const { tasks } = planLane({
-    buildGapPackages: ["@paperclipai/ui"],
+    buildGapPackages: ["@2kfi/ui"],
     testLayers: ["tests"],
     resources: c8i,
   });
   const byName = new Map(tasks.map((t) => [t.name, t]));
   assert.deepEqual(byName.get("server declarations").args.slice(-2), ["--checkers", "3"]);
-  assert.deepEqual(byName.get("typecheck @paperclipai/ui").env, { GOMAXPROCS: "4" });
+  assert.deepEqual(byName.get("typecheck @2kfi/ui").env, { GOMAXPROCS: "4" });
   assert.ok(byName.get("typecheck test programs").args.join(" ").includes("--concurrency 4"));
 });
 
@@ -212,10 +212,10 @@ test("PR mode for a server-only change skips release registry, UI, runner, sandb
   const { prepare, tasks } = planLane({
     buildGapPackages: [
       "paperclipai",
-      "@paperclipai/paperclip-runner",
-      "@paperclipai/ui",
-      "@paperclipai/plugin-llm-wiki",
-      "@paperclipai/plugin-authoring-smoke-example",
+      "@2kfi/paperclip-runner",
+      "@2kfi/ui",
+      "@2kfi/plugin-llm-wiki",
+      "@2kfi/plugin-authoring-smoke-example",
     ],
     testLayers: ["tests", "test-tree-0"],
     changedFiles: ["server/src/services/isolated-unreferenced-feature.ts", "server/src/__tests__/isolated-unreferenced-feature.test.ts"],
@@ -227,8 +227,8 @@ test("PR mode for a server-only change skips release registry, UI, runner, sandb
   assert.ok(!prepareNames.includes("CLI guidance safety"));
   assert.ok(taskNames.includes("CLI guidance safety"));
   assert.ok(!prepareNames.includes("install test program dependencies"));
-  assert.ok(!prepareNames.includes("typecheck @paperclipai/paperclip-runner"));
-  assert.ok(!taskNames.includes("typecheck @paperclipai/paperclip-runner"));
+  assert.ok(!prepareNames.includes("typecheck @2kfi/paperclip-runner"));
+  assert.ok(!taskNames.includes("typecheck @2kfi/paperclip-runner"));
 
   assert.ok(taskNames.includes(PREPARE_RUNNER_VENDOR));
   assert.ok(taskNames.includes(BUILD_SERVER_EMIT_ONLY));
@@ -238,9 +238,9 @@ test("PR mode for a server-only change skips release registry, UI, runner, sandb
   assert.ok(taskNames.includes("typecheck paperclipai"));
   assert.ok(!taskNames.includes("release registry tests"));
   assert.ok(!taskNames.includes("typecheck test programs"));
-  assert.ok(!taskNames.includes("typecheck @paperclipai/ui"));
-  assert.ok(!taskNames.includes("typecheck @paperclipai/plugin-llm-wiki"));
-  assert.ok(!taskNames.includes("typecheck @paperclipai/plugin-authoring-smoke-example"));
+  assert.ok(!taskNames.includes("typecheck @2kfi/ui"));
+  assert.ok(!taskNames.includes("typecheck @2kfi/plugin-llm-wiki"));
+  assert.ok(!taskNames.includes("typecheck @2kfi/plugin-authoring-smoke-example"));
   for (const skipped of PROJECTS) {
     assert.ok(!taskNames.includes(`test project ${skipped}`), skipped);
   }
@@ -262,18 +262,18 @@ test("selectTestProjects follows the import graph so imported UI and server help
   assert.ok(selectTestProjects(["tests/unknown-new-project/a.ts"], [...PROJECTS, "tests/unknown-new-project"]).includes("tests/unknown-new-project"));
 
   const uiHelperPlan = planLane({
-    buildGapPackages: ["paperclipai", "@paperclipai/paperclip-runner", "@paperclipai/ui"],
+    buildGapPackages: ["paperclipai", "@2kfi/paperclip-runner", "@2kfi/ui"],
     testLayers: ["tests"],
     changedFiles: ["ui/src/lib/company-routes.ts"],
   });
   assert.ok(uiHelperPlan.tasks.some((t) => t.name === "server declarations"));
   assert.ok(uiHelperPlan.tasks.some((t) => t.name === "test project tests/runner-e2e"));
-  assert.ok(uiHelperPlan.tasks.some((t) => t.name === "typecheck @paperclipai/ui"));
+  assert.ok(uiHelperPlan.tasks.some((t) => t.name === "typecheck @2kfi/ui"));
 });
 
 test("PR mode for a pure UI component change skips server build/declarations, release registry, and sandbox providers", () => {
   const { prepare, tasks } = planLane({
-    buildGapPackages: ["paperclipai", "@paperclipai/paperclip-runner", "@paperclipai/ui"],
+    buildGapPackages: ["paperclipai", "@2kfi/paperclip-runner", "@2kfi/ui"],
     testLayers: ["tests", "test-tree-0"],
     changedFiles: ["ui/src/components/Sidebar.tsx", "ui/src/components/Sidebar.test.tsx"],
   });
@@ -287,7 +287,7 @@ test("PR mode for a pure UI component change skips server build/declarations, re
   assert.ok(!taskNames.includes("server declarations"));
   assert.ok(!taskNames.includes("release registry tests"));
   assert.ok(!taskNames.includes("typecheck paperclipai"));
-  assert.ok(taskNames.includes("typecheck @paperclipai/ui"));
+  assert.ok(taskNames.includes("typecheck @2kfi/ui"));
 
   const programs = tasks.find((task) => task.name === "typecheck test programs");
   assert.ok(programs.args.includes("--no-providers"));
@@ -312,21 +312,21 @@ test("PR mode runs release registry tests for scripts, workflows, manifests, and
 });
 
 test("PR mode fails closed for unknown build-gap packages and global typecheck inputs", () => {
-  assert.deepEqual(selectBuildGapPackages(["@paperclipai/ui", "@paperclipai/new-pkg"], ["server/src/a.ts"]), [
-    "@paperclipai/new-pkg",
+  assert.deepEqual(selectBuildGapPackages(["@2kfi/ui", "@2kfi/new-pkg"], ["server/src/a.ts"]), [
+    "@2kfi/new-pkg",
   ]);
   assert.deepEqual(
-    selectBuildGapPackages(["@paperclipai/ui"], ["packages/paperclip-runner/src/drivers/acpx/pi-extension-adapter.ts"]),
-    ["@paperclipai/ui"],
+    selectBuildGapPackages(["@2kfi/ui"], ["packages/paperclip-runner/src/drivers/acpx/pi-extension-adapter.ts"]),
+    ["@2kfi/ui"],
   );
   const globalPlan = planLane({
-    buildGapPackages: ["paperclipai", "@paperclipai/paperclip-runner", "@paperclipai/ui"],
+    buildGapPackages: ["paperclipai", "@2kfi/paperclip-runner", "@2kfi/ui"],
     testLayers: ["tests"],
     changedFiles: ["tsconfig.base.json"],
   });
   assert.ok(globalPlan.prepare.some((t) => t.name === "install test program dependencies"));
-  assert.ok(globalPlan.tasks.some((t) => t.name === "typecheck @paperclipai/paperclip-runner"));
-  assert.ok(globalPlan.tasks.some((t) => t.name === "typecheck @paperclipai/ui"));
+  assert.ok(globalPlan.tasks.some((t) => t.name === "typecheck @2kfi/paperclip-runner"));
+  assert.ok(globalPlan.tasks.some((t) => t.name === "typecheck @2kfi/ui"));
   assert.ok(globalPlan.tasks.some((t) => t.name === "test project tests/runner-e2e"));
 });
 
@@ -438,21 +438,21 @@ test("PR mode skips Runner Rust typecheck when only shared TypeScript packages c
   assert.equal(shouldRunRunnerRustTypecheck(["tsconfig.base.json"]), true);
 
   const sharedPr = planLane({
-    buildGapPackages: ["@paperclipai/paperclip-runner"],
+    buildGapPackages: ["@2kfi/paperclip-runner"],
     testLayers: ["tests"],
     changedFiles: ["packages/shared/src/customer-success.ts"],
   });
-  const runnerTask = sharedPr.tasks.find((t) => t.name === "typecheck @paperclipai/paperclip-runner");
-  assert.deepEqual(runnerTask.args, ["--filter", "@paperclipai/paperclip-runner", "run", "typecheck:typescript"]);
+  const runnerTask = sharedPr.tasks.find((t) => t.name === "typecheck @2kfi/paperclip-runner");
+  assert.deepEqual(runnerTask.args, ["--filter", "@2kfi/paperclip-runner", "run", "typecheck:typescript"]);
   assert.deepEqual(runnerTask.needs, [PREPARE_RUNNER_VENDOR]);
 
   const runnerPr = planLane({
-    buildGapPackages: ["@paperclipai/paperclip-runner"],
+    buildGapPackages: ["@2kfi/paperclip-runner"],
     testLayers: ["tests"],
     changedFiles: ["packages/paperclip-runner/protocol/schemas/result.schema.json"],
   });
-  const runnerFullTask = runnerPr.tasks.find((t) => t.name === "typecheck @paperclipai/paperclip-runner");
-  assert.deepEqual(runnerFullTask.args, ["--filter", "@paperclipai/paperclip-runner", "typecheck"]);
+  const runnerFullTask = runnerPr.tasks.find((t) => t.name === "typecheck @2kfi/paperclip-runner");
+  assert.deepEqual(runnerFullTask.args, ["--filter", "@2kfi/paperclip-runner", "typecheck"]);
   assert.deepEqual(runnerFullTask.needs, [PREPARE_RUNNER_VENDOR]);
 });
 

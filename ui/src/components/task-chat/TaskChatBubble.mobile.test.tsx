@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { IssueAttachment, IssueWorkProduct } from "@paperclipai/shared";
+import type { IssueAttachment, IssueWorkProduct } from "@2kfi/shared";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { IssueOutputSection } from "../issue-output/IssueOutputSection";
 import { IssueAttachmentsSection } from "../IssueAttachmentsSection";

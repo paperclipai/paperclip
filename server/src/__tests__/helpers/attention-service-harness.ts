@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe } from "vitest";
-import { agents, companies, createDb, issues } from "@paperclipai/db";
+import { agents, companies, createDb, issues } from "@2kfi/db";
 import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
 import {
   getEmbeddedPostgresTestSupport,

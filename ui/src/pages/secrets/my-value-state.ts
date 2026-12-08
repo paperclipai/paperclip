@@ -1,4 +1,4 @@
-import type { CompanySecret, UserSecretDefinition } from "@paperclipai/shared";
+import type { CompanySecret, UserSecretDefinition } from "@2kfi/shared";
 import { type MyValueState, myValueLabel, myValueTone } from "./user-secret-presentation";
 
 export type { MyValueState };

@@ -18,7 +18,7 @@ export const API_AUTHORITY_VITEST_ARGS = [
   "vitest",
   "run",
   "--project",
-  "@paperclipai/server",
+  "@2kfi/server",
   "server/src/services/native-runtime/runner-api.test.ts",
   "server/src/services/native-runtime/runner-api-rollout.test.ts",
   "server/src/services/native-runtime/runner-api.integration.test.ts",
@@ -36,7 +36,7 @@ export function planApiAuthority({ skipBuild = false } = {}) {
     buildCommands: skipBuild
       ? []
       : [
-          { command: pnpm, args: ["--filter", "@paperclipai/plugin-sdk", "ensure-build-deps"], cwd: repoRoot },
+          { command: pnpm, args: ["--filter", "@2kfi/plugin-sdk", "ensure-build-deps"], cwd: repoRoot },
           { command: pnpm, args: ["run", "build:binary"], cwd: packageRoot },
         ],
     vitestCommand: {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ToolConnection } from "@paperclipai/shared";
+import type { ToolConnection } from "@2kfi/shared";
 import { pluginTileState, type ConnectorRowModel, chatEndpointAttention } from "./Browse";
 
 const gateway = { id: "gateway-1", status: "active", enabled: true, healthStatus: "ok", connectionPurpose: "tool", config: {} } as unknown as ToolConnection;

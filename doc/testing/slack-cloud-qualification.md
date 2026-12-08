@@ -10,7 +10,7 @@ Use Node 24 for App, Node 22 for Cloud, and Python 3.9 or newer. Install and bui
 both checkouts through their normal repository commands first. In the companion
 Cloud checkout, `npm run build:test` must emit its own current source. App needs its
 normal workspace prerequisites and server typecheck (`pnpm --filter
-@paperclipai/server typecheck`). The runtime helper does not install dependencies,
+@2kfi/server typecheck`). The runtime helper does not install dependencies,
 compile a substitute program, copy another checkout's output, or start PostgreSQL.
 
 Create one fresh, caller-owned App/Cloud test database pair on the same loopback

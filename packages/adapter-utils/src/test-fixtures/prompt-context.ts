@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import type { ExecutionContinuationEnvelope } from "@2kfi/shared";
 
 /** Credential-free semantic input shared by actual adapter-boundary tests. */
 export function createPromptContextFixture() {

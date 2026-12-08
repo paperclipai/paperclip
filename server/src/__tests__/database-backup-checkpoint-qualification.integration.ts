@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, runDatabaseBackup, runDatabaseRestore } from "@paperclipai/db";
+import { createDb, runDatabaseBackup, runDatabaseRestore } from "@2kfi/db";
 import { createDatabaseBackupOwner } from "../services/database-backup-owner.js";
 import { idleBackupWakeMarker, verifyIdleDatabaseBackup } from "../services/idle-database-backup.js";
 import { beginIdleTrackedWork, idleWorkSnapshot } from "../services/task-admission.js";

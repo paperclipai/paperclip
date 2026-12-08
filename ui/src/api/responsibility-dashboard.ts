@@ -5,7 +5,7 @@ import type {
   ResponsibilityDashboardState,
   ResponsibilityDashboardVersionList,
   RestoredDashboardVersion,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api } from "./client";
 
 function ownerQuery(ownerUserId: string) {

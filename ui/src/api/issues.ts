@@ -1,10 +1,10 @@
-import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
+import type { IssueInboxArchiveFilter, SetIssueTitle } from "@2kfi/shared";
+import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@2kfi/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
-import type { IssueSummary } from "@paperclipai/shared";
-import type { ExecutionReconciliation } from "@paperclipai/shared";
-import type { IssueContextUsage } from "@paperclipai/shared";
+import type { IssueSummary } from "@2kfi/shared";
+import type { ExecutionReconciliation } from "@2kfi/shared";
+import type { IssueContextUsage } from "@2kfi/shared";
 import type {
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
@@ -48,7 +48,7 @@ import type {
   ReleaseIssueTreeHoldResponse,
   UpsertIssueWatchdog,
   UpsertIssueDocument,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { api, ApiError, detachInflightGet, type RequestOptions } from "./client";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
@@ -445,7 +445,7 @@ export const issuesApi = {
       data,
     ),
   confirmRunStopped: (id: string, data: { runId: string; stopEvidence: string }) =>
-    api.post<{ runId: string; alreadyStopped: boolean; presentation: import("@paperclipai/shared").TaskInterruptionPresentation | null }>(
+    api.post<{ runId: string; alreadyStopped: boolean; presentation: import("@2kfi/shared").TaskInterruptionPresentation | null }>(
       `/issues/${id}/recovery-actions/confirm-run-stopped`, data),
   confirmControllerStopped: (id: string, data: { actionId: string; runId: string; stopEvidence: string }) =>
     api.post<{ runId: string; status: "queued" }>(`/issues/${id}/recovery-actions/confirm-controller-stopped`, data),
@@ -459,7 +459,7 @@ export const issuesApi = {
     api.post<{ requestId: string | null; accepted: boolean; stale: boolean; alreadyMovedOn?: boolean;
       refused?: { reason: string; message: string };
       scheduledRetry?: { outcome: "promoted" | "already_promoted" | "gate_suppressed" | "waiting" | "no_scheduled_retry"; message: string };
-      presentation: import("@paperclipai/shared").TaskInterruptionPresentation | null }>(`/issues/${issueId}/retry`, body),
+      presentation: import("@2kfi/shared").TaskInterruptionPresentation | null }>(`/issues/${issueId}/retry`, body),
   recoverWorkspace: (id: string, data: { actionId: string; runId: string; idempotencyKey: string }) =>
     api.post<{ actionId: string; status: string }>(`/issues/${id}/recovery-actions/recover-workspace`, data),
   reconstructWorkspace: (id: string, data: { actionId: string; runId: string; expectedStatusVersion: number; attachmentIds: string[];

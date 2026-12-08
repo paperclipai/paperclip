@@ -1,5 +1,5 @@
 import { FilterX, RotateCcw } from "lucide-react";
-import type { CompanySearchZeroResults } from "@paperclipai/shared";
+import type { CompanySearchZeroResults } from "@2kfi/shared";
 import { Button } from "@/components/ui/button";
 import {
   clearFilterDimension,

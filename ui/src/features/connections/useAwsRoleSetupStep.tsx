@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { ToolConnection } from "@paperclipai/shared";
+import type { ToolConnection } from "@2kfi/shared";
 import { useCompany } from "@/context/CompanyContext";
 import { AwsRoleSetup, awsSetupErrorMessage } from "./AwsRoleSetup";
 

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
-import { companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { companies, heartbeatRuns, issues } from "@2kfi/db";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { startRunnerApiTestServer } from "./runner-api-server.js";
 import { configureAgentLifecycle } from "../../services/agent-lifecycle.js";

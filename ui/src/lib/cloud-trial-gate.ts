@@ -1,4 +1,4 @@
-import type { CloudTrialInferenceStatus } from "@paperclipai/shared";
+import type { CloudTrialInferenceStatus } from "@2kfi/shared";
 
 export type CloudTrialGateReason = "exhausted" | "work_requires_model";
 

@@ -1,7 +1,7 @@
 import { and, count, eq, gt, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
-import { activityLog, agentWakeupRequests, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
+import { isUuidLike } from "@2kfi/shared";
+import { activityLog, agentWakeupRequests, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@2kfi/db";
 import { HttpError } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 

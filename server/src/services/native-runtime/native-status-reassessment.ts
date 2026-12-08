@@ -4,7 +4,7 @@ import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
 import { and, desc, eq, gt, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, completionContracts, heartbeatRuns, issueComments, issueWorkProducts, issues, nativeRunFinalizations, nativeRunResults,
-  statusDecisions, workAssessments, workspaceOperations, type Db } from "@paperclipai/db";
+  statusDecisions, workAssessments, workspaceOperations, type Db } from "@2kfi/db";
 import { issueService } from "../issues.js";
 import { decisionHasRetiredAutomaticReview } from "./automatic-completion-reviews.js";
 import { classifyNativeEvidence } from "./evidence-classifier.js";

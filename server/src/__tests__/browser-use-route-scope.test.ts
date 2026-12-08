@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import http from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { browserUseRoutes } from "../routes/browser-use.js";
 

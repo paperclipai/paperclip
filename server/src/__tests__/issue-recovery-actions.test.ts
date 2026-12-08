@@ -7,8 +7,8 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import type { AgentEnvConfig } from "@paperclipai/shared";
+import { renderPaperclipWakePrompt } from "@2kfi/adapter-utils/server-utils";
+import type { AgentEnvConfig } from "@2kfi/shared";
 import {
   costEvents,
   agents,
@@ -35,7 +35,7 @@ import {
   routines,
   workspaceOperations,
   issues,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

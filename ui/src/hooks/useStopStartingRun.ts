@@ -1,6 +1,6 @@
 import { useCallback, type MutableRefObject } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, Issue } from "@2kfi/shared";
 import { grokBotApi } from "@/api/grokBot";
 import {
   heartbeatsApi,

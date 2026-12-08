@@ -20,7 +20,7 @@ import {
   agentWakeupRequests,
   workspaceOperations,
   activityLog,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

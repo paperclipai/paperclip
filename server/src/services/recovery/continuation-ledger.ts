@@ -1,5 +1,5 @@
 import { and, eq, gte, inArray, sql } from "drizzle-orm";
-import { activityLog, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRuns, issueRecoveryActions, type Db } from "@2kfi/db";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
 export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";

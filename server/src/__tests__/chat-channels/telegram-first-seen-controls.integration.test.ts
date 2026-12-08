@@ -1,5 +1,5 @@
 import { idleWorkSnapshot } from "../../services/task-admission.js";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import * as connectionCredentialBindings from "../../services/connection-credential-bindings.js";
 import { registerChatActionWork } from "../../services/chat-action-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, asc, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, companySecretBindings, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { activityLog, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, companySecretBindings, heartbeatRuns, issueComments, issues, toolConnections } from "@2kfi/db";
 import type { Thread } from "chat";
 import type { ChatSdkMessageTrigger } from "../../services/chat-sdk-runtime.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";

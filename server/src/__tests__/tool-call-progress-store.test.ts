@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues, toolInvocations, type Db } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, issues, toolInvocations, type Db } from "@2kfi/db";
 import { listToolCallProgress, saveToolCallProgress } from "../services/tool-call-progress.js";
 import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";

@@ -1,7 +1,7 @@
 import type { Request, Response } from "express";
 import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { describe, expect, it, vi } from "vitest";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";

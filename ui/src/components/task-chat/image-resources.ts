@@ -1,7 +1,7 @@
 import { fileRowSourceFromAttachment, fileRowSourceFromWorkProduct } from "@/components/artifacts/v1/adapters";
 import { isImageLikeOutput } from "@/lib/issue-output";
 import type { TaskChatItem, TaskChatMaterializedResourceItem } from "./task-chat-model";
-import type { IssueAttachment, IssueWorkProduct } from "@paperclipai/shared";
+import type { IssueAttachment, IssueWorkProduct } from "@2kfi/shared";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 
 /**

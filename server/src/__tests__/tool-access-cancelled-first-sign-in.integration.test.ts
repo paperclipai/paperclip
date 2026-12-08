@@ -7,7 +7,7 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, companies, companyMemberships, createDb, toolConnections, toolOauthStates } from "@paperclipai/db";
+import { activityLog, companies, companyMemberships, createDb, toolConnections, toolOauthStates } from "@2kfi/db";
 import { and, eq, ne } from "drizzle-orm";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";

@@ -1,5 +1,5 @@
 import { and, asc, eq, exists, inArray, sql } from "drizzle-orm";
-import { environmentLeases, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { environmentLeases, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@2kfi/db";
 import { inspectDurablePrpCheckpointHeader, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 

@@ -1,4 +1,4 @@
-import { databaseWorkCommitNotification, publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { databaseWorkCommitNotification, publishDatabaseWorkSettled } from "@2kfi/db/work-signals";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { ChatRunProjectionScope } from "./chat-run-publication-policy.js";
 

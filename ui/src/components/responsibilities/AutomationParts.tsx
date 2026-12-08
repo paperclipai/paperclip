@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { AutomationStartKind } from "@paperclipai/shared";
+import type { AutomationStartKind } from "@2kfi/shared";
 import { CalendarClock, Check, Copy, Hand, Radar, Webhook, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

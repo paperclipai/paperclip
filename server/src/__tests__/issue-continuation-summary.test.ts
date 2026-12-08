@@ -5,7 +5,7 @@ import {
   continuationSummaryParksExecutor,
   extractContinuationSummaryNextAction,
 } from "../services/issue-continuation-summary.js";
-import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { renderPaperclipWakePrompt } from "@2kfi/adapter-utils/server-utils";
 
 describe("issue continuation summaries", () => {
   it("builds bounded issue-local handoff context with required sections", () => {

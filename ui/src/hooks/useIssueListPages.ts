@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQueries, useQueryClient, type QueryKey, type UseQueryResult } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import { issueListOlderPageKey, issueListOlderPagesPrefix } from "../lib/queryKeys";
 
 const NO_ISSUES: Issue[] = [];

@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import {
   activityLog, agents, chatConversations, chatEndpoints, companies, createDb, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
-} from "@paperclipai/db";
-import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@2kfi/shared";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { selectSearchCandidatePage } from "../services/issue-search-candidates.js";

@@ -9,9 +9,9 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { eq, sql } from "drizzle-orm";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { beforeAll, expect, it, vi } from "vitest";
-import { completionContracts, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
-import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
-import { environmentRunnerIngressErrorData, JsonRpcCallError, PluginEnvironmentRunnerIngressError } from "@paperclipai/plugin-sdk";
+import { completionContracts, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@2kfi/db";
+import type { RunnerIngressEndpoint } from "@2kfi/adapter-utils/runner-connectivity";
+import { environmentRunnerIngressErrorData, JsonRpcCallError, PluginEnvironmentRunnerIngressError } from "@2kfi/plugin-sdk";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, parseNativeExecutionInput,
   type RunnerProcessHandle } from "../../vendor/paperclip-runner/index.js";
 import { nativeRestartFixture, describeEmbeddedPostgres, stopOwnedProcessGroup } from "./native-restart.js";

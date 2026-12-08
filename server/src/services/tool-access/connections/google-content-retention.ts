@@ -1,10 +1,10 @@
 import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, toolActionRequests, toolApplications, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, toolActionRequests, toolApplications, toolCallEvents, toolConnections, toolInvocations, type Db } from "@2kfi/db";
 import {
   isGoogleWorkspaceConnectorProfileId,
   isGoogleWorkspaceSourceTemplateKey,
   type ToolConnectionContentDeletionReason,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logActivity } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import type { ActorInfo } from "../types.js";

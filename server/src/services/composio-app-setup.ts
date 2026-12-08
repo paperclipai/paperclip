@@ -1,7 +1,7 @@
-import type { ComposioAppAccount, ComposioAppSetupResult } from "@paperclipai/shared";
+import type { ComposioAppAccount, ComposioAppSetupResult } from "@2kfi/shared";
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
 import { unprocessable } from "../errors.js";
-import { checkOAuthEndpointUrl } from "@paperclipai/shared";
+import { checkOAuthEndpointUrl } from "@2kfi/shared";
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;

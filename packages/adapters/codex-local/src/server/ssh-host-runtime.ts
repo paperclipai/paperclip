@@ -1,4 +1,4 @@
-import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import { shellQuote } from "@2kfi/adapter-utils/ssh";
 
 export async function readCodexSshHostHome(input: {
   configuredHome?: string;

@@ -61,7 +61,7 @@ async function fixture(t, { archive = tarGz(), platforms } = {}) {
   const api = await import(pathToFileURL(join(scripts, "materialize-antigravity-cli-distribution.mjs")));
   const provisioner = await import(pathToFileURL(join(scripts, "provision-antigravity-cli.mjs")));
   const home = join(root, "home");
-  const moduleUrl = "file:///consumer/node_modules/@paperclipai/paperclip-runner/dist/cli/provision-antigravity-cli.cjs";
+  const moduleUrl = "file:///consumer/node_modules/@2kfi/paperclip-runner/dist/cli/provision-antigravity-cli.cjs";
   const provision = (options = {}) => provisioner.provisionAntigravityCliRuntime({ platform: "darwin", architecture: "arm64", archivePath, home, moduleUrl, ...options });
   const destination = join(home, ".paperclip/runtimes/antigravity-cli/darwin-arm64", pins["darwin-arm64"]?.closureSha256 ?? "none");
   return { root, home, archivePath, api, provision, destination };

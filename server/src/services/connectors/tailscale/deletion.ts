@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { tailscaleConnections, type Db } from "@paperclipai/db";
+import { tailscaleConnections, type Db } from "@2kfi/db";
 import type { CompanyDeletionParticipant } from "../../../lib/company-deletion.js";
 import { tailscaleNetworks } from "./network.js";
 

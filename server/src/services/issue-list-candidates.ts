@@ -1,5 +1,5 @@
 import type { SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { selectParticipationCandidates } from "./issue-participation-candidates.js";
 import { selectSearchCandidatePage } from "./issue-search-candidates.js";
 import {

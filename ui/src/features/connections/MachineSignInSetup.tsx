@@ -7,7 +7,7 @@ import type {
   MachineSignInSetupResult,
   MachineSignInStatus,
   TestMachineSignIn,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { toolsApi } from "@/api/tools";
 import { describeError } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@paperclipai/shared";
-import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
+import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@2kfi/shared";
+import { isNativeWorkspaceExportRepairCause } from "@2kfi/shared";
 import { isTransientError } from "../api/errors";
 import { useQueryView } from "./QueryView";
 import { accessApi } from "../api/access";

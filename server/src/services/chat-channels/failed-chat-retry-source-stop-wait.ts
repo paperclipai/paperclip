@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { environmentLeases, type Db } from "@paperclipai/db";
+import { environmentLeases, type Db } from "@2kfi/db";
 import { HttpError } from "../../errors.js";
 import { FailedChatRunRetryAuthorizationError } from "../durable-chat-wakeup.js";
 import { readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";

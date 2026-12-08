@@ -17,7 +17,7 @@ waits and assertions are unchanged. Run the complete
 family, including the separate deadline and settlement regressions, with:
 
 ```sh
-pnpm --filter @paperclipai/paperclip-runner exec vitest run runnerd-codex-transport
+pnpm --filter @2kfi/paperclip-runner exec vitest run runnerd-codex-transport
 ```
 
 ## Embedded Postgres template cache
@@ -27,7 +27,7 @@ database for each fixture, use:
 
 ```sh
 node cli/node_modules/tsx/dist/cli.mjs packages/db/src/test-postgres-command.ts
-node cli/node_modules/tsx/dist/cli.mjs packages/db/src/test-postgres-command.ts -- pnpm exec vitest run --project @paperclipai/db
+node cli/node_modules/tsx/dist/cli.mjs packages/db/src/test-postgres-command.ts -- pnpm exec vitest run --project @2kfi/db
 ```
 
 The command starts an embedded server, prepares a migrated database template,
@@ -69,7 +69,7 @@ removal. Large suites can leave many relation files; deleting them must not bloc
 the worker's event loop. The idle-sleep suite uses the existing 90-second fixture
 budget for its final directory cleanup after hundreds of table truncations.
 
-Suites that call `startEmbeddedPostgresTestDatabase` (from `@paperclipai/db`)
+Suites that call `startEmbeddedPostgresTestDatabase` (from `@2kfi/db`)
 without an administrative URL get their own embedded Postgres cluster. The first such suite on a host builds
 one fully migrated cluster and publishes its data directory under
 `$TMPDIR/paperclip-embedded-postgres-templates-<uid>/<key>`. Every later suite
@@ -121,7 +121,7 @@ TypeScript 7 is a native binary, so `NODE_OPTIONS=--max-old-space-size` does not
 limit `tsc`. Its peak memory depends on how much source one process checks and on
 the number of checkers, because each checker keeps its own copy of the types.
 
-`pnpm --filter @paperclipai/server typecheck` does not check one program.
+`pnpm --filter @2kfi/server typecheck` does not check one program.
 `server/scripts/typecheck-layers.mjs` reads the import graph and runs one `tsc`
 process per layer. Each layer reads the earlier layers as declarations:
 
@@ -137,7 +137,7 @@ The generated configs and declarations go in
 `server/node_modules/.cache/paperclip-typecheck`. You do not maintain a layer list.
 `server/tsconfig.json` remains the single program for editors and `pnpm build`.
 The server typecheck builds only the Runner's TypeScript output. Use
-`pnpm --filter @paperclipai/paperclip-runner build` when a local check needs the
+`pnpm --filter @2kfi/paperclip-runner build` when a local check needs the
 Runner binary.
 
 `node server/scripts/typecheck-layers.mjs --layer <name>` checks one layer
@@ -297,8 +297,8 @@ runs leaves no stamp, so the next consumer rebuilds.
 stamp is for this platform, every recorded output is still there at its
 recorded size, and the current digest matches. Anything else (no stamp, a
 changed input, a deleted or truncated output, a stamp from another platform)
-runs `pnpm --filter @paperclipai/paperclip-runner build` exactly as before, so
-a standalone `pnpm --filter @paperclipai/server build` on a fresh checkout
+runs `pnpm --filter @2kfi/paperclip-runner build` exactly as before, so
+a standalone `pnpm --filter @2kfi/server build` on a fresh checkout
 still builds the Runner itself. Inside `pnpm build` the Runner has just been
 built by the same command, and the step skips a 12-16s rebuild. The step
 prints one `paperclip.runner-vendor.timing.v1` line saying which it did.
@@ -337,7 +337,7 @@ Measure native skill preparation through the production service, real PostgreSQL
 and an in-memory OpenTelemetry exporter:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx scripts/benchmark-native-skill-preparation.ts
+pnpm --filter @2kfi/server exec tsx scripts/benchmark-native-skill-preparation.ts
 ```
 
 The default fixture has a 208-file repository of about 10.8 MB. The report includes
@@ -371,7 +371,7 @@ not reuse an application database.
 Measure a fresh checkout with and without the repository object cache:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-repository-object-cache.ts
+pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-repository-object-cache.ts
 ```
 
 This uses a synthetic 32 MiB repository and the real `file://` Git transport.
@@ -383,8 +383,8 @@ measurement.
 Measure cold sandbox staging with a disposable 10,000-file Git repository:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-workspace-staging.ts --baseline-ref=origin/master
-pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-workspace-staging.ts --baseline-ref=origin/master --transfer-delay-ms=3000
+pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-workspace-staging.ts --baseline-ref=origin/master
+pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-workspace-staging.ts --baseline-ref=origin/master --transfer-delay-ms=3000
 ```
 
 The benchmark alternates the baseline and current implementations. Both pack,
@@ -517,7 +517,7 @@ still run in the service.
 Run the synthetic PostgreSQL comparison with a pinned pre-change revision:
 
 ```sh
-PAPERCLIP_LOG_LEVEL=error SIDEBAR_REQUIRE_BYTE_REDUCTION=1 pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-sidebar-badges.ts --baseline-ref=bf3ef12f3a78d0b15a32ad57f7e16520fbf6cd5e
+PAPERCLIP_LOG_LEVEL=error SIDEBAR_REQUIRE_BYTE_REDUCTION=1 pnpm --filter @2kfi/server exec tsx ../scripts/benchmark-sidebar-badges.ts --baseline-ref=bf3ef12f3a78d0b15a32ad57f7e16520fbf6cd5e
 ```
 
 The harness starts disposable embedded PostgreSQL by default. To use an existing

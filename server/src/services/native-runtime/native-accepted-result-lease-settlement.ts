@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, isNotNull, isNull, notInArray, notLike, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, nativeRunFinalizations, type Db } from "@2kfi/db";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";

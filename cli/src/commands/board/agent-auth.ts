@@ -1,7 +1,7 @@
 import pc from "picocolors";
 import type { Command } from "commander";
-import { AGENT_ROLES, type Agent, type AgentRole } from "@paperclipai/shared";
-import { parseDurationMs, PaperclipError } from "@paperclipai/shared/sdk";
+import { AGENT_ROLES, type Agent, type AgentRole } from "@2kfi/shared";
+import { parseDurationMs, PaperclipError } from "@2kfi/shared/sdk";
 import { loginBoardCli, openUrl } from "../../client/board-auth.js";
 import {
   addBoardClientOptions,

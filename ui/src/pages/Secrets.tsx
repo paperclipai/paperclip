@@ -55,8 +55,8 @@ import type {
   SecretStatus,
   UserSecretCoverageSummary,
   UserSecretDefinition,
-} from "@paperclipai/shared";
-import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { hidesCompanySection, secretRuntimeBindingPath } from "@2kfi/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";

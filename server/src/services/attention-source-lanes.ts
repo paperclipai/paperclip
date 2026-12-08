@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agentRuntimeState,
   agents,
@@ -13,8 +13,8 @@ import {
   issueThreadInteractions,
   issues,
   joinRequests,
-} from "@paperclipai/db";
-import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@2kfi/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";

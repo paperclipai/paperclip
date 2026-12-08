@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { LINKEDIN_API_URL } from "@paperclipai/shared";
+import { LINKEDIN_API_URL } from "@2kfi/shared";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
 
 export { LINKEDIN_API_URL };

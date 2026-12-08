@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ConnectionGrant, ToolConnection } from "@paperclipai/shared";
+import type { ConnectionGrant, ToolConnection } from "@2kfi/shared";
 import { dedicatedGitHubIdentityFor } from "./dedicated-github-identity";
 
 const connection = { id: "conn-1", name: "robot", credentialPolicy: "per_agent" } as ToolConnection;

@@ -3,8 +3,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chatConversations, chatDeliveries, chatEndpoints, chatGitHubReviews, chatMessageLinks, createDb,
   heartbeatRuns, issueComments, issues, runIdentityContexts, statusDecisions, toolApplications, toolConnections,
-  type Db } from "@paperclipai/db";
-import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
+  type Db } from "@2kfi/db";
+import { defaultGitHubReviewPolicy } from "@2kfi/shared";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";

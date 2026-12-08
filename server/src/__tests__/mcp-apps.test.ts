@@ -5,9 +5,9 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
-} from "@paperclipai/db";
-import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { MCP_APP_MIME_TYPE, MCP_APPS_EXTENSION_ID } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { renderPaperclipWakePrompt } from "@2kfi/adapter-utils/server-utils";
+import { MCP_APP_MIME_TYPE, MCP_APPS_EXTENSION_ID } from "@2kfi/shared";
 import { errorHandler } from "../middleware/error-handler.js";
 import { mcpAppsRoutes } from "../routes/mcp-apps.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";

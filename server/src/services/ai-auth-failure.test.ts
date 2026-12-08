@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aiConnectionMetadataSchema, aiRoutingHarness, isAiConnectionCompatible } from "@paperclipai/shared";
+import { aiConnectionMetadataSchema, aiRoutingHarness, isAiConnectionCompatible } from "@2kfi/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationFailure } from "./ai-auth-failure.js";
 
 describe("AI authentication failure recovery", () => {

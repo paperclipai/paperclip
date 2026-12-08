@@ -8,7 +8,7 @@ import {
   nativeRunFinalizations,
   statusDecisions,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "../native-runtime/status-arbiter.js";
 import { taskClosedByAgentSql, TEMPORARY_REFUSAL_TRIGGERS } from "../work-intent-outbox.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";

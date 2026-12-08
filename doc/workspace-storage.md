@@ -154,7 +154,7 @@ and saved snapshot formats are unchanged. Reproduce the effect on the server's
 thread with:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx scripts/benchmark-workspace-snapshot-crypto.ts --mib=1024
+pnpm --filter @2kfi/server exec tsx scripts/benchmark-workspace-snapshot-crypto.ts --mib=1024
 ```
 
 The benchmark saves and restores one synthetic archive through the real storage
@@ -229,9 +229,9 @@ Existing local task workspaces require an explicit import. Run from a source
 checkout with the deployment's database, S3, and key configuration loaded:
 
 ```sh
-pnpm --filter @paperclipai/server exec tsx scripts/migrate-remote-workspaces.ts \
+pnpm --filter @2kfi/server exec tsx scripts/migrate-remote-workspaces.ts \
   --company-id <company-uuid> --workspace-id <workspace-uuid> --dry-run
-pnpm --filter @paperclipai/server exec tsx scripts/migrate-remote-workspaces.ts \
+pnpm --filter @2kfi/server exec tsx scripts/migrate-remote-workspaces.ts \
   --company-id <company-uuid> --workspace-id <workspace-uuid> --apply
 ```
 

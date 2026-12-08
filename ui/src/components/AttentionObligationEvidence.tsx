@@ -1,5 +1,5 @@
 import { ArrowUpRight } from "lucide-react";
-import type { AttentionItem } from "@paperclipai/shared";
+import type { AttentionItem } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { attentionEvidenceLabel, attentionEvidenceText } from "@/lib/attention-obligations";
 import { cn } from "@/lib/utils";

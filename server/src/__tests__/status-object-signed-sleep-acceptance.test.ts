@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
-import { applyPendingMigrations, createDb } from '@paperclipai/db';
+import { applyPendingMigrations, createDb } from '@2kfi/db';
 import { resolveExternalTestDatabaseUrl } from './helpers/external-test-database.js';
 import { startMaintenanceServer, withMaintenanceProvider, type MaintenanceRuntimeSecrets } from './helpers/maintenance/server-harness.js';
 import { createMaintenanceS3Boundary } from './helpers/maintenance/s3-boundary.js';

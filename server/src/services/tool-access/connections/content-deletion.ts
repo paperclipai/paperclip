@@ -14,12 +14,12 @@ import {
   toolInvocations,
   toolMcpAppViews,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import type {
   ToolConnectionContentDeletionCounts,
   ToolConnectionContentDeletionReason,
   ToolConnectionStoredContent,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../../run-log-store.js";
 import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";

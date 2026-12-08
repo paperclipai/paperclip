@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { DecisionHistoryEntry } from "@paperclipai/shared";
+import type { DecisionHistoryEntry } from "@2kfi/shared";
 import { decisionModelsApi } from "@/api/decision-models";
 import { Link } from "@/lib/router";
 import { formatDateTime, formatTokens, formatDetailedCents } from "@/lib/utils";

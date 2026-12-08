@@ -1,12 +1,12 @@
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
-import { googleWorkspaceToolTarget } from "@paperclipai/shared";
-import { BROWSER_USE_TOOLS } from "@paperclipai/shared";
-import { isMemoryConnectorId } from "@paperclipai/shared";
-import { readMcpAppToolUi, readMcpIcons, type McpAppToolUi, type McpIcon } from "@paperclipai/shared";
-import { toolConnections } from "@paperclipai/db";
-import type { ToolRiskLevel } from "@paperclipai/shared";
-import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, type GoogleWorkspaceConnectorProfileId } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget } from "@2kfi/shared";
+import { BROWSER_USE_TOOLS } from "@2kfi/shared";
+import { isMemoryConnectorId } from "@2kfi/shared";
+import { readMcpAppToolUi, readMcpIcons, type McpAppToolUi, type McpIcon } from "@2kfi/shared";
+import { toolConnections } from "@2kfi/db";
+import type { ToolRiskLevel } from "@2kfi/shared";
+import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, type GoogleWorkspaceConnectorProfileId } from "@2kfi/shared";
 import { connectorToolPolicy } from "../../connectors/tool-policy.js";
 
 function asRecord(value: unknown): Record<string, unknown> {

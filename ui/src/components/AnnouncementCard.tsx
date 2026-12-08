@@ -1,6 +1,6 @@
 import { useId, useState, type MouseEvent } from "react";
 import { ArrowUpRight, X } from "lucide-react";
-import type { Announcement, AnnouncementAction } from "@paperclipai/shared";
+import type { Announcement, AnnouncementAction } from "@2kfi/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";

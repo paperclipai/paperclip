@@ -5,7 +5,7 @@ import type {
   ResponsibilityStatusReportStatus,
   ResponsibilityStatusReportsOverview,
   ResponsibilityStatusReportSummary,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   areaFixture,
   metricFixture,

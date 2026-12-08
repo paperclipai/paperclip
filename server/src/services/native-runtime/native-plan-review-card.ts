@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { documentRevisions, documents, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { documentRevisions, documents, issueThreadInteractions, issues, type Db } from "@2kfi/db";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { documentService } from "../documents.js";
 import { HttpError } from "../../errors.js";

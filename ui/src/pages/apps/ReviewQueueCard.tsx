@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Check, Loader2, MoreHorizontal, ShieldQuestion, X } from "lucide-react";
-import type { Agent, ToolActionRequestListItem } from "@paperclipai/shared";
-import { googleWorkspaceToolTitle, humanizeConnectionDisplayName } from "@paperclipai/shared";
+import type { Agent, ToolActionRequestListItem } from "@2kfi/shared";
+import { googleWorkspaceToolTitle, humanizeConnectionDisplayName } from "@2kfi/shared";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";

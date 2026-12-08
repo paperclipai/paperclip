@@ -5,8 +5,8 @@ import {
   userSecretDefinitions,
   type Db,
   type toolConnections,
-} from "@paperclipai/db";
-import { aiConnectionMetadataSchema, type AiSignInRemoval } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { aiConnectionMetadataSchema, type AiSignInRemoval } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { findSecretConsumers } from "./connection-secret-consumers.js";
 import { quotaCredentialRecovery } from "./quota-credential-recovery.js";

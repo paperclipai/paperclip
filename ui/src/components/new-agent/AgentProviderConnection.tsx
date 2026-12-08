@@ -2,7 +2,7 @@ import { useLoginAttemptHost } from "../../lib/agent-computer-login";
 import { healthApi } from "@/api/health";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
-import type { AiConnectionBinding, AiConnectionLoginIntent } from "@paperclipai/shared";
+import type { AiConnectionBinding, AiConnectionLoginIntent } from "@2kfi/shared";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Cable, Loader2 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
@@ -31,7 +31,7 @@ import { CredentialModeLink } from "../onboarding/CredentialModeLink";
 import { FooterNav } from "../onboarding/FooterNav";
 import { MAKE_ROOM, CARD_ENTER } from "../onboarding/onboarding-motion";
 import { buildFixedClaudeOAuthBinding } from "../environment-variables-editor/model";
-import type { EnvBinding } from "@paperclipai/shared";
+import type { EnvBinding } from "@2kfi/shared";
 
 export type ProviderConnection = {
   env: Record<string, EnvBinding>;

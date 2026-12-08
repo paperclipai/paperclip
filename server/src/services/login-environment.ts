@@ -1,5 +1,5 @@
-import { agents, environmentLeases, type Db } from "@paperclipai/db";
-import { adapterLoginCommandKey, type PluginLoginTarget } from "@paperclipai/shared";
+import { agents, environmentLeases, type Db } from "@2kfi/db";
+import { adapterLoginCommandKey, type PluginLoginTarget } from "@2kfi/shared";
 import { and, asc, eq, notExists, notInArray, or, sql } from "drizzle-orm";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";

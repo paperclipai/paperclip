@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AdapterEnvironmentTestResult } from "@paperclipai/shared";
+import type { AdapterEnvironmentTestResult } from "@2kfi/shared";
 import { selectOnboardingModel } from "./onboarding-model-selection";
 
 const pass: AdapterEnvironmentTestResult = { adapterType: "paperclip_runner", status: "pass", testedAt: "2099-01-01",

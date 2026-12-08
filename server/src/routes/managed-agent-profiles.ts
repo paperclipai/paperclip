@@ -1,5 +1,5 @@
 import { Router } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 
 import { unprocessable } from "../errors.js";
 import { logActivity } from "../services/activity-log.js";

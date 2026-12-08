@@ -6,7 +6,7 @@ import {
   issues,
   issueThreadInteractions,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   automaticReadRecoveryCleanupCondition,
   directHumanCommentCondition,

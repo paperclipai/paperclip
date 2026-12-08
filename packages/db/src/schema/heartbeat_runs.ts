@@ -1,4 +1,4 @@
-import { WORKSPACE_RESTORE_FAILURE_CODES } from "@paperclipai/shared";
+import { WORKSPACE_RESTORE_FAILURE_CODES } from "@2kfi/shared";
 import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,

@@ -8,7 +8,7 @@ import {
   type SourceTrustMetadata,
   type TrustAuthorizationPolicy,
   type TrustPreset,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 
 export type LowTrustBoundaryTarget =
   | { type: "project"; id: string }

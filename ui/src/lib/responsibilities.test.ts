@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ResponsibilityTaskSummary, ResponsibilityWithRollup } from "@paperclipai/shared";
+import type { ResponsibilityTaskSummary, ResponsibilityWithRollup } from "@2kfi/shared";
 import { ApiError } from "@/api/client";
 import {
   areaDealFlow,

@@ -26,9 +26,9 @@ import {
   userSecretDeclarations,
   userSecretDefinitions,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { and, eq, isNull } from "drizzle-orm";
-import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from "@paperclipai/shared";
+import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from "@2kfi/shared";
 import { toolAccessService } from "../../services/tool-access.js";
 import { toolAccessRoutes } from "../../routes/tool-access.js";
 import { errorHandler } from "../../middleware/index.js";

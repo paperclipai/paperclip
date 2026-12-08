@@ -1,5 +1,5 @@
 import type { RequestHandler } from "express";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { RUNNER_API_CALL_HEADER } from "../services/native-runtime/runner-api-client.js";
 import { persistActivity } from "../services/activity-log.js";
 import { RUNNER_API_COMPLETED_ACTION } from "../services/recovery-effect-receipts.js";

@@ -1,4 +1,4 @@
-import type { ChatProvider } from "@paperclipai/shared";
+import type { ChatProvider } from "@2kfi/shared";
 
 export const RECEIVER_LEASE_KEYS = {
   discord: "discord_gateway_runtime",

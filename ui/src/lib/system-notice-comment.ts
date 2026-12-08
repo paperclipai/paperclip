@@ -2,7 +2,7 @@ import type {
   IssueCommentMetadata,
   IssueCommentMetadataRow,
   IssueCommentPresentation,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import type {
   SystemNoticeMetadataRow,
   SystemNoticeMetadataSection,

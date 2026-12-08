@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
-import { closeRegisteredClients, createDb, executionWorkspaces, inspectMigrations, type Db } from "@paperclipai/db";
+import { closeRegisteredClients, createDb, executionWorkspaces, inspectMigrations, type Db } from "@2kfi/db";
 import { z } from "zod";
 import { readBuildCommit } from "../build-commit.js";
 import { loadCloudBootstrapConfig, loadConfig } from "../config.js";

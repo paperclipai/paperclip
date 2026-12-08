@@ -1,4 +1,4 @@
-import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { FolderListResult, RoutineListItem } from "@2kfi/shared";
 import { filterRoutines, matchesRoutineStatus, type RoutineViewState, type RoutineSortField, type RoutineSortDir } from "./routine-list-view";
 
 function timestampValue(value: Date | string | null | undefined) {

@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import type { AgentSetupProgress, AgentSetupProgressItem } from "@paperclipai/shared";
+import type { AgentSetupProgress, AgentSetupProgressItem } from "@2kfi/shared";
 import { AgentSetupProgressPanel } from "@/components/AgentSetupProgress";
 
 const at = (status: AgentSetupProgress["status"], items: AgentSetupProgressItem[], summary: string | null = null): AgentSetupProgress => ({

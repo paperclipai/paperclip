@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agents, agentWakeupRequests, companies, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, issueRecoveryActions, issueRelations, issues, type Db } from "@2kfi/db";
 import { issueBlockerStalledWakeKey } from "../../services/recovery/blocker-stall-wakeups.js";
 
 export type BlockerStallFixture = Awaited<ReturnType<typeof seedBlockerStall>>;

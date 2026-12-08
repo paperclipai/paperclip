@@ -1,8 +1,8 @@
 import type {
   IssueThreadInteractionCanonicalResolverPolicy,
   IssueThreadInteractionResolverPolicy,
-} from "@paperclipai/shared";
-import { normalizeIssueThreadInteractionResolverPolicy } from "@paperclipai/shared";
+} from "@2kfi/shared";
+import { normalizeIssueThreadInteractionResolverPolicy } from "@2kfi/shared";
 import { HttpError } from "../errors.js";
 import { dashboardConversationReadable, type DashboardConversationFields } from "./responsibility-privacy.js";
 

@@ -1,4 +1,4 @@
-import type { Db, heartbeatRuns } from "@paperclipai/db";
+import type { Db, heartbeatRuns } from "@2kfi/db";
 import { forbidden } from "../../errors.js";
 import {
   createIssueWakePreflightReader,

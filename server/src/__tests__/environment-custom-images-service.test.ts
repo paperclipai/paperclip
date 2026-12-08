@@ -14,9 +14,9 @@ import {
   environmentLeases,
   environments,
   plugins,
-} from "@paperclipai/db";
-import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+} from "@2kfi/db";
+import { JsonRpcCallError } from "@2kfi/plugin-sdk";
+import type { PaperclipPluginManifestV1 } from "@2kfi/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
   environmentCustomImageService,

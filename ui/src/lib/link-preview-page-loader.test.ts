@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { recognizeLinkPreview, type LinkPreviewResult, type LinkPreviewTarget } from "@paperclipai/shared";
+import { recognizeLinkPreview, type LinkPreviewResult, type LinkPreviewTarget } from "@2kfi/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLinkPreviewPageLoader, MAX_PAGE_LINK_PREVIEWS, type LinkPreviewPageEnvironment } from "./link-preview-page-loader";
 import { linkPreviewQueryOptions } from "./link-preview-query";

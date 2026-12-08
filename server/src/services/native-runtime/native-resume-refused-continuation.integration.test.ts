@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
-  issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
-import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+  issues, nativeRunFinalizations, plugins } from "@2kfi/db";
+import type { NativeExecutionInputV1 } from "@2kfi/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { executeEnvironmentTask } from "../environment-task-runtime.js";

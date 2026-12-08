@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { ResponsibilityMetricDirection, ResponsibilityMetricKind } from "@paperclipai/shared";
+import type { ResponsibilityMetricDirection, ResponsibilityMetricKind } from "@2kfi/shared";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";

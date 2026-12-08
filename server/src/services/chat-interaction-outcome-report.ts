@@ -1,5 +1,5 @@
 import { and, asc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, issueComments, issueThreadInteractions, issues, type Db } from "@2kfi/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 
 /** Run event: the conversation agent read a declined tool action after the person declined it. */

@@ -1,5 +1,5 @@
 import { getTableColumns, sql } from "drizzle-orm";
-import { heartbeatRunEvents } from "@paperclipai/db";
+import { heartbeatRunEvents } from "@2kfi/db";
 
 function planWriteCondition(runId: string) {
   return sql`(${heartbeatRunEvents.eventType} = 'item.completed'

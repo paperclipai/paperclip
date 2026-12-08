@@ -1,5 +1,5 @@
 import { resolveLoginCommandKey } from "./login-command.js";
-import type { Environment } from "@paperclipai/shared";
+import type { Environment } from "@2kfi/shared";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 
 /**

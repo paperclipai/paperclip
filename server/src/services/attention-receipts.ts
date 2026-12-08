@@ -10,7 +10,7 @@ import {
   issues,
   issueThreadInteractions,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   ATTENTION_RECEIPT_DAYS,
   ATTENTION_RECEIPT_OUTCOMES,
@@ -21,7 +21,7 @@ import {
   type AttentionReceiptOutcome,
   type AttentionSourceKind,
   type BudgetScopeType,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";

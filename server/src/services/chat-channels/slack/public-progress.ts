@@ -1,9 +1,9 @@
 import type { DbOrTransaction } from "../runtime-types.js";
 import { hasChatRunOwnedProviderInteraction } from "../../chat-interaction-arbitration.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
-import type { SafeChatPublicationPayload } from "@paperclipai/shared";
+import type { SafeChatPublicationPayload } from "@2kfi/shared";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { chatMessageLinks, chatPublications, fastResponseRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { chatMessageLinks, chatPublications, fastResponseRequests, heartbeatRuns, issueComments, type Db } from "@2kfi/db";
 
 export async function slackPublicProgressReceiptToReplace(
   db: Db,

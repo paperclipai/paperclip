@@ -1,7 +1,7 @@
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 import { DELETED_TEXT } from "../tool-access/connections/content-cleaning.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
-import { plugins } from "@paperclipai/db";
+import { plugins } from "@2kfi/db";
 import { readTaskPanelActivations } from "../plugin-task-panels.js";
 import { startServerMetrics, stopServerMetrics } from "../server-metrics.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -10,8 +10,8 @@ import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { renderPaperclipWakePrompt } from "@2kfi/adapter-utils/server-utils";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@2kfi/shared";
 import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
 import {
   activityLog,
@@ -36,7 +36,7 @@ import {
   statusDecisionEffects,
   statusDecisions,
   workAssessments,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   executeNativeSession,
   parseNativeExecutionInput,

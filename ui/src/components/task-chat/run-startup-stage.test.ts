@@ -2,7 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { RUN_STARTUP_STAGES } from "@paperclipai/shared";
+import { RUN_STARTUP_STAGES } from "@2kfi/shared";
 import {
   RUN_STARTUP_STAGE_LABELS,
   runStartupStageLabel,

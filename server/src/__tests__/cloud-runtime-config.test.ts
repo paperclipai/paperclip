@@ -5,9 +5,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, closeRegisteredClients, createDb, instanceSettings, type Db } from "@paperclipai/db";
+import { applyPendingMigrations, closeRegisteredClients, createDb, instanceSettings, type Db } from "@2kfi/db";
 import { eq } from "drizzle-orm";
-import { paperclipConfigSchema } from "@paperclipai/shared";
+import { paperclipConfigSchema } from "@2kfi/shared";
 import { loadCloudBootstrapConfig, loadConfig } from "../config.js";
 import { readConfigFile } from "../config-file.js";
 import {

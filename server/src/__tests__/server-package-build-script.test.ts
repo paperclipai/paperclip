@@ -72,9 +72,9 @@ describe("server package build script", () => {
     };
 
     expect(
-      packageJson.dependencies?.["@paperclipai/paperclip-runner"],
+      packageJson.dependencies?.["@2kfi/paperclip-runner"],
     ).toBeUndefined();
-    expect(packageJson.devDependencies?.["@paperclipai/paperclip-runner"]).toBe(
+    expect(packageJson.devDependencies?.["@2kfi/paperclip-runner"]).toBe(
       "workspace:*",
     );
     // prepare-runner-vendor.mjs reuses a Runner build whose recorded inputs
@@ -85,7 +85,7 @@ describe("server package build script", () => {
       "node scripts/prepare-runner-vendor.mjs",
     );
     expect(RUNNER_VENDOR_BUILD_COMMAND).toBe(
-      "pnpm --filter @paperclipai/paperclip-runner build",
+      "pnpm --filter @2kfi/paperclip-runner build",
     );
     expect(packageJson.scripts?.build.startsWith("pnpm run prepare:runner-vendor && ")).toBe(true);
     expect(packageJson.scripts?.build).toContain(
@@ -181,7 +181,7 @@ describe("server package build script", () => {
       step.args.includes("tsconfig.surfaces.json") && step.args.some((arg) => arg.endsWith("/tsc")),
     );
     const evalKernelBuilds = indexedSteps.filter(({ step }) =>
-      step.args.includes("@paperclipai/paperclip-eval-kernel") && step.args.includes("build"),
+      step.args.includes("@2kfi/paperclip-eval-kernel") && step.args.includes("build"),
     );
     const nestedBuildTs = indexedSteps.filter(({ step }) =>
       step.args.some((arg) => arg === "build:typescript" || (runner.scripts[arg] ?? "").includes("build:typescript")),
@@ -222,7 +222,7 @@ describe("server package build script", () => {
       '"../../../../packages/paperclip-runner/src/index.ts"',
     );
     expect(shim).not.toContain(
-      'export * from "@paperclipai/paperclip-runner"',
+      'export * from "@2kfi/paperclip-runner"',
     );
   });
 
@@ -234,7 +234,7 @@ describe("server package build script", () => {
       const consumer = readFileSync(consumerPath, "utf8");
 
       expect(consumer).toContain('vendor/paperclip-runner/index.js"');
-      expect(consumer).not.toContain('from "@paperclipai/paperclip-runner"');
+      expect(consumer).not.toContain('from "@2kfi/paperclip-runner"');
     }
   });
 });

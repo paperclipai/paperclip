@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { and, eq, exists, or } from "drizzle-orm";
-import { caseDocuments, caseIssueLinks, documents, issues, type Db } from "@paperclipai/db";
-import { isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { caseDocuments, caseIssueLinks, documents, issues, type Db } from "@2kfi/db";
+import { isSystemIssueDocumentKey, issueDocumentKeySchema } from "@2kfi/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { documentService } from "./documents.js";

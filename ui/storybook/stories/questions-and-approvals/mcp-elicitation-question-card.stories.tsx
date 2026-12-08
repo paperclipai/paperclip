@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
-import type { IssueThreadInteraction } from "@paperclipai/shared";
+import type { IssueThreadInteraction } from "@2kfi/shared";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
 import { issueThreadInteractionFixtureMeta } from "@/fixtures/issueThreadInteractionFixtures";
 import {

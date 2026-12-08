@@ -171,11 +171,11 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
       - name: Build existing TypeScript and native Runner outputs
         run: |
-          pnpm --filter @paperclipai/paperclip-runner build:typescript
+          pnpm --filter @2kfi/paperclip-runner build:typescript
       - name: Exercise the real workflow and pinned source host contract before model access
         run: node --import ./cli/node_modules/tsx/dist/loader.mjs .testops-trusted/tests/runner-e2e/chat-completion-testops-host-control.mjs
       - name: Build native Runner outputs
-        run: pnpm --filter @paperclipai/paperclip-runner build:runner-binaries
+        run: pnpm --filter @2kfi/paperclip-runner build:runner-binaries
       - name: Package the resolved lock and exact source outputs
         env:
           TARGET_SHA: ${{ needs.authorize.outputs.target_sha }}

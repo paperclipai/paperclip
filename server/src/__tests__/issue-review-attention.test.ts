@@ -19,12 +19,12 @@ import {
   toolApplications,
   toolConnections,
   toolInvocations,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue } from "@2kfi/shared";
 import {
   createAttentionReadTiming,
   type AttentionReviewLivenessSubPhase,

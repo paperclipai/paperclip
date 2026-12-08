@@ -1,5 +1,5 @@
-import { companySecrets, routineRevisions, routineRuns, routines, type Db } from "@paperclipai/db";
-import { envBindingSecretRefSchema, type RoutineRevisionSnapshotV1 } from "@paperclipai/shared";
+import { companySecrets, routineRevisions, routineRuns, routines, type Db } from "@2kfi/db";
+import { envBindingSecretRefSchema, type RoutineRevisionSnapshotV1 } from "@2kfi/shared";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 
 export function mergeExecutionEnv<T>(scopes: {

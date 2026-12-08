@@ -1,4 +1,4 @@
-import { readProviderFailure } from "@paperclipai/shared";
+import { readProviderFailure } from "@2kfi/shared";
 
 /** An exhausted account with no reported reset needs an account/billing repair. */
 export function isProviderQuotaActionRequired(run: { resultJson?: unknown } | null | undefined, observedAt = new Date()): boolean {

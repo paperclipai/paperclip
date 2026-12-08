@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   authUsers,
@@ -11,7 +11,7 @@ import {
   responsibilityLinks,
   responsibilityStatusReports,
   routines,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
@@ -30,7 +30,7 @@ import {
   responsibilityTargetLabel,
   type ResponsibilityBarMetric,
   type ResponsibilityStatusReportStatus,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { activeResponsibilitiesForTask, loadResponsibilityReporters } from "./responsibility-status-reporter.js";
 import { issueReadSqlCondition, projectReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 

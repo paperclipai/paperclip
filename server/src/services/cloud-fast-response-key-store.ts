@@ -1,4 +1,4 @@
-import { FAST_RESPONSE_DEFAULT_MODEL, type AiConnectionMetadata } from "@paperclipai/shared";
+import { FAST_RESPONSE_DEFAULT_MODEL, type AiConnectionMetadata } from "@2kfi/shared";
 import { logger } from "../middleware/logger.js";
 import {
   getCloudStackContext,

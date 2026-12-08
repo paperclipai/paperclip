@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, toolActionRequests, toolInvocations } from "@paperclipai/db";
+import { heartbeatRuns, toolActionRequests, toolInvocations } from "@2kfi/db";
 import { STALE_EXECUTION_MS } from "../../tool-review-interruption.js";
 
 const SETTLED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];

@@ -1,4 +1,4 @@
-import type { Agent, Issue, IssueWorkMode } from "@paperclipai/shared";
+import type { Agent, Issue, IssueWorkMode } from "@2kfi/shared";
 
 export function isAgentChatDraftId(id: string | null | undefined): boolean {
   return Boolean(id && id.startsWith("chat:"));

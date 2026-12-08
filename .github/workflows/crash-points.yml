@@ -153,8 +153,8 @@ jobs:
       - name: Build native runner
         run: |
           set -euo pipefail
-          pnpm --filter @paperclipai/paperclip-runner build:typescript
-          pnpm --filter @paperclipai/paperclip-runner build:runner-binaries
+          pnpm --filter @2kfi/paperclip-runner build:typescript
+          pnpm --filter @2kfi/paperclip-runner build:runner-binaries
 
       - name: List selected crash points
         env:

@@ -7,7 +7,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
-import { applyPendingMigrations, createDb } from '@paperclipai/db';
+import { applyPendingMigrations, createDb } from '@2kfi/db';
 import { resolveExternalTestDatabaseUrl } from './helpers/external-test-database.js';
 import { githubFixture } from './helpers/github-skills.js';
 import { startMaintenanceServer, withMaintenanceProvider } from './helpers/maintenance/server-harness.js';

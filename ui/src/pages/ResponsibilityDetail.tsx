@@ -4,7 +4,7 @@ import type {
   LinkResponsibility,
   ResponsibilityDetail as ResponsibilityDetailData,
   UpdateResponsibility,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { PageSkeleton } from "@/components/PageSkeleton";

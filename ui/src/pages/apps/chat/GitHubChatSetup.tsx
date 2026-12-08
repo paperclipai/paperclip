@@ -6,7 +6,7 @@ import { ExternalLink, Loader2 } from "lucide-react";
 import {
   safeGitHubAppInstallUrl,
   type GitHubAppWizardState,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { agentsApi } from "@/api/agents";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { githubChatApi } from "@/api/githubChat";

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import { livenessRoutes } from "../routes/liveness.js";
 import { readinessRoutes } from "../routes/ready.js";
 import { healthRoutes } from "../routes/health.js";

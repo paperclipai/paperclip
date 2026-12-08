@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ConnectionMethodDef } from "@paperclipai/shared";
+import type { ConnectionMethodDef } from "@2kfi/shared";
 import { pluginHost, pluginSignIn } from "./PluginPageSections";
 
 const method = (auth: ConnectionMethodDef["auth"], serverUrl?: string) =>

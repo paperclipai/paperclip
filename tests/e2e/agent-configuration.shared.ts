@@ -1,6 +1,6 @@
 import { expect, test as base, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
 import { parse, stringify } from "yaml";
-import type { AgentConfigurationInput } from "@paperclipai/shared";
+import type { AgentConfigurationInput } from "@2kfi/shared";
 import { startReviewProvider } from "../fixtures/connection-review-provider";
 
 export { expect };

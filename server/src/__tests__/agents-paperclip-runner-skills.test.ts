@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils/paperclip-runner-permissions";
+import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@2kfi/adapter-utils/paperclip-runner-permissions";
 import {
   normalizePaperclipOperationalSkillPreference,
   normalizePaperclipRunnerAdapterConfig,
   PAPERCLIP_OPERATIONAL_SKILL_KEY,
   resolveLegacyPaperclipDesiredSkillNames,
-} from "@paperclipai/adapter-utils/server-utils";
+} from "@2kfi/adapter-utils/server-utils";
 
 const legacyConfig = {
   paperclipSkillSync: {

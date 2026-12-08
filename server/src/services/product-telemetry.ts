@@ -1,12 +1,12 @@
 import { and, eq, ne, notInArray, sql } from "drizzle-orm";
-import { afterTransactionCommit, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, issueComments, issues, issueThreadInteractions, type Db } from "@2kfi/db";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   type AgentChatSurface,
   type IssueUnblockDescriptor,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import {
   trackArtifactCreated,
   trackInteractionCreated,
@@ -17,7 +17,7 @@ import {
   trackTaskCompleted,
   trackTaskCreated,
   type TelemetryClient,
-} from "@paperclipai/shared/telemetry";
+} from "@2kfi/shared/telemetry";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";

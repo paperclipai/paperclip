@@ -1,11 +1,11 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import type { Db } from "@2kfi/db";
 import {
   agents,
   channelAccessMembers,
   channels,
   companyMemberships,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import {
   channelMemberInputSchema,
   channelQueueConfigSchema,
@@ -14,7 +14,7 @@ import {
   type ChannelMemberView,
   type ChannelQueueConfig,
   type ChannelView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {

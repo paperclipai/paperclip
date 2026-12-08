@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, type Db } from "@2kfi/db";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { finishedLegacyControllerOwnerStamp, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";

@@ -1,4 +1,4 @@
-import { slackSearchConfigSchema } from "@paperclipai/shared";
+import { slackSearchConfigSchema } from "@2kfi/shared";
 import { SLACK_NATIVE_SEARCH_LIMITATION } from "./slack-native-search.js";
 import { syncConnectionCredentialBindings } from "../connection-credential-bindings.js";
 import { randomBytes } from "node:crypto";
@@ -12,7 +12,7 @@ import {
   toolConnections,
   toolOauthStates,
   type Db,
-} from "@paperclipai/db";
+} from "@2kfi/db";
 import { z } from "zod";
 import {
   badRequest,

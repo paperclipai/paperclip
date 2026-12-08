@@ -13,7 +13,7 @@ import {
   type ResponsibilityMetricDisplay,
   type ResponsibilityMetricSet,
   type ResponsibilityMetricView,
-} from "@paperclipai/shared";
+} from "@2kfi/shared";
 import { Loader2, MessageSquare, MoreHorizontal, X } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";

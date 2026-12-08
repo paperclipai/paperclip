@@ -10,7 +10,7 @@ import sharp from "sharp";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, assets, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, chatPublications, heartbeatRunEvents, heartbeatRuns, issueComments, issueAttachments, issues, nativeRunFinalizations, environmentLeases } from "@paperclipai/db";
+import { agentWakeupRequests, assets, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, chatPublications, heartbeatRunEvents, heartbeatRuns, issueComments, issueAttachments, issues, nativeRunFinalizations, environmentLeases } from "@2kfi/db";
 import type { Attachment } from "chat";
 import { createChatSdkEndpointRuntime } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.

@@ -1,5 +1,5 @@
-import { resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
-import type { Environment } from "@paperclipai/shared";
+import { resolvePaperclipRunnerIdleTimeoutMs } from "@2kfi/adapter-utils";
+import type { Environment } from "@2kfi/shared";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runtime/native-runner-recovery-contract.js";
 import {
   defaultsRemoteSandboxRunToWarm, requiresPerTurnNativeSessionForConfig, resolveWarmProviderSelection,

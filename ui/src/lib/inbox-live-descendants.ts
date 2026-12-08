@@ -1,4 +1,4 @@
-import type { Issue, IssueBlockerAttention } from "@paperclipai/shared";
+import type { Issue, IssueBlockerAttention } from "@2kfi/shared";
 
 /** The "n live below" chip: descendants whose run started (server count, else live count). */
 export function resolveIssueRunningDescendantCount(

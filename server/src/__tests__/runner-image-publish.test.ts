@@ -354,7 +354,7 @@ describe("lockfile state", () => {
     expect(calls[0].command).toBe("pnpm");
     expect(calls[0].options.cwd).toBe(directory);
     expect(calls[0].args).toEqual(["install", "--frozen-lockfile", "--lockfile-only", "--offline", "--ignore-scripts",
-      "--filter", "@paperclipai/paperclip-runner..."]);
+      "--filter", "@2kfi/paperclip-runner..."]);
   });
 
   it.each([
