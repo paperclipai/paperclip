@@ -1697,6 +1697,7 @@ export function ConfigurationTab({
   const canCreateAgents = Boolean(agent.permissions?.canCreateAgents);
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
+  const canInstallPlugins = Boolean(agent.access?.canInstallPlugins);
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
   const taskAssignHint =
@@ -1816,6 +1817,26 @@ export function ConfigurationTab({
                 })
               }
               disabled={updatePermissions.isPending || taskAssignLocked}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div>Can install plugins</div>
+              <p className="text-xs text-muted-foreground">
+                Lets this agent install plugins for the whole instance. Plugins run code on the server. Off unless you turn it on here.
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={canInstallPlugins}
+              onCheckedChange={() =>
+                updatePermissions.mutate({
+                  canCreateAgents,
+                  canCreateSkills,
+                  canAssignTasks,
+                  canInstallPlugins: !canInstallPlugins,
+                })
+              }
+              disabled={updatePermissions.isPending}
             />
           </div>
         </div>

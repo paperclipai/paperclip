@@ -1607,6 +1607,9 @@ describe("sandbox callback bridge", () => {
     { method: "GET", path: "/api/heartbeat-runs/run-1/provider-trace" },
     { method: "GET", path: "/api/companies/co-1/provider-traces" },
     { method: "GET", path: "/api/companies/co-1/execution-workspaces" },
+    { method: "POST", path: "/api/plugins/plugin-1/upgrade" },
+    { method: "DELETE", path: "/api/plugins/plugin-1" },
+    { method: "POST", path: "/api/plugins/install/extra" },
   ])("keeps execution control and unrelated reads denied: $method $path", (request) => {
     expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request))
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
@@ -1623,6 +1626,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
       { method: "PATCH", path: "/api/agents/agent-1/instructions-path" },
+      { method: "POST", path: "/api/plugins/install" },
       { method: "GET", path: "/api/companies/co-1" },
       { method: "GET", path: "/api/companies/co-1/dashboard" },
       { method: "GET", path: "/api/companies/co-1/agents" },
