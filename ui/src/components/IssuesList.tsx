@@ -507,6 +507,12 @@ interface IssuesListProps {
    */
   parentIssueIdForCostSummary?: string;
   enableAgentCreatedVisibilityFilter?: boolean;
+  /**
+   * The caller already scoped the list by creator ("Created by me"), so the
+   * saved "Show agent-created tasks" toggle does not apply: every row shows
+   * and the toggle is hidden. The saved setting is left untouched.
+   */
+  agentCreatedTasksAlwaysShown?: boolean;
   hasMoreIssues?: boolean;
   isLoadingMoreIssues?: boolean;
   mutedIssueIds?: Set<string>;
@@ -762,6 +768,7 @@ function StreamlinedIssuesList({
   showProgressSummary = false,
   parentIssueIdForCostSummary,
   enableAgentCreatedVisibilityFilter = false,
+  agentCreatedTasksAlwaysShown = false,
   hasMoreIssues = false,
   isLoadingMoreIssues = false,
   mutedIssueIds,
@@ -850,12 +857,18 @@ function StreamlinedIssuesList({
     ),
   );
   // The Tasks URL owns this filter; other collections keep their saved state.
-  const viewState = useMemo(() => ({
+  const persistableViewState = useMemo(() => ({
     ...savedViewState,
     ...sort,
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
     ...updatedFilter,
   }), [savedViewState, sort, routineTasksOnly, updatedFilter]);
+  // The forced toggle is display-only: column saves use `persistableViewState`
+  // and `updateView` drops the key, so other views keep the user's setting.
+  const viewState = useMemo(() => (agentCreatedTasksAlwaysShown
+    ? { ...persistableViewState, showAgentCreatedTasks: true }
+    : persistableViewState), [persistableViewState, agentCreatedTasksAlwaysShown]);
+  const agentCreatedToggleEnabled = enableAgentCreatedVisibilityFilter && !agentCreatedTasksAlwaysShown;
   const updatedBefore = issueUpdatedServerBefore(viewState);
   useEffect(() => {
     onUpdatedBeforeChange?.(updatedBefore);
@@ -931,6 +944,7 @@ function StreamlinedIssuesList({
     }
     setViewState((prev) => {
       const next = { ...prev, ...sort, ...patch };
+      if (agentCreatedTasksAlwaysShown) next.showAgentCreatedTasks = prev.showAgentCreatedTasks;
       saveTaskCollectionPreferences(preferenceLocation, {
         viewState: next,
         columns: visibleIssueColumns,
@@ -943,6 +957,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
+    agentCreatedTasksAlwaysShown,
     onRoutineTasksOnlyChange,
     onSortChange,
     onUpdatedFilterChange,
@@ -1362,7 +1377,7 @@ function StreamlinedIssuesList({
     enabled: !!selectedCompanyId,
   });
 
-  const activeFilterCount = countActiveIssueFilters(viewState, enableAgentCreatedVisibilityFilter);
+  const activeFilterCount = countActiveIssueFilters(viewState, agentCreatedToggleEnabled);
   const boardHighVolume = viewState.viewMode === "board" && filtered.length > KANBAN_BOARD_HIGH_VOLUME_THRESHOLD;
   const boardCompactCards =
     viewState.boardCardDensity === "compact"
@@ -1853,7 +1868,7 @@ function StreamlinedIssuesList({
     const normalized = normalizeInboxIssueColumns(next);
     setVisibleIssueColumns(normalized);
     saveTaskCollectionPreferences(preferenceLocation, {
-      viewState,
+      viewState: persistableViewState,
       columns: normalized,
     });
   }, [
@@ -1861,7 +1876,7 @@ function StreamlinedIssuesList({
     preferenceLocation.collectionKey,
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
-    viewState,
+    persistableViewState,
   ]);
 
   const toggleIssueColumn = useCallback((column: InboxIssueColumn, enabled: boolean) => {
@@ -2057,7 +2072,7 @@ function StreamlinedIssuesList({
             labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
             currentUserId={currentUserId}
             enableExternalObjectFilters={externalObjectsEnabled}
-            enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
+            enableAgentCreatedVisibilityFilter={agentCreatedToggleEnabled}
             iconOnly
             presentation={rowPresentation === "task" ? "streamlined" : "legacy"}
           />

@@ -9,6 +9,7 @@ import {
   taskView,
   taskViewForInboxTab,
   taskViewPath,
+  withTaskViewDefaults,
 } from "./task-views";
 
 describe("task views registry (PAP-670)", () => {
@@ -67,6 +68,23 @@ describe("task views registry (PAP-670)", () => {
 
   it("addresses views on the Tasks route", () => {
     expect(taskViewPath("everything")).toBe("/issues?view=everything");
+  });
+
+  it("Created by me is a My-work view on the task list: every status, the user's own tasks, newest first", () => {
+    const view = taskView("created");
+    expect(TASK_VIEW_GROUPS[0]!.views.map((entry) => entry.key)).toContain("created");
+    expect(view).toMatchObject({ surface: "issues", statuses: [], createdByMe: true });
+    expect(view.inboxTab).toBeUndefined();
+    expect(taskViewPath("created")).toBe("/issues?view=created&sortField=created&sortDir=desc");
+    expect(resolveInitialTaskView("created", true, "mine")).toBe("created");
+    expect(TASK_VIEW_KEYS.filter((key) => taskView(key).createdByMe)).toEqual(["created"]);
+  });
+
+  it("a restored or bookmarked view gets its default sort unless the URL already has one", () => {
+    expect(withTaskViewDefaults(new URLSearchParams(""), "created").toString()).toBe("view=created&sortField=created&sortDir=desc");
+    expect(withTaskViewDefaults(new URLSearchParams("view=created&sortField=updated&sortDir=asc&q=x"), "created").toString())
+      .toBe("view=created&sortField=updated&sortDir=asc&q=x");
+    expect(withTaskViewDefaults(new URLSearchParams("q=x"), "all").toString()).toBe("q=x&view=all");
   });
 });
 

@@ -1951,6 +1951,8 @@ export interface IssueFilters {
   parentIds?: string[];
   oneChildPerParent?: boolean;
   assigneeUserId?: string;
+  /** Issues whose `createdByUserId` is this user, in every status and archive state. */
+  createdByUserId?: string;
   touchedByUserId?: string;
   /**
    * `participation` ranks touched issues from the indexed participation
@@ -6405,6 +6407,8 @@ async function blockedInboxIssueConditions(
     );
   if (filters?.assigneeUserId)
     conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
+  if (filters?.createdByUserId)
+    conditions.push(eq(issues.createdByUserId, filters.createdByUserId));
   if (touchedByUserId)
     conditions.push(touchedByUserCondition(companyId, touchedByUserId));
   if (inboxArchivedByUserId)
@@ -8416,6 +8420,9 @@ export function issueService(db: Db) {
       if (filters?.assigneeUserId) {
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
       }
+      if (filters?.createdByUserId) {
+        conditions.push(eq(issues.createdByUserId, filters.createdByUserId));
+      }
       if (touchedByUserId && !participationCandidates) {
         conditions.push(touchedByUserCondition(companyId, touchedByUserId));
       }
@@ -8811,6 +8818,8 @@ export function issueService(db: Db) {
       }
       if (filters?.assigneeUserId)
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
+      if (filters?.createdByUserId)
+        conditions.push(eq(issues.createdByUserId, filters.createdByUserId));
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
       if (filters?.workspaceId) {

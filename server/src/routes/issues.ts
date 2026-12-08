@@ -9150,6 +9150,8 @@ export function issueRoutes(
     }
     const assigneeUserFilterRaw = req.query.assigneeUserId as
       string | undefined;
+    const createdByUserFilterRaw = req.query.createdByUserId as
+      string | undefined;
     const touchedByUserFilterRaw = req.query.touchedByUserId as
       string | undefined;
     const inboxArchivedByUserFilterRaw = req.query.inboxArchivedByUserId as
@@ -9169,6 +9171,10 @@ export function issueRoutes(
       assigneeUserFilterRaw === "me" && req.actor.type === "board"
         ? req.actor.userId
         : assigneeUserFilterRaw;
+    const createdByUserId =
+      createdByUserFilterRaw === "me" && req.actor.type === "board"
+        ? req.actor.userId
+        : createdByUserFilterRaw;
     const touchedByUserId =
       touchedByUserFilterRaw === "me" && req.actor.type === "board"
         ? req.actor.userId
@@ -9264,6 +9270,15 @@ export function issueRoutes(
       res
         .status(403)
         .json({ error: "assigneeUserId=me requires board authentication" });
+      return;
+    }
+    if (
+      createdByUserFilterRaw === "me" &&
+      (!createdByUserId || req.actor.type !== "board")
+    ) {
+      res
+        .status(403)
+        .json({ error: "createdByUserId=me requires board authentication" });
       return;
     }
     if (
@@ -9433,6 +9448,7 @@ export function issueRoutes(
       assigneeAgentId,
       participantAgentId: uuidFilters.participantAgentId,
       assigneeUserId,
+      createdByUserId,
       touchedByUserId,
       inboxArchivedByUserId,
       inboxArchive: inboxArchive && req.actor.type === "board" && req.actor.userId
