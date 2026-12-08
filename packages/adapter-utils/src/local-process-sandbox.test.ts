@@ -571,7 +571,7 @@ function request(url) {
         },
       );
       expect(result.timedOut).toBe(false);
-      expect(result.exitCode).not.toBe(0);
+      expect(result.exitCode, result.stderr).toBe(143);
     },
   );
 
@@ -580,12 +580,16 @@ function request(url) {
     async () => {
       const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-linger-"));
       cleanup.push(workspace);
-      const holder = "require('node:net').connect(Number(new URL(process.env.HTTP_PROXY).port), '127.0.0.1'); setInterval(() => {}, 1000);";
+      const holder = [
+        "const port = Number(new URL(process.env.HTTP_PROXY).port);",
+        "require('node:net').connect(port, '127.0.0.1', () => process.stdout.write('connected'));",
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
       const script = [
         "const { spawn } = require('node:child_process');",
-        `const holder = spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { detached: true, stdio: 'ignore' });`,
+        `const holder = spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });`,
         "holder.unref();",
-        "setTimeout(() => process.exit(3), 500);",
+        "holder.stdout.once('data', () => process.exit(3));",
       ].join("\n");
       const result = await runChildProcess("network-bridge-linger", process.execPath, ["-e", script], {
         cwd: workspace,
