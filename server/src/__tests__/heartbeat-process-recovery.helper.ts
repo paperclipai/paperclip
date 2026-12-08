@@ -4086,9 +4086,14 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           controllerBootId: oldBootId, controllerProcess: { ...oldServer, hostHash: input.controllerContainer ?? oldContainer },
           leaseExpiredSeconds: input.leaseExpiredSeconds });
         await db.update(heartbeatRuns).set({ processPid: 4242, processGroupId: 4242,
-          processHostHash: input.childContainer ?? oldContainer, processStartedAt: minutesAgo(30) })
+          processHostHash: input.childContainer ?? oldContainer, processStartedAt: minutesAgo(30),
+          runnerProfileJson: { adapterDispatch: { adapterType: input.adapterType ?? "codex_local" } } })
           .where(eq(heartbeatRuns.id, fixture.runId));
         return fixture;
+      }
+
+      async function switchAgentAdapter(agentId: string, adapterType: string) {
+        await db.update(agents).set({ adapterType }).where(eq(agents.id, agentId));
       }
 
       async function reapAndRead(runId: string) {
@@ -4176,6 +4181,37 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       it("keeps a process adapter run detached, because its command may run the agent elsewhere", async () => {
         vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
         const fixture = await seedChildInReplacedContainer({ adapterType: "process" });
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+      });
+
+      it("releases a session-based run after the agent switched to the process adapter", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer();
+        await switchAgentAdapter(fixture.agentId, "process");
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "failed", errorCode: "process_lost" });
+      });
+
+      it("keeps a process adapter run detached after the agent switched to a session-based adapter", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer({ adapterType: "process" });
+        await switchAgentAdapter(fixture.agentId, "codex_local");
+
+        const run = await reapAndRead(fixture.runId);
+
+        expect(run).toMatchObject({ status: "running", errorCode: "process_detached" });
+      });
+
+      it("keeps a run detached when nothing records the adapter that launched it", async () => {
+        vi.stubEnv("PAPERCLIP_AGENT_PROCESSES_END_WITH_CONTAINER", "true");
+        const fixture = await seedChildInReplacedContainer();
+        await db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, fixture.runId));
+        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, fixture.runId));
 
         const run = await reapAndRead(fixture.runId);
 
