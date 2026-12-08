@@ -1284,6 +1284,7 @@ export const PERMISSION_KEYS = [
   "tasks:retry",
   "joins:approve",
   "teams:create",
+  "plugins:install",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 

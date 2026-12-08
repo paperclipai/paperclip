@@ -19,9 +19,11 @@ This document describes the server defaults for an ordinary, standard trust agen
 
 ## Not granted by default
 
-These permission keys have no blanket grant for new standard agents: `agents:create` (the flag above is separate), `environments:manage`, `tools:admin`, `users:invite`, `users:manage_permissions`, `tasks:retry`, and `joins:approve`. Existing agents keep their current permissions. The defaults above apply when a new standard agent is created or a pending new hire is activated. Some actions have separate bounded paths; the absence of a grant row does not describe every route decision.
+These permission keys have no blanket grant for new standard agents: `agents:create` (the flag above is separate), `environments:manage`, `tools:admin`, `users:invite`, `users:manage_permissions`, `tasks:retry`, `joins:approve`, and `plugins:install`. Existing agents keep their current permissions. The defaults above apply when a new standard agent is created or a pending new hire is activated. Some actions have separate bounded paths; the absence of a grant row does not describe every route decision.
 
 `tasks:retry` lets one agent press a task's Retry (`POST /api/issues/{id}/retry`) for the board user who granted it. Only a grant saved by a board user without a scope counts. The agent's own key scope, trust boundary and company policy still apply. The Retry runs with that person's authority and gates, so the agent can press it only where the person could. Chat tasks stay with their conversation owner. Each agent can request at most 3 Retries per task in a rolling day, and each request is logged as `issue.retry_requested_by_agent` with the agent and the granting user.
+
+`plugins:install` lets one agent install a plugin (`POST /api/plugins/install`), also through the sandbox callback bridge. Plugins run code on the server for the whole instance, so only an instance admin can turn it on or off for an agent, with the "Can install plugins" control on the agent page. No agent can change it, and the CEO role does not include it. The grant counts only while the user who saved it is an instance admin, so a grant that arrives through an invite, a company import or a plugin does not open the route. Upgrade, delete, enable, disable and plugin configuration stay with instance admins.
 
 The new direct grants do not grant company administration, user permission management, blanket tool administration, or cross-company access. The responsible user's permissions, route checks, and the normal approval gates still apply.
 
