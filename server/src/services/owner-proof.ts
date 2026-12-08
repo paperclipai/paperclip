@@ -138,6 +138,7 @@ export type ProcessProbe = {
   bootId: string;
   host: string;
   processSpace: string;
+  platform?: NodeJS.Platform;
   pidExists(pid: number): boolean;
   processGroupExists(processGroupId: number): boolean;
   readStartedAt(pid: number): Promise<Date | null>;
@@ -175,6 +176,7 @@ export function currentProcessProbe(): ProcessProbe {
     bootId: currentControllerBootId(),
     host: hostname(),
     processSpace: currentProcessSpaceHash(),
+    platform: process.platform,
     pidExists: processExists,
     processGroupExists,
     controllerInstance: async function (this: ProcessProbe, bootId, touchedAt) {
@@ -281,11 +283,22 @@ async function proveLocalProcessGone(stamp: LocalOwnerStamp, probe: ProcessProbe
       processSpaceUnrecorded: false }, probe);
     return proof.verdict === "gone" ? { ...proof, legacyHostFallback: true } : proof;
   }
-  if (stamp.processSpace === UNKNOWN_PROCESS_SPACE || probe.processSpace === UNKNOWN_PROCESS_SPACE) {
+  const win32UnknownStamp =
+    (probe.platform ?? process.platform) === "win32" &&
+    stamp.processSpace === UNKNOWN_PROCESS_SPACE &&
+    probe.processSpace !== UNKNOWN_PROCESS_SPACE &&
+    !stamp.requireRecordedProcessSpace &&
+    !ephemeralServerEnabled();
+  if (
+    !win32UnknownStamp &&
+    (stamp.processSpace === UNKNOWN_PROCESS_SPACE || probe.processSpace === UNKNOWN_PROCESS_SPACE)
+  ) {
     return { verdict: "unprovable", reason: "unknown_process_space" };
   }
   if (stamp.host && stamp.host !== probe.host) return { verdict: "unprovable", reason: "different_host" };
-  if (stamp.processSpace !== probe.processSpace) return { verdict: "unprovable", reason: "different_process_space" };
+  if (!win32UnknownStamp && stamp.processSpace !== probe.processSpace) {
+    return { verdict: "unprovable", reason: "different_process_space" };
+  }
 
   let processReason: "pid_dead" | "pid_reused";
   if (!probe.pidExists(stamp.pid)) {

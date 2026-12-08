@@ -54,8 +54,21 @@ describe("controller process-space identity", () => {
     expect(owner.sameProcessSpace(first.hostHash)).toBe(true);
   });
 
+  it("derives a stable host-scoped PID space on Windows without Linux or Darwin probes", async () => {
+    platform("win32");
+    const first = await (await fresh()).currentControllerProcess();
+    const second = await (await fresh()).currentControllerProcess();
+    expect(first.hostHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(second.hostHash).toBe(first.hostHash);
+    expect(state.read).not.toHaveBeenCalled();
+    expect(state.link).not.toHaveBeenCalled();
+    expect(state.sysctl).not.toHaveBeenCalled();
+    expect((await fresh()).sameProcessSpace(first.hostHash)).toBe(true);
+    expect((await fresh()).sameProcessSpace("unknown")).toBe(false);
+  });
+
   it.each(["unreadable", "malformed", "unsupported"] as const)("fails closed without an owner PID probe for %s identity", async mode => {
-    platform(mode === "unsupported" ? "win32" : "darwin");
+    platform(mode === "unsupported" ? "freebsd" : "darwin");
     if (mode === "unreadable") state.sysctl.mockImplementation(() => { throw new Error("sysctl unavailable"); });
     if (mode === "malformed") state.sysctl.mockReturnValue("not-a-kernel-uuid");
     const owner = await fresh();
