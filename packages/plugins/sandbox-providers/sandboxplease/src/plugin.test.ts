@@ -76,7 +76,11 @@ describe("SandboxPlease sandbox provider plugin", () => {
     expect(manifest.environmentDrivers?.[0]).toMatchObject({
       driverKey: "sandboxplease",
       kind: "sandbox_provider",
+      sandboxCapabilities: { reusableLeases: true },
     });
+    expect(plugin.definition.onEnvironmentResumeLease).toBeTypeOf("function");
+    expect(plugin.definition.onEnvironmentReleaseLease).toBeTypeOf("function");
+    expect(plugin.definition.onEnvironmentDestroyLease).toBeTypeOf("function");
     expect(await plugin.definition.onHealth?.()).toEqual({
       status: "ok",
       message: "SandboxPlease sandbox provider plugin healthy",
@@ -377,6 +381,45 @@ describe("SandboxPlease sandbox provider plugin", () => {
     expect(sandbox.kill).toHaveBeenCalledTimes(1);
   });
 
+  it("fails the release when killing an ephemeral lease fails", async () => {
+    const sandbox = createMockSandbox();
+    sandbox.kill.mockRejectedValue(new Error("kill failed"));
+    mockGet.mockResolvedValue(sandbox);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await expect(
+      plugin.definition.onEnvironmentReleaseLease?.({
+        ...baseParams,
+        config: { apiKey: "sp-test" },
+        providerLeaseId: "sbx-1",
+      }),
+    ).rejects.toThrow("kill failed");
+
+    expect(warn).toHaveBeenCalledWith("Failed to kill SandboxPlease sandbox during lease release: kill failed");
+  });
+
+  it("fails the release when the kill after a failed pause also fails", async () => {
+    const sandbox = createMockSandbox();
+    sandbox.pause.mockRejectedValue(new Error("pause failed"));
+    sandbox.kill.mockRejectedValue(new Error("kill failed"));
+    mockGet.mockResolvedValue(sandbox);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await expect(
+      plugin.definition.onEnvironmentReleaseLease?.({
+        ...baseParams,
+        config: { apiKey: "sp-test", reuseLease: true },
+        providerLeaseId: "sbx-1",
+      }),
+    ).rejects.toThrow("kill failed");
+
+    expect(sandbox.pause).toHaveBeenCalledTimes(1);
+    expect(sandbox.kill).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      "Failed to kill SandboxPlease sandbox during lease release fallback cleanup: kill failed",
+    );
+  });
+
   it("resumes a paused lease and returns an expired lease for a missing sandbox", async () => {
     const paused = createMockSandbox({ status: "paused" });
     mockGet
@@ -399,7 +442,7 @@ describe("SandboxPlease sandbox provider plugin", () => {
     expect(missing).toEqual({ providerLeaseId: null, metadata: { expired: true } });
   });
 
-  it("ignores a destroyed sandbox and logs kill errors on destroy", async () => {
+  it("ignores a destroyed sandbox and fails the destroy when the kill fails", async () => {
     const sandbox = createMockSandbox();
     sandbox.kill.mockRejectedValue(new Error("kill failed"));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -407,8 +450,12 @@ describe("SandboxPlease sandbox provider plugin", () => {
       .mockResolvedValueOnce(sandbox)
       .mockRejectedValueOnce(new MockNotFoundError("not_found", "missing"));
 
-    await plugin.definition.onEnvironmentDestroyLease?.({ ...baseParams, config: { apiKey: "sp-test" }, providerLeaseId: "sbx-1" });
-    await plugin.definition.onEnvironmentDestroyLease?.({ ...baseParams, config: { apiKey: "sp-test" }, providerLeaseId: "sbx-2" });
+    await expect(
+      plugin.definition.onEnvironmentDestroyLease?.({ ...baseParams, config: { apiKey: "sp-test" }, providerLeaseId: "sbx-1" }),
+    ).rejects.toThrow("kill failed");
+    await expect(
+      plugin.definition.onEnvironmentDestroyLease?.({ ...baseParams, config: { apiKey: "sp-test" }, providerLeaseId: "sbx-2" }),
+    ).resolves.toBeUndefined();
 
     expect(warn).toHaveBeenCalledWith("Failed to kill SandboxPlease sandbox during lease destroy: kill failed");
   });

@@ -23,6 +23,7 @@ const manifest: PaperclipPluginManifestV1 = {
       displayName: "SandboxPlease",
       description:
         "Provisions sandboxes through the SandboxPlease API on the provider it routes to, with configurable provider order, size, template, lifetime, and lease reuse.",
+      sandboxCapabilities: { reusableLeases: true },
       configSchema: {
         type: "object",
         properties: {

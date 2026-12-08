@@ -196,15 +196,18 @@ function leaseMetadata(input: {
   };
 }
 
-async function killSandboxBestEffort(sandbox: Sandbox, reason: string): Promise<void> {
-  await sandbox.kill().catch((error) => {
+async function killSandbox(sandbox: Sandbox, reason: string): Promise<void> {
+  try {
+    await sandbox.kill();
+  } catch (error) {
     console.warn(`Failed to kill SandboxPlease sandbox during ${reason}: ${formatErrorMessage(error)}`);
-  });
+    throw error;
+  }
 }
 
-async function releaseSandboxBestEffort(sandbox: Sandbox, reuseLease: boolean): Promise<void> {
+async function releaseSandbox(sandbox: Sandbox, reuseLease: boolean): Promise<void> {
   if (!reuseLease) {
-    await killSandboxBestEffort(sandbox, "lease release");
+    await killSandbox(sandbox, "lease release");
     return;
   }
   if (sandbox.status === "paused") return;
@@ -214,7 +217,7 @@ async function releaseSandboxBestEffort(sandbox: Sandbox, reuseLease: boolean): 
     console.warn(
       `Failed to pause SandboxPlease sandbox during lease release: ${formatErrorMessage(error)}. Attempting kill instead.`,
     );
-    await killSandboxBestEffort(sandbox, "lease release fallback cleanup");
+    await killSandbox(sandbox, "lease release fallback cleanup");
   }
 }
 
@@ -351,7 +354,7 @@ const plugin = definePlugin({
     const config = parseDriverConfig(params.config);
     const sandbox = await getForCleanup(config, params.providerLeaseId);
     if (!sandbox) return;
-    await releaseSandboxBestEffort(sandbox, config.reuseLease);
+    await releaseSandbox(sandbox, config.reuseLease);
   },
 
   async onEnvironmentDestroyLease(
@@ -361,7 +364,7 @@ const plugin = definePlugin({
     const config = parseDriverConfig(params.config);
     const sandbox = await getForCleanup(config, params.providerLeaseId);
     if (!sandbox) return;
-    await killSandboxBestEffort(sandbox, "lease destroy");
+    await killSandbox(sandbox, "lease destroy");
   },
 
   async onEnvironmentRealizeWorkspace(
