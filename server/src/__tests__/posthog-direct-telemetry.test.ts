@@ -766,6 +766,31 @@ describe("server telemetry sender selection", () => {
     });
   });
 
+  it("Cloud: trackCloudPostHogEvent forwards explicit occurredAt timestamps through the transport", async () => {
+    const posthog = fakePostHog();
+    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    const openedAt = "2026-12-08T12:00:00.001Z";
+    const viewedAt = "2026-12-08T12:00:00.002Z";
+    trackCloudPostHogEvent(
+      "onboarding_opened",
+      { step: "create_agent" },
+      { userId: "user-42", companyId: "co-1" },
+      { occurredAt: openedAt },
+    );
+    trackCloudPostHogEvent(
+      "onboarding_step_viewed",
+      { step: "create_agent" },
+      { userId: "user-42", companyId: "co-1" },
+      { occurredAt: viewedAt },
+    );
+    await shutdownTelemetry();
+
+    const opened = posthog.captured.find((message) => message.event === "onboarding_opened")!;
+    const viewed = posthog.captured.find((message) => message.event === "onboarding_step_viewed")!;
+    expect(opened.timestamp).toEqual(new Date(openedAt));
+    expect(viewed.timestamp).toEqual(new Date(viewedAt));
+  });
+
   it("self-hosted: cloud trial PostHog helpers are no-ops and never load posthog-node", async () => {
     initTelemetry({ enabled: true }, { env: {} });
     trackCloudTrialExposure({ surface: "onboarding_wizard", userId: "user-1", companyId: "co-1" });
