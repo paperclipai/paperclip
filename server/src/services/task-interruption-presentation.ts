@@ -12,7 +12,9 @@ import { unionAll } from "drizzle-orm/pg-core";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
+import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
+import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
@@ -108,6 +110,7 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   queuedComment?: boolean };
 type ProjectionState = {
   run?: ProjectionRun;
+  claudeCodeRetryBlock?: string;
   action?: Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">;
   wait?: ProjectionWait;
   retryWait?: ProjectionWait;
@@ -290,6 +293,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
+  if (run.status === "failed" && run.errorCode === "configuration_incomplete") {
+    const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
+    if (unavailable) base.runtimeSecretFailure = unavailable;
+  }
   // A scheduled retry carries its setup_failed predecessor's cause; it has no error code of its own.
   const setupFailure = run.status === "failed" && run.errorCode === "setup_failed" ? readSetupCommandFailure(run.resultJson, run.error)
     : run.status === "scheduled_retry" ? readSetupCommandFailure(run.resultJson, null) : null;
@@ -304,6 +311,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
   if (input.ownerStopRequired) return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "confirm_owner_stop" };
+  if (run.status === "failed" && run.errorCode === CLAUDE_CODE_VERSION_FAILURE && run.agentId === issue.assigneeAgentId) {
+    const blocked = input.claudeCodeRetryBlock;
+    return { ...base, state: "failed", canRetry: !blocked,
+      retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
+  }
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
@@ -836,6 +848,8 @@ export async function taskInterruptionPresentations(
   const pauses = new Set(pauseRows.map(row => row.issueId));
   const admissionWaitMap = byIssue(admissionWaits);
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
+  const claudeVersionBlocks = await claudeCodeRetryBlocks(db, companyId,
+    runs.map(run => ({ issueId: run.issueId, run })));
   const now = Date.now();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
@@ -843,6 +857,7 @@ export async function taskInterruptionPresentations(
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
     const presentation = projectTaskInterruption(issue, { ...facts,
+      claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
       waitingContinuation: waitingContinuationFor(facts.run),

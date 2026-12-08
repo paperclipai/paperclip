@@ -622,6 +622,79 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         params: expect.objectContaining({ sessionId: "sess-ordinary-1" }),
       }),
     ]);
+
+    // Verify AcpxRuntimeHost reserves budget for attached stdio MCP servers so a
+    // multi-server Antigravity launch with a large catalog still keeps lifecycle tools.
+    const { createHash } = await import("node:crypto");
+    const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../../catalog/semantic-action-catalog.js");
+    const { antigravityBridgeToolListBudget, estimateToolListBytes } = await import("../tool-list-budget.js");
+    const { STDIO_MCP_BINDINGS_ENV } = await import("../stdio-mcp.js");
+    const largeRuntimeDirectory = join(root, "host-large-catalog-runtime");
+    await mkdir(largeRuntimeDirectory, { recursive: true });
+    const fakeStdioBin = join(root, "fake-stdio-mcp.sh");
+    await writeFile(fakeStdioBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const fakeStdioSha = `sha256:${createHash("sha256").update(await readFile(fakeStdioBin)).digest("hex")}`;
+    const multiServerBudget = antigravityBridgeToolListBudget(1);
+    const largeTools = [
+      ...Array.from({ length: 45 }, (_, index) => ({
+        name: `slack_tool_${index}`,
+        description: `Slack operation ${index}.`,
+        inputSchema: { type: "object", properties: { channel: { type: "string" }, text: { type: "string" }, endpointId: { type: "string" } } },
+      })),
+      ...PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+        name: action.operationId,
+        description: action.description,
+        inputSchema: action.inputSchema as Record<string, unknown>,
+      })),
+    ];
+    let capturedServerCount = 0;
+    capturedBridge = null;
+    const multiServerHost = await AcpxRuntimeHost.open({
+      ...hostOptions,
+      runtimeDirectory: largeRuntimeDirectory,
+      normalizedSessionId: "antigravity-multi-server-budget-session",
+      assignedMcpTransport: "prp",
+      environment: {
+        ...hostOptions.environment,
+        PAPERCLIP_NATIVE_MCP_PROXY: fakeStdioBin,
+        [STDIO_MCP_BINDINGS_ENV]: JSON.stringify([{
+          name: "external_docs",
+          command: fakeStdioBin,
+          args: [],
+          env: {},
+          sha256: fakeStdioSha,
+          serialResource: fakeStdioBin,
+        }]),
+      },
+      semanticTools: { tools: largeTools, handler: async () => ({ ok: true }) },
+    }, {
+      ...dependencies,
+      openRuntime: (opts: AcpxRuntimePortOpenOptions) => {
+        capturedServerCount = opts.mcpServers.length;
+        return dependencies.openRuntime(opts);
+      },
+    });
+    try {
+      expect(capturedServerCount).toBe(2);
+      expect(capturedBridge).not.toBeNull();
+      const largeListResponse = await fetch(capturedBridge!.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${capturedBridge!.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const largeListed = ((await largeListResponse.json()) as { result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> } }).result.tools;
+      expect(estimateToolListBytes(largeListed, multiServerBudget.perToolOverheadBytes))
+        .toBeLessThanOrEqual(multiServerBudget.maxBytes);
+      const largeNames = new Set(largeListed.map(tool => tool.name));
+      expect(largeNames.has("paperclip_finish")).toBe(true);
+      expect(largeNames.has("paperclip_block")).toBe(true);
+      expect(largeNames.has("request_human_input")).toBe(true);
+    } finally {
+      await multiServerHost.close({ reason: "multi-server budget turn done" });
+    }
   });
 
   it("rejects non-empty provider mode passed directly to openAntigravityAcpRuntime", async () => {

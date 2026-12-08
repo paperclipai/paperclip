@@ -76,6 +76,7 @@ export interface ArtifactRowProps {
   style?: CSSProperties;
   now?: Date;
   testId?: string;
+  controlProps?: { "aria-label"?: string } & { [key: `data-${string}`]: string | undefined };
 }
 
 /**
@@ -83,7 +84,7 @@ export interface ArtifactRowProps {
  * anchor or a button, as the caller needs); trailing controls stand beside
  * it, so nothing interactive nests.
  */
-export function ArtifactRow({ subject, to, href, external = false, onClick, expanded, trailing, className, style, now, testId = "artifact-v1-row" }: ArtifactRowProps) {
+export function ArtifactRow({ subject, to, href, external = false, onClick, expanded, trailing, className, style, now, testId = "artifact-v1-row", controlProps }: ArtifactRowProps) {
   const name = subject.filename ?? subject.title;
   const [stem, ext] = splitName(name);
   const facts = [subject.sizeLabel, subject.updatedAt ? panelDateLabel(subject.updatedAt, now) : null].filter((fact): fact is string => Boolean(fact));
@@ -109,7 +110,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
   const label = `Open ${name}`;
   const safeHref = safeNavigableUrl(href);
   const control = to ? (
-    <Link to={to} aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
+    <Link to={to} disableIssueQuicklook aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS} {...controlProps}>
       {content}
     </Link>
   ) : safeHref ? (
@@ -120,6 +121,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
       aria-label={label}
       data-testid={`${testId}-open`}
       className={CONTROL_CLASS}
+      {...controlProps}
       onClick={
         onClick
           ? (event) => {
@@ -133,7 +135,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
       {content}
     </a>
   ) : (
-    <button type="button" aria-label={label} aria-expanded={expanded} onClick={onClick} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
+    <button type="button" aria-label={label} aria-expanded={expanded} onClick={onClick} data-testid={`${testId}-open`} className={CONTROL_CLASS} {...controlProps}>
       {content}
     </button>
   );

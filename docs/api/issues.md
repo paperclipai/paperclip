@@ -66,6 +66,17 @@ establish list order, then enriches only visible rows in batches of at most 50.
 
 Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
 
+## Pull request work products
+
+`GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
+accepts one to 100 issue UUIDs. The response contains `workProductsByIssueId`,
+whose values are arrays of saved `pull_request` work products in the same
+primary-first, newest-first order as the single-issue work-product endpoint.
+Readable issues with no pull request work products have empty arrays. The
+response omits missing issues, issues in other companies, and unreadable issues.
+Paperclip checks current issue access on every request. The endpoint does not
+fetch live GitHub state.
+
 ## Navigation summaries
 
 `GET /api/companies/{companyId}/issues/summaries?ids={comma-separated UUIDs}`
