@@ -1,4 +1,9 @@
 import type { Agent, Issue, IssueWorkMode } from "@paperclipai/shared";
+
+export function isAgentChatDraftId(id: string | null | undefined): boolean {
+  return Boolean(id && id.startsWith("chat:"));
+}
+
 /** Ephemeral view model; never persisted until first send or upload. */
 export function agentChatDraft(
   agent: Agent,

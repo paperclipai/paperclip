@@ -270,5 +270,17 @@ export const issues = pgTable(
     companyIssueNumberIdx: index("issues_company_issue_number_idx")
       .on(table.companyId, table.issueNumber)
       .concurrently(),
+    companyExecutionRunIdx: index("issues_company_execution_run_idx")
+      .on(table.companyId, table.executionRunId)
+      .where(sql`${table.executionRunId} IS NOT NULL`)
+      .concurrently(),
+    companyHumanCreatorIdx: index("issues_company_human_creator_idx")
+      .on(table.companyId, table.createdByUserId, table.id)
+      .where(sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL`)
+      .concurrently(),
+    companyProjectNonConvIdx: index("issues_company_project_non_conv_idx")
+      .on(table.companyId, table.projectId)
+      .where(sql`${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`)
+      .concurrently(),
   }),
 );

@@ -156,6 +156,7 @@ const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOpe
 /** Classify a retryable pre-dispatch workspace provider reason to its transient setup code. */
 export function findRetryableWorkspaceStorageSetupCode(error: unknown): string | null {
   const failure = findWorkspaceProviderFailure(error);
+  if (failure?.kind === "timeout") return WORKSPACE_STORAGE_INCOMPLETE_CODE;
   if (failure?.kind !== "provider" || !failure.reason) return null;
   return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? null;
 }

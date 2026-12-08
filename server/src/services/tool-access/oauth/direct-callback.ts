@@ -141,6 +141,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     if (!client.clientId)
       throw unprocessable(
         `OAuth client id is not configured for ${endpoints.provider}`,
+        { code: "oauth_client_not_configured" },
       );
 
     const token = await exchangeOAuthToken({
