@@ -6,6 +6,7 @@ import {
   projectPaperclipRunnerTaskConfig,
   resolvePaperclipRunnerNativeProviderInput,
   resolvePaperclipRunnerProviderProfile,
+  supportsPaperclipRunnerPreconfiguredHome,
 } from "./native-runtime/provider-profile.js";
 
 describe("native Codex hosted search policy", () => {
@@ -58,11 +59,19 @@ describe("Paperclip Runner native provider configuration", () => {
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server",
       adapterConfig: { provider: "codex", homeMode: "preconfigured" },
     })).toMatchObject({ homeMode: "preconfigured", codexApprovalPolicy: "never" });
-    for (const config of [{ provider: "acpx", acpxAgent: "grok" }, { provider: "opencode", model: "provider/model" }]) {
-      expect(() => resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server",
-        adapterConfig: { ...config, homeMode: "preconfigured" },
-      })).toThrow("Preconfigured home supports");
-    }
+    expect(() => resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server",
+      adapterConfig: { provider: "acpx", acpxAgent: "grok", homeMode: "preconfigured" },
+    })).toThrow("Preconfigured home supports");
+  });
+  it("admits preconfigured OpenCode only with the allow permission mode", () => {
+    const adapterConfig = { provider: "opencode", model: "openrouter/test-model", homeMode: "preconfigured" };
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server", adapterConfig }))
+      .toEqual({ provider: "opencode", model: "openrouter/test-model", homeMode: "preconfigured", opencodePermissionMode: "allow" });
+    expect(() => resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
+      adapterConfig: { ...adapterConfig, opencodePermissionMode: "deny" } })).toThrow("OpenCode allow");
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server", adapterConfig: { ...adapterConfig, homeMode: "isolated" } }))
+      .not.toHaveProperty("homeMode");
+    expect(supportsPaperclipRunnerPreconfiguredHome(adapterConfig)).toBe(false);
   });
   it.each([undefined, "0.156.0", "0.159.0"])(
     "keeps the exact Copilot model independent of Codex CLI version %s",

@@ -575,6 +575,49 @@ describe("OpenCodeServerDriver", () => {
       .resolves.toMatchObject({ ok: false, issues: [expect.objectContaining({ code: "invalid_permission_rules" })] });
   });
 
+  it.each([false, true])("uses the real HOME and layers Runner config over the user's OpenCode config (XDG_CONFIG_HOME set: %s)", async xdg => {
+    await chmod(fixture, 0o755);
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-opencode-preconfigured-")));
+    roots.push(root);
+    const home = join(root, "user-home");
+    const userConfigDirectory = xdg ? join(root, "user-xdg", "opencode") : join(home, ".config", "opencode");
+    await mkdir(userConfigDirectory, { recursive: true });
+    await mkdir(home, { recursive: true });
+    const userConfig = '{"permission":{"bash":"ask"}}\n';
+    await writeFile(join(userConfigDirectory, "opencode.json"), userConfig);
+    const before = (await readdir(root, { recursive: true })).sort();
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: join(root, "runtime"),
+      environment: { PATH: process.env.PATH, HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+        ...(xdg ? { XDG_CONFIG_HOME: join(root, "user-xdg") } : {}) },
+      permissionRules: { webfetch: "deny" },
+    });
+    const session = await driver.openSession({ runId: "pre", normalizedSessionId: "pre", workingDirectory: root });
+    try {
+      const child = JSON.parse(await readFile(join(root, "runtime", "pre", "data", "fake-environment.json"), "utf8"));
+      expect(child).toMatchObject({ home, projectConfigDisabled: "true",
+        permissionKeys: ["webfetch", "question", "paperclip_*", "mcp__paperclip__*", "external_directory"] });
+      expect(child.configHome).toBe(xdg ? join(root, "user-xdg") : undefined);
+      expect(child.keys).toContain("OPENCODE_CONFIG_CONTENT");
+      await expect(stat(join(root, "runtime", "pre", "config", "opencode", "opencode.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await session.close({ reason: "test" });
+    }
+    expect(await readFile(join(userConfigDirectory, "opencode.json"), "utf8")).toBe(userConfig);
+    expect((await readdir(root, { recursive: true })).filter(path => !path.startsWith("runtime")).sort()).toEqual(before);
+  });
+
+  it("refuses a restrictive permission mode for a preconfigured home before it starts OpenCode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-preconfigured-deny-"));
+    roots.push(root);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root, permissionMode: "deny",
+      environment: { PATH: process.env.PATH, HOME: root, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
+    });
+    await expect(driver.openSession({ runId: "deny", normalizedSessionId: "deny", workingDirectory: root }))
+      .rejects.toThrow("requires the allow permission mode");
+  });
+
   it("protects configured secrets in OpenCode output across controller and runner cutovers in one saved session", async () => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-output-custody-"));

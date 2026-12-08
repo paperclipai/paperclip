@@ -587,6 +587,31 @@ describe("native execution input external-chat framing", () => {
     expect(JSON.stringify(buildNativeModelEnvelope(ruled))).not.toContain("git status");
   });
 
+  it("carries a preconfigured OpenCode home in input v7 and with rules in v11", () => {
+    const args = {
+      companyId: "10000000-0000-4000-8000-000000000001",
+      runId: "50000000-0000-4000-8000-000000000005",
+      agentId: "30000000-0000-4000-8000-000000000003",
+      issue: { id: "20000000-0000-4000-8000-000000000002", identifier: "QA-1", title: "Home", description: null, workMode: "standard" as const },
+      taskPrompt: "Check the deployment status.",
+      workspace: { id: "40000000-0000-4000-8000-000000000004", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: null,
+      provider: "opencode" as const,
+      model: "openai/gpt-5.5",
+      homeMode: "preconfigured" as const,
+      completionContract: {
+        id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Report status", criteria: [{ id: "objective", requirement: "Report status" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    };
+    expect(buildNativeExecutionInput(args)).toMatchObject({ schema: "paperclip.native-execution-input.v7", homeMode: "preconfigured",
+      provider: { kind: "opencode", permissionMode: "allow" } });
+    expect(buildNativeExecutionInput({ ...args, opencodePermissionRules: { webfetch: "deny" as const } }))
+      .toMatchObject({ schema: "paperclip.native-execution-input.v11", homeMode: "preconfigured" });
+    expect(() => buildNativeExecutionInput({ ...args, opencodePermissionMode: "deny" as const })).toThrow("requires OpenCode allow");
+  });
+
 });
 
 

@@ -22,7 +22,7 @@ import { configuredEnvironment } from "../configured-environment.js";
 import { githubCredentialEnvironment } from "../github-credential-environment.js";
 import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import { NATIVE_ASSET_PROVIDERS } from "../drivers/acpx/provider-assets-root.js";
-import { preconfiguredHomeEnvironment, preconfiguredCodexHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
+import { preconfiguredHomeEnvironment, preconfiguredCodexHome, preconfiguredOpenCodeHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
 import { isAcpxCanonicalInputMethod } from "../drivers/acpx/profile-extensions.js";
 import { RunnerdTraceFrameIndex } from "./runnerd-trace-frame-index.js";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
@@ -3978,6 +3978,9 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       ...(hasOpenCodePermissionRules(input.options.opencodePermissionRules)
         ? { [OPENCODE_PERMISSION_RULES_ENV]: JSON.stringify(input.options.opencodePermissionRules) }
         : {}),
+      ...(input.options.homeMode === "preconfigured"
+        ? { ...preconfiguredOpenCodeHome(input.options.environment), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }
+        : {}),
       PAPERCLIP_OPENCODE_RUNTIME_DIR:
         input.options.opencodeRuntimeDirectory ??
         resolve(input.options.stateDirectory ?? tmpdir(), "opencode"),
@@ -4424,8 +4427,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (options.provider === "acpx") resolveAcpxProviderMode(options.acpxAgent ?? "codex", options.acpxMode);
     if (options.homeMode === "preconfigured") {
-      if ((options.provider ?? "codex") !== "codex" && !(options.provider === "acpx" && ["claude", "codex"].includes(options.acpxAgent ?? "codex"))) {
+      if ((options.provider ?? "codex") !== "codex" && options.provider !== "opencode" && !(options.provider === "acpx" && ["claude", "codex"].includes(options.acpxAgent ?? "codex"))) {
         throw new Error("preconfigured_home_unsupported_provider");
+      }
+      if (options.provider === "opencode" && options.runnerFilesystemRoot !== undefined) throw new Error("preconfigured_home_remote_unsupported");
+      if (options.provider === "opencode" && (options.opencodePermissionMode ?? "allow") !== "allow") {
+        throw new Error("preconfigured_home_permission_mode_unsupported");
       }
       const source = options.environment ?? process.env;
       const homes = options.runnerFilesystemRoot ? Object.fromEntries(
@@ -7204,11 +7211,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Adoption authenticates the original artifact and process. Launch profiles
     // belong only to a new spawn and may reference a retired controller build.
     const preparesProviderLaunch = !this.options.prepareLaunch && !this.options.adoptExistingRunner;
-    if (!this.options.prepareLaunch && provider === "codex" && (this.options.homeMode === "preconfigured" || record(record(controlPlaneState!.runAttachTemplate).provider).preconfiguredHome !== undefined)) {
+    if (!this.options.prepareLaunch && (provider === "codex" || provider === "opencode") && (this.options.homeMode === "preconfigured" || record(record(controlPlaneState!.runAttachTemplate).provider).preconfiguredHome !== undefined)) {
       const seed = rotatedRunAttachPayload(controlPlaneState!, desiredIdentity, this.#authorizedTools, this.options.resumeCompletionContract);
       const priorHome = record(seed.provider).preconfiguredHome;
-      const expectedHome = this.options.homeMode === "preconfigured"
-        ? { HOME: this.options.environment!.HOME, CODEX_HOME: preconfiguredCodexHome(this.options.environment) } : undefined;
+      const expectedHome = this.options.homeMode !== "preconfigured" ? undefined : provider === "opencode"
+        ? preconfiguredOpenCodeHome(this.options.environment)
+        : { HOME: this.options.environment!.HOME, CODEX_HOME: preconfiguredCodexHome(this.options.environment) };
       if (JSON.stringify(priorHome) !== JSON.stringify(expectedHome)) throw new Error("runner_preconfigured_home_binding_changed");
     }
     const sourceRuntimeContext = this.options.runtimeContext ?? null;

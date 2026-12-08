@@ -497,9 +497,15 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (input.homeMode === "preconfigured" && selected.kind === "acpx" && selected.agent === "codex") {
       throw new NativeExecutionInputError("preconfigured ACPX Codex cannot protect Runner state; use native Codex or isolated mode");
     }
-    if (input.homeMode === "preconfigured" && selected.kind !== "codex"
+    if (input.homeMode === "preconfigured" && selected.kind === "opencode" && input.executionMode === "plan") {
+      throw new NativeExecutionInputError("preconfigured OpenCode read-only execution is not supported; use isolated mode");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind === "opencode" && selected.permissionMode !== "allow") {
+      throw new NativeExecutionInputError("preconfigured home currently requires OpenCode allow; local permission rules still apply");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind !== "codex" && selected.kind !== "opencode"
       && !(selected.kind === "acpx" && selected.agent === "claude")) {
-      throw new NativeExecutionInputError("preconfigured home supports native Codex and ACPX Claude only");
+      throw new NativeExecutionInputError("preconfigured home supports native Codex, OpenCode, and ACPX Claude only");
     }
   }
   const binding = record(input.binding, "input.binding");

@@ -122,7 +122,13 @@ describe("NativeExecutionInputV1", () => {
     expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "acpx", agent: "codex", permissionMode: "approve-all" } })).toThrow("cannot protect Runner state");
     expect(buildNativeModelEnvelope(parseNativeExecutionInput(preconfigured)).schema).toBe("paperclip.native-model-envelope.v3");
     expect(() => parseNativeExecutionInput({ ...preconfigured, homeMode: "other" })).toThrow("homeMode");
-    expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "opencode", model: "provider/model", permissionMode: "allow" } })).toThrow("supports native Codex");
+    expect(parseNativeExecutionInput({ ...preconfigured, session: { ...preconfigured.session, driverKind: "opencode_server" },
+      provider: { kind: "opencode", model: "provider/model", permissionMode: "allow" } }))
+      .toMatchObject({ homeMode: "preconfigured", provider: { kind: "opencode" } });
+    expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "opencode", model: "provider/model", permissionMode: "ask" } })).toThrow("requires OpenCode allow");
+    expect(() => parseNativeExecutionInput({ ...preconfigured, executionMode: "plan",
+      provider: { kind: "opencode", model: "provider/model", permissionMode: "allow" } })).toThrow("preconfigured OpenCode read-only execution is not supported");
+    expect(() => parseNativeExecutionInput({ ...preconfigured, provider: { kind: "acpx", agent: "grok", permissionMode: "approve-all" } })).toThrow("supports native Codex, OpenCode");
     expect(() => parseNativeExecutionInput({ ...preconfigured, schema: "paperclip.native-execution-input.v5" })).toThrow("homeMode");
     const parsed = parseNativeExecutionInput({
       ...input,

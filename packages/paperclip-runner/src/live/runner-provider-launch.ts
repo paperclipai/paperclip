@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { codexExecutableReadOnlyRoots } from "../drivers/codex/codex-security-config.js";
 import { createIsolatedCodexAppServerArgs } from "../drivers/codex/codex-app-server-driver.js";
 import { validatePreparedLaunchWorkingDirectory } from "../drivers/codex/codex-boundaries.js";
-import { usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
+import { preconfiguredOpenCodeHome, usesPreconfiguredHome } from "../drivers/preconfigured-home.js";
 import { resolveQualifiedAcpxProfile } from "../drivers/acpx/qualified-profiles.js";
 import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
@@ -374,7 +374,8 @@ export function createRunnerProviderLaunch(
               : {
                   kind: provider,
                   provider,
-                  ...(input.options.homeMode === "preconfigured" ? { preconfiguredHome: { HOME: input.options.environment!.HOME, CODEX_HOME: codexHome } } : {}),
+                  ...(input.options.homeMode === "preconfigured" ? { preconfiguredHome: provider === "opencode"
+                    ? preconfiguredOpenCodeHome(input.options.environment) : { HOME: input.options.environment!.HOME, CODEX_HOME: codexHome } } : {}),
                   driver:
                     provider === "opencode"
                       ? "opencode_server"

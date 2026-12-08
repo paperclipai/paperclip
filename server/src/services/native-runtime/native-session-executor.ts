@@ -19046,6 +19046,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     : input.execution;
   const preconfiguredHome = "homeMode" in input.execution && input.execution.homeMode === "preconfigured";
+  if (preconfiguredHome && remoteTarget && input.execution.provider.kind === "opencode") throw new Error("runner_preconfigured_home_remote_unsupported");
   const isGrok = input.execution.provider.kind === "acpx" && input.execution.provider.agent === "grok";
   const isAntigravity = input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity";
   let effectiveRunnerEnvironmentBase: NodeJS.ProcessEnv = {

@@ -103,6 +103,7 @@ export type PaperclipRunnerNativeProviderInput =
   | {
       provider: "opencode";
       model: string;
+      homeMode?: "isolated" | "preconfigured";
       opencodePermissionMode: "allow" | "ask" | "deny";
       opencodePermissionRules?: OpenCodePermissionRules;
     }
@@ -762,11 +763,11 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_mode_invalid", "homeMode must be isolated or preconfigured");
   }
   const preconfigured = config.homeMode === "preconfigured";
-  if (preconfigured && profile.provider !== "codex" && !(profile.provider === "acpx" && ["claude", "codex"].includes(profile.acpxAgent))) {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_mode_unsupported", "Preconfigured home supports native Codex and ACPX Claude only");
+  if (preconfigured && profile.provider !== "codex" && profile.provider !== "opencode" && !(profile.provider === "acpx" && ["claude", "codex"].includes(profile.acpxAgent))) {
+    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_mode_unsupported", "Preconfigured home supports native Codex, OpenCode, and ACPX Claude only");
   }
-  if (preconfigured && profile.provider === "acpx" && config.acpxPermissionMode !== undefined && config.acpxPermissionMode !== "approve-all") {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_permission_mode_unsupported", "Preconfigured home currently requires ACPX approve-all; local permission rules still apply");
+  if (preconfigured && ((profile.provider === "acpx" && config.acpxPermissionMode !== undefined && config.acpxPermissionMode !== "approve-all") || (profile.provider === "opencode" && config.opencodePermissionMode !== undefined && config.opencodePermissionMode !== "allow"))) {
+    throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_permission_mode_unsupported", "Preconfigured home currently requires ACPX approve-all or OpenCode allow; local permission rules still apply");
   }
   if (preconfigured && profile.provider === "acpx" && profile.acpxAgent === "codex") {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_home_state_boundary_unsupported", "preconfigured ACPX Codex cannot protect Runner state; use native Codex or isolated mode");
@@ -797,10 +798,8 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     return {
       provider: "opencode",
       model: profile.model,
-      opencodePermissionMode: resolvePaperclipRunnerPermissionMode(
-        "opencode",
-        config.opencodePermissionMode,
-      ) as "allow" | "ask" | "deny",
+      ...(preconfigured ? { homeMode: "preconfigured" as const } : {}),
+      opencodePermissionMode: resolvePaperclipRunnerPermissionMode("opencode", config.opencodePermissionMode) as "allow" | "ask" | "deny",
       ...(opencodePermissionRules ? { opencodePermissionRules } : {}),
     };
   }
