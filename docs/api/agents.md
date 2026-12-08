@@ -259,10 +259,13 @@ PATCH /api/companies/{companyId}/skills/{skillId}
 
 A company skill has an `appliesToAllAgents` boolean, returned on read and
 accepted on create and update. When it is `true`, the skill applies to every
-agent that can use it, without a per-agent assignment. Only a board user can set
-or change it. An agent request that turns it on or changes it returns `403` with
-code `skill_applies_to_all_agents_board_only`. Sending the stored value is
-allowed.
+agent that can use it, without a per-agent assignment. Only a board user with
+company-wide permission to change agent settings (an unscoped `agents:configure`
+grant, the local board, or an instance admin) can set or change it, because the
+skill reaches every current and future agent. An agent request that turns it on
+or changes it returns `403` with code `skill_applies_to_all_agents_board_only`.
+A board user without that permission gets `403` with code
+`skill_applies_to_all_agents_forbidden`. Sending the stored value is allowed.
 
 ## Config Revisions
 

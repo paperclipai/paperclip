@@ -1922,6 +1922,29 @@ describe("company skill mutation permissions", () => {
       .send({ name: "Everyone", markdown: "# Everyone", appliesToAllAgents: true }).expect(201);
     expect(mockCompanySkillService.createLocalSkill).toHaveBeenLastCalledWith(
       "company-1", expect.objectContaining({ appliesToAllAgents: true }), expect.anything(), expect.anything());
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "agent_config:update", resource: { type: "company", companyId: "company-1" },
+    }));
+  });
+
+  it("requires company-wide agent_config:update for a board user to change whether a skill applies to all agents", async () => {
+    mockCompanySkillService.getById.mockResolvedValue({ id: "skill-1", companyId: "company-1", appliesToAllAgents: false });
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) => input.action === "agent_config:update"
+      ? { allowed: false, action: "agent_config:update", reason: "deny_scope", explanation: "Permission agents:configure does not cover the requested scope." }
+      : allowSkillChangeDecision("allow_direct_change"));
+    const boardApp = await createApp(boardActor());
+    const denied = await request(boardApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: true });
+    expect(denied.status).toBe(403);
+    expect(denied.body.details).toMatchObject({ code: "skill_applies_to_all_agents_forbidden", reason: "deny_scope" });
+    await request(boardApp).post("/api/companies/company-1/skills")
+      .send({ name: "Everyone", markdown: "# Everyone", appliesToAllAgents: true }).expect(403);
+    expect(mockCompanySkillService.updateSkill).not.toHaveBeenCalled();
+    expect(mockCompanySkillService.createLocalSkill).not.toHaveBeenCalled();
+
+    // Unchanged values need no agent_config:update.
+    await request(boardApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: false }).expect(200);
+    await request(boardApp).post("/api/companies/company-1/skills")
+      .send({ name: "Mine", markdown: "# Mine", appliesToAllAgents: false }).expect(201);
   });
 
   it("allows same-company agents without either legacy skill grant", async () => {
