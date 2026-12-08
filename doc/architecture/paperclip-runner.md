@@ -215,6 +215,12 @@ not create a second interaction or continuation.
 
 ## Persistence and finalization
 
+ACPX passes `XDG_CACHE_HOME` to the provider as a launch setting. Changing the
+cache directory preserves a new conversation's record key. Earlier checkpoints
+that included an explicit cache path can reopen under their old key when the
+configured path or the standard home cache reproduces that key. An old custom
+path that has since moved cannot be inferred from the saved hash.
+
 Native run records are additive. Existing heartbeat and issue records remain
 readable. A runner result is an untrusted claim. It does not directly update an
 issue status.
