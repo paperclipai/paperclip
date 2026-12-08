@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { loadAgentInstructions, type AgentInstructions } from "@paperclipai/adapter-utils/agent-instructions";
 import {
+  type AdapterExecutionTarget,
   adapterExecutionTargetDuplexObservabilityRecorder,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
   adapterExecutionTargetIsRemote,
@@ -25,6 +26,7 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   createPaperclipRunEnv,
+  type PaperclipRunEnv,
   renderPaperclipApiAccessNote,
   renderPaperclipEnvNote,
   resolvePaperclipWorkspaceContext,
@@ -51,7 +53,7 @@ import {
   resolveCopilotBilling,
 } from "./env.js";
 import { extractCopilotRuntimeEvents, isCopilotSessionUnrecoverableError, parseCopilotJsonl } from "./parse.js";
-import { buildCopilotRunResult } from "./run-result.js";
+import { buildCopilotRunResult, type CopilotProcessOutcome } from "./run-result.js";
 import { savedSessionUsage } from "./session.js";
 import { readCopilotSkills } from "./skills.js";
 import { parseCopilotUsageFile } from "./usage.js";
@@ -116,9 +118,98 @@ function describeInvocation(input: {
   return notes;
 }
 
+interface RemoteCopilotRuntime {
+  executionCwd: string;
+  skillsDir: string | null;
+  runtimeRootDir: string | null;
+  restoreWorkspace: () => Promise<void>;
+}
+
+async function prepareRemoteCopilotRuntime(input: {
+  ctx: AdapterExecutionContext;
+  executionTarget: AdapterExecutionTarget | null;
+  cwd: string;
+  command: string;
+  timeoutSec: number;
+  stagedSkills: StagedSkills;
+  paperclipEnv: PaperclipRunEnv;
+  executionCwd: string;
+}): Promise<RemoteCopilotRuntime> {
+  const { ctx, executionTarget, stagedSkills, paperclipEnv } = input;
+  await ctx.onLog(
+    "stdout",
+    `[paperclip] Syncing workspace and Copilot runtime assets to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
+  );
+  const prepared = await prepareAdapterExecutionTargetRuntime({
+    runId: ctx.runId,
+    target: executionTarget,
+    adapterKey: "copilot",
+    timeoutSec: input.timeoutSec,
+    workspaceLocalDir: input.cwd,
+    installCommand: SANDBOX_INSTALL_COMMAND,
+    detectCommand: input.command,
+    onProgress: (line) => ctx.onLog("stdout", line),
+    onRuntimeProgress: ctx.onRuntimeProgress,
+    assets: stagedSkills.dir ? [{ key: "skills", localDir: stagedSkills.dir, followSymlinks: true }] : [],
+  });
+  const executionCwd = prepared.workspaceRemoteDir ?? input.executionCwd;
+  paperclipEnv.refreshWorkspace(executionCwd);
+  if (adapterExecutionTargetUsesManagedHome(executionTarget) && prepared.runtimeRootDir) {
+    paperclipEnv.env.HOME = prepared.runtimeRootDir;
+  }
+  return {
+    executionCwd,
+    skillsDir: stagedSkills.dir ? (prepared.assetDirs.skills ?? null) : null,
+    runtimeRootDir: prepared.runtimeRootDir,
+    restoreWorkspace: () => prepared.restoreWorkspace((line) => ctx.onLog("stdout", line)),
+  };
+}
+
+async function resolveSavedSession(input: {
+  ctx: AdapterExecutionContext;
+  executionCwd: string;
+  executionTarget: AdapterExecutionTarget | null | undefined;
+}) {
+  const { ctx } = input;
+  const saved = decideSavedSessionResume({
+    runtime: ctx.runtime,
+    executionCwd: input.executionCwd,
+    executionTarget: input.executionTarget,
+    adapterLabel: "Copilot",
+  });
+  if (saved.notice) await ctx.onLog("stdout", saved.notice);
+  return {
+    sessionId: saved.sessionId,
+    usageBefore: saved.sessionId ? savedSessionUsage(ctx.runtime.sessionParams) : null,
+  };
+}
+
+async function runWithFreshSessionFallback<T extends { proc: CopilotProcessOutcome }>(input: {
+  sessionId: string | null;
+  runAttempt: (resumeSessionId: string | null, attempt: number) => Promise<T>;
+  onLog: AdapterExecutionContext["onLog"];
+}): Promise<{ attempt: T; resumedSessionId: string | null; afterStaleResume: boolean }> {
+  const { sessionId, runAttempt, onLog } = input;
+  const initial = await runAttempt(sessionId, 1);
+  const { proc } = initial;
+  if (
+    sessionId &&
+    !proc.timedOut &&
+    (proc.exitCode ?? 0) !== 0 &&
+    isCopilotSessionUnrecoverableError(proc.stdout, proc.stderr)
+  ) {
+    await onLog(
+      "stdout",
+      `[paperclip] Copilot resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
+    );
+    return { attempt: await runAttempt(null, 2), resumedSessionId: null, afterStaleResume: true };
+  }
+  return { attempt: initial, resumedSessionId: sessionId, afterStaleResume: false };
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
-  const { runId, agent, runtime, config, context, onLog, onMeta, onEvent, onSpawn } = ctx;
+  const { runId, agent, config, context, onLog, onMeta, onEvent, onSpawn } = ctx;
   const executionTarget = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
     legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
@@ -137,14 +228,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const workspace = resolvePaperclipWorkspaceContext(config, context);
   const cwd = workspace.cwd;
-  let effectiveExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
+  const initialExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
   await ensureAdapterExecutionTargetLocalWorkspace(executionTarget, cwd);
 
   const paperclipEnv = createPaperclipRunEnv({
     ctx,
     workspace,
     executionTargetIsRemote,
-    executionCwd: effectiveExecutionCwd,
+    executionCwd: initialExecutionCwd,
   });
   const env = paperclipEnv.env;
   const runtimeEnv = buildCopilotRuntimeEnv(env);
@@ -173,7 +264,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const allowAll = readCopilotAllowAll(config);
 
   let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
-  let remoteRuntimeRootDir: string | null = null;
   let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   let createdScratchDir: string | null = null;
 
@@ -181,38 +271,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const scratchDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-copilot-run-"));
     createdScratchDir = scratchDir;
     const stagedSkills = await stageDesiredSkills(scratchDir, config);
-    let skillsDir = stagedSkills.dir;
 
-    if (executionTargetIsRemote) {
-      await onLog(
-        "stdout",
-        `[paperclip] Syncing workspace and Copilot runtime assets to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
-      );
-      const prepared = await prepareAdapterExecutionTargetRuntime({
-        runId,
-        target: executionTarget,
-        adapterKey: "copilot",
-        timeoutSec,
-        workspaceLocalDir: cwd,
-        installCommand: SANDBOX_INSTALL_COMMAND,
-        detectCommand: command,
-        onProgress: (line) => onLog("stdout", line),
-        onRuntimeProgress: ctx.onRuntimeProgress,
-        assets: stagedSkills.dir ? [{ key: "skills", localDir: stagedSkills.dir, followSymlinks: true }] : [],
-      });
-      restoreRemoteWorkspace = () => prepared.restoreWorkspace((line) => onLog("stdout", line));
-      effectiveExecutionCwd = prepared.workspaceRemoteDir ?? effectiveExecutionCwd;
-      paperclipEnv.refreshWorkspace(effectiveExecutionCwd);
-      remoteRuntimeRootDir = prepared.runtimeRootDir;
-      if (adapterExecutionTargetUsesManagedHome(executionTarget) && remoteRuntimeRootDir) {
-        env.HOME = remoteRuntimeRootDir;
-      }
-      if (stagedSkills.dir) {
-        skillsDir = prepared.assetDirs.skills ?? null;
-        if (!skillsDir) {
-          await onLog("stderr", "[paperclip] Copilot skills were staged but not uploaded to the remote target; running without them.\n");
-        }
-      }
+    const remote = executionTargetIsRemote
+      ? await prepareRemoteCopilotRuntime({
+          ctx,
+          executionTarget,
+          cwd,
+          command,
+          timeoutSec,
+          stagedSkills,
+          paperclipEnv,
+          executionCwd: initialExecutionCwd,
+        })
+      : null;
+    restoreRemoteWorkspace = remote?.restoreWorkspace ?? null;
+    const effectiveExecutionCwd = remote?.executionCwd ?? initialExecutionCwd;
+    const remoteRuntimeRootDir = remote?.runtimeRootDir ?? null;
+    const skillsDir = remote ? remote.skillsDir : stagedSkills.dir;
+    if (remote && stagedSkills.dir && !remote.skillsDir) {
+      await onLog("stderr", "[paperclip] Copilot skills were staged but not uploaded to the remote target; running without them.\n");
     }
 
     const runtimeExecutionTarget = overrideAdapterExecutionTargetRemoteCwd(executionTarget, effectiveExecutionCwd);
@@ -241,15 +318,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
     }
 
-    const savedSession = decideSavedSessionResume({
-      runtime,
+    const { sessionId, usageBefore } = await resolveSavedSession({
+      ctx,
       executionCwd: effectiveExecutionCwd,
       executionTarget: runtimeExecutionTarget,
-      adapterLabel: "Copilot",
     });
-    if (savedSession.notice) await onLog("stdout", savedSession.notice);
-    const sessionId = savedSession.sessionId;
-    const usageBefore = sessionId ? savedSessionUsage(runtime.sessionParams) : null;
 
     const instructions = await loadAgentInstructions(config.instructionsFilePath, onLog);
     const addDirs = !executionTargetIsRemote && instructions.filePath ? [path.dirname(instructions.filePath)] : [];
@@ -372,20 +445,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         session: sessionScope,
       });
 
-    const initial = await runAttempt(sessionId, 1);
-    if (
-      sessionId &&
-      !initial.proc.timedOut &&
-      (initial.proc.exitCode ?? 0) !== 0 &&
-      isCopilotSessionUnrecoverableError(initial.proc.stdout, initial.proc.stderr)
-    ) {
-      await onLog(
-        "stdout",
-        `[paperclip] Copilot resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
-      );
-      return toResult(await runAttempt(null, 2), null, true);
-    }
-    return toResult(initial, sessionId, false);
+    const { attempt, resumedSessionId, afterStaleResume } = await runWithFreshSessionFallback({
+      sessionId,
+      runAttempt,
+      onLog,
+    });
+    return toResult(attempt, resumedSessionId, afterStaleResume);
   } finally {
     try {
       await providerStop.collectBeforeRestore();

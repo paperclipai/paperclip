@@ -599,5 +599,35 @@ describe("copilot_local execute", () => {
 
       expect(prepared.restoreWorkspace).toHaveBeenCalledTimes(1);
     });
+
+    it("runs without skills and says so when the remote target did not receive them", async () => {
+      target.remote = true;
+      const root = await makeTempRoot();
+      prepareRuntimeMock.mockImplementation(async () => ({ ...remoteRuntime(), assetDirs: {} }));
+      runShellMock.mockResolvedValue({ exitCode: 1, timedOut: false, stdout: "", stderr: "" });
+      fakeCopilot(() => ok(), null);
+      const logs: string[] = [];
+
+      await execute(makeContext(root, { onLog: async (stream, chunk) => void logs.push(`${stream}:${chunk}`) }));
+
+      expect(logs).toContain(
+        "stderr:[paperclip] Copilot skills were staged but not uploaded to the remote target; running without them.\n",
+      );
+      expect(processCall().options.env.COPILOT_SKILLS_DIRS).toBeUndefined();
+    });
+
+    it("restores the workspace even when reporting the skipped skills upload fails", async () => {
+      target.remote = true;
+      const root = await makeTempRoot();
+      const prepared = { ...remoteRuntime(), assetDirs: {} };
+      prepareRuntimeMock.mockImplementation(async () => prepared);
+      const onLog: AdapterExecutionContext["onLog"] = async (_stream, chunk) => {
+        if (chunk.includes("not uploaded to the remote target")) throw new Error("log sink closed");
+      };
+
+      await expect(execute(makeContext(root, { onLog }))).rejects.toThrow("log sink closed");
+
+      expect(prepared.restoreWorkspace).toHaveBeenCalledTimes(1);
+    });
   });
 });
