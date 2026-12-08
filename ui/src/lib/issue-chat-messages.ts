@@ -48,7 +48,6 @@ export interface IssueChatComment extends IssueComment {
 
 export interface IssueChatLinkedRun {
   workPreview?: import("@/api/activity").RunWorkMark[];
-  /** See `RunForIssue.systemCancellationWithoutExecution`. */
   systemCancellationWithoutExecution?: boolean;
   execution?: ExecutionProjection | null;
   runId: string;

@@ -11,7 +11,6 @@ export interface RunWorkMark {
 
 export interface RunForIssue {
   runId: string;
-  /** A system wake the queued-run gate cancelled before it started. Not an attempt. */
   systemCancellationWithoutExecution?: boolean;
   workPreview?: RunWorkMark[];
   execution?: ExecutionProjection | null;
