@@ -1394,8 +1394,15 @@ function buildRunStatusToast(
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
-  // Workspace contention is ordinary scheduling, not a failed user action.
-  if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
+  // Workspace contention and scheduled computer/Runner updates are routine waits, not failed user actions.
+  if (
+    errorCode === "workspace_busy" ||
+    errorCode === "agent_directory_busy" ||
+    errorCode === "workspace_runtime_updating" ||
+    errorCode === "runner_revision_mismatch"
+  ) {
+    return null;
+  }
   const contextSource = readString(payload.contextSource);
   const triggerDetail = readString(payload.triggerDetail);
   const name = nameOf(agentId) ?? "Agent";
