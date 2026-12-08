@@ -7,7 +7,7 @@ describe("native hire runtime inheritance", () => {
     expect(inheritNativeRunnerAdapterConfig({ provider: "codex", homeMode: "preconfigured" })).toEqual({ provider: "codex" });
   });
   it("inherits valid OpenCode permission rules and drops invalid or foreign ones", () => {
-    const opencodePermissionRules = { bash: { "*": "ask", "git status *": "allow" }, webfetch: "deny" };
+    const opencodePermissionRules = { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "deny" };
     expect(inheritNativeRunnerAdapterConfig({ provider: "opencode", model: "openrouter/test-model", opencodePermissionRules }))
       .toEqual({ provider: "opencode", model: "openrouter/test-model", opencodePermissionRules });
     expect(inheritNativeRunnerAdapterConfig({ provider: "opencode", opencodePermissionRules: { external_directory: { "/**": "allow" } } }))

@@ -321,11 +321,11 @@ describe("Paperclip Runner native provider configuration", () => {
   );
 
   it("passes validated OpenCode permission rules through in order", () => {
-    const opencodePermissionRules = { bash: { "*": "ask", "git status *": "allow" }, webfetch: "deny" };
+    const opencodePermissionRules = { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "deny" };
     const input = resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
       adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionMode: "deny", opencodePermissionRules } });
     expect(input).toEqual({ provider: "opencode", model: "openrouter/test-model", opencodePermissionMode: "deny", opencodePermissionRules });
-    expect(Object.keys((input as { opencodePermissionRules: { bash: object } }).opencodePermissionRules.bash)).toEqual(["*", "git status *"]);
+    expect((input as unknown as { opencodePermissionRules: { bash: { pattern: string }[] } }).opencodePermissionRules.bash.map(rule => rule.pattern)).toEqual(["*", "git status *"]);
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
       adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionRules: {} } })).not.toHaveProperty("opencodePermissionRules");
   });
@@ -334,8 +334,9 @@ describe("Paperclip Runner native provider configuration", () => {
     [{ external_directory: { "/**": "allow" } }, "set by Paperclip Runner"],
     [{ "*": "allow" }, "set by Paperclip Runner"],
     [{ shell: "allow" }, "not a supported OpenCode permission"],
-    [{ bash: { "*": "maybe" } }, "allow, ask, or deny"],
+    [{ bash: [{ pattern: "*", action: "maybe" }] }, "allow, ask, or deny"],
     [["bash"], "must be an object"],
+    [{ bash: { "*": "ask", "git status *": "allow" } }, "an object would lose its order"],
   ])("rejects OpenCode permission rules %j with a profile error", (opencodePermissionRules, message) => {
     for (const run of [
       () => resolvePaperclipRunnerProviderProfile({ provider: "opencode", model: "openrouter/test-model", opencodePermissionRules }),

@@ -100,9 +100,13 @@ export const environmentTaskCredentialSchema = z.discriminatedUnion("type", [
 export type PluginEnvironmentTaskCredential = z.infer<typeof environmentTaskCredentialSchema>;
 
 const openCodePermissionAction = z.enum(["allow", "ask", "deny"]);
+// Ordered: OpenCode applies the last matching pattern.
 const openCodePermissionRule = z.union([openCodePermissionAction,
-  z.record(z.string().min(1).max(512).regex(/^(?!\d+$)[^\x00-\x1f\x7f]+$/), openCodePermissionAction)
-    .refine(rule => Object.keys(rule).length > 0 && Object.keys(rule).length <= 256, "Use 1 to 256 patterns")]);
+  z.array(z.object({
+    pattern: z.string().min(1).max(512).regex(/^(?!\d+$)[^\x00-\x1f\x7f]+$/),
+    action: openCodePermissionAction,
+  }).strict()).min(1, "Use 1 to 256 patterns").max(256, "Use 1 to 256 patterns")
+    .refine(rules => new Set(rules.map(rule => rule.pattern)).size === rules.length, "List each pattern once")]);
 const openCodePermissionRules = z.object(Object.fromEntries(
   ["bash", "edit", "read", "glob", "grep", "task", "skill", "lsp", "webfetch", "websearch"]
     .map(key => [key, openCodePermissionRule.optional()]),

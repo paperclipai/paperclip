@@ -191,7 +191,7 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
 
   it("keeps OpenCode permission rules for OpenCode and drops them for another provider", async () => {
     const opencode = { provider: "opencode", opencodePermissionMode: "allow" };
-    const rules = { opencodePermissionRules: { bash: { "*": "ask" } } };
+    const rules = { opencodePermissionRules: { bash: [{ pattern: "*", action: "ask" }] } };
     const saved = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig(opencode) });
     const ruled = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig({ ...opencode, ...rules }) });
     expect(ruled.fingerprint).not.toBe(saved.fingerprint);

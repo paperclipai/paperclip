@@ -48,7 +48,7 @@ import {
 } from "./provider-proxy.js";
 import { markOpenCodeConfigDependenciesInstalled } from "./config-dependencies.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
-import { parseOpenCodePermissionRules, type OpenCodePermissionRules } from "../../contracts/opencode-permission-rules.js";
+import { openCodePermissionConfig, parseOpenCodePermissionRules, type OpenCodePermissionRules } from "../../contracts/opencode-permission-rules.js";
 
 import {
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -2848,7 +2848,7 @@ async function startRuntime(input: {
       },
       permission: {
         ...(preconfigured ? {} : { "*": input.options.permissionMode ?? "allow" }),
-        ...permissionRules,
+        ...openCodePermissionConfig(permissionRules),
         question: "allow",
         "paperclip_*": "allow",
         "mcp__paperclip__*": "allow",

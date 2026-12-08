@@ -580,7 +580,7 @@ describe("native execution input external-chat framing", () => {
     expect(legacy.schema).toBe("paperclip.native-execution-input.v5");
     expect(legacy.provider).toEqual({ kind: "opencode", model: "openai/gpt-5.5", permissionMode: "deny" });
     expect(buildNativeExecutionInput({ ...args, opencodePermissionRules: {} }).schema).toBe("paperclip.native-execution-input.v5");
-    const opencodePermissionRules = { bash: { "*": "ask" as const, "git status *": "allow" as const } };
+    const opencodePermissionRules = { bash: [{ pattern: "*", action: "ask" as const }, { pattern: "git status *", action: "allow" as const }] };
     const ruled = buildNativeExecutionInput({ ...args, opencodePermissionRules });
     expect(ruled).toMatchObject({ schema: "paperclip.native-execution-input.v11", homeMode: "isolated",
       provider: { kind: "opencode", permissionMode: "deny", permissionRules: opencodePermissionRules } });

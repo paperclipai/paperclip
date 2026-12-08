@@ -949,7 +949,7 @@ describe("OpenCode permission rules input v11", () => {
   const context = { prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },
     instructions: { entryPath: "AGENTS.md", bundle: { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest, manifestDigest: digest, rootPath: "/runtime/instructions", fileCount: 1, totalBytes: 1 } },
     skills: [], mcp: { assignmentSetId: "none", digest, bindingId: null } };
-  const rules = { bash: { "*": "ask", "git status *": "allow" }, webfetch: "deny" };
+  const rules = { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "deny" };
   const current = { ...input, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V11, homeMode: "isolated", executionMode: "default", planningContext: null,
     runtimeContext: { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) },
     session: { ...input.session, driverKind: "opencode_server" },
