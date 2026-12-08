@@ -36,6 +36,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
+import { planAttachAgentsSave } from "../lib/attach-agents-save-plan";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useCopyAction } from "../lib/use-copy-action";
 import { EmptyState } from "../components/EmptyState";
@@ -2227,17 +2228,25 @@ function AttachAgentsPopover({
   const [draftAllAgents, setDraftAllAgents] = useState(appliesToAllAgents);
   const allAgentsCheckboxId = useId();
   const attachedIds = useMemo(() => new Set(attachedAgentIds), [attachedAgentIds]);
+  const noAgentIds = useMemo(() => new Set<string>(), []);
   const eligible = agents.filter((agent) => agent.supportsSkills);
   const sortedVersions = [...versions].sort((a, b) => b.revisionNumber - a.revisionNumber);
 
   return (
     <AgentMultiSelect
       agents={agents}
-      selectedAgentIds={attachedIds}
+      // While a flagged skill is being unticked, usedByAgents lists every agent and does not say
+      // which are explicitly attached, so start from none rather than assigning everyone.
+      selectedAgentIds={appliesToAllAgents && !draftAllAgents ? noAgentIds : attachedIds}
       onSave={(nextIds) => {
-        if (onSubmitAppliesToAll && draftAllAgents !== appliesToAllAgents) onSubmitAppliesToAll(draftAllAgents);
-        // Rows are locked while All agents is on; per-agent attach would write every agent explicitly.
-        else if (!draftAllAgents) onSubmit(Array.from(nextIds), draftVersionId);
+        const plan = planAttachAgentsSave({
+          savedAllAgents: appliesToAllAgents,
+          draftAllAgents: onSubmitAppliesToAll ? draftAllAgents : appliesToAllAgents,
+          agentIds: Array.from(nextIds),
+          versionId: draftVersionId,
+        });
+        if (plan.appliesToAllAgents !== undefined) onSubmitAppliesToAll?.(plan.appliesToAllAgents);
+        if (plan.attach) onSubmit(plan.attach.agentIds, plan.attach.versionId);
       }}
       pending={pending}
       triggerLabel="Add to agent"
@@ -2272,7 +2281,8 @@ function AttachAgentsPopover({
           <select
             value={draftVersionId ?? "__latest__"}
             onChange={(event) => setDraftVersionId(event.target.value === "__latest__" ? null : event.target.value)}
-            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+            disabled={draftAllAgents}
+            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground disabled:cursor-not-allowed disabled:opacity-50"
           >
             <option value="__latest__">Latest</option>
             {sortedVersions.map((version) => (
@@ -5066,7 +5076,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     const currentVersionByAgent = new Map(
       (activeDetail.usedByAgents ?? []).map((entry) => [entry.id, entry.versionId ?? null]),
     );
-    const toAdd = nextAgentIds.filter((id) => !currentSet.has(id));
+    // A skill applied to all agents lists every agent in usedByAgents, so it can't tell which
+    // agents are explicitly attached: rewrite every selected agent.
+    const toAdd = activeDetail.appliesToAllAgents ? nextAgentIds : nextAgentIds.filter((id) => !currentSet.has(id));
     const toRemove = current.filter((id) => !targetSet.has(id));
     const toUpdateVersion = nextAgentIds.filter((id) =>
       currentSet.has(id) && (currentVersionByAgent.get(id) ?? null) !== versionId,

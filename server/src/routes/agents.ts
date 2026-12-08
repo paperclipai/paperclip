@@ -4031,7 +4031,7 @@ export function agentRoutes(
       return;
     }
     await assertCanReadAgent(req, agent);
-    const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType);
+    const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id);
 
     const adapter = findActiveServerAdapter(agent.adapterType);
     if (!adapter?.listSkills) {
@@ -4082,7 +4082,7 @@ export function agentRoutes(
       await assertCanUpdateAgent(req, agent);
 
       const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
-      const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType);
+      const allAgentSkillKeys = await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id);
       const resolvedAssignment = await resolveDesiredSkillAssignment(
         agent.companyId,
         agent.adapterType,

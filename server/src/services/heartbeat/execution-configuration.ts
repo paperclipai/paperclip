@@ -327,7 +327,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }) : [];
   const selectedConfig = pinnedSkillTest
     ? writePaperclipSkillSyncPreference(resolvedConfig, [pinnedSkillTest])
-    : applyRunScopedMentionedSkillKeys(resolvedConfig, [...runScopedSkillKeys, ...await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType)]);
+    : applyRunScopedMentionedSkillKeys(resolvedConfig, [...runScopedSkillKeys, ...await listAllAgentSkillKeys(db, agent.companyId, agent.adapterType, agent.id)]);
   const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
     ? { config: selectedConfig, skillKeys: [], shadowedSkills: savedShadowedSkills }
     : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig);

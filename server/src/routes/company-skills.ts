@@ -274,6 +274,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     }
   }
 
+  // Applying a skill to every agent pushes instructions into all of them, so only a board user may change it.
+  function assertBoardMayApplyToAllAgents(req: Request) {
+    if (req.actor.type !== "board") {
+      throw forbidden("Only a board user can change whether a skill applies to all agents.",
+        { code: "skill_applies_to_all_agents_board_only" });
+    }
+  }
+
   function publishCommittedActivity(publication: ActivityPublication) {
     try { publishActivity(publication); }
     catch { logger.warn({ companyId: publication.companyId }, "Committed skill activity notification failed"); }
@@ -1285,6 +1293,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       await assertCanMutateCompanySkills(req, companyId, "skills.create", {
         sourceType: "generated",
       });
+      if (req.body.appliesToAllAgents) assertBoardMayApplyToAllAgents(req);
       const { idempotencyKey, ...input } = req.body;
       const actor = getActorInfo(req);
       const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
@@ -1371,6 +1380,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const companyId = req.params.companyId as string;
       const skillId = req.params.skillId as string;
       await assertCanMutateCompanySkills(req, companyId, "skills.edit", () => skillPolicyResource({ companyId, skillId }));
+      if (typeof req.body.appliesToAllAgents === "boolean" && req.actor.type !== "board") {
+        const current = await svc.getById(companyId, skillId);
+        if (current && current.appliesToAllAgents !== req.body.appliesToAllAgents) assertBoardMayApplyToAllAgents(req);
+      }
       const result = await svc.updateSkill(companyId, skillId, req.body);
 
       const actor = getActorInfo(req);

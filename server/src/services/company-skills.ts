@@ -10,7 +10,7 @@ import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { verifyExistingBundledSkillRelease } from "./bundled-skill-release-validation.js";
-import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
+import { currentSkillActor, retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
 import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-boundary.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -3027,10 +3027,14 @@ async function listLastEditorsBySkillId(
   return editors;
 }
 
-/** Skill keys a company applies to every agent; merged into desired skills at read and run time, never persisted per agent. */
-export async function listAllAgentSkillKeys(db: Pick<Db, "select">, companyId: string, adapterType?: string): Promise<string[]> {
+/** Skill keys a company applies to every agent; merged into desired skills at read and run time, never persisted per agent.
+ * With an agent id, only skills that agent may access (project-restricted sources included) are returned. */
+export async function listAllAgentSkillKeys(db: Pick<Db, "select">, companyId: string, adapterType?: string, agentId?: string): Promise<string[]> {
+  const access = agentId
+    ? await skillAccessService(db as Db, { type: "agent", agentId, companyId, source: "agent_key" }).condition(companyId)
+    : undefined;
   const rows = await db.select({ key: companySkills.key }).from(companySkills)
-    .where(and(eq(companySkills.companyId, companyId), eq(companySkills.appliesToAllAgents, true)))
+    .where(and(eq(companySkills.companyId, companyId), eq(companySkills.appliesToAllAgents, true), access))
     .orderBy(asc(companySkills.key));
   return allAgentSkillKeysForAdapter(rows.map(row => row.key), adapterType);
 }
@@ -4637,6 +4641,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     };
   }
 
+  // Applying a skill to every agent pushes instructions into all of them, so only a board user may change it.
+  function assertMayChangeAppliesToAllAgents(skillActor?: SkillActor | null) {
+    const actor = options.actor ?? currentSkillActor();
+    if (skillActor?.type === "agent" || (actor && actor.type !== "board")) {
+      throw forbidden("Only a board user can change whether a skill applies to all agents.",
+        { code: "skill_applies_to_all_agents_board_only" });
+    }
+  }
+
   async function updateSkill(
     companyId: string,
     skillId: string,
@@ -4679,7 +4692,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       values.sharingScope = sharingScope;
       values.publicShareToken = null;
     }
-    if (typeof input.appliesToAllAgents === "boolean") {
+    if (typeof input.appliesToAllAgents === "boolean" && input.appliesToAllAgents !== skill.appliesToAllAgents) {
+      assertMayChangeAppliesToAllAgents();
       values.appliesToAllAgents = input.appliesToAllAgents;
     }
 
@@ -4699,6 +4713,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     actor: SkillActor | null = null,
     publication: SkillContentPublication = {},
   ): Promise<CompanySkill> {
+    if (input.appliesToAllAgents) assertMayChangeAppliesToAllAgents(actor);
     if (input.folderId) await folderSvc.validateSkillFolder(companyId, input.folderId);
     const slug = normalizeSkillSlug(input.slug ?? input.name) ?? "skill";
     const key = `company/${companyId}/${slug}`;

@@ -76,7 +76,7 @@ export async function pluginAgentRuntimeState(db: Db, pluginId: string, companyI
       ? await db.select().from(environments).where(eq(environments.id, effectiveEnvironmentId)) : [];
     if (environmentId && !environment) throw unprocessable("The selected environment is unavailable");
     const { config: selectionConfig, skillKeys: environmentSkills, shadowedSkills } = await environmentSkillConfig(db, companyId, environment,
-      applyRunScopedMentionedSkillKeys(state.agent.adapterConfig, await listAllAgentSkillKeys(db, companyId, state.agent.adapterType)), installEnvironmentSkills);
+      applyRunScopedMentionedSkillKeys(state.agent.adapterConfig, await listAllAgentSkillKeys(db, companyId, state.agent.adapterType, agentId)), installEnvironmentSkills);
     const preference = readPaperclipSkillSyncPreference(selectionConfig);
     const settings = instance.experimental;
     const skills = await withSkillActor({ type: "agent", agentId, companyId, source: "agent_key" }, () =>

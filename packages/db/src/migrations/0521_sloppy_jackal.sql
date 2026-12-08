@@ -1,4 +1,4 @@
--- paperclip:migration-compat online_compatible: adds company_skills.applies_to_all_agents with a constant default (metadata-only) and replaces the skill runtime trigger function in place; the previous release never writes the new column, so the trigger behaves as before for its writes and no lock is held long
+-- paperclip:migration-compat online_compatible: adds company_skills.applies_to_all_agents with a constant default (metadata-only) and replaces the skill runtime and skill-source invalidation functions in place; the previous release never writes the new column, so the trigger behaves as before for its writes and no lock is held long
 ALTER TABLE "company_skills" ADD COLUMN "applies_to_all_agents" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_skill_runtime_changed() RETURNS trigger
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
@@ -36,5 +36,21 @@ BEGIN
   END LOOP;
   IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
   RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_invalidate_skill_source_runtimes(p_company uuid, sources uuid[]) RETURNS void
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+DECLARE candidate uuid;
+BEGIN
+  FOR candidate IN SELECT a.id FROM agents a WHERE a.company_id = p_company
+    AND a.status NOT IN ('pending_approval', 'terminated') AND EXISTS (
+      SELECT 1 FROM company_skills s WHERE s.company_id = p_company AND s.access_source_id = ANY(sources)
+        AND (s.applies_to_all_agents
+          OR paperclip_agent_selects_runtime_skill(a.adapter_config, a.adapter_type, s.key, s.slug)
+          OR paperclip_environment_selects_runtime_skill(p_company, a.default_environment_id, s.id)))
+    ORDER BY a.id FOR NO KEY UPDATE LOOP
+    PERFORM paperclip_record_agent_runtime(p_company, candidate);
+  END LOOP;
 END;
 $$;

@@ -1129,7 +1129,7 @@ async function buildAgentContext(
   const runtimeConfig = asRecord(agent.runtimeConfig) ?? {};
   const skillRefs = uniqueNonEmpty([
     ...readPaperclipSkillSyncPreference(adapterConfig).desiredSkills,
-    ...await listAllAgentSkillKeys(db, companyId, agent.adapterType),
+    ...await listAllAgentSkillKeys(db, companyId, agent.adapterType, agent.id),
   ]);
   const availableSkills = skillRefs.length === 0
     ? []

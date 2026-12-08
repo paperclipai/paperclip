@@ -1893,19 +1893,34 @@ describe("company skill mutation permissions", () => {
     );
   });
 
-  it("lets an agent allowed by skill policy apply a skill to all agents", async () => {
+  it("only lets a board user change whether a skill applies to all agents", async () => {
     mockAccessService.decide.mockResolvedValue(allowSkillChangeDecision("allow_direct_change"));
     mockAgentService.getById.mockResolvedValue({
       id: "55555555-5555-4555-8555-555555555555",
       companyId: "company-1",
       permissions: {},
     });
+    mockCompanySkillService.getById.mockResolvedValue({ id: "skill-1", companyId: "company-1", appliesToAllAgents: false });
     const agentApp = await createApp(assignedAgentActor());
-    await request(agentApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: true }).expect(200);
-    expect(mockCompanySkillService.updateSkill).toHaveBeenCalledWith("company-1", "skill-1", { appliesToAllAgents: true });
+    const denied = await request(agentApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: true });
+    expect(denied.status).toBe(403);
+    expect(denied.body.details).toMatchObject({ code: "skill_applies_to_all_agents_board_only" });
     await request(agentApp).post("/api/companies/company-1/skills")
+      .send({ name: "Everyone", markdown: "# Everyone", appliesToAllAgents: true }).expect(403);
+    expect(mockCompanySkillService.updateSkill).not.toHaveBeenCalled();
+    expect(mockCompanySkillService.createLocalSkill).not.toHaveBeenCalled();
+
+    // Sending the stored value (or false on create) is not a change and stays allowed.
+    await request(agentApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: false }).expect(200);
+    await request(agentApp).post("/api/companies/company-1/skills")
+      .send({ name: "Mine", markdown: "# Mine", appliesToAllAgents: false }).expect(201);
+
+    const boardApp = await createApp(boardActor());
+    await request(boardApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: true }).expect(200);
+    expect(mockCompanySkillService.updateSkill).toHaveBeenLastCalledWith("company-1", "skill-1", { appliesToAllAgents: true });
+    await request(boardApp).post("/api/companies/company-1/skills")
       .send({ name: "Everyone", markdown: "# Everyone", appliesToAllAgents: true }).expect(201);
-    expect(mockCompanySkillService.createLocalSkill).toHaveBeenCalledWith(
+    expect(mockCompanySkillService.createLocalSkill).toHaveBeenLastCalledWith(
       "company-1", expect.objectContaining({ appliesToAllAgents: true }), expect.anything(), expect.anything());
   });
 

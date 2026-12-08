@@ -469,7 +469,7 @@ describe("agent skill routes", () => {
     expect(snapshot.status, JSON.stringify(snapshot.body)).toBe(200);
     expect(snapshot.body.desiredSkills).toEqual([everyone]);
     expect(snapshot.body.allAgentSkillKeys).toEqual([everyone]);
-    expect(mockListAllAgentSkillKeys).toHaveBeenCalledWith(expect.anything(), "company-1", "claude_local");
+    expect(mockListAllAgentSkillKeys).toHaveBeenCalledWith(expect.anything(), "company-1", "claude_local", "11111111-1111-4111-8111-111111111111");
 
     const saved = await requestApp(app, baseUrl => request(baseUrl)
       .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")

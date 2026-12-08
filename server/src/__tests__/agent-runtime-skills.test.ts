@@ -168,6 +168,22 @@ describeDatabase("skill runtime invalidation", () => {
     const state = await pluginAgentRuntimeState(db, pluginId, companyId, unassigned.id);
     expect(state!.skills).toEqual([expect.objectContaining({ key, versionId: version.id })]);
   });
+  it("applies a project-restricted all-agents skill only to agents with access and invalidates them on access changes", async () => {
+    await publish("restricted everyone", 1);
+    const unassigned = await agent([]);
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: unassigned.id, status: "active" });
+    const [project] = await db.insert(projects).values({ companyId, name: "Restricted all-agents source", visibility: "private" }).returning();
+    const [source] = await db.insert(companySkillSources).values({ companyId, repositoryUrl: "https://github.com/fixture/everyone", fullName: "fixture/everyone", trackingRef: "HEAD", accessScope: "projects" }).returning();
+    await db.insert(projectSkillSources).values({ companyId, projectId: project.id, sourceId: source.id, repositoryUrl: source.repositoryUrl, trackingRef: "HEAD" });
+    await db.update(companySkills).set({ accessSourceId: source.id, appliesToAllAgents: true }).where(eq(companySkills.id, skillId));
+    expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner", unassigned.id)).toEqual([]);
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, unassigned.id))!.skills).toEqual([]);
+    const before = (await events()).length;
+    await db.insert(projectAccessMembers).values({ companyId, projectId: project.id, subjectType: "agent", subjectId: unassigned.id });
+    expect((await events()).slice(before).map(row => row.resourceId)).toContain(unassigned.id);
+    expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner", unassigned.id)).toEqual([key]);
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, unassigned.id))!.skills.map(skill => skill.key)).toEqual([key]);
+  });
   it("never applies the legacy operational skill to runner agents", async () => {
     const operational = "paperclipai/paperclip/paperclip";
     await db.insert(companySkills).values({ companyId, key: operational, slug: "paperclip", name: "Paperclip", markdown: "x",

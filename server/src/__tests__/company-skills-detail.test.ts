@@ -257,5 +257,11 @@ describeEmbeddedPostgres("companySkillService.detail", () => {
     expect((await svc.detail(companyId, skillId))?.usedByAgents).toEqual([expect.objectContaining({ name: "Builder" })]);
     expect((await svc.list(companyId)).find((skill) => skill.id === skillId)?.attachedAgentCount).toBe(1);
     await expect(svc.deleteSkill(companyId, skillId)).rejects.toThrow("still used by Builder. Turn off 'Applies to all agents' in the skill's settings first");
+
+    // Only a board user may change the flag, whichever service path an agent reaches.
+    const agentSvc = companySkillService(db, { actor: { type: "agent", agentId: randomUUID(), companyId, source: "agent_key" } });
+    await expect(agentSvc.updateSkill(companyId, skillId, { appliesToAllAgents: false })).rejects.toThrow("Only a board user");
+    await expect(agentSvc.updateSkill(companyId, skillId, { appliesToAllAgents: true })).resolves.toMatchObject({ appliesToAllAgents: true });
+    await expect(agentSvc.createLocalSkill(companyId, { name: "Everyone too", appliesToAllAgents: true })).rejects.toThrow("Only a board user");
   });
 });
