@@ -1,3 +1,5 @@
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { registerCloudPluginNotifications } from "../services/cloud-plugin-notifications.js";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -60,6 +62,56 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     expect(rows).toHaveLength(1);
     expect(rows[0].sentAt).toBeInstanceOf(Date);
   } finally {
+    await db.$client.end();
+    await database.cleanup();
+  }
+}, 120_000);
+
+
+it("discovers pending opt-ins in two companies on Cloud scheduler startup", async () => {
+  const database = await startEmbeddedPostgresTestDatabase("plugin-notice-cloud-", { localOnly: true });
+  const db = createDb(database.connectionString);
+  const errors: unknown[] = [];
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+  try {
+    const tenants = await db.insert(companies).values([
+      { name: "First QA", issuePrefix: "FQA" }, { name: "Second QA", issuePrefix: "SQA" },
+    ]).returning();
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "local-board", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))));
+    const ids: string[] = [];
+    for (const company of tenants) {
+      const url = `/api/companies/${company.id}/issues`;
+      const body = { title: "Request plugin/tool: Slack", status: "backlog", allowDuplicate: true };
+      await request(app).post(url).send(body).expect(201);
+      const saved = await request(app).post(url).send({ ...body, pluginAvailabilityNotification: {
+        pluginName: "Slack", email: "requester@example.test",
+      } }).expect(201);
+      ids.push(saved.body.id);
+    }
+    const received: string[] = [];
+    const worker = registerCloudPluginNotifications(db, coordinator, () => true, {
+      PAPERCLIP_AUTH_SECRET: "fixture-secret", PAPERCLIP_PRIMARY_HOST: "alpha.paperclip.test",
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://harness.example.test", PAPERCLIP_MANAGED_CONFIG: "1",
+    }, async (url, init) => {
+      expect(String(url)).toBe("https://harness.example.test/v1/tenant/plugin-availability");
+      const notice = JSON.parse(String(init?.body));
+      received.push(notice.issueId);
+      return new Response(null, { status: 202 });
+    });
+    expect(worker).toBeDefined();
+    await worker!.ready;
+    expect(errors).toEqual([]);
+    expect(received.sort()).toEqual(ids.sort());
+    await worker!.stop();
+    const rows = await db.select().from(pluginAvailabilityNotifications);
+    expect(rows.every(row => row.sentAt instanceof Date)).toBe(true);
+  } finally {
+    await coordinator.stop();
     await db.$client.end();
     await database.cleanup();
   }
