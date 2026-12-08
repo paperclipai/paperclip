@@ -163,48 +163,6 @@ describe("ACPX recovery identity", () => {
     expect(first.runtimeRoot).toBe(isolated.runtimeRoot);
   });
 
-  it("recovers every historical combination of default XDG directories and fences other homes", async () => {
-    const { input, binding } = await recoveryFixture();
-    // Freeze the old release and its profile digest as written by the pre-normalization runner.
-    const profile = { ...input.profile, agentProfileVersion: 1,
-      agentServerVersion: "0.73.0", agentRuntimeVersion: "0.3.328",
-      commandDigest: "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a" };
-    const home = { HOME: "/home/worker", CLAUDE_CONFIG_DIR: "/task/home/.claude" };
-    const defaults = { XDG_CONFIG_HOME: "/home/worker/.config", XDG_DATA_HOME: "/home/worker/.local/share",
-      XDG_CACHE_HOME: "/home/worker/.cache" };
-    // Captured from the old runner, in config/data/cache bit order.
-    const historicalDigests = [
-      "6443287fcc4cdfb97e9dc47d51c781dc8c5881daf2c7622a375fc20af36ebeeb",
-      "8307aac8b23a64393029a3614526c17e7029eeae9fedac453aacf7af2697c869",
-      "23c10e05a56ad63be104c21e0a9632ba70f2282c298e0f9e6e401787d5188d00",
-      "ed6f68f51317f5c84582ff65405899af1db60c719aefd2a3a4d4895314d4502e",
-      "7497054b56a2296d343c868fac8cdfef30c5a05e85180d21fea19884ae88a238",
-      "d853222abb7dd8955142946c8b59557f0011d4497233b2a80c8200246fba9095",
-      "fd0f73f383bf26b4ac501023d53f853cd23e75678094c5ebd758f231092d5aaf",
-      "fc33852d79547658b834aa5c0728559699396c0c4fb75888afd6bd3a2bfabf2f",
-    ];
-    const bind = (homeBinding: Record<string, string>, expectedRecordId?: string) =>
-      createAcpxRecoveryBinding({ ...input, profile, homeBinding, expectedRecordId });
-    const canonical = await bind(home);
-    expect(canonical.profileDigest).toBe(`sha256:${historicalDigests[0]}`);
-    for (const [mask, hash] of historicalDigests.entries()) {
-      const configured = Object.entries(defaults).filter((_, index) => (mask & (1 << index)) !== 0);
-      expect(await bind({ ...home, ...Object.fromEntries(configured) })).toEqual(canonical);
-      const profileDigest = `sha256:${hash}`;
-      const profileSessionKey = digest(JSON.stringify({
-        normalizedSessionId: input.normalizedSessionId, permissionMode: input.permissionMode, profileDigest,
-        requestedModel: input.requestedModel, workspaceDigest: binding.workspaceDigest, workspacePath: binding.workspacePath,
-      })).replace("sha256:", "paperclip-");
-      for (const environment of [home, { ...home, ...defaults }]) {
-        expect(await bind(environment, profileSessionKey)).toMatchObject({ profileDigest, profileSessionKey });
-      }
-      for (const key of [...Object.keys(defaults), "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) {
-        const different = await bind({ ...home, [key]: "/other/path" }, profileSessionKey);
-        expect(different.profileSessionKey).not.toBe(profileSessionKey);
-      }
-    }
-  });
-
   it("derives one stable, filesystem-safe runtime directory name", () => {
     expect(acpxRuntimeSessionDirectoryName("session/1")).toMatch(
       /^session_1-[0-9a-f]{16}$/,

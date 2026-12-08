@@ -178,9 +178,6 @@ input returns the stored result. Reusing the ID with different input fails
 closed. A repeated semantic tool call cannot repeat an application effect.
 
 On ACPX recovery, the runner requests the backend session ID from the checkpoint.
-The runner uses the same defaults for XDG config, data, and cache directories
-when resolving the home and its session key. Recovery recognizes old keys with
-any mix of explicit and implicit defaults. Custom paths keep distinct keys.
 If the local ACPX record is missing, the provider must still load that exact
 conversation. A conflicting record or provider lifetime fence stops attachment
 with `native_provider_state_incompatible`. When a follow-up's attachment is

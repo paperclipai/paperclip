@@ -445,7 +445,6 @@ export class AcpxRuntimeHost {
           ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
           normalizedSessionId: options.normalizedSessionId,
           workingDirectory: options.workingDirectory,
-          expectedRecordId: options.expectedIdentity?.acpxRecordId,
           profile,
           requestedModel: options.model,
           ...(options.agent === "pi" ? { providerConfigurationDigest: piProviderConfiguration(options.environment)?.digest } : {}),

@@ -1,4 +1,3 @@
-import { defaultXdgDirectories } from "../preconfigured-home.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveClaudeEffort } from "./claude-effort.js";
 import { resolveGrokEffort } from "./grok-effort.js";
@@ -77,25 +76,6 @@ export interface AcpxIdentityRecord {
 // still match after an upgrade.
 const SESSION_IDENTITY_ACPX_VERSION = "0.13.1";
 
-// The first binding omits all implicit defaults. Historical keys recorded any
-// subset of the three defaults explicitly, in preconfigured home environment order.
-function recoveryHomeBindings(home: Readonly<Record<string, string>> | undefined, restoring: boolean) {
-  if (!home?.HOME) return [home];
-  const defaults = Object.entries(defaultXdgDirectories(home.HOME));
-  const base = { ...home };
-  for (const [key] of defaults) delete base[key];
-  const candidates = [base];
-  for (const [key, fallback] of defaults) {
-    const value = home[key];
-    if (value !== undefined && value !== fallback) {
-      for (const candidate of candidates) candidate[key] = value;
-    } else if (restoring) {
-      candidates.push(...candidates.map(candidate => ({ ...candidate, [key]: fallback })));
-    }
-  }
-  return candidates;
-}
-
 export async function createAcpxRecoveryBinding(input: {
   runtimeDirectory: string;
   harnessStateDirectory?: string;
@@ -111,7 +91,6 @@ export async function createAcpxRecoveryBinding(input: {
   grokDisableWebSearch?: boolean;
   providerConfigurationDigest?: string;
   homeBinding?: Readonly<Record<string, string>>;
-  expectedRecordId?: string;
   providerPolicy?: { readOnly: boolean; readRoots?: readonly string[]; protectedPaths?: readonly string[] };
 }): Promise<AcpxRecoveryBinding> {
   validateIdentity(input.normalizedSessionId, "normalized session");
@@ -137,59 +116,45 @@ export async function createAcpxRecoveryBinding(input: {
   const harnessStateRoot = input.harnessStateDirectory === undefined
     ? undefined
     : await resolveAcpxHarnessStateRoot(input.harnessStateDirectory, input.normalizedSessionId);
-  function keysForHome(homeBinding: typeof input.homeBinding) {
-    const profileDigest = digest(
-      canonicalJson({
-        driverKind: input.profile.driverKind,
-        protocolVersion: input.profile.protocolVersion,
-        acpxVersion: SESSION_IDENTITY_ACPX_VERSION,
-        agent: input.profile.agent,
-        agentProfileVersion: input.profile.agentProfileVersion,
-        agentServerPackage: input.profile.agentServerPackage,
-        agentServerVersion: input.profile.agentServerVersion,
-        agentRuntimePackage: input.profile.agentRuntimePackage,
-        agentRuntimeVersion: input.profile.agentRuntimeVersion,
-        commandDigest: input.profile.commandDigest,
-        qualificationModel: input.profile.qualificationModel,
-        ...(homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding }),
-        reportedModelId: input.profile.reportedModelId,
-        permissionPolicy: input.profile.permissionPolicy,
-        ...(input.providerConfigurationDigest === undefined ? {} : { providerConfigurationDigest: input.providerConfigurationDigest }),
-        ...(input.providerPolicy === undefined ? {} : { executionPolicy: {
-          readOnly: input.providerPolicy.readOnly,
-          readRoots: input.providerPolicy.readRoots ?? [],
-          protectedPaths: input.providerPolicy.protectedPaths ?? [],
-        } }),
-      }),
-    );
-    const profileSessionKey = digest(
-      canonicalJson({
-        normalizedSessionId: input.normalizedSessionId,
-        workspacePath,
-        workspaceDigest,
-        requestedModel: input.requestedModel,
-        profileDigest,
-        permissionMode: input.permissionMode,
-        ...(mode ? { mode } : {}),
-        ...(piThinkingLevel ? { piThinkingLevel } : {}),
-        ...(claudeEffort ? { claudeEffort } : {}),
-        ...(grokEffort ? { grokEffort } : {}),
-        ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
-      }),
-    ).replace("sha256:", "paperclip-");
-    return { profileDigest, profileSessionKey };
-  }
-  const [canonical, ...historical] = recoveryHomeBindings(input.homeBinding, input.expectedRecordId !== undefined);
-  let keys = keysForHome(canonical);
-  if (input.expectedRecordId && keys.profileSessionKey !== input.expectedRecordId) {
-    for (const home of historical) {
-      const candidate = keysForHome(home);
-      if (candidate.profileSessionKey === input.expectedRecordId) {
-        keys = candidate;
-        break;
-      }
-    }
-  }
+  const profileDigest = digest(
+    canonicalJson({
+      driverKind: input.profile.driverKind,
+      protocolVersion: input.profile.protocolVersion,
+      acpxVersion: SESSION_IDENTITY_ACPX_VERSION,
+      agent: input.profile.agent,
+      agentProfileVersion: input.profile.agentProfileVersion,
+      agentServerPackage: input.profile.agentServerPackage,
+      agentServerVersion: input.profile.agentServerVersion,
+      agentRuntimePackage: input.profile.agentRuntimePackage,
+      agentRuntimeVersion: input.profile.agentRuntimeVersion,
+      commandDigest: input.profile.commandDigest,
+      qualificationModel: input.profile.qualificationModel,
+      ...(input.homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding: input.homeBinding }),
+      reportedModelId: input.profile.reportedModelId,
+      permissionPolicy: input.profile.permissionPolicy,
+      ...(input.providerConfigurationDigest === undefined ? {} : { providerConfigurationDigest: input.providerConfigurationDigest }),
+      ...(input.providerPolicy === undefined ? {} : { executionPolicy: {
+        readOnly: input.providerPolicy.readOnly,
+        readRoots: input.providerPolicy.readRoots ?? [],
+        protectedPaths: input.providerPolicy.protectedPaths ?? [],
+      } }),
+    }),
+  );
+  const profileSessionKey = digest(
+    canonicalJson({
+      normalizedSessionId: input.normalizedSessionId,
+      workspacePath,
+      workspaceDigest,
+      requestedModel: input.requestedModel,
+      profileDigest,
+      permissionMode: input.permissionMode,
+      ...(mode ? { mode } : {}),
+      ...(piThinkingLevel ? { piThinkingLevel } : {}),
+      ...(claudeEffort ? { claudeEffort } : {}),
+      ...(grokEffort ? { grokEffort } : {}),
+      ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
+    }),
+  ).replace("sha256:", "paperclip-");
   return {
     normalizedSessionId: input.normalizedSessionId,
     workspacePath,
@@ -197,7 +162,7 @@ export async function createAcpxRecoveryBinding(input: {
     runtimeRoot,
     ...(harnessStateRoot === undefined ? {} : { harnessStateRoot }),
     commandDigest: input.profile.commandDigest,
-    ...keys,
+    profileDigest,
     requestedModel: input.requestedModel,
     effectiveModel: input.requestedModel,
     permissionMode: input.permissionMode,
@@ -206,6 +171,7 @@ export async function createAcpxRecoveryBinding(input: {
       ...(claudeEffort ? { claudeEffort } : {}),
       ...(grokEffort ? { grokEffort } : {}),
       ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
+    profileSessionKey,
   };
 }
 
