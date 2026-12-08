@@ -182,6 +182,7 @@ export function Companies() {
               tabIndex={0}
               onClick={() => setSelectedCompanyId(company.id)}
               onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
                   setSelectedCompanyId(company.id);

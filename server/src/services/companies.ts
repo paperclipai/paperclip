@@ -52,6 +52,10 @@ import { logger } from "../middleware/logger.js";
 
 export type FileCleanupStatus = "not_requested" | "succeeded" | "failed";
 
+function companyRunIsPending(run: { status: string }): boolean {
+  return run.status === "scheduled_retry" || run.status === "queued" || run.status === "running";
+}
+
 const SAFE_PATH_SEGMENT = /^[a-zA-Z0-9_-]+$/;
 
 const runCleanup = promisify(execFile);
@@ -185,9 +189,7 @@ export function companyService(
       .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.companyId, id));
-    if (runRows.some((run) =>
-      run.status === "scheduled_retry" || run.status === "queued" || run.status === "running"
-    )) {
+    if (runRows.some(companyRunIsPending)) {
       throw conflict("Wait for company runs to finish before deleting managed files");
     }
     return runRows.map((run) => run.id);
@@ -686,28 +688,40 @@ export function companyService(
     },
 
     remove: async (id: string, removeOptions: { deleteFiles?: boolean } = {}) => {
-      if (removeOptions.deleteFiles) {
-        const heartbeat = heartbeatService(db);
-        const stableRunIds = await db.transaction((tx) => getCompanyFileDeletionRunIds(tx, id));
-        if (!stableRunIds) return null;
-        for (const runId of stableRunIds) {
-          await (options.waitForRunExecutionDrain ?? heartbeat.waitForRunExecutionDrain)(runId);
+      const waitForDrain = removeOptions.deleteFiles
+        ? options.waitForRunExecutionDrain ?? heartbeatService(db).waitForRunExecutionDrain
+        : undefined;
+      if (waitForDrain) {
+        const runIds = await db.transaction((tx) => getCompanyFileDeletionRunIds(tx, id));
+        if (!runIds) return null;
+        for (const runId of runIds) {
+          await waitForDrain(runId);
         }
       }
 
       let agentIds: string[] = [];
-      const company = await deleteCompany(db, id, async (tx) => {
-        if (removeOptions.deleteFiles) {
+      let remainingRuns: Array<{ id: string; status: string }> = [];
+      const company = await deleteCompany(db, id, removeOptions.deleteFiles ? {
+        beforeTermination: async (tx) => {
           await getCompanyFileDeletionRunIds(tx, id);
           agentIds = (await tx.select({ id: agents.id }).from(agents)
             .where(eq(agents.companyId, id))).map((agent) => agent.id);
-        }
-      });
+        },
+        onRunsLocked: (runs) => { remainingRuns = runs; },
+      } : undefined);
       if (!company) return null;
 
       let fileCleanup: FileCleanupStatus = "not_requested";
-      if (removeOptions.deleteFiles) {
+      if (waitForDrain) {
         try {
+          // Activity discovered during termination can prevent file cleanup
+          // without leaving the company half-deleted.
+          if (remainingRuns.some(companyRunIsPending)) {
+            throw new Error("Company runs were still pending during deletion");
+          }
+          for (const run of remainingRuns) {
+            await waitForDrain(run.id);
+          }
           await (options.removeManagedFiles ?? removeCompanyManagedFiles)(id, agentIds);
           fileCleanup = "succeeded";
         } catch (err) {

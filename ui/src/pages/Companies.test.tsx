@@ -14,6 +14,7 @@ const mockCompaniesApi = vi.hoisted(() => ({
   update: vi.fn(),
   remove: vi.fn(),
 }));
+const mockSetSelectedCompanyId = vi.hoisted(() => vi.fn());
 const mockOpenOnboarding = vi.hoisted(() => vi.fn());
 const mockCompanyStatus = vi.hoisted(() => ({ value: "active" as "active" | "archived" }));
 const mockPushToast = vi.hoisted(() => vi.fn());
@@ -35,7 +36,7 @@ vi.mock("../context/CompanyContext", () => ({
       },
     ],
     selectedCompanyId: "company-1",
-    setSelectedCompanyId: vi.fn(),
+    setSelectedCompanyId: mockSetSelectedCompanyId,
     loading: false,
     error: null,
   }),
@@ -151,6 +152,31 @@ describe("Companies page", () => {
     act(() => {
       root.unmount();
     });
+  });
+
+  it("lets Space activate the cleanup checkbox without selecting the organization", async () => {
+    const root = await renderPage({ status: "archived" });
+    try {
+      const deleteButton = [...container.querySelectorAll("button")].find((button) =>
+        button.textContent?.trim() === "Delete Organization",
+      );
+      act(() => deleteButton!.click());
+      const checkbox = container.querySelector<HTMLButtonElement>('[role="checkbox"]')!;
+      checkbox.focus();
+      const space = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+      act(() => {
+        // jsdom does not synthesize a button click from Space.
+        if (checkbox.dispatchEvent(space)) checkbox.click();
+      });
+      expect(checkbox.getAttribute("aria-checked")).toBe("true");
+      expect(mockSetSelectedCompanyId).not.toHaveBeenCalled();
+
+      const card = checkbox.closest('[role="button"]')!;
+      act(() => card.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })));
+      expect(mockSetSelectedCompanyId).toHaveBeenCalledWith("company-1");
+    } finally {
+      act(() => root.unmount());
+    }
   });
 
   it("shows the server's deletion error and keeps confirmation available", async () => {

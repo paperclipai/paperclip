@@ -80,9 +80,10 @@ async function sweepLateActivity(tx: CompanyTx, companyId: string) {
 }
 
 async function lockRunsAndSweepLateActivity(tx: CompanyTx, companyId: string) {
-  await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+  const runs = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
     .where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.id).for("update");
   await sweepLateActivity(tx, companyId);
+  return runs;
 }
 
 async function lockAgentsAndSweepLateActivity(tx: CompanyTx, companyId: string) {
@@ -100,7 +101,10 @@ async function lockCompanyAndSweepLateActivity(tx: CompanyTx, companyId: string)
 export async function deleteCompany(
   db: Db,
   id: string,
-  beforeDelete?: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<void>,
+  hooks: {
+    beforeTermination?: (tx: CompanyTx) => Promise<void>;
+    onRunsLocked?: (runs: Array<{ id: string; status: string }>) => void;
+  } = {},
 ) {
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const deleted = await withDedicatedDbConnection(db, (lockDb) => lockDb.transaction(async (lockTx) => {
@@ -108,7 +112,8 @@ export async function deleteCompany(
     const existing = await db.transaction(async (tx) => {
       const [company] = await tx.select({ id: companies.id }).from(companies)
         .where(eq(companies.id, id)).for("no key update");
-      if (company) await beforeDelete?.(tx);
+      // Eligibility can reject here, while the agents and their credentials are intact.
+      if (company) await hooks.beforeTermination?.(tx);
       return company;
     });
     if (!existing) return null;
@@ -129,7 +134,6 @@ export async function deleteCompany(
         const [existing] = await tx.select({ id: companies.id }).from(companies)
           .where(eq(companies.id, id)).for("no key update");
         if (!existing) return null;
-        await beforeDelete?.(tx);
         await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
@@ -177,7 +181,8 @@ export async function deleteCompany(
         await notifyCancelledWorkspacePreservation(tx, { companyId: id });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: id });
         await executionAdmissionCompanyDeletion.deleteCompanyData(tx, id);
-        await lockRunsAndSweepLateActivity(tx, id);
+        const lockedRuns = await lockRunsAndSweepLateActivity(tx, id);
+        hooks.onRunsLocked?.(lockedRuns);
         await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id));
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));

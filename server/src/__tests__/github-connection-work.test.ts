@@ -156,7 +156,9 @@ describeDatabase("GitHub coordinator with PostgreSQL and controlled Cloud HTTP (
     let entered!: () => void, release!: () => void;
     const arrived = new Promise<void>(resolve => { entered = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const deletion = deleteCompany(single, f.company.id, async () => { entered(); await gate; });
+    const deletion = deleteCompany(single, f.company.id, {
+      beforeTermination: async () => { entered(); await gate; },
+    });
     const deleted = Promise.allSettled([deletion]);
     let handoff: Promise<unknown> | undefined;
     try {

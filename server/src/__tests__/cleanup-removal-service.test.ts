@@ -353,7 +353,7 @@ describeEmbeddedPostgres("cleanup removal services", () => {
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, other.runId));
     await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
     const order: string[] = [];
-    const waitForRunExecutionDrain = vi.fn(async () => {
+    const waitForRunExecutionDrain = vi.fn(async (_runId: string) => {
       order.push("drain");
     });
     const removeManagedFiles = vi.fn(async () => {
@@ -365,9 +365,8 @@ describeEmbeddedPostgres("cleanup removal services", () => {
       waitForRunExecutionDrain,
     }).remove(companyId, { deleteFiles: true });
 
-    expect(waitForRunExecutionDrain).toHaveBeenCalledOnce();
-    expect(waitForRunExecutionDrain).toHaveBeenCalledWith(runId);
-    expect(order).toEqual(["drain", "cleanup"]);
+    expect(waitForRunExecutionDrain.mock.calls).toEqual([[runId], [runId]]);
+    expect(order).toEqual(["drain", "drain", "cleanup"]);
     expect(removed?.fileCleanup).toBe("succeeded");
     const [otherRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, other.runId));
     expect(otherRun.status).toBe("running");
@@ -426,12 +425,44 @@ describeEmbeddedPostgres("cleanup removal services", () => {
     const before = await db.select().from(agents).where(eq(agents.id, agentId));
     const keysBefore = await db.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId));
 
-    await expect(deleteCompany(db, companyId, async () => {
-      throw new Error("Deletion rejected");
+    await expect(deleteCompany(db, companyId, {
+      beforeTermination: async () => { throw new Error("Deletion rejected"); },
     })).rejects.toThrow("Deletion rejected");
 
     await expect(db.select().from(agents).where(eq(agents.id, agentId))).resolves.toEqual(before);
     await expect(db.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId))).resolves.toEqual(keysBefore);
+  });
+
+  it("preserves files and finishes company deletion when a retry appears during agent termination", async () => {
+    const { companyId, agentId } = await seedFixture();
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+    const lateRunId = randomUUID();
+    const connection = createDb(external ?? tempDb!.connectionString);
+    configureAgentLifecycle(connection, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete",
+      runHost: async (agent) => {
+        if (agent.id === agentId && agent.lifecycleState === "terminating") {
+          await connection.insert(heartbeatRuns).values({
+            id: lateRunId,
+            companyId,
+            agentId,
+            status: "scheduled_retry",
+            scheduledRetryAt: new Date(Date.now() + 60_000),
+          }).onConflictDoNothing();
+        }
+        return "complete";
+      },
+    });
+    const removeManagedFiles = vi.fn();
+    try {
+      await expect(companyService(connection, { removeManagedFiles }).remove(companyId, { deleteFiles: true }))
+        .resolves.toMatchObject({ id: companyId, fileCleanup: "failed" });
+      expect(removeManagedFiles).not.toHaveBeenCalled();
+      await expect(db.select().from(companies).where(eq(companies.id, companyId))).resolves.toHaveLength(0);
+    } finally {
+      await connection.$client.end({ timeout: 1 });
+    }
   });
 
   it("serializes unarchive with deletion on a one-connection pool without blocking another company", async () => {
