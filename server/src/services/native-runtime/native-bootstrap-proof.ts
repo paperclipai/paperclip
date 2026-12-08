@@ -17,8 +17,20 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * Whether this attempt launches its own fresh Runner bootstrap, so that its
+ * unclaimed controller checkpoint can prove a startup failure retryable. A
+ * `bootstrap_incomplete` restart does: it stops and quarantines the unfinished
+ * bootstrap, then launches a new one on the same run. Other recoveries continue
+ * an existing Runner or provider session.
+ */
+export function attemptLaunchesFreshBootstrap(restartRecovery: { kind: string } | null | undefined): boolean {
+  return !restartRecovery || restartRecovery.kind === "bootstrap_incomplete";
+}
+
 /** The runner never connected, so every bootstrap command is still undelivered. */
 export function runnerdStateIsUnconnectedBootstrap(state: Record<string, unknown>): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
   const commands = Array.isArray(state.commands) ? state.commands.map(record) : [];
   const committedEvents = Array.isArray(state.committedEvents) ? state.committedEvents : [];
   return RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema)) &&
@@ -48,6 +60,7 @@ const SESSION_OPEN_EVENT_TYPES = new Set([
  * complete authority (a remote runner after its controller's lease expired).
  */
 export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
   if (runnerdStateIsIncompleteBootstrap(state)) return true;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
@@ -83,6 +96,7 @@ export function runnerdStateIsIncompleteBootstrap(
   state: Record<string, unknown>,
   runnerJournal?: Record<string, unknown> | null,
 ): boolean {
+  if (state.compactedThroughControllerSeq != null) return false;
   if (runnerdStateIsUnconnectedBootstrap(state)) return true;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
@@ -181,6 +195,7 @@ export function runnerdStateIsOpenedSessionBeforeTurn(
   options: OpenedSessionProofOptions,
 ): boolean {
   if (!options.localProcesses || !runnerJournal) return false;
+  if (state.compactedThroughControllerSeq != null) return false;
   if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
   if (state.warmTransition != null || state.completedWarmTransition != null ||
       state.stagedRunAttachment != null) return false;

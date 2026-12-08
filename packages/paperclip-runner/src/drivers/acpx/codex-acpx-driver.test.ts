@@ -52,6 +52,18 @@ describe("Codex ACPX harness driver", () => {
     expect(events.find(event => event.eventType === "run.result.proposed")?.payload).toEqual(capture.mock.calls[0]![0]);
     await session.close({ reason: "same-invocation normalization verified" });
   });
+  it("records the runner bridge's input coercion diagnostics as run events", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
+    const session = await fixture.driver.openSession({ runId: "run-coercion", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    const message = JSON.stringify({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "paperclip_finish", paths: ["/continuation"] });
+    fixture.hostOptions!.semanticTools!.onDiagnostic!(message);
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    expect(events.filter(event => event.eventType === "harness.diagnostic").map(event => event.payload))
+      .toContainEqual({ code: "runner_tool_bridge_diagnostic", message });
+    await session.close({ reason: "coercion recorded" });
+  });
   it("does not commit a direct normalized input digest when proposal retention is backpressured", async () => {
     const fixture = driverFixture({ agent: "copilot", model: "explicit-test-model", providerPolicy: { readOnly: true } }, {
       maxBufferedEvents: 4, terminalEventReserve: 0,
@@ -497,7 +509,7 @@ describe("Codex ACPX harness driver", () => {
       model: "claude-sonnet-5",
     });
     expect(
-      fixture.hostOptions?.managedCodexCredentialSourcePath,
+      fixture.hostOptions?.managedCredentialSourcePath,
     ).toBeUndefined();
     await session.close({ reason: "qualified Claude driver verified" });
   });
@@ -2354,6 +2366,44 @@ describe("Codex ACPX harness driver", () => {
       activeTurnId: null,
     });
     await recovery.session!.close({ reason: "recovery verified" });
+  });
+
+  it("refuses recovery from a changed, cleared or newly set harness state directory", async () => {
+    const opened = driverFixture({ harnessStateDirectory: "/state" });
+    const session = await opened.driver.openSession({
+      runId: "run-state-directory",
+      normalizedSessionId: "session-1",
+      workingDirectory: "/workspace",
+    });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "prepare state directory recovery" });
+    expect(snapshot.harnessStateDirectory).toBe("/state");
+    expect(opened.openHost.mock.calls[0]![0]).toMatchObject({ harnessStateDirectory: "/state" });
+
+    const { harnessStateDirectory: _saved, ...unset } = snapshot;
+    for (const [saved, configured] of [
+      [snapshot, "/moved"],
+      [snapshot, undefined],
+      [unset, "/state"],
+    ] as const) {
+      const fixture = driverFixture(configured === undefined ? {} : { harnessStateDirectory: configured });
+      await expect(fixture.driver.recoverSession!(saved)).resolves.toEqual({
+        recovered: false,
+        reason: "persisted ACPX session keeps its state in a different harness state directory",
+        failureClass: "provider_attach_refused",
+      });
+      expect(fixture.readRecoveryWorkspace).not.toHaveBeenCalled();
+      expect(fixture.openHost).not.toHaveBeenCalled();
+    }
+
+    const recovery = await opened.driver.recoverSession!(snapshot);
+    expect(recovery).toMatchObject({ recovered: true });
+    await expect(recovery.session!.snapshot()).resolves.toMatchObject({ harnessStateDirectory: "/state" });
+    await recovery.session!.close({ reason: "recovery verified" });
+    const plain = driverFixture();
+    const plainSession = await plain.driver.openSession({ runId: "run-plain", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    expect(await plainSession.snapshot()).not.toHaveProperty("harnessStateDirectory");
+    await plainSession.close({ reason: "test" });
   });
 
   it("rejects a pre-aborted recovery before reading its workspace", async () => {
