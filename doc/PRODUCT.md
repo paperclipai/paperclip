@@ -85,6 +85,11 @@ Paperclip supports several ways to run an agent's heartbeat:
 
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
+When an assignee changes environments within a Runner plugin, an ordinary follow-up
+on a projectless task can start in the new environment's default task directory.
+Files stay in the previous environment. Explicit workspace selections and saved
+recovery attempts keep their workspace binding.
+
 ### Task Management
 
 Task management is hierarchical. At any moment, every piece of work must trace back to the company's top-level goal through a chain of parent tasks:
