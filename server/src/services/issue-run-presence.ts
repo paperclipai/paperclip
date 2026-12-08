@@ -1,14 +1,22 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
-import { executionProjectionForRun, executionProjectionsForRuns } from "./execution-projection.js";
+import { executionProjectionsForRuns, executionProjectionForRun } from "./execution-projection.js";
+import {
+  buildPreloadedExecutionProjectionRun,
+  executionProjectionExtraScalarColumns,
+  singlePassLiveRunContextSnapshotSql,
+  singlePassLiveRunResultJsonSql,
+  stripLiveRunProjectionInternals,
+} from "./live-run-projection-columns.js";
+import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
 import type { heartbeatService } from "./heartbeat.js";
 import type { agentService } from "./agents.js";
 
 type HeartbeatReads = Pick<
   ReturnType<typeof heartbeatService>,
   "decorateActiveRunStatus" | "buildRunOutputSilence" | "getRunIssueSummary" | "getActiveRunIssueSummaryForAgent"
->;
+> & Partial<Pick<ReturnType<typeof heartbeatService>, "buildRunOutputSilences">>;
 
 export interface IssueRunPresenceIssue {
   id: string;
@@ -39,18 +47,18 @@ export function issueRunPresenceService(
 ) {
   const { heartbeat } = deps;
 
-  async function liveRuns(issue: IssueRunPresenceIssue) {
-    const rows = await db
+  async function liveRuns(issue: IssueRunPresenceIssue, timing?: IssueLiveRunsReadTiming) {
+    const time = <T>(phase: Parameters<IssueLiveRunsReadTiming["time"]>[0], work: () => Promise<T>) =>
+      timing ? timing.time(phase, work) : work();
+
+    const rawRows = await time("query", () => db
       .select({
         id: heartbeatRuns.id,
         runtimeMode: heartbeatRuns.runtimeMode,
         wakeupRequestId: heartbeatRuns.wakeupRequestId,
-        queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`.as("queuedCommentSourceWakeIds"),
         status: heartbeatRuns.status,
         invocationSource: heartbeatRuns.invocationSource,
         triggerDetail: heartbeatRuns.triggerDetail,
-        contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`.as("contextCommentId"),
-        contextWakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`.as("contextWakeCommentId"),
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
         createdAt: heartbeatRuns.createdAt,
@@ -69,6 +77,9 @@ export function issueRunPresenceService(
         lastOutputStream: heartbeatRuns.lastOutputStream,
         lastOutputBytes: heartbeatRuns.lastOutputBytes,
         processStartedAt: heartbeatRuns.processStartedAt,
+        ...executionProjectionExtraScalarColumns,
+        _ctx: singlePassLiveRunContextSnapshotSql({ includeQueuedCommentSourceWakeIds: true }).as("_ctx"),
+        _result: singlePassLiveRunResultJsonSql().as("_result"),
       })
       .from(heartbeatRuns)
       .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
@@ -79,16 +90,41 @@ export function issueRunPresenceService(
           eq(heartbeatRuns.issueId, issue.id),
         ),
       )
-      .orderBy(desc(heartbeatRuns.createdAt));
+      .orderBy(desc(heartbeatRuns.createdAt)));
 
-    const projections = await executionProjectionsForRuns(db, issue.companyId, rows.map(run => run.id));
-    return Promise.all(rows.map(async (run) => ({
+    if (rawRows.length === 0) return [];
+
+    const rows = rawRows.map((row) => {
+      const publicFields = stripLiveRunProjectionInternals(row);
+      const ctx = row._ctx ?? {};
+      return {
+        ...publicFields,
+        queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
+        contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
+        contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+      };
+    });
+    const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);
+    const silenceInputs = rows.map((run) => ({ ...run, companyId: issue.companyId }));
+    const [projections, silences] = await Promise.all([
+      time("projections", () => executionProjectionsForRuns(
+        db,
+        issue.companyId,
+        rows.map((run) => run.id),
+        new Date(),
+        { preloadedRuns },
+      )),
+      time("output_silence", () => heartbeat.buildRunOutputSilences
+        ? heartbeat.buildRunOutputSilences(silenceInputs)
+        : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run)))),
+    ]);
+    return rows.map((run, index) => ({
       ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
       agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
       avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
       execution: projections.get(run.id) ?? null,
-      outputSilence: await heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
-    })));
+      outputSilence: silences[index]!,
+    }));
   }
 
   async function activeRun(issue: IssueRunPresenceIssue) {
@@ -116,15 +152,19 @@ export function issueRunPresenceService(
     if (!agent) return null;
 
     const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
+    const [execution, outputSilence] = await Promise.all([
+      executionProjectionForRun(db, issue.companyId, run.id),
+      heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
+    ]);
     return {
       ...decoratedRun,
-      execution: await executionProjectionForRun(db, issue.companyId, run.id),
+      execution,
       agentId: agent.id,
       agentName: agent.name,
       agentAppearance: agent.appearance,
       avatarUrl: agent.avatarUrl,
       adapterType: agent.adapterType,
-      outputSilence: await heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
+      outputSilence,
     };
   }
 

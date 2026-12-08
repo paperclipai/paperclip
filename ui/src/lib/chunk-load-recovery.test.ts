@@ -212,6 +212,82 @@ describe("reloadForChunkLoadError", () => {
   });
 });
 
+describe("readChunkLoadRecoveryOutcome", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const moduleScriptError = () => new TypeError("Importing a module script failed.");
+
+  it("records a reload that the page abandoned, for each error waiting on it", () => {
+    vi.useFakeTimers();
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), reload: vi.fn() });
+    const first = moduleScriptError();
+    const second = moduleScriptError();
+    recovery.reloadForChunkLoadError(first);
+    recovery.reloadForChunkLoadError(second);
+    expect(recovery.readChunkLoadRecoveryOutcome(first)).toBe("reload_pending");
+    expect(recovery.readChunkLoadRecoveryOutcome(second)).toBe("reload_pending");
+
+    let reportedOutcome: string | undefined;
+    recovery.onChunkLoadReloadAbandoned(() => {
+      reportedOutcome = recovery.readChunkLoadRecoveryOutcome(first);
+    });
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(reportedOutcome).toBe("reload_abandoned");
+    expect(recovery.readChunkLoadRecoveryOutcome(second)).toBe("reload_abandoned");
+
+    const later = moduleScriptError();
+    recovery.reloadForChunkLoadError(later);
+    expect(recovery.readChunkLoadRecoveryOutcome(later)).toBe("disabled_after_abandon");
+  });
+
+  it("records why the error surfaced without a reload", () => {
+    const storage = memoryStorage();
+    let now = 1_000_000;
+    for (let attempt = 0; attempt < RELOAD_DELAYS_MS.length; attempt += 1) {
+      createChunkLoadRecovery({ storage: () => storage, reload: vi.fn(), now: () => now }).reloadForChunkLoadError(cssPreloadError);
+      now += 10_000;
+    }
+    const exhausted = createChunkLoadRecovery({ storage: () => storage, reload: vi.fn(), now: () => now });
+    const error = moduleScriptError();
+    exhausted.reloadForChunkLoadError(error);
+    expect(exhausted.readChunkLoadRecoveryOutcome(error)).toBe("retries_exhausted");
+
+    const noStorage = createChunkLoadRecovery({ storage: () => null, reload: vi.fn() });
+    const unguarded = moduleScriptError();
+    noStorage.reloadForChunkLoadError(unguarded);
+    expect(noStorage.readChunkLoadRecoveryOutcome(unguarded)).toBe("storage_unavailable");
+
+    const throwing = createChunkLoadRecovery({
+      storage: () => ({
+        getItem: () => { throw new Error("SecurityError"); },
+        setItem: () => { throw new Error("SecurityError"); },
+      }),
+      reload: vi.fn(),
+    });
+    const blocked = moduleScriptError();
+    throwing.reloadForChunkLoadError(blocked);
+    expect(throwing.readChunkLoadRecoveryOutcome(blocked)).toBe("storage_unavailable");
+  });
+
+  it("records a cancelled delayed retry and ignores errors it never handled", () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage({ "paperclip:chunk-load-reload-at": "1000000" });
+    const recovery = createChunkLoadRecovery({ storage: () => storage, reload: vi.fn(), now: () => 1_010_000 });
+    const error = moduleScriptError();
+    recovery.reloadForChunkLoadError(error);
+    recovery.cancelPendingChunkLoadReload();
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_cancelled");
+
+    const renderError = new Error("boom");
+    recovery.reloadForChunkLoadError(renderError);
+    expect(recovery.readChunkLoadRecoveryOutcome(renderError)).toBeUndefined();
+    expect(recovery.readChunkLoadRecoveryOutcome(moduleScriptError())).toBeUndefined();
+    expect(recovery.readChunkLoadRecoveryOutcome("Importing a module script failed.")).toBeUndefined();
+  });
+});
+
 describe("startChunkLoadRecovery", () => {
   it("reloads for a Vite preload failure without cancelling the rejection", () => {
     const target = new EventTarget();

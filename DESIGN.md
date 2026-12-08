@@ -75,6 +75,14 @@ Mobile task conversations size their shell to the visible viewport, with one
 message scroller and a normal flex footer for the composer. Navigation stays at
 the layout viewport bottom, behind the keyboard.
 
+A task conversation is the one exception to stable page padding. Its message
+scroller drives the navigation, measured from the latest message. Reading back
+through the thread slides the composer and the navigation away together, and
+the thread takes the freed height. The chrome hides only after the reader is
+farther back than that freed height, so hiding never snaps the thread to the
+latest message. Moving back toward the latest message, or reaching it, brings
+both back. An open keyboard always keeps the composer on screen.
+
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
 the saved plan, and the bounded latest turn arrive before first reveal so they
@@ -147,14 +155,28 @@ recipient for a later draft must not change the response already starting.
 Runtime discovery must not replace the turn with a generic spinner or a
 "run started" receipt. Queued and running headers use the same spacing.
 
-A queued turn shows the same `Working` header and shimmering `Thinking` activity
-as a running turn, starting at message submission. Keep specific server holds,
-such as `Waiting for maintenance`, agent setup, or another open task of the same
-routine, visible during admission. Admission normally starts a run within seconds,
+A queued turn shows the same `Working` header as a running turn, with a
+shimmering `Getting ready` activity line, starting at message submission. Keep
+specific server holds, such as `Waiting for maintenance`, agent setup, or another
+open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it.
+Once the run is claimed and until its agent's turn starts, the
+current-activity slot names the run's startup stage. The claim continues
+`Getting ready` without a change, then the stage moves on to `Waking up`,
+`Preparing workspace`, `Restoring session`, `Connecting tools` or
+`Starting agent` (`Resuming session` when the provider resumed a saved
+session). The header keeps `Working`. A stage shimmers like `Thinking`, because
+work is in progress. Show a new stage only after it stays current for 300 ms, so
+a step too short to name never shows. Keep a shown stage for its reading time:
+50 ms per character, and at least 833 ms. When both times pass, show the
+latest stage; skip stages that came and went. When a task opens during startup,
+show its current stage at once: the stage can already be old, and `Thinking`
+would be wrong. The end of startup has no delay, but the last stage still stays
+for its reading time.
+`Thinking` begins when the agent's turn starts, and agent activity replaces it.
 A run that waits for one of its agent's concurrency slots is a hold too: show
 `Waiting for <agent> · N slots max · P of Q in line · Configure` (the shared
 `AgentQueueWait` component) with no spinner or elapsed timer, link Configure to the
@@ -524,7 +546,9 @@ width tokens and configurable column order. Review the complete composition in
 - Task combines the status icon and title under one header and one Columns-menu
   choice. Sorting Task uses the title. Status sorting is unavailable for now.
 - Parent Task refers to the structural parent; it can show its ID and title.
-- Last updated comes from `updatedAt`. Worktree shows the linked Git worktree's
+- Last updated shows the task's latest activity (`lastActivityAt`, then
+  `lastExternalCommentAt`, then `updatedAt`), the same time the Updated filter
+  and Last updated sort use. Worktree shows the linked Git worktree's
   branch name. Unassigned tasks say “Unassigned”; other missing values use “—”.
 - Default visibility is Task, Task ID, and Last updated. The All columns specimen
   starts with all nine visible for review. Widths are provisional: preserve
@@ -760,9 +784,11 @@ Recents appears only when it contains entries, without an empty state.
 Task entries require the viewer's own participation under the Mine inbox rule,
 regardless of inbox archive state. Automated provenance, account ownership and
 read-only visits do not establish participation. A qualifying task's title and
-status stay current, but passive visits and background updates do not promote it
-above newer user activity. A first passive visit places a qualifying candidate
-below existing history. Readable subtasks remain contextual navigation under a
+status stay current, but clicking or passively visiting an existing entry and
+background updates do not promote it above newer user activity. A first passive
+visit seeds an unseen qualifying entry from its latest activity timestamp (or
+below existing history when unavailable) so newer items sort near the top
+without re-sorting on click. Readable subtasks remain contextual navigation under a
 qualifying parent.
 
 ### Reuse collection behavior as well as appearance
@@ -1104,6 +1130,13 @@ Further consolidation proposals, pending visual review:
   filters. Closable document tabs retain their additional behavior.
 
 ### Collection empty states and roster selection
+
+Center the empty-state artwork, labels and actions together in the space below
+the page controls. The default artwork is the 200px square Paperclip mark in
+the muted surface color. Collections with dedicated illustrations use their
+own artwork in the same position. In Goals, Routines, Secrets and Inbox, center
+the group horizontally and place its midpoint 35% down the available space.
+On short screens, keep the full group and its action accessible.
 
 Projects uses the large artifact stack with a dark grey Paperclip mark on an off-white
 image front. The empty-state action is “Create project”. Artwork, message and

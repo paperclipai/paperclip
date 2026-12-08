@@ -207,6 +207,7 @@ export type CurrentUserProfile = z.infer<typeof currentUserProfileSchema>;
  * needs no key); it is never a configuration key.
  */
 export const browserTracingConfigSchema = z.object({
+  instanceHost: z.string().min(1).optional(),
   tracesUrl: z.string().url(),
   ingestKey: z.string().min(1).nullable(),
   serviceName: z.string().min(1),
@@ -233,7 +234,10 @@ export const browserAnalyticsConfigSchema = z.object({
   environment: z.string().min(1),
   stackId: z.string().min(1),
   replayEnabled: z.boolean(),
+  replayWorkContentEnabled: z.boolean().optional(),
   consentRequired: z.boolean().nullable().optional(),
+  cloudTrialInferenceEnabled: z.boolean().optional(),
+  onboardingVariant: z.string().min(1).optional(),
 });
 
 export type BrowserAnalyticsConfig = z.infer<typeof browserAnalyticsConfigSchema>;
@@ -259,6 +263,8 @@ export const authSessionSchema = z.object({
   // Null or absent leaves browser product analytics off; the browser then never
   // downloads posthog-js. Optional for browser/server version skew.
   browserAnalytics: browserAnalyticsConfigSchema.nullable().optional(),
+  // Assigned onboarding experiment variant ("baseline", "free_inference_1", etc.).
+  onboardingVariant: z.string().min(1).optional(),
 });
 
 export type AuthSession = z.infer<typeof authSessionSchema>;

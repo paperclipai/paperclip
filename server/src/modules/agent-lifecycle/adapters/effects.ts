@@ -8,7 +8,8 @@ import type { ActivityPublication } from "../../../types/activity-publication.js
 export interface LifecycleEffects {
   setupRequiresPreparation(db: Db, companyId: string, environmentId: string | null | undefined,
     profile: Pick<CreateAgentData, "adapterType" | "adapterConfig">): Promise<boolean>;
-  environmentRequiresNewPlugin(db: Db, environmentId: string | null | undefined, selectedPluginIds: string[] | null): Promise<boolean>;
+  environmentChangeRequiresSetup(db: Db, beforeEnvironmentId: string | null | undefined, afterEnvironmentId: string | null | undefined,
+    selectedPluginIds: string[] | null): Promise<boolean>;
   notifyWork(db: Db): Promise<void>;
   /** The calling controller process, stamped on a lifecycle lease so restart recovery can settle a dead holder. */
   leaseHolder?(): Record<string, unknown> | null;

@@ -21,6 +21,12 @@ import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody"
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./MarkdownEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { ApprovalCard } from "./ApprovalCard";
+import {
+  ActorProfileIdentity,
+  CommentKvLabelsBar,
+  resolveActorProfileAttribution,
+} from "./CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import { formatTimelineWorkspaceLabel, type IssueTimelineAssignee, type IssueTimelineEvent } from "../lib/issue-timeline-events";
 import { timeAgo } from "../lib/timeAgo";
@@ -95,6 +101,7 @@ interface CommentThreadProps {
   onAdd: (body: string, reopen?: boolean, reassignment?: CommentReassignment) => Promise<void>;
   issueStatus?: string;
   agentMap?: Map<string, Agent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
   currentUserId?: string | null;
   imageUploadHandler?: (file: File) => Promise<string>;
   /** Callback to attach an image file to the parent issue (not inline in a comment). */
@@ -299,6 +306,8 @@ function CopyMarkdownButton({ text }: { text: string }) {
 function CommentCard({
   comment,
   agentMap,
+  userLabelMap,
+  currentUserId,
   companyId,
   projectId,
   feedbackVote = null,
@@ -312,6 +321,8 @@ function CommentCard({
 }: {
   comment: CommentWithRunMeta;
   agentMap?: Map<string, Agent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  currentUserId?: string | null;
   companyId?: string | null;
   projectId?: string | null;
   feedbackVote?: FeedbackVoteValue | null;
@@ -331,6 +342,16 @@ function CommentCard({
   const isQueued = queued || comment.queueState === "queued" || comment.clientStatus === "queued";
   const isDeleted = Boolean(comment.deletedAt);
   const followUpRequested = comment.followUpRequested === true;
+  const profileAttribution = !comment.authorAgentId
+    ? resolveActorProfileAttribution({
+        actorProfile: comment.actorProfile,
+        authorUserId: comment.authorUserId,
+        userLabelMap,
+      })
+    : null;
+  const humanLabel = !comment.authorAgentId && !profileAttribution
+    ? formatAssigneeUserLabel(comment.authorUserId, currentUserId, userLabelMap) ?? "You"
+    : "You";
 
   return (
     <div
@@ -352,8 +373,10 @@ function CommentCard({
               size="sm"
             />
           </Link>
+        ) : profileAttribution ? (
+          <ActorProfileIdentity attribution={profileAttribution} />
         ) : (
-          <Identity name="You" size="sm" />
+          <Identity name={humanLabel} size="sm" />
         )}
         <span className="flex items-center gap-1.5">
           {isQueued ? (
@@ -398,7 +421,11 @@ function CommentCard({
       {isDeleted ? (
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
-        <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}>{comment.body}</MarkdownBody>
+        <>
+          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}>{comment.body}</MarkdownBody>
+          <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={comment.kvLabels} />
+        </>
       )}
       {companyId && !isPending && !isDeleted ? (
         <div className="mt-2 space-y-2">
@@ -549,6 +576,7 @@ function TimelineEventCard({
 const TimelineList = memo(function TimelineList({
   timeline,
   agentMap,
+  userLabelMap,
   currentUserId,
   companyId,
   projectId,
@@ -565,6 +593,7 @@ const TimelineList = memo(function TimelineList({
 }: {
   timeline: TimelineItem[];
   agentMap?: Map<string, Agent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
   currentUserId?: string | null;
   companyId?: string | null;
   projectId?: string | null;
@@ -701,6 +730,8 @@ const TimelineList = memo(function TimelineList({
             key={comment.id}
             comment={comment}
             agentMap={agentMap}
+            userLabelMap={userLabelMap}
+            currentUserId={currentUserId}
             companyId={companyId}
             projectId={projectId}
             feedbackVote={feedbackVoteByTargetId?.get(comment.id) ?? null}
@@ -735,6 +766,7 @@ export function CommentThread({
   onAdd,
   issueStatus,
   agentMap,
+  userLabelMap,
   currentUserId,
   imageUploadHandler,
   onAttachImage,
@@ -968,6 +1000,7 @@ export function CommentThread({
       <TimelineList
         timeline={timeline}
         agentMap={agentMap}
+        userLabelMap={userLabelMap}
         currentUserId={currentUserId}
         companyId={companyId}
         projectId={projectId}
@@ -1009,6 +1042,8 @@ export function CommentThread({
                 key={comment.id}
                 comment={comment}
                 agentMap={agentMap}
+                userLabelMap={userLabelMap}
+                currentUserId={currentUserId}
                 companyId={companyId}
                 projectId={projectId}
                 highlightCommentId={highlightCommentId}

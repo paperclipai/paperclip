@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { MAX_ISSUE_REQUEST_DEPTH } from "../index.js";
 import {
   addIssueCommentSchema,
+  addIssueSwarmCommentSchema,
+  issueChannelInputSchema,
+  issueKvLabelsPatchSchema,
+  issueKvLabelsSchema,
+  issueResultSchemaRefSchema,
+  issueSchemaBlocksSchema,
   paperclipQuestionSetPayloadSchema,
   issueCommentMetadataSchema,
   issueDocumentBatchQuerySchema,
@@ -450,6 +457,15 @@ describe("issue validators", () => {
     ).toBe(false);
   });
 
+  it("lets only a /swarm request through with an empty body, so the route refuses it in its own words", () => {
+    expect(addIssueSwarmCommentSchema.parse({ body: "", nativeCommand: "swarm" })).toMatchObject({ body: "", nativeCommand: "swarm" });
+    expect(addIssueSwarmCommentSchema.safeParse({ body: "", nativeCommand: undefined }).success).toBe(false);
+    // An empty ordinary comment is refused exactly as before.
+    expect(addIssueCommentSchema.safeParse({ body: "" }).error?.issues).toEqual([{ origin: "string", code: "too_small", minimum: 1,
+      inclusive: true, path: ["body"], message: "Too small: expected string to have >=1 characters" }]);
+    expect(addIssueCommentSchema.safeParse({ body: "", nativeCommand: "swarm" }).success).toBe(false);
+  });
+
   it("normalizes escaped line breaks in issue comment bodies", () => {
     const parsed = addIssueCommentSchema.parse({
       body: "Progress update\\r\\n\\r\\nNext action.",
@@ -556,6 +572,19 @@ describe("issue validators", () => {
 
     expect(response.summaryMarkdown).toBe("Summary\n\nNext action");
     expect(document.body).toBe("# Plan\n\nShip it");
+  });
+
+  it("accepts one answer per question up to the 64-question payload limit", () => {
+    const answers = Array.from({ length: 64 }, (_, i) => ({
+      questionId: `q${i}`,
+      optionIds: [],
+      otherText: null,
+    }));
+
+    expect(respondIssueThreadInteractionSchema.safeParse({ answers }).success).toBe(true);
+    expect(
+      respondIssueThreadInteractionSchema.safeParse({ answers: [...answers, answers[0]] }).success,
+    ).toBe(false);
   });
 
   it("clamps oversized requestDepth values on create", () => {
@@ -783,5 +812,126 @@ describe("persisted canonical question initial text", () => {
       expect(paperclipQuestionSetPayloadSchema.safeParse(input({ initialText })).success).toBe(false);
     }
     expect(paperclipQuestionSetPayloadSchema.safeParse(input({ answerMode: "single_select", options: [{ id: "a", label: "A" }], initialText: "a" })).success).toBe(false);
+  });
+});
+
+describe("structured parity fields on canonical issue and comment validators", () => {
+  it("validates kvLabels, resultSchemaRef, channel, and schemaBlocks on createIssueSchema", () => {
+    const parsed = createIssueSchema.parse({
+      title: "Structured task",
+      kvLabels: { "stage.phase": "triage", severity: "high" },
+      resultSchemaRef: "  Finding@1 ",
+      channel: "  #build/auth  ",
+      schemaBlocks: [
+        { schema: "finding", version: 1, data: { severity: "high", title: "Leak" } },
+      ],
+    });
+    expect(parsed.kvLabels).toEqual({ "stage.phase": "triage", severity: "high" });
+    expect(parsed.resultSchemaRef).toBe("finding@1");
+    expect(parsed.channel).toBe("#build/auth");
+    expect(parsed.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Leak" } },
+    ]);
+
+    expect(
+      createIssueSchema.parse({
+        title: "UUID channel",
+        channel: "11111111-1111-4111-8111-111111111111",
+        resultSchemaRef: null,
+      }),
+    ).toMatchObject({
+      channel: "11111111-1111-4111-8111-111111111111",
+      resultSchemaRef: null,
+    });
+
+    // Reject reserved paperclip.* keys, >64 kvLabels, invalid schema refs, subtree/blank channels, >32 schemaBlocks
+    expect(
+      createIssueSchema.safeParse({
+        title: "Reserved key",
+        kvLabels: { "paperclip.internal": "1" },
+      }).success,
+    ).toBe(false);
+    expect(
+      createIssueSchema.safeParse({
+        title: "Too many labels",
+        kvLabels: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`k${i}`, "v"])),
+      }).success,
+    ).toBe(false);
+    for (const badRef of ["finding", "finding@0", "@1", "", "bad name@1"]) {
+      expect(
+        createIssueSchema.safeParse({ title: "Bad ref", resultSchemaRef: badRef }).success,
+      ).toBe(false);
+    }
+    for (const badChannel of ["", "   ", "#", "build/auth/", "build/*", "bad space"]) {
+      expect(
+        createIssueSchema.safeParse({ title: "Bad channel", channel: badChannel }).success,
+      ).toBe(false);
+    }
+    expect(
+      createIssueSchema.safeParse({
+        title: "Too many blocks",
+        schemaBlocks: Array.from({ length: 33 }, () => ({
+          schema: "finding",
+          version: 1,
+          data: {},
+        })),
+      }).success,
+    ).toBe(false);
+  });
+
+  it("supports kvLabels set/unset, null clears, and comment structured fields on updateIssueSchema and addIssueCommentSchema", () => {
+    const patch = updateIssueSchema.parse({
+      kvLabels: { stage: "review", stale_key: null },
+      resultSchemaRef: null,
+      channel: null,
+      schemaBlocks: [{ schema: "test-report", version: 1, data: { passed: true } }],
+      comment: "Verified locally",
+      commentKvLabels: { verdict: "pass" },
+      commentSchemaBlocks: [{ schema: "test-report", version: 1, data: { passed: true } }],
+    });
+    expect(patch.kvLabels).toEqual({ stage: "review", stale_key: null });
+    expect(patch.resultSchemaRef).toBeNull();
+    expect(patch.channel).toBeNull();
+    expect(patch.schemaBlocks).toHaveLength(1);
+    expect(patch.commentKvLabels).toEqual({ verdict: "pass" });
+    expect(patch.commentSchemaBlocks).toHaveLength(1);
+
+    // Omitted fields remain undefined (no injected defaults)
+    const emptyPatch = updateIssueSchema.parse({});
+    expect(emptyPatch.kvLabels).toBeUndefined();
+    expect(emptyPatch.resultSchemaRef).toBeUndefined();
+    expect(emptyPatch.channel).toBeUndefined();
+    expect(emptyPatch.schemaBlocks).toBeUndefined();
+
+    // Reserved keys rejected on unset too
+    expect(
+      updateIssueSchema.safeParse({ kvLabels: { "paperclip.system": null } }).success,
+    ).toBe(false);
+
+    const comment = addIssueCommentSchema.parse({
+      body: "Found issue",
+      kvLabels: { kind: "audit" },
+      schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "low", title: "Nit" } }],
+    });
+    expect(comment.kvLabels).toEqual({ kind: "audit" });
+    expect(comment.schemaBlocks).toHaveLength(1);
+    expect(
+      addIssueCommentSchema.safeParse({
+        body: "Bad key",
+        kvLabels: { "paperclip.secret": "no" },
+      }).success,
+    ).toBe(false);
+
+    // Ensure Zod v4 z.toJSONSchema succeeds for Public MCP tool input schemas
+    const jsonSchema = z.toJSONSchema(
+      z.object({
+        kvLabels: issueKvLabelsSchema.optional(),
+        kvPatch: issueKvLabelsPatchSchema.optional(),
+        resultSchemaRef: issueResultSchemaRefSchema.nullable().optional(),
+        channel: issueChannelInputSchema.nullable().optional(),
+        schemaBlocks: issueSchemaBlocksSchema.optional(),
+      }),
+    );
+    expect(jsonSchema).toMatchObject({ type: "object" });
   });
 });
