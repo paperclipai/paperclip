@@ -16,6 +16,27 @@
   ],
   "methods": [
     {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "label": "Sign in with Context7",
+      "whenToUse": "Use browser sign-in for the hosted Context7 MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.context7.com/mcp/oauth"
+      },
+      "guidanceMd": "Sign in to Context7 in the browser. Requests then count against your Context7 account limits instead of the low anonymous limits, and the server offers its full tool catalog. Keep queries limited to documentation and source questions and do not include credentials, personal data, or proprietary code.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://context7.com/docs/howto/oauth"
+      },
+      "warnings": [
+        "Context7 processes the query text. Do not include secrets, personal information, or proprietary code."
+      ]
+    },
+    {
       "key": "mcp",
       "transport": "mcp_remote",
       "auth": "none",

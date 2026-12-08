@@ -512,6 +512,24 @@
       "evidenceLimit": "Live proof covers anonymous MCP initialize/discovery and one narrow public React documentation lookup through Paperclip's actual Apps connection and Test dialog, including a successful repeat after reload. It does not prove elevated API-key rate limits, private-repository access, or any non-public provider content."
     },
     {
+      "app": "context7",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "requestedScopes": [],
+      "providerDefaultReason": "Context7 advertises only the profile and email scopes in its protected-resource metadata. The grant identifies the Context7 account and does not narrow the tool catalog, so Paperclip requests no explicit scopes and accepts the provider default.",
+      "capability": "write",
+      "supportedActions": "Resolve library names to Context7 IDs, retrieve current documentation and code examples, search and read indexed library source code, find symbols, and build version upgrade guides. These are read-only lookups. The only write action sends a documentation feedback score and comment to Context7. Requests count against the signed-in Context7 account and can reach private libraries that account may read.",
+      "evidence": [
+        "https://context7.com/docs/howto/oauth",
+        "https://mcp.context7.com/.well-known/oauth-protected-resource",
+        "https://github.com/upstash/context7/blob/master/packages/mcp/README.md"
+      ],
+      "reviewedAt": "2026-12-08",
+      "liveProof": "Pasting https://mcp.context7.com/mcp/oauth in Connect your own MCP server and choosing Check link started HTTPS DCR/OAuth. Context7 browser sign-in completed and the connection showed Connected with 8 actions (7 read, 1 write). Resolve Context7 Library ID for React returned /reactjs/react.dev in 2.6s, and Query Documentation for /reactjs/react.dev returned useEffect cleanup guidance. Context7 server logs recorded both calls as OAuth-authenticated.",
+      "evidenceLimit": "Direct UI Test using the Connector Tester actor, not an agent adapter run. Token refresh, the documentation feedback write, private libraries and the source code actions were not tested."
+    },
+    {
       "app": "ditto",
       "method": "mcp-oauth",
       "auth": "oauth",

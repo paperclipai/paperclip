@@ -732,7 +732,17 @@ describe("AppDefinition catalog", () => {
       { key: "mcp-api-key-us", serverUrl: "https://mcp.pagerduty.com/mcp" },
       { key: "mcp-api-key-eu", serverUrl: "https://mcp.eu.pagerduty.com/mcp" },
     ]);
-    expect(method("context7")).toMatchObject({
+    expect(
+      APP_DEFINITIONS.find((app) => app.slug === "context7")?.methods.map(
+        (candidate) => candidate.key,
+      ),
+    ).toEqual(["mcp-oauth", "mcp"]);
+    expect(method("context7", "mcp-oauth")).toMatchObject({
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      defaults: { serverUrl: "https://mcp.context7.com/mcp/oauth" },
+    });
+    expect(method("context7", "mcp")).toMatchObject({
       auth: "none",
       defaults: { serverUrl: "https://mcp.context7.com/mcp" },
     });

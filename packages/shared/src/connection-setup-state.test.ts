@@ -17,7 +17,7 @@ import {
  */
 describe("connectionSetupStateForApp", () => {
   it("puts one-click OAuth connectors in the authorize state", () => {
-    for (const slug of ["notion", "linear", "sentry", "stripe", "jira"]) {
+    for (const slug of ["notion", "linear", "sentry", "stripe", "jira", "context7"]) {
       expect(connectionSetupStateForApp(getConnectableAppDefinition(slug)), slug).toBe("authorize");
     }
   });
@@ -51,9 +51,8 @@ describe("connectionSetupStateForApp", () => {
   });
 
   it("reaches instant only when the catalog already knows the endpoint", () => {
-    // Composio and Context7 ship a fixed server URL and ask for nothing.
+    // Composio ships a fixed server URL and asks for nothing.
     expect(connectionSetupStateForApp(getConnectableAppDefinition("composio"))).toBe("instant");
-    expect(connectionSetupStateForApp(getConnectableAppDefinition("context7"))).toBe("instant");
   });
 
   it("does not promise instant for a provider-generated URL", () => {
