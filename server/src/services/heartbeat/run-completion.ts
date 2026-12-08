@@ -1332,6 +1332,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     await processRunCancellationSettlements.get(run.id)?.settled;
     const providerFailure = providerFailureFromError(err);
     let preserveFailedWorkspace = false;
+    let runnerRevisionWaitOutcome: string | undefined;
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactFailureText = (text: string) =>
       redactCurrentUserText(identityRedactor.redact(text), currentUserRedactionOptions);
@@ -1565,12 +1566,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         })
         : null;
       const runnerRevisionWait = storageWait !== null ? null
-        : livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE && nativeTerminalFailureCode === null
+        : livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
+          && (nativeTerminalFailureCode === null || nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE)
           ? await scheduleBoundedRetryForRun(livenessRun, agent, RUNNER_REVISION_MISMATCH_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a runner revision wait after a Runner mismatch");
             return null;
           })
           : null;
+      runnerRevisionWaitOutcome = runnerRevisionWait?.outcome;
       const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null ? null
         : !stoppedDuringFailure && predecessorRetirementFallback
           ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
@@ -1644,7 +1647,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
 
     await settleAgent();
-    if (failureOutcome === "failed" && failedRun?.runtimeMode === "native" && nativeTerminalFailureCode !== null) {
+    if (
+      failureOutcome === "failed" &&
+      failedRun?.runtimeMode === "native" &&
+      nativeTerminalFailureCode !== null &&
+      !(
+        nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE &&
+        (runnerRevisionWaitOutcome === "scheduled" || runnerRevisionWaitOutcome === "retry_exhausted")
+      )
+    ) {
       await import("./restart-interrupted-turn.js").then(({ requestInterruptedNativeTurnRetry }) =>
         requestInterruptedNativeTurnRetry(db, run.id)).catch(error => {
         logger.warn({ err: error, runId: run.id }, "interrupted native turn Retry request failed");

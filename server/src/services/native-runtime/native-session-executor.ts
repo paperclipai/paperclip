@@ -13659,6 +13659,38 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
       }
+      if (turnStartedAtMs === null && isRunnerRevisionMismatch(error)) {
+        // A Runner revision mismatch from plugin describe/prepare/submit happens
+        // before any Runner or provider turn starts: settle this exact pre-turn
+        // coordinator claim (preserving any existing result or competing owner)
+        // so the scheduled runner_revision_wait successor is not held by
+        // predecessor_cleanup_pending.
+        const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
+          phase: "terminal_failure",
+          failureCode: RUNNER_REVISION_MISMATCH_CODE,
+          nextAttemptAt: null,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          controlDeadlineAt: null,
+          recoveryState: null,
+          updatedAt: new Date(),
+        }).where(and(
+          eq(nativeRunFinalizations.runId, input.execution.binding.runId),
+          eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+          eq(nativeRunFinalizations.leaseOwner, leaseOwner),
+          eq(nativeRunFinalizations.attempt, attempt),
+          isNull(nativeRunFinalizations.resultId),
+        )).returning({ runId: nativeRunFinalizations.runId }), { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
+        await stoppedLeaseRenewal;
+        if (settled && warmSessionId !== null && lifecyclePolicy.mode === "warm") {
+          await timeController("warm_release", () => releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true));
+        }
+        if (taskSettleScope) {
+          await trace.end(taskSettleScope, { outcome: "ok" });
+        }
+        await trace.finish("ok");
+        throw error;
+      }
       if (
         error instanceof NativeResultPendingFinalizationError ||
         error instanceof NativeCancellationPendingRecoveryError ||
@@ -13666,12 +13698,7 @@ async function executePaperclipNativeSessionAttempt(
         // It is not a provider failure: the heartbeat boundary sends the next
         // attempt to a fresh sandbox, or keeps today's preservation.
         findNativePredecessorRetirementUnproven(error) ||
-        findNativeFailedBeforeProviderTurn(error) ||
-        // A Runner revision mismatch from plugin describe/prepare/submit happens
-        // before any Runner or provider turn starts: let the heartbeat boundary
-        // schedule the dedicated runner_revision_wait retry instead of recording
-        // native_session_interrupted.
-        (turnStartedAtMs === null && isRunnerRevisionMismatch(error))
+        findNativeFailedBeforeProviderTurn(error)
       ) {
         if (findNativeFailedBeforeProviderTurn(error)) retireFailedBeforeTurnSessionRoot(input.execution);
         // This is not a provider failure and must not overwrite the durable
