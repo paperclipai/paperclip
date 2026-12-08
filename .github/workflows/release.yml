@@ -18,6 +18,7 @@ on:
           - stable
           - beta
           - nightly
+          - canary
           - preview
           - cloud-migrator
         default: stable
