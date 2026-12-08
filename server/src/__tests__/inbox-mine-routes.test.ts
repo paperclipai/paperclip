@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -94,6 +94,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const rich = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "rows", ids: failureIds.join(","), includeRoutineExecutions: true, limit: 100 }).expect(200);
 
+    expect(snapshot.companyId).toBe(f.companyId);
     expect(snapshot.userId).toBe(f.userId);
     expect(snapshot.issues).toEqual(index.body);
     expect(snapshot.failureRuns).toEqual(failures.body);
@@ -362,5 +363,41 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       await aborted;
       await Promise.allSettled(requests);
     }
+  });
+
+  it("serves the Mine snapshot by case-insensitive company prefix with strict company access enforcement", async () => {
+    const f = await seed("Prefix snapshot");
+    const foreign = await seed("Foreign prefix snapshot");
+    const [companyRow] = await ctx.db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, f.companyId));
+    const [foreignRow] = await ctx.db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, foreign.companyId));
+    await addTask(f.companyId, f.userId, { title: "Prefix task" });
+
+    const app = appFor(f.userId);
+    const byId = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+    const byPrefix = await request(app)
+      .get(`/api/companies/by-prefix/${companyRow!.issuePrefix.toLowerCase()}/inbox/mine`)
+      .expect(200);
+    expect(byPrefix.body).toEqual(byId.body);
+    expect(byPrefix.body.companyId).toBe(f.companyId);
+    expect(byPrefix.headers["cache-control"]).toBe("private, no-store");
+
+    // Rejects unexpected query parameters just like the ID route.
+    await request(app)
+      .get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine?limit=10`)
+      .expect(400);
+
+    // Unknown or inaccessible company prefixes both return 404 (no prefix enumeration).
+    await request(app).get("/api/companies/by-prefix/NO_SUCH_PREFIX/inbox/mine").expect(404);
+    await request(app).get(`/api/companies/by-prefix/${foreignRow!.issuePrefix}/inbox/mine`).expect(404);
+
+    // Unauthenticated callers are rejected with 401.
+    const anonApp = appFor(null);
+    await request(anonApp).get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine`).expect(401);
   });
 });

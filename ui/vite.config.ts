@@ -24,7 +24,7 @@ export default defineConfig(({ mode }) => ({
         codeSplitting: {
           groups: [
             { name: "board-startup", tags: ["$initial"], priority: 10 },
-            { name: "collections", test: /\/src\/pages\/(?:Issues|Inbox|CoordinatorTasks)\.tsx$/, priority: 6 },
+            { name: "collections", test: /\/src\/pages\/(?:Issues|Inbox)\.tsx$/, priority: 6 },
             { name: "issue-detail", test: /\/src\/pages\/IssueDetail\.tsx$/, priority: 5 },
           ],
         },

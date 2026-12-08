@@ -814,7 +814,7 @@ export function App() {
     // without waiting for ShellConfigurationGate (workspace preferences) to settle.
     if (!queryClient || !selectedCompanyId || !userId) return;
     if (isLikelyMineRoute(pathname, search)) {
-      void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId);
+      void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
     }
   }, [pathname, queryClient, search, selectedCompanyId, userId]);
 
