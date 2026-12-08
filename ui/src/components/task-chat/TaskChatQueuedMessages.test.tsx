@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   TaskChatQueuedMessages,
   resolveQueuedMessageSender,
@@ -233,7 +234,7 @@ describe("resolveQueuedMessageSender", () => {
       kind: "human",
       name: "release-bot via Alex Rivera",
       avatarUrl: null,
-      initials: "RE",
+      initials: "RB",
     });
   });
 });
@@ -281,17 +282,19 @@ describe("TaskChatQueuedMessages sender avatar", () => {
     await act(async () => {
       root.render(
         <ThemeProvider>
-          <TaskChatQueuedMessages
-            queue={makeQueue([ownEntry, agentEntry, teammateEntry])}
-            currentUserId="user-me"
-            agentMap={agentMap}
-            userProfileMap={userProfileMap}
-            onEdit={vi.fn()}
-            onReorder={vi.fn(async () => {})}
-            onSteer={vi.fn(async () => {})}
-            onInterrupt={vi.fn(async () => {})}
-            onDiscard={vi.fn(async () => {})}
-          />
+          <TooltipProvider>
+            <TaskChatQueuedMessages
+              queue={makeQueue([ownEntry, agentEntry, teammateEntry])}
+              currentUserId="user-me"
+              agentMap={agentMap}
+              userProfileMap={userProfileMap}
+              onEdit={vi.fn()}
+              onReorder={vi.fn(async () => {})}
+              onSteer={vi.fn(async () => {})}
+              onInterrupt={vi.fn(async () => {})}
+              onDiscard={vi.fn(async () => {})}
+            />
+          </TooltipProvider>
         </ThemeProvider>,
       );
     });
@@ -338,16 +341,18 @@ describe("TaskChatQueuedMessages sender avatar", () => {
     await act(async () => {
       root.render(
         <ThemeProvider>
-          <TaskChatQueuedMessages
-            queue={makeQueue([agentEntry], { steeringDisposition: "available" })}
-            currentUserId="user-me"
-            agentMap={new Map([["agent-pr", { id: "agent-pr", name: "PR Follow-up" }]])}
-            onEdit={vi.fn()}
-            onReorder={vi.fn(async () => {})}
-            onSteer={vi.fn(async () => {})}
-            onInterrupt={vi.fn(async () => {})}
-            onDiscard={vi.fn(async () => {})}
-          />
+          <TooltipProvider>
+            <TaskChatQueuedMessages
+              queue={makeQueue([agentEntry], { steeringDisposition: "available" })}
+              currentUserId="user-me"
+              agentMap={new Map([["agent-pr", { id: "agent-pr", name: "PR Follow-up" }]])}
+              onEdit={vi.fn()}
+              onReorder={vi.fn(async () => {})}
+              onSteer={vi.fn(async () => {})}
+              onInterrupt={vi.fn(async () => {})}
+              onDiscard={vi.fn(async () => {})}
+            />
+          </TooltipProvider>
         </ThemeProvider>,
       );
     });

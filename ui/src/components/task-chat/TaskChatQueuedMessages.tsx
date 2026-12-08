@@ -35,14 +35,16 @@ import {
   resolveIssueChatHumanAuthor,
 } from "@/lib/issue-chat-human-author";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
-import { resolveActorProfileAttribution } from "@/components/CommentStructuredMeta";
+import {
+  initialsForProfile,
+  resolveActorProfileAttribution,
+} from "@/components/CommentStructuredMeta";
 import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
@@ -166,7 +168,7 @@ export function resolveQueuedMessageSender(params: {
       kind: "human",
       name,
       avatarUrl: null,
-      initials: deriveInitials(actorProfile),
+      initials: initialsForProfile(actorProfile),
     };
   }
 
@@ -680,78 +682,76 @@ export function TaskChatQueuedMessages({
   if (entries.length === 0 && !visibleError && !statusMessage) return null;
 
   return (
-    <TooltipProvider>
-      <TaskChatComposerBar
-        data-testid="task-chat-queued-messages"
-        aria-label="Queued messages"
+    <TaskChatComposerBar
+      data-testid="task-chat-queued-messages"
+      aria-label="Queued messages"
+    >
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCenter}
+        onDragEnd={(event) => void handleDragEnd(event)}
       >
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={(event) => void handleDragEnd(event)}
-        >
-          <SortableContext items={ids} strategy={verticalListSortingStrategy}>
-            {/* Bounded so a long queue scrolls here instead of covering the conversation. */}
-            <div
-              className="max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"
-              data-testid="task-chat-queued-messages-list"
-            >
-            {entries.map((entry) => {
-              const action =
-                pending?.commentId === entry.comment.id ? pending.action : null;
-              const busy = Boolean(pending || reordering);
-              const queueMutationDisabled = Boolean(
-                !queue.queueId || pending || reordering,
-              );
-              const sender = resolveQueuedMessageSender({
-                entry,
-                currentUserId,
-                agentMap,
-                userLabelMap,
-                userProfileMap,
-              });
-              return (
-                <SortableQueuedMessage
-                  key={entry.comment.id}
-                  entry={entry}
-                  queue={queue}
-                  sender={sender}
-                  busy={busy}
-                  queueMutationDisabled={queueMutationDisabled}
-                  action={action}
-                  autoSteerSecondsLeft={(() => {
-                    const deadline = autoSteerDeadlines.get(entry.comment.id);
-                    return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
-                  })()}
-                  onCancelAutoSteer={() => setCancelledAutoSteer(current => new Set(current).add(entry.comment.id))}
-                  onEdit={() => onEdit(entry.comment.id)}
-                  onSteer={() => void runRowAction(entry.comment.id, "steer")}
-                  onInterrupt={
-                    onInterrupt
-                      ? () => void runRowAction(entry.comment.id, "interrupt")
-                      : undefined
-                  }
-                  onDiscard={() => void runRowAction(entry.comment.id, "discard")}
-                />
-              );
-            })}
-            </div>
-          </SortableContext>
-        </DndContext>
-        {statusMessage ? <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">{statusMessage}</p> : null}
-        {visibleError ? (
+        <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+          {/* Bounded so a long queue scrolls here instead of covering the conversation. */}
           <div
-            role="status"
-            aria-live="polite"
-            className="border-t border-destructive/20 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+            className="max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"
+            data-testid="task-chat-queued-messages-list"
           >
-            {visibleError}
+          {entries.map((entry) => {
+            const action =
+              pending?.commentId === entry.comment.id ? pending.action : null;
+            const busy = Boolean(pending || reordering);
+            const queueMutationDisabled = Boolean(
+              !queue.queueId || pending || reordering,
+            );
+            const sender = resolveQueuedMessageSender({
+              entry,
+              currentUserId,
+              agentMap,
+              userLabelMap,
+              userProfileMap,
+            });
+            return (
+              <SortableQueuedMessage
+                key={entry.comment.id}
+                entry={entry}
+                queue={queue}
+                sender={sender}
+                busy={busy}
+                queueMutationDisabled={queueMutationDisabled}
+                action={action}
+                autoSteerSecondsLeft={(() => {
+                  const deadline = autoSteerDeadlines.get(entry.comment.id);
+                  return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
+                })()}
+                onCancelAutoSteer={() => setCancelledAutoSteer(current => new Set(current).add(entry.comment.id))}
+                onEdit={() => onEdit(entry.comment.id)}
+                onSteer={() => void runRowAction(entry.comment.id, "steer")}
+                onInterrupt={
+                  onInterrupt
+                    ? () => void runRowAction(entry.comment.id, "interrupt")
+                    : undefined
+                }
+                onDiscard={() => void runRowAction(entry.comment.id, "discard")}
+              />
+            );
+          })}
           </div>
-        ) : null}
-        <div className="sr-only" aria-live="polite" aria-atomic="true">
-          {announcement}
+        </SortableContext>
+      </DndContext>
+      {statusMessage ? <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">{statusMessage}</p> : null}
+      {visibleError ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-t border-destructive/20 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+        >
+          {visibleError}
         </div>
-      </TaskChatComposerBar>
-    </TooltipProvider>
+      ) : null}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </div>
+    </TaskChatComposerBar>
   );
 }
