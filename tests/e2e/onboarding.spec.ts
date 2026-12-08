@@ -217,6 +217,26 @@ test.describe("Onboarding wizard", () => {
     }
   });
 
+  test("the Advanced tab offers the single-key harnesses and connects one by API key", async ({ page }) => {
+    await page.goto("/onboarding");
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`E2E-Advanced-${Date.now()}`);
+    await page.getByRole("button", { name: /^Continue/ }).click();
+    await page.locator("#onboarding-agent-name").fill("Ada");
+    await page.locator("#onboarding-agent-name").press("Enter");
+    await page.getByRole("button", { name: "Use API key instead" }).click();
+
+    const tabs = page.getByRole("tablist", { name: "Model source category" });
+    await expect(tabs.getByRole("tab", { name: "Recommended" })).toHaveAttribute("aria-selected", "true");
+    await tabs.getByRole("tab", { name: "Advanced" }).click();
+    await expect(tabs.getByRole("tab", { name: "Advanced" })).toHaveAttribute("aria-selected", "true");
+
+    const row = page.getByRole("radiogroup", { name: "Model source" });
+    await expect(row.getByRole("radio")).toHaveCount(4);
+    await row.getByRole("radio", { name: /Gemini/ }).click();
+    await expect(page.getByPlaceholder("Enter API key here")).toBeVisible();
+    await expect(page.locator('[role="radio"][aria-checked="true"]')).toHaveCount(1);
+  });
+
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({
     page,
   }) => {
