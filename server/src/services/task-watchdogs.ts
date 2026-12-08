@@ -43,8 +43,6 @@ const TASK_WATCHDOG_TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed
 // false-positive stopped-subtree review. The periodic watchdog reconciler
 // re-evaluates after the window, so a genuinely idle issue still triggers.
 const TASK_WATCHDOG_FIRST_RUN_GRACE_MS = 15_000;
-// Upper bound on how many reviewed stop snapshots are remembered per watchdog
-// so the reviewed-history jsonb column stays bounded.
 const TASK_WATCHDOG_REVIEWED_HISTORY_LIMIT = 50;
 
 type ActorFields = {
@@ -105,9 +103,6 @@ export type TaskWatchdogClassifierRelation = {
   blockedIssueId: string;
 };
 
-// One remembered review disposition: the exact stopped fingerprint the
-// watchdog reviewed, the material snapshot it was computed from (when
-// available), and when the review completed.
 export type TaskWatchdogReviewedStopEntry = {
   fingerprint: string;
   snapshot: TaskWatchdogStopSnapshot | null;
@@ -119,12 +114,6 @@ export type TaskWatchdogClassifierConfig = Pick<
   "companyId" | "issueId" | "lastReviewedFingerprint"
 > & {
   lastReviewedStopSnapshot?: TaskWatchdogStopSnapshot | null;
-  // Full review memory for the watchdog. Stop states can alternate (A → B → A)
-  // when leaf material flips back and forth; a single remembered fingerprint
-  // cannot cover that, so reviews are journaled and any previously reviewed
-  // fingerprint (or a shrink of a previously reviewed snapshot) suppresses a
-  // new trigger. Optional: when absent the classifier falls back to
-  // lastReviewedFingerprint / lastReviewedStopSnapshot exactly as before.
   lastReviewedStopHistory?: TaskWatchdogReviewedStopEntry[] | null;
 };
 
@@ -372,10 +361,6 @@ function parseStopSnapshot(value: unknown): TaskWatchdogStopSnapshot | null {
   return candidate as TaskWatchdogStopSnapshot;
 }
 
-// Reviewed-history journal persisted in the same lastReviewedStopSnapshot
-// jsonb column. Version 2 stored a single snapshot; version 3 stores the
-// ordered list of every review disposition the watchdog completed, so an
-// alternating stop state (A → B → A) stays retired after its first review.
 type TaskWatchdogReviewedStopHistory = {
   version: 3;
   entries: TaskWatchdogReviewedStopEntry[];
@@ -401,7 +386,6 @@ export function parseReviewedStopHistory(value: unknown): TaskWatchdogReviewedSt
       .map(parseReviewedStopEntry)
       .filter((entry): entry is TaskWatchdogReviewedStopEntry => entry != null);
   }
-  // A version-2 value is a single reviewed snapshot.
   const snapshot = parseStopSnapshot(value);
   if (!snapshot) return [];
   return [{
@@ -415,9 +399,6 @@ function buildReviewedStopHistoryValue(entries: TaskWatchdogReviewedStopEntry[])
   return { version: 3, entries };
 }
 
-// Every review the watchdog row remembers. A row written before the journal
-// existed has only lastReviewedFingerprint (and maybe a version-2 snapshot);
-// keep that fingerprint so the exact-hash retirement still covers it.
 function reviewedStopHistoryForWatchdog(
   watchdog: Pick<IssueWatchdogRow, "lastReviewedFingerprint" | "lastReviewedStopSnapshot" | "lastCompletedAt">,
 ): TaskWatchdogReviewedStopEntry[] {
@@ -619,12 +600,6 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
     waitsByIssueId,
   };
 
-  // Review memory: the row's single lastReviewedFingerprint (latest review,
-  // kept for compatibility) plus the journaled history of every completed
-  // review. Any match — exact fingerprint, or a current snapshot that is a
-  // shrink of any remembered snapshot — retires the state without a new
-  // trigger. Without this, alternating stop states (A → B → A) re-trigger an
-  // already-reviewed A as soon as B's review overwrites the single slot.
   const reviewedHistory = input.watchdog.lastReviewedStopHistory ?? [];
   const reviewedEarlier = reviewedHistory.some(
     (entry) =>
@@ -1448,13 +1423,6 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     const reviewedStopSnapshot = observedSnapshot?.fingerprint === reviewedFingerprint
       ? observedSnapshot
       : null;
-    // Journal the review instead of remembering only the latest one. Stop
-    // states can alternate (A → B → A); with a single slot, B's review erases
-    // A's and A re-triggers despite having been reviewed. The journal lives
-    // in the same lastReviewedStopSnapshot column as a versioned envelope
-    // (version 3), so no schema migration is needed. A reader that knows only
-    // version 2 treats the envelope as absent and keeps using
-    // lastReviewedFingerprint.
     const saved = await db.transaction(async (tx) => {
       const current = await tx
         .select()
