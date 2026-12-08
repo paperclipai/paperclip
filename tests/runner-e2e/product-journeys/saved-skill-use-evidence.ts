@@ -70,7 +70,7 @@ export function savedSkillReadAssignment(skill: Row, assignments: Row, run: Row)
     ...(typeof skill.id === "string" && skill.id.trim() ? { skillId: skill.id } : {}) };
 }
 
-/** OpenCode's file wrapper also needs the exact materialized directory identity. */
+/** OpenCode's filesystem and built-in loader receipts require the materialized name. */
 export function savedSkillReadRuntimeName(skill: Row, assignments: Row, run: Row): string | undefined {
   if (run.runnerProfileJson?.nativeExecutionInput?.provider?.kind !== "opencode"
     || !savedSkillReadAssignment(skill, assignments, run)) return undefined;
@@ -175,7 +175,9 @@ function nativeOpenCodeSkillLoad(row: Row, bound: Row[], binding: NativePrpRunBi
     || typeof runtimeName !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(runtimeName)
     || payload.name !== "skill") return false;
   const wrapper = /^<skill_content name="([^"<>\r\n]+)">\n# Skill: ([^\r\n]+)\n\n([\s\S]*?)\n\nBase directory for this skill: ([^\r\n]+)\n([\s\S]*)\n<\/skill_content>\s*$/.exec(payload.output);
-  if (!wrapper || wrapper[1] !== fixture.slug || wrapper[2] !== fixture.slug || wrapper[3] !== fixture.procedure.trim()
+  // Runner can rewrite the staged frontmatter name to the admitted runtime name.
+  if (!wrapper || wrapper[1] !== wrapper[2] || (wrapper[1] !== fixture.slug && wrapper[1] !== runtimeName)
+    || wrapper[3] !== fixture.procedure.trim()
     || !/<skill_files>\s*<\/skill_files>/.test(wrapper[5]!)
     || (payload.output.match(/<skill_content\b/g) ?? []).length !== 1
     || (payload.output.match(/<\/skill_content>/g) ?? []).length !== 1
