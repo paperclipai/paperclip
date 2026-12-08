@@ -29,7 +29,7 @@
         "serverUrl": "https://mcp.context7.com/mcp/oauth"
       },
       "guidanceMd": "Sign in to Context7 in the browser. Requests then count against your Context7 account limits instead of the low anonymous limits, and the server offers its full tool catalog. Keep queries limited to documentation and source questions and do not include credentials, personal data, or proprietary code.",
-      "riskTier": "S1",
+      "riskTier": "S2",
       "consoleLinks": {
         "docs": "https://context7.com/docs/howto/oauth"
       },
