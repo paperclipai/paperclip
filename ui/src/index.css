@@ -257,6 +257,7 @@
   --scrollbar-thumb-hover: oklch(0.6 0 0);
   --scrollbar-size: 8px;
   --scrollbar-radius: 999px;
+  --gallery-scrollbar-inset: 4px;
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
@@ -535,11 +536,13 @@
   --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr)); /* one column still fits a 320px phone */
   --artifact-frame-h: 254px;
   --artifact-tile-h: 370px;
+  --artifact-art-zoom: 1;
   --artifact-tile-radius: 12px;
   --artifact-tile-hover: var(--accent);
   --artifact-pill: var(--muted);
   --artifact-pill-hover: var(--border); /* the light hover fill is --muted's value, so the pill steps down while hovered */
   --artifact-pill-ink: var(--foreground);
+  --artifact-pill-active: color-mix(in oklab, var(--foreground) 14%, transparent);
   --artifact-row: var(--muted);
   --artifact-row-hover: #eeeeee;
   --artifact-row-radius: 6.4px;
@@ -1164,6 +1167,27 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 
 .dark *::-webkit-scrollbar-thumb:hover {
   background: oklch(0.5 0 0);
+}
+
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar {
+  width: calc(var(--scrollbar-size) + var(--gallery-scrollbar-inset) * 2);
+  height: calc(var(--scrollbar-size) + var(--gallery-scrollbar-inset) * 2);
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-track {
+  background: transparent;
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+  border: var(--gallery-scrollbar-inset) solid transparent;
+  border-radius: var(--scrollbar-radius);
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+:is([data-gallery-content], [data-gallery-content] *)::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* Auto-hide scrollbar: thin, stable gutter with the thumb visible only on hover */
@@ -5273,8 +5297,18 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   background: var(--artifact-pill);
   color: var(--artifact-pill-ink);
 }
-.artifact-tile:is(:hover, :focus-visible) .artifact-pill {
+.artifact-tile:is(:hover, :has([data-artifact-tile-control]:focus-visible)) .artifact-pill {
   background: var(--artifact-pill-hover);
+}
+.artifact-tile [data-artifact-pill].artifact-pill:is(:hover, :focus-visible) {
+  background: var(--artifact-pill-active);
+}
+[data-artifact-layout="compact"] {
+  --artifact-grid-min: 180px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.7;
+  --artifact-frame-h: 178px;
+  --artifact-tile-h: 300px;
 }
 [data-artifact-rotate] {
   transform: rotate(var(--artifact-base, 0deg));
@@ -5283,13 +5317,13 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   :is(.artifact-tile, .empty-state-artwork) :is([data-artifact-rotate][data-artifact-spread], [data-artifact-front]) {
     transition: transform var(--artifact-hover-ease);
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-front] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-front] {
     transform: translateY(-6px);
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="left"] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="left"] {
     transform: rotate(calc(var(--artifact-base, 0deg) + 5deg));
   }
-  :is(.artifact-tile:hover, .artifact-tile:focus-visible, .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="right"] {
+  :is(.artifact-tile:hover, .artifact-tile:has([data-artifact-tile-control]:focus-visible), .empty-state-artwork:has(button:hover, button:focus-visible)) [data-artifact-spread="right"] {
     transform: rotate(calc(var(--artifact-base, 0deg) - 5deg));
   }
 }

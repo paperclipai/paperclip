@@ -296,7 +296,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(66);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(67);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -503,15 +503,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slack")?.guidanceMd).toContain("reactions");
     expect(channel("slack")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 70 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(70);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(71);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 70);
+    ).toHaveProperty("size", 71);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -843,6 +843,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "enterpret" ||
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
+          app.slug === "kitful" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -953,7 +954,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1418,6 +1419,39 @@ describe("AppDefinition catalog", () => {
       expect.stringContaining("A Circleback account"),
       expect.stringContaining("anyone with the link"),
     ]);
+  });
+  it("connects Kitful's hosted server with browser sign-in and reviewed credit and publish actions", () => {
+    const kitful = APP_DEFINITIONS.find((app) => app.slug === "kitful")!;
+    expect(kitful).toMatchObject({
+      name: "Kitful",
+      categories: ["content"],
+      urlPatterns: ["https://kitful.ai/mcp"],
+      docsUrl: "https://kitful.ai/docs/integrations/mcp",
+      branding: { logoUrl: "/brands/apps/kitful.svg" },
+      redirectConstraints: "https-or-loopback-http",
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "kitful")).toBe(true);
+    expect(getAppDefinitionForUrl("https://kitful.ai/mcp")?.slug).toBe("kitful");
+    expect(kitful.methods).toHaveLength(1);
+    expect(kitful.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with Kitful",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      riskTier: "S4",
+      defaults: { serverUrl: "https://kitful.ai/mcp", scopesHint: ["mcp:read", "mcp:write"] },
+      capabilityProfile: { key: "write", description: expect.stringContaining("Ask first") },
+    });
+    expect(kitful.reviewedTools?.read).toHaveLength(10);
+    expect(kitful.reviewedTools?.write).toEqual(["add_site", "save_article", "upload_image"]);
+    expect(kitful.reviewedTools?.destructive).toEqual(["write_article", "publish_article"]);
+    expect(kitful.reviewedTools?.unlisted).toBe("write");
+    expect(kitful.reviewedTools?.quarantineNewEntries).toBe(true);
+    expect(recommendedDefaultsForApp(kitful, "mcp-oauth")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
   });
   it("connects Gauge's hosted server with browser sign-in or an organization API key", () => {
     const gauge = APP_DEFINITIONS.find((app) => app.slug === "gauge")!;
