@@ -89,6 +89,17 @@ describe("runGrokBrowserLogin", () => {
     expect(fake.disposed()).toBe(1);
   });
 
+  it("waits for the whole link when the output splits it across chunks", async () => {
+    const splitAt = LINK_OUTPUT.indexOf("%26mode%3Dlog") + "%26mode%3Dlog".length;
+    const fake = fakeDriver([MENU, LINK_OUTPUT.slice(0, splitAt), LINK_OUTPUT.slice(splitAt)]);
+    const prompts: unknown[] = [];
+    const run = runGrokBrowserLogin(fake.driver, { timeoutMs: 5_000, onPrompt: (prompt) => prompts.push(prompt) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(prompts).toEqual([{ url: GROK_ROUTE_URL }]);
+    fake.finish();
+    await expect(run).resolves.toMatchObject({ outcome: "success", promptSurfaced: true });
+  });
+
   it("reports failure when the CLI exits with an error", async () => {
     const fake = fakeDriver([MENU, LINK_OUTPUT], 1);
     const run = runGrokBrowserLogin(fake.driver, { timeoutMs: 5_000, onPrompt: () => {} });

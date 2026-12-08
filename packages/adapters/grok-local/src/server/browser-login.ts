@@ -30,7 +30,7 @@ export interface RunGrokBrowserLoginOptions extends LoginRunnerLifecycleOptions 
 
 // eslint-disable-next-line no-control-regex
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
-const URL_TOKEN_RE = /https:\/\/\S+/g;
+const URL_TOKEN_RE = /https:\/\/\S+(?=\s)/g;
 const CURSOR_HOST = "cursor.com";
 const DEEP_CONTROL_PATH = "/loginDeepControl";
 const CURSOR_LOGIN_PATH = "/api/auth/login";
