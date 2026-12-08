@@ -3,9 +3,9 @@ import { preparePluginWorkspace } from "../plugin-workspaces.js";
 import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile, access, rename, symlink } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile, access, rename, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -46,6 +46,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { selectHeartbeatEnvironment } from "./environment-selection.js";
+import * as environmentExecutionTarget from "../environment-execution-target.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
@@ -252,6 +253,138 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(resolve).toHaveBeenCalledOnce(); expect(acquire).not.toHaveBeenCalled();
     expect(await readFile(join(source, "unpublished.txt"), "utf8")).toBe("keep existing work\n");
     expect((await db.select().from(executionWorkspaces))[0]?.metadata?.remoteWorkspace).toBeUndefined();
+  });
+
+  it("names a remote-storage workspace that the agent's environment cannot use as an owner configuration gap", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId: randomUUID(),
+      source: { kind: "empty" }, location: null, writerRunId: null, dirty: false };
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Saved sandbox workspace", cwd: null, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status: "active", metadata: { remoteWorkspace } }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issue.id));
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.reusableExistingExecutionWorkspace = toExecutionWorkspace(workspace);
+    input.reuse.requestedShouldReuseExisting = true;
+    input.agent.adapterType = "paperclip_runner";
+    const computer = { ...input.environment.localEnvironment, id: randomUUID(), name: "Agent Computer",
+      driver: "plugin" as const, config: { pluginKey: "agent-computers", driverKey: "tasks", driverConfig: {} } };
+    input.environment.selectedEnvironmentId = computer.id;
+    input.environment.selectedEnvironmentForConfig = computer;
+    const resolve = vi.spyOn(input.services, "resolveWorkspaceForRun");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure",
+      code: "configuration_incomplete",
+      message: `This task's saved workspace is kept in remote workspace storage, which the environment "Agent Computer" cannot use. `
+        + "Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue it.",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "remote_workspace_environment_incompatible",
+          companyId: issue.companyId,
+          agentId: input.agent.id,
+          issueId: issue.id,
+          executionWorkspaceId: workspace.id,
+          environmentId: computer.id,
+          environmentDriver: "plugin",
+          adapterType: "paperclip_runner",
+          fingerprint: `remote_workspace_environment:${workspace.id}:${computer.id}`,
+          actionUrl: `/agents/${input.agent.id}/runtime`,
+        },
+      },
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    expect(unchanged?.metadata).toEqual(workspace.metadata);
+    expect(unchanged?.metadata?.remoteWorkspace).toEqual(remoteWorkspace);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+  });
+
+  it.each([
+    { status: "archived", storageEnabled: true },
+    { status: "cleanup_failed", storageEnabled: true },
+    { status: "archived", storageEnabled: false },
+  ] as const)("starts a new remote workspace for a task whose own saved remote workspace is $status (new-task remote storage: $storageEnabled)", async ({ status, storageEnabled }) => {
+    const { input, source, issue, envOrchestrator } = await fixture(true);
+    // The task already uses remote storage, so it stays there even when the
+    // instance no longer enrolls new tasks.
+    input.environment.resolvedInstanceSettings.experimental.remoteWorkspaceStorageEnabled = storageEnabled;
+    const [savedEnvironment] = await db.insert(environments).values({ name: `Remote ${randomUUID()}`,
+      driver: "sandbox", status: "active", config: { provider: "daytona" } }).returning();
+    await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, input.agent.id));
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(savedEnvironment.id);
+    input.environment.selectedEnvironmentId = savedEnvironment.id;
+    await db.update(projectWorkspaces).set({ cwd: null, sourceType: "git", repoUrl: "https://github.com/example/remote.git", repoRef: "main" })
+      .where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    await rm(source, { recursive: true });
+    // A task workspace archived by hand (no terminal-cleanup reason) and later
+    // imported into remote storage. Its saved snapshot must stay untouched.
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: randomUUID(),
+      source: { kind: "git", repoUrl: "https://github.com/example/remote.git", ref: "0123456789abcdef0123456789abcdef01234567",
+        branchName: "test-WSP-1" }, location: null, writerRunId: null, dirty: false };
+    const [retired] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Retired sandbox workspace", cwd: `/workspaces/${randomUUID()}`, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status, closedAt: new Date(), cleanupReason: null, metadata: { remoteWorkspace } }).returning();
+    const [boundIssue] = await db.update(issues).set({ executionWorkspaceId: retired.id, executionWorkspacePreference: "reuse_existing" })
+      .where(eq(issues.id, issue.id)).returning();
+    input.task.issueRef = boundIssue;
+    input.reuse.workspaceReuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({ issueExecutionWorkspaceId: retired.id,
+      issueExecutionWorkspacePreference: "reuse_existing", existingExecutionWorkspaceStatus: status });
+    input.reuse.requestedShouldReuseExisting = input.reuse.workspaceReuseRequest.requestedShouldReuseExisting;
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(retired);
+    input.reuse.reusableExistingExecutionWorkspace = input.reuse.workspaceReuseRequest.existingExecutionWorkspaceAvailable
+      ? toExecutionWorkspace(retired) : null;
+    let acquiredWorkspaceId: string | null = null;
+    vi.spyOn(envOrchestrator, "acquireForRun").mockImplementation(async args => {
+      acquiredWorkspaceId = args.persistedExecutionWorkspace?.id ?? null;
+      throw new Error("reached remote acquisition");
+    });
+    configureRemotePersistence();
+    process.env.PAPERCLIP_EPHEMERAL_SERVER = storageEnabled ? "true" : "false";
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("reached remote acquisition");
+
+    expect(acquiredWorkspaceId).not.toBeNull();
+    expect(acquiredWorkspaceId).not.toBe(retired.id);
+    const [replacement] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, acquiredWorkspaceId!));
+    expect(replacement).toMatchObject({ sourceIssueId: issue.id, status: "active", providerType: "cloud_sandbox", mode: "isolated_workspace" });
+    expect(replacement.metadata?.remoteWorkspace).toMatchObject({ epoch: 1, snapshotId: null, writerRunId: input.run.id,
+      source: { kind: "git", repoUrl: "https://github.com/example/remote.git", ref: "main", branchName: "test-WSP-1" } });
+    expect(await readIssue(issue.id)).toMatchObject({ executionWorkspaceId: replacement.id,
+      workspaceBindingRevision: boundIssue.workspaceBindingRevision + 1 });
+    const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retired.id));
+    expect(unchanged).toMatchObject({ status, cleanupReason: null, metadata: retired.metadata });
+  });
+
+  it("keeps refusing a native recovery bound to a task workspace that was archived", async () => {
+    const { input, issue } = await fixture(true);
+    const [savedEnvironment] = await db.insert(environments).values({ name: `Remote ${randomUUID()}`,
+      driver: "sandbox", status: "active", config: { provider: "daytona" } }).returning();
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(savedEnvironment.id);
+    input.environment.selectedEnvironmentId = savedEnvironment.id;
+    const remoteWorkspace = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: randomUUID(),
+      source: { kind: "empty" }, location: null, writerRunId: null, dirty: false };
+    const [retired] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,
+      sourceIssueId: issue.id, projectId: issue.projectId, projectWorkspaceId: issue.projectWorkspaceId,
+      name: "Retired sandbox workspace", cwd: `/workspaces/${randomUUID()}`, providerType: "cloud_sandbox", strategyType: "git_worktree",
+      mode: "isolated_workspace", status: "archived", closedAt: new Date(), metadata: { remoteWorkspace } }).returning();
+    await db.update(issues).set({ executionWorkspaceId: retired.id, executionWorkspacePreference: "reuse_existing" })
+      .where(eq(issues.id, issue.id));
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(retired);
+    input.reuse.nativeRecoveryExecutionWorkspaceId = retired.id;
+    configureRemotePersistence();
+
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ status: 409,
+      details: { code: "remote_workspace_retired" } });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(retired.id);
+    expect(await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .where(eq(executionWorkspaces.sourceIssueId, issue.id))).toHaveLength(1);
   });
 
   it.each([
@@ -2102,6 +2235,64 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await readFile(join(source, "README.md"), "utf8")).toBe("source content\n");
   });
 
+  it("starts a new task directory after the assignee changes plugin environments", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const [task] = await db.update(issues).set({ projectId: null, projectWorkspaceId: null })
+      .where(eq(issues.id, issue.id)).returning();
+    input.task.issueRef = task;
+    input.task.context = { issueId: task.id };
+    input.agent.adapterType = "paperclip_runner";
+    const environment = { ...input.environment.localEnvironment, driver: "plugin" as const,
+      config: { pluginKey: "test.sandbox", driverKey: "first" } };
+    input.environment.selectedEnvironmentForConfig = environment;
+    const stopped = new Error("Reached plugin acquisition");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(stopped);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+
+    const readWorkspace = async () => (await input.services.executionWorkspacesSvc.getStoredById(
+      task.companyId, (await readIssue(task.id)).executionWorkspaceId!))!;
+    const first = await readWorkspace();
+    expect(first.cwd).toBe(`/workspaces/${task.id}`);
+    await reuse(input, first);
+    const next = { ...environment, id: randomUUID(), config: { ...environment.config, driverKey: "second" } };
+    input.environment.selectedEnvironmentId = next.id;
+    input.environment.selectedEnvironmentForConfig = next;
+    input.task.workspaceSelection = { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: first.id } };
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect((await readWorkspace()).id).toBe(first.id);
+
+    input.task.workspaceSelection = null;
+    input.reuse.nativeRecoveryExecutionWorkspaceId = first.id;
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    expect((await readWorkspace()).id).toBe(first.id);
+    input.reuse.nativeRecoveryExecutionWorkspaceId = null;
+
+    // Fail the final issue update inside the binding transaction.
+    const bind = input.services.executionWorkspacesSvc.bindTaskWorkspace;
+    vi.spyOn(input.services.executionWorkspacesSvc, "bindTaskWorkspace").mockImplementationOnce(
+      (companyId, issueId, workspaceId, patch, detachedId) =>
+        bind(companyId, issueId, workspaceId, { ...patch, projectWorkspaceId: randomUUID() }, detachedId),
+    );
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow();
+    expect(await readWorkspace()).toMatchObject({ id: first.id, status: "active" });
+    await reuse(input, first);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    const second = await readWorkspace();
+    expect(second.id).not.toBe(first.id);
+    expect(acquire).toHaveBeenLastCalledWith(expect.objectContaining({
+      selectedEnvironmentId: next.id, persistedExecutionWorkspace: expect.objectContaining({ id: second.id }),
+    }));
+    expect(second.metadata?.runnerTaskWorkspaceOwner).toEqual({ agentId: input.agent.id, environmentId: next.id, ...next.config });
+    expect(await input.services.executionWorkspacesSvc.getStoredById(task.companyId, first.id)).toMatchObject({
+      status: "idle", metadata: { runnerTaskWorkspaceOwner: first.metadata?.runnerTaskWorkspaceOwner },
+    });
+    await reuse(input, second);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    expect((await readWorkspace()).id).toBe(second.id);
+    expect(acquire).toHaveBeenCalledTimes(3);
+  });
+
   it("provisions a separate plugin workspace when a task is reassigned or reviewed by another agent on the same plugin environment", async () => {
     const { input, issue, envOrchestrator } = await fixture();
     input.agent.adapterType = "paperclip_runner";
@@ -2773,6 +2964,167 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(acquire.mock.calls[0]![0]).not.toHaveProperty("reattachRemoteLease");
   });
 
+  // A server restart can interrupt a run after it prepared its remote task
+  // workspace on one sandbox but before its runner finished starting. The
+  // same-run bootstrap restart must return to that sandbox: preparing on a
+  // new one refuses because the run's own copy there is still unsaved.
+  async function ownUnsavedRemoteAllocation({ dirty = true, remoteCwd, snapshotId }:
+    { dirty?: boolean; remoteCwd?: string; snapshotId?: string } = {}) {
+    const { input, issue, envOrchestrator } = await fixture();
+    configureRemotePersistence();
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = { ...input.environment.localEnvironment,
+      driver: "sandbox", config: { provider: "daytona" } };
+    input.policy.requestedExecutionWorkspaceMode = "agent_default";
+    input.policy.useIsolatedTaskDirectory = true;
+    const reserved = new Error("Reached the first sandbox");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(reserved);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reserved);
+    const bound = await readIssue(issue.id);
+    const [original] = await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, bound.executionWorkspaceId!));
+    const location = { environmentId: input.environment.selectedEnvironmentId!, leaseId: randomUUID(),
+      providerLeaseId: randomUUID(), remoteCwd: remoteCwd ?? original.cwd! };
+    const authority = readRemoteWorkspaceAuthority(original.metadata)!;
+    const [prepared] = await db.update(executionWorkspaces).set({ metadata: { ...original.metadata,
+      remoteWorkspace: { ...authority, location, writerRunId: input.run.id, dirty,
+        ...(snapshotId ? { snapshotId } : {}) } } })
+      .where(eq(executionWorkspaces.id, original.id)).returning();
+    await persistRecoveryInput(input, prepared.id, location.remoteCwd);
+    input.reuse.existingExecutionWorkspace = toExecutionWorkspace(prepared);
+    input.reuse.reusableExistingExecutionWorkspace = toExecutionWorkspace(prepared);
+    input.reuse.nativeRecoveryExecutionWorkspaceId = prepared.id;
+    input.reuse.requestedShouldReuseExisting = true;
+    input.task.issueRef = bound;
+    input.reuse.runOptions.nativeRestartRecovery = { kind: "bootstrap_incomplete", runId: input.run.id,
+      leaseOwner: "restarted-controller", controllerGeneration: 2, providerAttempt: 1,
+      restartKind: "hard", recoveryRequestId: null };
+    const controller = await currentNativeControllerIdentity();
+    await db.insert(nativeRunFinalizations).values({ runId: input.run.id, companyId: issue.companyId,
+      issueId: issue.id, phase: "preparing", attempt: 1, controllerGeneration: 2,
+      leaseOwner: "restarted-controller", leaseExpiresAt: new Date(Date.now() + 300_000),
+      controllerBootId: controller.bootId, controllerPid: controller.pid,
+      controllerProcessStartedAt: controller.processStartedAt });
+    acquire.mockReset();
+    const { environmentId: _environmentId, ...sandbox } = location;
+    return { input, issue, acquire, sandbox, location, workspace: prepared };
+  }
+
+  it("restarts an incomplete bootstrap in the sandbox holding the run's own unsaved workspace", async () => {
+    const { input, acquire, sandbox } = await ownUnsavedRemoteAllocation();
+    const reached = new Error("Reached the run's own sandbox");
+    acquire.mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reattachRemoteLease: sandbox }));
+  });
+
+  it("acquires another sandbox for an incomplete bootstrap only when its own sandbox is gone", async () => {
+    const { input, acquire } = await ownUnsavedRemoteAllocation();
+    const reached = new Error("Reached ordinary acquisition");
+    acquire.mockRejectedValueOnce(new Error("native_remote_recovery_lease_mismatch: stage=environment_resume field=lease_expired"))
+      .mockRejectedValueOnce(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(acquire.mock.calls[1]![0]).not.toHaveProperty("reattachRemoteLease");
+  });
+
+  it("does not pin an incomplete bootstrap to a sandbox whose workspace copy is saved", async () => {
+    const { input, acquire } = await ownUnsavedRemoteAllocation({ dirty: false });
+    const reached = new Error("Reached ordinary acquisition");
+    acquire.mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire.mock.calls[0]![0]).not.toHaveProperty("reattachRemoteLease");
+  });
+
+  // The restarted bootstrap goes through real realization and remote
+  // workspace preparation. Only the provider is simulated: a reattach request
+  // returns the retained sandbox, and an ordinary request returns a new one.
+  // The sandbox itself is a local directory driven through a command runner.
+  type SandboxTransfer = { operationId: string;
+    files: Array<{ kind: "file" | "directory"; sourcePath: string; targetPath: string }> };
+  async function transfer(operations: SandboxTransfer[]) {
+    const results = [];
+    for (const operation of operations) {
+      let bytes = 0;
+      for (const file of operation.files) {
+        await mkdir(dirname(file.targetPath), { recursive: true });
+        await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
+        if (file.kind === "file") bytes += (await stat(file.targetPath)).size;
+      }
+      results.push({ operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred: bytes });
+    }
+    return { operations: results };
+  }
+
+  it("prepares the restarted bootstrap in its own sandbox and keeps the unsaved files there", async () => {
+    const sandboxRoot = await mkdtemp(join(tmpdir(), "paperclip-own-unsaved-sandbox-"));
+    try {
+      const { input, issue, acquire, sandbox, location, workspace } = await ownUnsavedRemoteAllocation({
+        remoteCwd: sandboxRoot, snapshotId: randomUUID() });
+      await writeFile(join(sandboxRoot, "unsaved.txt"), "only the first sandbox has this work\n");
+      const environment = input.environment.selectedEnvironmentForConfig!;
+      const leaseRow = (values: { id: string; providerLeaseId: string; remoteCwd: string }) => ({
+        ...values, companyId: issue.companyId, environmentId: environment.id, executionWorkspaceId: workspace.id,
+        heartbeatRunId: input.run.id, issueId: issue.id, provider: "daytona", leasePolicy: "retain_on_failure" as const,
+        metadata: { agentId: input.agent.id, remoteCwd: values.remoteCwd } });
+      await db.insert(environmentLeases).values(leaseRow({ id: location.leaseId,
+        providerLeaseId: location.providerLeaseId, remoteCwd: sandboxRoot }));
+      acquire.mockImplementation(async args => {
+        const reattach = args.reattachRemoteLease?.kind === "plugin_task" ? null : args.reattachRemoteLease;
+        const leaseId = reattach?.leaseId ?? randomUUID();
+        if (!reattach) await db.insert(environmentLeases).values(leaseRow({ id: leaseId,
+          providerLeaseId: `new-sandbox-${leaseId}`, remoteCwd: join(tmpdir(), `new-sandbox-${leaseId}`) }));
+        const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+        return { environment, lease: lease as never, leaseContext: buildEnvironmentLeaseContext(args),
+          executionTransport: null,
+          ...(reattach ? { sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: reattach.providerLeaseId } } : {}) };
+      });
+      const runner = {
+        execute: async (command: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; timeoutMs?: number }) => {
+          const startedAt = new Date().toISOString();
+          try {
+            const result = await execFile(command.command, command.args ?? [], { cwd: command.cwd ?? sandboxRoot,
+              env: { ...process.env, ...command.env }, timeout: command.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+            return { exitCode: 0, stdout: result.stdout, stderr: result.stderr, timedOut: false, signal: null, pid: process.pid, startedAt };
+          } catch (error) {
+            const failed = error as { code?: number; stdout?: string; stderr?: string };
+            return { exitCode: typeof failed.code === "number" ? failed.code : 1, stdout: failed.stdout ?? "",
+              stderr: failed.stderr ?? "", timedOut: false, signal: null, pid: process.pid, startedAt };
+          }
+        },
+        syncIn: async (operations: SandboxTransfer[]) => transfer(operations),
+        syncOut: async (operations: SandboxTransfer[]) => transfer(operations),
+      };
+      const resolveTarget = vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget")
+        .mockImplementation(async args => ({ kind: "remote", transport: "sandbox", remoteCwd: sandboxRoot, runner,
+          provider: "daytona", leaseId: args.leaseId, sandboxId: args.lease?.providerLeaseId, timeoutMs: 300_000 }) as never);
+
+      const result = await prepareHeartbeatWorkspace(db, input);
+
+      expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reattachRemoteLease: sandbox }));
+      expect(resolveTarget).toHaveBeenCalledOnce();
+      expect(result.activeEnvironmentLease?.lease).toMatchObject({ id: location.leaseId,
+        providerLeaseId: location.providerLeaseId, status: "active" });
+      expect(result.executionTarget).toMatchObject({ kind: "remote", transport: "sandbox", remoteCwd: sandboxRoot,
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: location.providerLeaseId } });
+      expect(await leases(input.run.id)).toMatchObject([{ id: location.leaseId, status: "active" }]);
+      expect(await readFile(join(sandboxRoot, "unsaved.txt"), "utf8")).toBe("only the first sandbox has this work\n");
+      const [stored] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(readRemoteWorkspaceAuthority(stored.metadata)).toMatchObject({ writerRunId: input.run.id, dirty: true, location });
+    } finally {
+      await rm(sandboxRoot, { recursive: true, force: true });
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("enables recoverPluginTask for same-run native resume with nativeLeaseOwner", async () => {
+    const { input, envOrchestrator } = await fixture();
+    input.reuse.runOptions = { nativeLeaseOwner: "resume-owner" };
+    const reached = new Error("Reached same-run native resume acquisition");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ recoverPluginTask: true }));
+  });
+
   it("binds a replacement workspace from realization and snapshots the restore lease", async () => {
     const { input, envOrchestrator, issue } = await fixture();
     const realize = envOrchestrator.realizeForRun;
@@ -2786,5 +3138,16 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(result.persistedExecutionWorkspace!.name).toBe("Realized workspace");
     result.activeEnvironmentLease!.lease.metadata!.remoteCwd = "/rebound";
     expect(result.workspaceRestoreSource!.metadata?.remoteCwd).toBe("/original");
+  });
+
+  it("aborts before acquiring an environment when Stop already aborted preparation", async () => {
+    const { input, envOrchestrator } = await fixture();
+    const controller = new AbortController();
+    const stopped = new Error("Cancelled by a board operator");
+    controller.abort(stopped);
+    input.signal = controller.signal;
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    expect(acquire).not.toHaveBeenCalled();
   });
 });

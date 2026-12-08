@@ -8,6 +8,7 @@ import {
   approvals,
   caseHandoffs,
   companies,
+  executionWorkspaces,
   heartbeatRuns,
   issueApprovals,
   issueRecoveryActions,
@@ -17,6 +18,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
@@ -45,6 +47,8 @@ import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
+import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
+  remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import {
   continuationActivityMessage,
   continuationAllowance,
@@ -98,7 +102,7 @@ function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRo
   return isSetupFailureBeforeProviderWork({ errorCode: latest.errorCode, resultJson: latest.resultJson });
 }
 
-type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "finishedAt"
+type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
 
 export type AssignedWorkDeps = {
@@ -167,6 +171,11 @@ function createPassLog() {
   };
 }
 
+function leftToWorkspaceWriterHold(status: string, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
+  return status !== "blocked" && facts.workspaceWriterRefused === true && verdict.kind === "violation"
+    && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
+}
+
 export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const now = () => deps.now?.() ?? new Date();
   const proveOwner = deps.proveOwner ?? ((stamp: LocalOwnerStamp) => proveOwnerGone(stamp, { ...currentProcessProbe(), readOnly: true }));
@@ -207,7 +216,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const runIssue = sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`;
     const runColumns = {
       issueId: runIssue, id: heartbeatRuns.id, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
-      runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode, finishedAt: heartbeatRuns.finishedAt,
+      runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, finishedAt: heartbeatRuns.finishedAt,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt, controllerBootId: heartbeatRuns.controllerBootId,
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt, controllerProcess: heartbeatRuns.controllerProcess,
       resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('cancelledByActorType', ${heartbeatRuns.resultJson}->'cancelledByActorType')`,
@@ -227,7 +236,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.error, r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
@@ -337,6 +346,25 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
+    const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
+      run?.errorCode === "setup_failed" && run.error === REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE;
+    const writerHeldIssueIds = [...new Set([
+      ...[...actionMap.entries()].filter(([, action]) => writerPending(strandedRuns.get(String(action.evidence?.latestRunId ?? ""))))
+        .map(([issueId]) => issueId),
+      ...rowsOf<RunRow>(latestRuns).filter(run => writerPending(run)).map(run => run.issueId),
+    ])];
+    const writerRefusedIssueIds = new Set<string>();
+    if (writerHeldIssueIds.length) {
+      const bound = await database.select({ issueId: issues.id, metadata: executionWorkspaces.metadata }).from(issues)
+        .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
+          eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, writerHeldIssueIds)));
+      for (const row of bound) {
+        const authority = readRemoteWorkspaceAuthority(row.metadata);
+        if (authority && remoteWorkspaceHoldRefusesStart(
+          await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
+      }
+    }
     const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean }>();
     const companyAgents = agentRows.length ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId)) : [];
@@ -468,7 +496,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         reviewPending: executionState.status === "pending" || Boolean(executionState.reviewRequest),
         activeRecoveryAction: action ? { id: action.id, cause: action.cause, ownerType: action.ownerType,
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
-          continuedBySweep: strandedHoldContinuesAutomatically(action,
+          continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
         agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt } : null,
         companyPaused: company?.status === "paused",
@@ -476,6 +504,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         budgetStop: companyBudget || agent?.pauseReason === "budget" || agent?.pauseReason === "budget_exceeded",
         blockedBy: issue.status !== "blocked" ? null : attributeBlock(blockedEntry, issue.assigneeAgentId),
         savedWorkRecovery: savedWorkByIssue.get(issue.id) ?? null,
+        workspaceWriterRefused: writerRefusedIssueIds.has(issue.id),
       });
     }
     return result;
@@ -655,6 +684,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     // A stalled native run is ended by native recovery, not here: the sweep
     // builds no second ender. It stays a counted violation in the report.
+    if (leftToWorkspaceWriterHold(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     if (verdict.reason === "native_run_stalled") return { verdict, outcome: "left_to_native_recovery", retryAt: null };
     if (verdict.reason === "run_owner_gone") {
       // Hand the run to heartbeat's lost-process settle path; its own failure
@@ -865,7 +895,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const verdict = evaluateAssignedWork(fresh, at);
       let stalledFence: Claimed["stalledFence"] = null;
       if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
-        || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)) return { kind: "changed" as const };
+        || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)
+        || leftToWorkspaceWriterHold(current.status, fresh, verdict)) return { kind: "changed" as const };
       if (verdict.reason === "queued_run_stalled") {
         const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
         const fence = fences.find(row => row.id === verdict.runId);

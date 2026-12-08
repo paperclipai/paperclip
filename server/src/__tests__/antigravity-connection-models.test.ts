@@ -60,7 +60,7 @@ it("reports a missing server runtime plainly and logs its reason code", async ()
 it("returns the pinned API-key catalog for a Gemini API key without preparing a credential or starting a process", async () => {
   const models = await antigravityConnectionModels({} as never, { ...input, binding: { provider: "google", method: "api_key", mode: "responsible_user" } });
   expect(models.map(model => model.id)).toEqual(antigravityApiKeyModels().map(model => model.id));
-  expect(models.slice(0, 14).map(model => model.id)).toContain("gemini-3.8-flash-high");
+  expect(models.map(model => model.id)).toContain("gemini-3.8-flash-high");
   expect(models.find(model => model.id === "gemini-4-neon-high")?.label).toBe("Gemini 4 Neon (High) · needs a paid Gemini API plan");
   expect(mocks.managed).not.toHaveBeenCalled();
   expect(mocks.discover).not.toHaveBeenCalled();

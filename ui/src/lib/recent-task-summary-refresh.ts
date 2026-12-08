@@ -5,8 +5,12 @@ export function refreshRecentTaskSummaries(
   client: QueryClient, companyId: string, issueId: string | null,
   parentIds: readonly string[] | undefined,
 ) {
-  // Old servers have no parent hints. Keep their summary fallback, while
-  // current servers identify new children even outside every cached page.
+  // Non-task events (such as `heartbeat.run.queued` without an issueId) carry
+  // neither an issueId nor parent hints and cannot affect task summaries.
+  if (!issueId && !parentIds) return;
+  // Old servers have no parent hints. Keep their summary fallback when an
+  // issueId is present, while current servers identify new children even
+  // outside every cached page.
   if (!parentIds) {
     void client.invalidateQueries({ queryKey: queryKeys.issues.summaries(companyId) });
     return;

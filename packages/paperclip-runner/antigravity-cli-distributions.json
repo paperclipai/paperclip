@@ -2,8 +2,8 @@
   "schema": "paperclip.antigravity_cli_distribution.v1",
   "route": "antigravity-cli",
   "qualification": "experimental",
-  "version": "1.5.15",
-  "build": "1.5.15-5514532022517760",
+  "version": "1.5.19",
+  "build": "1.5.19-4821414830800896",
   "args": [
     "acp"
   ],
@@ -12,61 +12,80 @@
   },
   "platforms": {
     "darwin-arm64": {
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.15-5514532022517760/darwin-arm/cli_mac_arm64.tar.gz",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/darwin-arm/cli_mac_arm64.tar.gz",
       "archiveFormat": "tar.gz",
-      "archiveSize": 86166538,
-      "archiveSha512": "b03a841eb3a29be918a66960b775f68ed4f3bcc02f33962131bbbc26c46ea983ceac6c832ad46efd11d73d9a2cb97df4ab24d4bc92ee47d3d5ece7b8d8b61235",
-      "archiveSha256": "9e25108f3ea70cc6c846d88b9397456d13ae472a010016c3d625eb3fe99afc3a",
+      "archiveSize": 85928527,
+      "archiveSha512": "d798b1b2f91eb88a43c304ea5075db13cb069f01219c3b9f370037dc2c89d7e6c36ee96f160f9019947c1f5b55e744d8102e8303271d618f70d71cdb0911b213",
+      "archiveSha256": "4f1603c9de8c993a83a12ec06b7342b6fb7c27853e9d9fb6c786286461d1ff50",
       "archiveMember": "antigravity",
       "executable": "agy",
-      "executableSha512": "e96d893cafbaef8b504d46ec5b231dfefa242290f6148827261f6dafa08e9fdff785ae8343de372063b6dac1437ef5a94af61a3beded1eaca9f19c312bf33cad",
+      "executableSha512": "f09f2667e63863e28fecce2aca3af7298107f4c568a2b702aa9a23b81bbc42c9d06fa11ab54aaaa324269c0e36898c7660d5564b57404b3e4e170464b842a0cc",
       "entries": [
         {
           "path": "agy",
-          "sha256": "8097b24de18aba93324ee24d0d3f060906c58ba58562f4f1bd66f380906056a2",
-          "size": 229617904,
+          "sha256": "757cf6cc4e88ca128a797d8275991537af0cc7943fbefc1c207332d32aabf0f7",
+          "size": 229574304,
           "executable": true
         }
       ],
-      "closureSha256": "d61f8aed4c0fffe5db28ab2174f0543ed1fc09e03f4c3f491f9cbee5db157c63"
+      "closureSha256": "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c"
+    },
+    "darwin-x64": {
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/darwin-x64/cli_mac_x64.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archiveSize": 91516270,
+      "archiveSha512": "c989fa40e36858cecebaa1223ed93fbb9aaaba6fbaf3697d5d397cd451b4eea9ba7cebb3b5a6faf8ddec6dbce3730bdfda98b1c182062a522a7b9ea875d30894",
+      "archiveSha256": "a8507272963d5a93f18bede59f6ba1efc29f6978a193a4ee5c9ad39a247b993e",
+      "archiveMember": "antigravity",
+      "executable": "agy",
+      "executableSha512": "6b8633f851feb0176a5fc01363e1a6bcc4cfa9844c36fce691687b5ecf6b9fca27af9c524163e23c1260caf5f4f0e50c2d6a26c6d8f5f56072a4d4d80a43ba2b",
+      "entries": [
+        {
+          "path": "agy",
+          "sha256": "f991bce221d115f5fb3e1fae509d6f22aeaa68a904c05f236749dc20fe5ac1dc",
+          "size": 239536144,
+          "executable": true
+        }
+      ],
+      "closureSha256": "4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca"
     },
     "linux-x64": {
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.15-5514532022517760/linux-x64/cli_linux_x64.tar.gz",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/linux-x64/cli_linux_x64.tar.gz",
       "archiveFormat": "tar.gz",
-      "archiveSize": 101464790,
-      "archiveSha512": "af3f0be58b8475940d79f9abea19e762ecc3d265ea9f56cff8dd805e27ba299b44a305a79504a7ffe6ebdfa29a294c56edc4caed1875990bfaf2fef1508ec8b0",
-      "archiveSha256": "8d9913298602049ef29e9669f35252b6b79571979ce1bd0fb27753c7bac84114",
+      "archiveSize": 103658205,
+      "archiveSha512": "8160da6ceef2b7b62bb4a630b54b3fb4ee5283377509230736880c4ba4815e848a25cf346954a98134b647eb2f5d34e0364e77fbf74367ffd7dc29c525ddd82d",
+      "archiveSha256": "971a4aa707fb0886d4e1df5f1f50bad7b01aa492d0b1f13df4ea7402e96dae90",
       "archiveMember": "antigravity",
       "executable": "agy",
-      "executableSha512": "d28b98e61c79129a3d5615af48ceb9f61737ac8c3feb6d077558605b40bf7159012b4a32084e1f728d8e14417182d4344a0bf7e10ba5934b3c8c0e6cb0a55c60",
+      "executableSha512": "10f05a1b1fc8550860efd13f929c706dbd21f3bb1e7688780a22643e1a64f532f44f3f01050c977678cdb8aa9eadeaa45f9bebd38e9b9bc0fee1e007e6495e37",
       "entries": [
         {
           "path": "agy",
-          "sha256": "7b004d26c3fdea25a7c9d456de4bfaccef4be1e4cc7fd6db628859c5c941fa2d",
-          "size": 273879752,
+          "sha256": "1030610322de110757a2e4b811187ba06ff14a81a8f1cb10ac66935690250cbe",
+          "size": 281375456,
           "executable": true
         }
       ],
-      "closureSha256": "ffec3d7fcc882a243f7bfda808b601bb593c2a54514d492d719f7e546dd9990d"
+      "closureSha256": "8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6"
     },
     "linux-arm64": {
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.15-5514532022517760/linux-arm/cli_linux_arm64.tar.gz",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/linux-arm/cli_linux_arm64.tar.gz",
       "archiveFormat": "tar.gz",
-      "archiveSize": 92373221,
-      "archiveSha512": "d64ad759781b50dfacfa7d9826c0ad469959d01bdf5a170acd4c83472eba31c677baf0052ac8ab48eef40f0d3f0e26057e752aabd24331c79f4c881d4b872125",
-      "archiveSha256": "e5b5d7ca1dda2cfdc0b09c72931320c3ef5c481a14dbda137304107ce6e776b1",
+      "archiveSize": 94382838,
+      "archiveSha512": "eeecedfc2a63af281e245d73bb69f949a17c6d3ebcd3d023220056ddcc05e204a00d1d0ea77f68741b2fc15a1f66f740bc0e3bf800d734721c60938e61653010",
+      "archiveSha256": "aa316ff45b0d40b49ed83d29e3865857fca0c125f350fbb9d3c1cb9a640b49c4",
       "archiveMember": "antigravity",
       "executable": "agy",
-      "executableSha512": "4f9993957b391c046728435fff2e657ecdc16a82ddfcb774c83dd3becba6a8980e1ec2fc1e610cab9594edf690cc535d8ad5795a67faa2ae4197301d241bd492",
+      "executableSha512": "bba25cfd06f672e755f4e8a99b18f860ce7f074ca8b157eec91a738e1275922d795c35aec958b63c4f2ed014d153662434ea5580e3e00768875ca09f2352ba93",
       "entries": [
         {
           "path": "agy",
-          "sha256": "497580a779b155268c4aa8f491b75e3b0034d4d0ba05c762582e7d97222396b0",
-          "size": 256660144,
+          "sha256": "f7eb360ab67f74f8307302fc5948775155be3a68b65763fe3c62aceda728a968",
+          "size": 263475936,
           "executable": true
         }
       ],
-      "closureSha256": "e564936c56b8e7158b517428d4c23261f420fe84d4d2e8f1dd71e650bb8e9fac"
+      "closureSha256": "abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e"
     }
   }
 }

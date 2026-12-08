@@ -1,6 +1,7 @@
 import { useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 
+import { Cpu } from "lucide-react";
 import { cn } from "../../lib/utils";
 import {
   SOURCE_EXIT_FADE,
@@ -32,6 +33,22 @@ export type ModelSource = {
   credentialMode?: ModelConnectionMode | null;
 };
 
+export const otherModelsTile: ModelSource = {
+  id: "other",
+  label: "Other Models",
+  icon: <Cpu className="size-5" />,
+};
+
+export function AccountProviderTiles({ source, mode, onOtherModels }: {
+  source: ModelSource;
+  mode: ModelConnectionMode;
+  onOtherModels: () => void;
+}) {
+  return <ModelSourceTiles label="Connect your model provider" sources={[source, otherModelsTile]}
+    selectedId={source.id} mode={mode} collapsed={false} animateLayout={false}
+    onSelect={id => { if (id === otherModelsTile.id) onOtherModels(); }} />;
+}
+
 const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {
   subscription: "Subscription",
   api: "API key",
@@ -47,7 +64,7 @@ const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {
  * what makes the outgoing label fall out of frame rather than slide past the
  * tile's padding and over the row below.
  */
-export function CredentialTag({ mode }: { mode: ModelConnectionMode }) {
+export function CredentialTag({ mode, animateLayout = true }: { mode: ModelConnectionMode; animateLayout?: boolean }) {
   return (
     <span className="relative flex h-4 w-full items-center justify-center overflow-hidden text-(length:--text-micro) text-muted-foreground">
       <AnimatePresence initial={false} mode="sync">
@@ -58,7 +75,7 @@ export function CredentialTag({ mode }: { mode: ModelConnectionMode }) {
           animate={{ opacity: 1, y: 0, transition: TAG_SWAP_ENTER }}
           exit={{ opacity: 0, y: TAG_SWAP_TRAVEL, transition: TAG_SWAP_EXIT }}
         >
-          <motion.span layout="position" transition={SOURCE_COLLAPSE_MOVE}>
+          <motion.span layout={animateLayout && "position"} transition={SOURCE_COLLAPSE_MOVE}>
             {CREDENTIAL_TAG_LABEL[mode]}
           </motion.span>
         </motion.span>
@@ -74,6 +91,7 @@ function ModelSourceTile({
   onSelect,
   buttonRef,
   settling,
+  animateLayout,
 }: {
   source: ModelSource;
   mode: ModelConnectionMode | null;
@@ -81,6 +99,7 @@ function ModelSourceTile({
   onSelect: () => void;
   buttonRef: (node: HTMLButtonElement | null) => void;
   settling: boolean;
+  animateLayout: boolean;
 }) {
   return (
     <button
@@ -117,7 +136,7 @@ function ModelSourceTile({
       )}
     >
       <motion.span
-        layout="position"
+        layout={animateLayout && "position"}
         transition={SOURCE_COLLAPSE_MOVE}
         className="flex size-(--sz-30px) shrink-0 items-center justify-center"
       >
@@ -131,13 +150,13 @@ function ModelSourceTile({
         rhythm rather than the Tailwind scale's paired line-height.
       */}
       <motion.span
-        layout="position"
+        layout={animateLayout && "position"}
         transition={SOURCE_COLLAPSE_MOVE}
         className="text-(length:--text-compact) font-medium text-foreground"
       >
         {source.label}
       </motion.span>
-      {mode ? <CredentialTag mode={mode} /> : <span aria-hidden className="h-4" />}
+      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : <span aria-hidden className="h-4" />}
     </button>
   );
 }
@@ -150,6 +169,7 @@ export function ModelSourceTiles({
   label,
   collapsed = false,
   settling = false,
+  animateLayout = true,
 }: {
   sources: ModelSource[];
   mode: ModelConnectionMode;
@@ -171,6 +191,7 @@ export function ModelSourceTiles({
    * styling takes to leave — see the tile's own note.
    */
   settling?: boolean;
+  animateLayout?: boolean;
 }) {
   const tiles = useRef(new Map<string, HTMLButtonElement>());
 
@@ -224,7 +245,7 @@ export function ModelSourceTiles({
         {shown.map((source) => (
           <motion.div
             key={source.id}
-            layout
+            layout={animateLayout}
             transition={SOURCE_COLLAPSE_MOVE}
             exit={{ opacity: 0, transition: SOURCE_EXIT_FADE }}
             className={cn(
@@ -237,6 +258,7 @@ export function ModelSourceTiles({
               mode={source.credentialMode === undefined ? mode : source.credentialMode}
               selected={source.id === selectedId}
               onSelect={() => onSelect(source.id)}
+              animateLayout={animateLayout}
               settling={settling}
               buttonRef={(node) => {
                 if (node) tiles.current.set(source.id, node);

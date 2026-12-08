@@ -467,6 +467,9 @@ function createRunContextDb(
       }),
     })),
     insert: vi.fn(() => ({ values: vi.fn(async () => undefined) })),
+    update: vi.fn(() => ({
+      set: vi.fn(() => ({ where: vi.fn(async () => undefined) })),
+    })),
   };
   return dbStub;
 }
@@ -1892,6 +1895,72 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("keeps a committed blocked PATCH successful when the owner wake fails", async () => {
+    const existing = makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ownerAgentId,
+      blockedOwnerNotifiedAt: null,
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...existing,
+      ...patch,
+      blockedTransitionAt: new Date(),
+    }));
+    mockHeartbeatService.wakeup.mockRejectedValueOnce(new Error("wake dispatch failed"));
+    const db = createRunContextDb();
+
+    const res = await request(await createApp(ownerActor(), db)).patch(`/api/issues/${issueId}`).send({
+      status: "blocked",
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({
+      status: "blocked",
+      blockedOwnerNotifiedAt: null,
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledOnce();
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it("keeps a committed blocked PATCH successful when the notification marker write fails", async () => {
+    const existing = makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ownerAgentId,
+      blockedOwnerNotifiedAt: null,
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...existing,
+      ...patch,
+      blockedTransitionAt: new Date(),
+    }));
+    const db = createRunContextDb();
+    db.update.mockImplementationOnce(() => ({
+      set: vi.fn(() => ({
+        where: vi.fn(async () => {
+          throw new Error("delivery marker write failed");
+        }),
+      })),
+    }));
+
+    const res = await request(await createApp(ownerActor(), db)).patch(`/api/issues/${issueId}`).send({
+      status: "blocked",
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({
+      status: "blocked",
+      blockedOwnerNotifiedAt: null,
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledOnce();
+    expect(db.update).toHaveBeenCalledOnce();
+  });
+
   it.each(["bare blocked update", "human-owned inbox fixture"] as const)(
     "applies the production blocked contract to the %s", async kind => {
       const actor = boardActor();
@@ -3163,6 +3232,17 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.body.details).toMatchObject({ code: "runner_goal_reassignment_stop_unconfirmed", runId: ownerRunId });
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
+
+    it("rejects a two-assignee update before it stops the outgoing run", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue(nativeRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...nativeRun, status: "cancelled" });
+
+      const res = await request(createApp(boardActor())).patch(`/api/issues/${issueId}`).send({ assigneeUserId: "board-user" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
   });
 
   describe("native run changing its own task status", () => {
@@ -3504,7 +3584,15 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "cancelled" });
-      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+        ownerRunId,
+        "Cancelled because the issue was set to cancelled",
+        {
+          errorCode: "issue_cancelled",
+          eventMessage: "run cancelled because the issue was set to cancelled",
+          eventPayload: { issueId },
+        },
+      );
     });
 
     it.each(["succeeded", "failed", "cancelled"])("allows the change when the lock holder already %s", async (runStatus) => {

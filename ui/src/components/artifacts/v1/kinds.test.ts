@@ -1,7 +1,7 @@
-import { Music } from "lucide-react";
+import { Archive, FileText, Monitor, Music } from "lucide-react";
 import type { CompanyArtifact } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
-import { glyphOf, isPortrait, kindFor, labelOf, mediaKindOf, subjectFromCompanyArtifact, treatmentOf } from "./kinds";
+import { glyphOf, isPortrait, kindFor, labelOf, mediaKindOf, rowIconOf, subjectFromCompanyArtifact, treatmentOf } from "./kinds";
 import { testSubject } from "./test-subject";
 
 describe("treatmentOf", () => {
@@ -26,6 +26,16 @@ describe("labelOf and glyphOf", () => {
     expect(labelOf(testSubject({ kind: "document" }))).toBe("MD");
     expect(glyphOf(testSubject({ kind: "pdf" }))).toBe("bars");
     expect(glyphOf(testSubject({ kind: "file", ext: "wav" }))).toBe(Music);
+  });
+});
+
+describe("rowIconOf", () => {
+  it("gives every row a lucide icon: slides a monitor, Markdown and PDF a text page, audio the music glyph", () => {
+    expect(rowIconOf(testSubject({ kind: "slides", filename: "deck.pptx" }))).toBe(Monitor);
+    expect(rowIconOf(testSubject({ kind: "document", filename: "notes.md" }))).toBe(FileText);
+    expect(rowIconOf(testSubject({ kind: "pdf" }))).toBe(FileText);
+    expect(rowIconOf(testSubject({ kind: "file", ext: "wav" }))).toBe(Music);
+    expect(rowIconOf(testSubject({ kind: "archive" }))).toBe(Archive);
   });
 });
 
