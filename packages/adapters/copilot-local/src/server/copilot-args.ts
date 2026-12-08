@@ -1,4 +1,4 @@
-import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
+import { asBoolean, asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { resolveCopilotReasoningEffort } from "../index.js";
 
 const OWNED_BOOLEAN_FLAGS = new Set(["--acp", "--continue"]);
@@ -54,6 +54,10 @@ export function readCopilotExtraArgs(config: Record<string, unknown>): FilteredC
   return filterCopilotExtraArgs(extraArgs.length > 0 ? extraArgs : asStringArray(config.args));
 }
 
+export function readCopilotAllowAll(config: Record<string, unknown>): boolean {
+  return asBoolean(config.dangerouslySkipPermissions, true);
+}
+
 function hasFlag(args: readonly string[], flag: string): boolean {
   return args.some((arg) => flagName(arg) === flag);
 }
@@ -65,17 +69,13 @@ export interface BuildCopilotArgsInput {
   usageOutputFile: string | null;
   addDirs: readonly string[];
   extraArgs: readonly string[];
+  allowAll: boolean;
 }
 
 export function buildCopilotArgs(input: BuildCopilotArgsInput): string[] {
-  const args = [
-    "--output-format",
-    "json",
-    "--stream",
-    "off",
-    "--allow-all",
-    "--no-ask-user",
-  ];
+  const args = ["--output-format", "json", "--stream", "off"];
+  if (input.allowAll) args.push("--allow-all");
+  args.push("--no-ask-user");
   const model = input.model.trim();
   if (model && !hasFlag(input.extraArgs, "--model")) args.push("--model", model);
   const effort = resolveCopilotReasoningEffort(input.effort);

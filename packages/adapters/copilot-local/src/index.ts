@@ -50,6 +50,7 @@ Core fields:
 - effort (string, optional): reasoning effort (none | minimal | low | medium | high | xhigh | max), forwarded as --reasoning-effort. Models ignore levels they do not support.
 - command (string, optional): defaults to "copilot"
 - extraArgs (string[], optional): additional CLI args, for example --deny-tool 'shell(rm)'. Flags the adapter owns (-p/--prompt, -i/--interactive, --output-format, -r/--resume, --continue, --session-id, --connect, --usage-output-file, --acp) are ignored.
+- dangerouslySkipPermissions (boolean, optional): defaults to true, which adds --allow-all so Copilot can use any tool, path and URL without asking. Set it to false to leave --allow-all out; the run then refuses every tool call that extraArgs do not pre-approve with --allow-tool, --allow-url or --add-dir, so it is effectively read-only.
 - env (object, optional): KEY=VALUE environment variables
 
 Operational fields:
@@ -57,7 +58,7 @@ Operational fields:
 - graceSec (number, optional): SIGTERM grace period in seconds
 
 Notes:
-- Runs use \`copilot --output-format json --stream off --allow-all --no-ask-user\` with the prompt on stdin. --allow-all lets Copilot use any tool, path and URL without asking, which an unattended run needs; narrow it with --deny-tool rules in extraArgs.
+- Runs use \`copilot --output-format json --stream off --allow-all --no-ask-user\` with the prompt on stdin. --allow-all lets Copilot use any tool, path and URL without asking, which an unattended run needs; --deny-tool rules in extraArgs still win over it. Set dangerouslySkipPermissions to false to drop --allow-all.
 - The adapter sets a headless-safe environment (NO_COLOR=1, COPILOT_AUTO_UPDATE=false) so a run never waits on a prompt or downloads a CLI update.
 - Authentication uses the Copilot login on the host (\`copilot login\`). COPILOT_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN set in env take precedence. For remote environments, set one of those tokens in env.
 - Bring your own key: with COPILOT_PROVIDER_BASE_URL (and COPILOT_PROVIDER_TYPE, COPILOT_PROVIDER_API_KEY) set in env, Copilot talks to that model provider and needs no GitHub login. Those runs are recorded as API usage billed by the provider instead of subscription usage.

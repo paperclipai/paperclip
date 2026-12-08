@@ -39,7 +39,13 @@ describe("buildCopilotLocalConfig", () => {
   it("defaults to the auto model with no timeout and leaves effort to the CLI", () => {
     const config = buildCopilotLocalConfig(makeValues());
 
-    expect(config).toEqual({ model: "auto", timeoutSec: 0, graceSec: 15 });
+    expect(config).toEqual({ model: "auto", timeoutSec: 0, graceSec: 15, dangerouslySkipPermissions: true });
+  });
+
+  it("persists the permission opt-out chosen in the create form", () => {
+    const config = buildCopilotLocalConfig(makeValues({ dangerouslySkipPermissions: false }));
+
+    expect(config.dangerouslySkipPermissions).toBe(false);
   });
 
   it("persists the chosen model, reasoning effort, command, directories and extra args", () => {

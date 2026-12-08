@@ -26,6 +26,7 @@ The `copilot_local` adapter runs the GitHub Copilot CLI (`copilot`) on the machi
 | `instructionsFilePath` | string | No | Markdown instructions file prepended to the prompt. Sibling files in the same directory (`HEARTBEAT.md`, `SOUL.md`, `TOOLS.md`) are made readable via `--add-dir` on local runs. |
 | `command` | string | No | CLI command override. Defaults to `copilot`. |
 | `extraArgs` | string[] | No | Additional CLI arguments appended to every run, for example `--deny-tool 'shell(rm)'`. Flags the adapter owns (`-p`/`--prompt`, `-i`/`--interactive`, `--output-format`, `-r`/`--resume`, `--continue`, `--session-id`, `--connect`, `--usage-output-file`, `--acp`) are ignored. |
+| `dangerouslySkipPermissions` | boolean | No | Defaults to `true`, which passes `--allow-all` so Copilot can use any tool, path and URL without asking. Set it to `false` to leave `--allow-all` out; the run then refuses every tool request that no `extraArgs` rule approves. See [Permissions](#permissions). |
 | `env` | object | No | Environment variables (supports secret refs) |
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
 | `graceSec` | number | No | Grace period before force-kill (default 20) |
@@ -42,11 +43,18 @@ The model picker lists the models your Copilot account can use, read live from t
 
 ## Headless Execution
 
-Runs execute as `copilot --output-format json --stream off --allow-all --no-ask-user`, plus `--model`, `--reasoning-effort`, `--resume <sessionId>` and `--add-dir <instructions-dir>` when they apply, and `--usage-output-file <file>` to collect usage. The prompt is passed on stdin. The adapter sets a headless-safe environment (`NO_COLOR=1`, `COPILOT_AUTO_UPDATE=false`) so an unattended run never waits on a prompt or downloads a CLI update; values you set in `env` win.
-
-`--allow-all` lets Copilot use any tool, path and URL without asking, which an unattended run needs. Narrow it with `--deny-tool` rules in `extraArgs`.
+Runs execute as `copilot --output-format json --stream off --allow-all --no-ask-user`, plus `--model`, `--reasoning-effort`, `--resume <sessionId>` and `--add-dir <instructions-dir>` when they apply, and `--usage-output-file <file>` to collect usage. `--allow-all` is left out when `dangerouslySkipPermissions` is `false`. The prompt is passed on stdin. The adapter sets a headless-safe environment (`NO_COLOR=1`, `COPILOT_AUTO_UPDATE=false`) so an unattended run never waits on a prompt or downloads a CLI update; values you set in `env` win.
 
 The run transcript shows assistant text, reasoning, tool calls and results, and the model Copilot picked when the model is `auto`.
+
+## Permissions
+
+By default `dangerouslySkipPermissions` is `true` and every run passes `--allow-all`. Copilot then runs any shell command, edits any file and reaches any URL on the host without asking. An unattended run has nobody to answer a prompt, so this is the mode in which an agent can do real work. Treat the host account and the working directory as the limit of what a run can change.
+
+- **Narrow it and keep it on.** `--deny-tool` rules in `extraArgs` still win over `--allow-all`, for example `--deny-tool 'shell(git push)'` or `--deny-tool 'write(.env)'`.
+- **Turn it off.** Set `dangerouslySkipPermissions` to `false` (the **Skip permissions** switch in the agent form) to leave `--allow-all` out. The run still passes `--no-ask-user`, so Copilot cannot ask anyone either. It denies every tool request that no rule approves, and runs only the commands it recognizes as read-only. The agent can read the workspace and answer, but it cannot edit files or run most commands. Copilot still exits normally, so a refusal shows in the transcript and in the agent's own report, not as a failed run.
+- **Approve only what you choose.** With the switch off, list the access the agent needs in `extraArgs`, for example `--allow-tool 'shell(git:*)'`, `--allow-tool 'write'`, `--allow-url 'https://github.com'` or `--add-dir /data`. Everything you do not list stays refused.
+- **Environment override.** `COPILOT_ALLOW_ALL` set in `env` is a separate Copilot setting, and the switch does not clear it.
 
 ## Instructions Bundle
 

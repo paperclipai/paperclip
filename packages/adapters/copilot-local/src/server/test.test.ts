@@ -118,6 +118,16 @@ describe("copilot_local testEnvironment", () => {
     });
   });
 
+  it("probes without --allow-all when the agent does not skip permissions", async () => {
+    runProcessMock.mockResolvedValueOnce(versionOutput).mockResolvedValueOnce(helloOutput);
+
+    await testEnvironment(context({ dangerouslySkipPermissions: false }));
+
+    const args = runProcessMock.mock.calls[1]![3] as string[];
+    expect(args).toContain("--no-ask-user");
+    expect(args).not.toContain("--allow-all");
+  });
+
   it("downgrades missing credentials and a login-required probe to warnings", async () => {
     runProcessMock.mockResolvedValueOnce(versionOutput).mockResolvedValueOnce(
       processResult({ exitCode: 1, stderr: "Error: Authentication required. Run `copilot login`." }),

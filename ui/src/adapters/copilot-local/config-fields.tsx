@@ -1,3 +1,4 @@
+import { ToggleField, help } from "../../components/agent-config-primitives";
 import { configFieldsForSection } from "../config-sections";
 import { InstructionsFileField } from "../instructions-file-field";
 import type { AdapterConfigFieldsProps } from "../types";
@@ -15,17 +16,32 @@ export function CopilotLocalConfigFields({
   mark,
   hideInstructionsFile,
 }: AdapterConfigFieldsProps) {
-  if (hideInstructionsFile) return null;
   return configFieldsForSection(
     section,
-    <InstructionsFileField
-      hint={instructionsFileHint}
-      isCreate={isCreate}
-      values={values}
-      set={set}
-      config={config}
-      eff={eff}
-      mark={mark}
-    />,
+    <>
+      {!hideInstructionsFile && (
+        <InstructionsFileField
+          hint={instructionsFileHint}
+          isCreate={isCreate}
+          values={values}
+          set={set}
+          config={config}
+          eff={eff}
+          mark={mark}
+        />
+      )}
+      <ToggleField
+        label="Skip permissions"
+        hint={help.dangerouslySkipPermissions}
+        checked={
+          isCreate
+            ? values!.dangerouslySkipPermissions
+            : eff("adapterConfig", "dangerouslySkipPermissions", config.dangerouslySkipPermissions !== false)
+        }
+        onChange={(v) =>
+          isCreate ? set!({ dangerouslySkipPermissions: v }) : mark("adapterConfig", "dangerouslySkipPermissions", v)
+        }
+      />
+    </>,
   );
 }

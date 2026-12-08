@@ -260,6 +260,27 @@ describe("copilot_local execute", () => {
     expect(JSON.stringify(metas[0]?.env)).not.toContain("run-token");
   });
 
+  it("leaves --allow-all out when permissions are not skipped and keeps the operator's approvals", async () => {
+    const root = await makeTempRoot();
+    const metas: AdapterInvocationMeta[] = [];
+    fakeCopilot();
+
+    await execute(
+      makeContext(root, {
+        config: { cwd: root, dangerouslySkipPermissions: false, extraArgs: ["--allow-tool", "shell(git:*)"] },
+        onMeta: async (meta) => {
+          metas.push(meta);
+        },
+      }),
+    );
+
+    const { args } = processCall();
+    expect(args.slice(0, 5)).toEqual(["--output-format", "json", "--stream", "off", "--no-ask-user"]);
+    expect(args).not.toContain("--allow-all");
+    expect(args.slice(-2)).toEqual(["--allow-tool", "shell(git:*)"]);
+    expect(metas[0]?.commandNotes?.join("\n")).toContain("--allow-all is off because dangerouslySkipPermissions is false");
+  });
+
   it("resumes the saved session when it belongs to the run directory and reports only this run's own usage", async () => {
     const root = await makeTempRoot();
     fakeCopilot();

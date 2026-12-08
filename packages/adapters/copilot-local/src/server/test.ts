@@ -22,7 +22,7 @@ import { asNumber, asString, parseObject } from "@paperclipai/adapter-utils/serv
 import { firstNonEmptyLine, truncateText } from "@paperclipai/adapter-utils/text-utils";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { detectCopilotEnvAuth, detectLocalCopilotAuth } from "./auth.js";
-import { buildCopilotArgs, readCopilotExtraArgs } from "./copilot-args.js";
+import { buildCopilotArgs, readCopilotAllowAll, readCopilotExtraArgs } from "./copilot-args.js";
 import { buildCopilotHeadlessEnv, buildCopilotRuntimeEnv } from "./env.js";
 import { detectCopilotAuthRequired, isCopilotModelNotFoundError, parseCopilotJsonl } from "./parse.js";
 
@@ -133,6 +133,7 @@ async function probeHello(probe: Probe, config: Record<string, unknown>): Promis
     usageOutputFile: null,
     addDirs: [],
     extraArgs: readCopilotExtraArgs(config).args,
+    allowAll: readCopilotAllowAll(config),
   });
   const result = await runAdapterExecutionTargetProcess(probe.runId, probe.target, probe.command, args, {
     cwd: probe.cwd,

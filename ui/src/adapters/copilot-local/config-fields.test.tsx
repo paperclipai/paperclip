@@ -70,7 +70,7 @@ describe("CopilotLocalConfigFields", () => {
     const { container } = renderFields({
       mode: "create",
       isCreate: true,
-      values: { instructionsFilePath: "/work/AGENTS.md" } as AdapterConfigFieldsProps["values"],
+      values: { instructionsFilePath: "/work/AGENTS.md", dangerouslySkipPermissions: true } as AdapterConfigFieldsProps["values"],
       set,
       config: {},
     });
@@ -80,8 +80,46 @@ describe("CopilotLocalConfigFields", () => {
     expect(set).toHaveBeenLastCalledWith({ instructionsFilePath: "/work/NEXT.md" });
   });
 
-  it("renders nothing when the form hides host paths or for other config sections", () => {
-    expect(renderFields({ hideInstructionsFile: true }).container.textContent).toBe("");
+  it("skips permissions by default and writes the opt-out back to the adapter config", () => {
+    const mark = vi.fn();
+    const { container } = renderFields({ mark });
+    const toggle = container.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+
+    expect(container.textContent).toContain("Skip permissions");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    act(() => toggle.click());
+    expect(mark).toHaveBeenLastCalledWith("adapterConfig", "dangerouslySkipPermissions", false);
+  });
+
+  it("shows a saved opt-out as switched off", () => {
+    const { container } = renderFields({ config: { dangerouslySkipPermissions: false } });
+
+    expect(container.querySelector('button[role="switch"]')!.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("collects the permission choice in the create form", () => {
+    const set = vi.fn();
+    const { container } = renderFields({
+      mode: "create",
+      isCreate: true,
+      values: { instructionsFilePath: "", dangerouslySkipPermissions: true } as AdapterConfigFieldsProps["values"],
+      set,
+      config: {},
+    });
+
+    act(() => container.querySelector<HTMLButtonElement>('button[role="switch"]')!.click());
+    expect(set).toHaveBeenLastCalledWith({ dangerouslySkipPermissions: false });
+  });
+
+  it("hides only the instructions file, not the permission toggle, when the form hides host paths", () => {
+    const { container } = renderFields({ hideInstructionsFile: true });
+
+    expect(container.textContent).not.toContain("Agent instructions file");
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.textContent).toContain("Skip permissions");
+  });
+
+  it("renders nothing for other config sections", () => {
     expect(renderFields({ section: "advanced" }).container.textContent).toBe("");
     expect(renderFields({ section: "configuration" }).container.textContent).toContain("Agent instructions file");
   });

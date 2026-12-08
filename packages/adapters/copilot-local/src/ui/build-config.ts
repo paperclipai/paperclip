@@ -10,6 +10,7 @@ export function buildCopilotLocalConfig(v: CreateConfigValues): Record<string, u
   if (v.thinkingEffort) ac.effort = v.thinkingEffort;
   ac.timeoutSec = 0;
   ac.graceSec = 15;
+  ac.dangerouslySkipPermissions = v.dangerouslySkipPermissions;
   const env = buildAdapterEnvConfig(v.envBindings, v.envVars);
   if (Object.keys(env).length > 0) ac.env = env;
 

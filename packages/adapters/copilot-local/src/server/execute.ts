@@ -43,7 +43,7 @@ import {
 import { decideSavedSessionResume } from "@paperclipai/adapter-utils/session-resume";
 import { linkDesiredSkills } from "@paperclipai/adapter-utils/skills-dir";
 import { COPILOT_REASONING_EFFORTS, SANDBOX_INSTALL_COMMAND, resolveCopilotReasoningEffort } from "../index.js";
-import { buildCopilotArgs, readCopilotExtraArgs } from "./copilot-args.js";
+import { buildCopilotArgs, readCopilotAllowAll, readCopilotExtraArgs } from "./copilot-args.js";
 import {
   buildCopilotHeadlessEnv,
   buildCopilotRuntimeEnv,
@@ -74,6 +74,7 @@ async function stageDesiredSkills(runDir: string, config: Record<string, unknown
 
 function describeInvocation(input: {
   effort: string;
+  allowAll: boolean;
   skillsDir: string | null;
   skillCount: number;
   addDirs: readonly string[];
@@ -82,7 +83,9 @@ function describeInvocation(input: {
 }): string[] {
   const notes = [
     "Prompt is passed to Copilot on stdin, so it is not limited by the argument size.",
-    "Added --output-format json --stream off --allow-all --no-ask-user for structured, unattended output.",
+    input.allowAll
+      ? "Added --output-format json --stream off --allow-all --no-ask-user for structured, unattended output."
+      : "Added --output-format json --stream off --no-ask-user for structured, unattended output. --allow-all is off because dangerouslySkipPermissions is false, so Copilot refuses every tool call that extraArgs do not pre-approve.",
     "Set headless env (NO_COLOR=1, COPILOT_AUTO_UPDATE=false) so output stays parseable and no update starts mid-run.",
     "Added --usage-output-file because Copilot's event stream carries no token counts.",
   ];
@@ -167,6 +170,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
   const { args: extraArgs, dropped: droppedExtraArgs } = readCopilotExtraArgs(config);
+  const allowAll = readCopilotAllowAll(config);
 
   let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
   let remoteRuntimeRootDir: string | null = null;
@@ -251,6 +255,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const addDirs = !executionTargetIsRemote && instructions.filePath ? [path.dirname(instructions.filePath)] : [];
     const commandNotes = describeInvocation({
       effort,
+      allowAll,
       skillsDir: skills.warning ? null : skillsDir,
       skillCount: stagedSkills.count,
       addDirs,
@@ -301,6 +306,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         usageOutputFile: usageFile.path,
         addDirs,
         extraArgs,
+        allowAll,
       });
       const invocationEnv = { ...buildCopilotHeadlessEnv(env), ...skills.env };
       if (onMeta) {

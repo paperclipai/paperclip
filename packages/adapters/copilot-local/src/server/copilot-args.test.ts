@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildCopilotArgs, filterCopilotExtraArgs, readCopilotExtraArgs } from "./copilot-args.js";
+import {
+  buildCopilotArgs,
+  filterCopilotExtraArgs,
+  readCopilotAllowAll,
+  readCopilotExtraArgs,
+} from "./copilot-args.js";
 
 const base = {
   model: "",
@@ -8,6 +13,7 @@ const base = {
   usageOutputFile: "/tmp/usage.json",
   addDirs: [],
   extraArgs: [],
+  allowAll: true,
 } as const;
 
 describe("filterCopilotExtraArgs", () => {
@@ -72,6 +78,15 @@ describe("readCopilotExtraArgs", () => {
   });
 });
 
+describe("readCopilotAllowAll", () => {
+  it("skips permissions unless the config explicitly turns it off", () => {
+    expect(readCopilotAllowAll({})).toBe(true);
+    expect(readCopilotAllowAll({ dangerouslySkipPermissions: true })).toBe(true);
+    expect(readCopilotAllowAll({ dangerouslySkipPermissions: false })).toBe(false);
+    expect(readCopilotAllowAll({ dangerouslySkipPermissions: "false" })).toBe(true);
+  });
+});
+
 describe("buildCopilotArgs", () => {
   it("builds the headless baseline without a prompt argument", () => {
     expect(buildCopilotArgs(base)).toEqual([
@@ -80,6 +95,18 @@ describe("buildCopilotArgs", () => {
       "--stream",
       "off",
       "--allow-all",
+      "--no-ask-user",
+      "--usage-output-file",
+      "/tmp/usage.json",
+    ]);
+  });
+
+  it("leaves --allow-all out but stays non-interactive when permissions are not skipped", () => {
+    expect(buildCopilotArgs({ ...base, allowAll: false })).toEqual([
+      "--output-format",
+      "json",
+      "--stream",
+      "off",
       "--no-ask-user",
       "--usage-output-file",
       "/tmp/usage.json",
