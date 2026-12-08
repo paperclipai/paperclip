@@ -136,15 +136,12 @@ export async function selectIssueListCandidatePage(
   }
 
   if (hasSearch) {
-    if (filters?.sortField === "id" || filters?.sortField === "created") {
-      return null;
-    }
     return measure(() => selectSearchCandidatePage(db, {
       companyId,
       taskSearch,
       baseConditions,
       priorityOrder,
-      sortField: filters?.sortField === "updated" ? "updated" : undefined,
+      sortField: filters?.sortField,
       sortDir: filters?.sortDir,
       limit,
       offset,

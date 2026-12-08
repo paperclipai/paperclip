@@ -360,13 +360,10 @@ describe("batched bound-chat authorization", () => {
       expect(outcomes[0]).toEqual({ conversationId: f.conversationId, endpointId: f.endpointId });
       expect(outcomes[1]).toEqual({ conversationId: other.conversationId, endpointId: f.endpointId });
       expect(outcomes[3]).toEqual({ conversationId: sponsorConversationId, endpointId: sponsorEndpointId });
-      // Every policy table is read in a single batched statement regardless of
-      // distinct resources, endpoints, or principals across the page.
-      expect(statements.filter(name => name === "chat_message_links")).toHaveLength(1);
-      expect(statements.filter(name => name === "chat_endpoint_resources")).toHaveLength(1);
-      expect(statements.filter(name => name === "chat_external_principals")).toHaveLength(1);
-      expect(statements.filter(name => name === "chat_identity_links")).toHaveLength(1);
-      expect(statements.filter(name => name === "company_memberships")).toHaveLength(1);
+      // Inbound links and every 1:1 policy table (resources, principals,
+      // identity links, memberships) are read in a single consolidated SQL
+      // statement regardless of distinct resources, endpoints, or principals.
+      expect(statements).toEqual(["chat_message_links"]);
     } finally {
       await db.update(chatConversations).set({ resourceId: f.resourceId })
         .where(eq(chatConversations.id, other.conversationId));
@@ -385,6 +382,121 @@ describe("batched bound-chat authorization", () => {
       await db.delete(toolApplications).where(eq(toolApplications.id, sponsorApplicationId));
       await db.delete(chatEndpointResources).where(eq(chatEndpointResources.id, secondResourceId));
       await db.delete(chatIdentityLinks).where(eq(chatIdentityLinks.principalId, other.principalId));
+    }
+  });
+
+  it("verifies setup-test deliveries only when verifying and uses comment index despite conversation history", async () => {
+    const startedAt = new Date(Date.now() - 60_000);
+    const receivedAt = new Date(Date.now() - 30_000);
+    const processedAt = new Date(Date.now() - 10_000);
+    const validFingerprint = "a".repeat(64);
+    const extraDeliveryIds = Array.from({ length: 40 }, () => randomUUID());
+    const extraMessageIds = extraDeliveryIds.map((id, idx) => `extra-hist-${idx}-${id}`);
+    await db.insert(chatDeliveries).values(extraDeliveryIds.map((deliveryId) => ({
+      id: deliveryId,
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: f.conversationId,
+      principalId: f.principalId,
+      providerEventId: deliveryId,
+      deduplicationKey: deliveryId,
+      eventKind: "message" as const,
+      normalizedEvent: {},
+      state: "processed" as const,
+      processedAt,
+    })));
+    await db.insert(chatMessageLinks).values(extraDeliveryIds.map((deliveryId, idx) => ({
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: f.conversationId,
+      deliveryId,
+      commentId: null,
+      providerMessageId: extraMessageIds[idx]!,
+      direction: "inbound" as const,
+    })));
+    await db.$client.unsafe("analyze chat_message_links, chat_deliveries, chat_conversations, chat_endpoints");
+
+    try {
+      // Valid setup-test delivery on verifying endpoint must authorize identically.
+      await db.update(chatEndpoints).set({
+        status: "verifying",
+        setup: sql`${JSON.stringify({ step: "test", testStartedAt: startedAt.toISOString(), runtimeGeneration: 7 })}::jsonb`,
+      }).where(eq(chatEndpoints.id, f.endpointId));
+      await db.update(chatDeliveries).set({
+        receivedAt,
+        processedAt,
+        normalizedEvent: sql`${JSON.stringify({ runtimeContext: { generation: 7, credentialFingerprint: validFingerprint } })}::jsonb`,
+      }).where(eq(chatDeliveries.id, f.deliveryId));
+      expect(await expectSameOutcomes([run(), otherRun()])).toEqual([
+        { conversationId: f.conversationId, endpointId: f.endpointId },
+        null,
+      ]);
+
+      // Wrong generation on verifying endpoint must still be denied.
+      await db.update(chatDeliveries).set({
+        normalizedEvent: sql`${JSON.stringify({ runtimeContext: { generation: 6, credentialFingerprint: validFingerprint } })}::jsonb`,
+      }).where(eq(chatDeliveries.id, f.deliveryId));
+      expect(await expectSameOutcomes([run()])).toEqual([null]);
+
+      // Restore active endpoint and confirm the batched statement uses
+      // `chat_message_links_company_comment_idx` instead of scanning every
+      // message in the conversation via `chat_message_links_provider_message_uq`.
+      await db.update(chatEndpoints).set({ status: "active", setup: sql`'{}'::jsonb` })
+        .where(eq(chatEndpoints.id, f.endpointId));
+      await db.update(chatDeliveries).set({ normalizedEvent: sql`'{}'::jsonb` })
+        .where(eq(chatDeliveries.id, f.deliveryId));
+
+      const client = db.$client as unknown as { unsafe: (q: string, ...rest: unknown[]) => unknown };
+      const origUnsafe = client.unsafe.bind(client);
+      let captured: { sql: string; params: unknown[] } | null = null;
+      client.unsafe = (query: string, ...rest: unknown[]) => {
+        if (/from "chat_message_links"/i.test(query)) {
+          captured = { sql: query, params: Array.isArray(rest[0]) ? rest[0] : [] };
+        }
+        return origUnsafe(query, ...rest);
+      };
+      try {
+        expect(await authorizeChatConversationsForBoundRuns(db, f.companyId, [run()])).toEqual([
+          { conversationId: f.conversationId, endpointId: f.endpointId },
+        ]);
+      } finally {
+        client.unsafe = origUnsafe;
+      }
+      expect(captured).not.toBeNull();
+      const [plan] = await db.$client.begin(async (tx) => {
+        await tx.unsafe("set local enable_seqscan = off");
+        const [row] = await tx.unsafe(
+          `explain (analyze, format json) ${captured!.sql}`,
+          captured!.params as never[],
+        );
+        return row!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>;
+      });
+      const linkIndexes: string[] = [];
+      const walk = (node: Record<string, unknown>) => {
+        if (node["Relation Name"] === "chat_message_links" && node["Index Name"]) {
+          linkIndexes.push(String(node["Index Name"]));
+        }
+        for (const child of (node["Plans"] as Array<Record<string, unknown>> | undefined) ?? []) walk(child);
+      };
+      walk(plan!.Plan);
+      expect(linkIndexes).toEqual(["chat_message_links_company_comment_idx"]);
+    } finally {
+      await db.update(chatEndpoints).set({ status: "active", setup: sql`'{}'::jsonb` })
+        .where(eq(chatEndpoints.id, f.endpointId));
+      await db.update(chatDeliveries).set({ normalizedEvent: sql`'{}'::jsonb` })
+        .where(eq(chatDeliveries.id, f.deliveryId));
+      for (const providerMessageId of extraMessageIds) {
+        await db.delete(chatMessageLinks).where(and(
+          eq(chatMessageLinks.companyId, f.companyId),
+          eq(chatMessageLinks.providerMessageId, providerMessageId),
+        ));
+      }
+      for (const deliveryId of extraDeliveryIds) {
+        await db.delete(chatDeliveries).where(and(
+          eq(chatDeliveries.companyId, f.companyId),
+          eq(chatDeliveries.id, deliveryId),
+        ));
+      }
     }
   });
 });

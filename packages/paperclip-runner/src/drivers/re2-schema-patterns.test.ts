@@ -159,15 +159,145 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   const setTaskMonitor = listed.find(tool => tool.name === "set_task_monitor");
   expect(JSON.stringify(setTaskMonitor?.inputSchema)).toContain('"null"');
 
-  // paperclip_finish and paperclip_block must be present, compacted, and have complete sentences.
-  const finish = listed.find(tool => tool.name === "paperclip_finish") as { description?: string; inputSchema: unknown } | undefined;
-  const block = listed.find(tool => tool.name === "paperclip_block") as { description?: string; inputSchema: unknown } | undefined;
+  // paperclip_finish, paperclip_block, and request_human_input must be present, compacted, and canonical-only.
+  const finish = listed.find(tool => tool.name === "paperclip_finish") as { description?: string; inputSchema: Record<string, unknown> } | undefined;
+  const block = listed.find(tool => tool.name === "paperclip_block") as { description?: string; inputSchema: Record<string, unknown> } | undefined;
+  const humanInput = listed.find(tool => tool.name === "request_human_input") as { description?: string; inputSchema: Record<string, unknown> } | undefined;
   expect(finish).toBeDefined();
   expect(block).toBeDefined();
+  expect(humanInput).toBeDefined();
   expect(finish!.description).toBe("Report completed work, work requiring review, or an explicit wait.");
   expect(block!.description?.endsWith(".")).toBe(true);
-  expect(Buffer.byteLength(JSON.stringify(finish), "utf8")).toBeLessThan(3_000);
-  expect(Buffer.byteLength(JSON.stringify(block), "utf8")).toBeLessThan(3_000);
+  expect(Buffer.byteLength(JSON.stringify(finish), "utf8")).toBeLessThan(2_500);
+  expect(Buffer.byteLength(JSON.stringify(block), "utf8")).toBeLessThan(2_500);
+  expect(Buffer.byteLength(JSON.stringify(humanInput), "utf8")).toBeLessThan(2_500);
+  expect((finish!.inputSchema.properties as Record<string, unknown>)).not.toHaveProperty("schema");
+  expect((block!.inputSchema.properties as Record<string, unknown>)).not.toHaveProperty("schema");
+  expect((block!.inputSchema.properties as Record<string, unknown>)).not.toHaveProperty("attentionRequests");
+  const humanInputPayload = (humanInput!.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload;
+  if (humanInputPayload?.properties) {
+    expect(humanInputPayload.properties).not.toHaveProperty("questions");
+  }
+  expect(JSON.stringify(humanInput!.inputSchema)).not.toContain('"allOf"');
+  expect(JSON.stringify(finish!.inputSchema)).not.toContain('"if"');
+
+  // Full live capability catalog (all 74 tools including request_human_input's full questionSet) must also stay under budget.
+  const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../semantic-tools/catalog.js");
+  const liveBridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    tools: CAPABILITY_SEMANTIC_TOOL_CATALOG.map(tool => ({
+      name: tool.operationId,
+      description: tool.description,
+      inputSchema: tool.inputSchema as Record<string, unknown>,
+    })),
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(liveBridge);
+  const liveListed = (await rpc(liveBridge, { id: 1, method: "tools/list" })).result.tools!;
+  const liveTotalBytes = liveListed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
+  expect(liveTotalBytes).toBeLessThan(36_000);
+  const liveHumanInput = liveListed.find(tool => tool.name === "request_human_input")!;
+  expect(Buffer.byteLength(JSON.stringify(liveHumanInput), "utf8")).toBeLessThan(2_500);
+  expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");
+  expect(JSON.stringify(liveHumanInput.inputSchema)).not.toContain('"allOf"');
+
+  // Full call validation still enforces legacy payload.questions item shape even though it is omitted from tools/list.
+  const rejectedMalformedLegacyQuestions = await rpc(liveBridge, {
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "request_human_input",
+      arguments: {
+        idempotencyKey: "bad-legacy-q-1",
+        interactionKind: "questions",
+        title: "Choose option",
+        prompt: "Pick one",
+        continuationPolicy: "wake_assignee",
+        payload: { questions: [{ id: "q1", prompt: "Missing required selectionMode and options" }] },
+      },
+    },
+  });
+  expect(rejectedMalformedLegacyQuestions.result.isError).toBe(true);
+
+  // Legacy aliases omitted from advertised schemas are still admitted on tools/call.
+  const acceptedLegacyFinish = await rpc(bridge, {
+    id: 5,
+    method: "tools/call",
+    params: {
+      name: "paperclip_finish",
+      arguments: {
+        schema: "paperclip_finish",
+        reportedWorkDisposition: "completed",
+        summary: "Completed with legacy aliases.",
+        completionClaim: {
+          contractRevision: "rev-1",
+          objectiveSatisfied: true,
+          criteria: [{ criterionId: "c1", status: "passed", evidenceRefs: ["e1"] }],
+          remainingWork: [],
+        },
+        evidence: [{ ref: "e1" }],
+        verification: [{ command: "pnpm test", status: "pass" }],
+      },
+    },
+  });
+  expect(acceptedLegacyFinish.result.isError).not.toBe(true);
+
+  const acceptedLegacyBlock = await rpc(bridge, {
+    id: 6,
+    method: "tools/call",
+    params: {
+      name: "paperclip_block",
+      arguments: {
+        schema: "paperclip_finish.v1",
+        reportedWorkDisposition: "blocked",
+        summary: "Blocked on credential.",
+        completionClaim: {
+          contractRevision: "rev-1",
+          objectiveSatisfied: false,
+          criteria: [{ criterionId: "c1", status: "incomplete", evidenceRefs: [] }],
+          remainingWork: [{ description: "Wait for token", blocksCompletion: true }],
+        },
+        evidence: [],
+        verification: [{ command: "pnpm test", status: "skipped", reasonCode: "credential_missing" }],
+        attentionRequests: [],
+        blocker: {
+          reasonCode: "credential_missing",
+          owner: { kind: "user", name: "Operator" },
+          unblockAction: "Provide API token",
+          scope: "task_wide",
+        },
+      },
+    },
+  });
+  expect(acceptedLegacyBlock.result.isError).not.toBe(true);
+
+  const acceptedLegacyHumanInput = await rpc(bridge, {
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: "request_human_input",
+      arguments: {
+        idempotencyKey: "legacy-q-1",
+        interactionKind: "questions",
+        title: "Choose option",
+        prompt: "Pick one",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          questions: [
+            {
+              id: "q1",
+              prompt: "Which one?",
+              selectionMode: "single",
+              options: [{ id: "a", label: "A" }, { id: "b", label: "B" }],
+            },
+          ],
+        },
+      },
+    },
+  });
+  expect(acceptedLegacyHumanInput.result.isError).not.toBe(true);
 
   // Original full Ajv validation still enforces stripped keywords (additionalProperties: false, minimum: 1, and pattern).
   const rejectedExtraProp = await rpc(bridge, {
@@ -249,4 +379,129 @@ it("preserves literal objects inside enum and const verbatim while still transfo
     required: ["choice", "fixed"],
   });
   expect(compactToolDescription("word ".repeat(30), 40)).toBe("word word word word word word word...");
+});
+
+it("enforces ANTIGRAVITY_MCP_TOOL_LIST_BUDGET so large connector catalogs never overflow agy and evict paperclip_finish or paperclip_block", async () => {
+  const { PAPERCLIP_SEMANTIC_ACTION_CATALOG } = await import("../catalog/semantic-action-catalog.js");
+  const {
+    ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+    antigravityBridgeToolListBudget,
+    estimateToolListBytes,
+  } = await import("./tool-list-budget.js");
+  const connectorTools = Array.from({ length: 45 }, (_, index) => ({
+    name: `slack_tool_${index}`,
+    description: `Perform Slack workspace operation ${index} on a channel, thread, or canvas with idempotency.`,
+    inputSchema: {
+      type: "object",
+      required: ["channel", "endpointId"],
+      properties: {
+        channel: { type: "string" },
+        text: { type: "string" },
+        threadTs: { type: "string" },
+        endpointId: { type: "string" },
+        idempotencyKey: { type: "string" },
+        limit: { type: "integer" },
+        cursor: { type: "string" },
+      },
+    },
+  }));
+  const serverBridgeTools = [
+    "connections_search", "connection_request", "paperclip_search_assigned_tools",
+    "paperclip_call_assigned_tool", "get_identity", "list_people", "get_task",
+    "comment_on_task", "list_task_documents", "read_task_document", "write_task_document",
+    "save_api_response", "list_assigned_skills", "read_assigned_skill", "read_tool_result",
+  ].map(name => ({
+    name,
+    description: `Paperclip server bridge tool ${name}.`,
+    inputSchema: { type: "object", properties: { id: { type: "string" }, query: { type: "string" }, limit: { type: "integer" } } },
+  }));
+  const catalogTools = PAPERCLIP_SEMANTIC_ACTION_CATALOG.map(action => ({
+    name: action.operationId,
+    description: action.description,
+    inputSchema: action.inputSchema as Record<string, unknown>,
+  }));
+  const diagnostics: string[] = [];
+  const called: string[] = [];
+  const bridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    toolListBudget: ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+    onDiagnostic: message => { diagnostics.push(message); },
+    tools: [...connectorTools, ...catalogTools, ...serverBridgeTools],
+    handler: async call => {
+      called.push(call.tool);
+      return { ok: true, tool: call.tool };
+    },
+  });
+  bridges.push(bridge);
+
+  const listed = (await rpc(bridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  const listedNames = new Set(listed.map(tool => tool.name));
+  const estimatedBytes = estimateToolListBytes(listed, ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes);
+  expect(estimatedBytes).toBeLessThanOrEqual(ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.maxBytes);
+
+  // Reserved lifecycle and core coordination tools must always survive budgeting.
+  for (const required of [
+    "paperclip_finish",
+    "paperclip_block",
+    "request_human_input",
+    "get_task_context",
+    "get_task_history",
+    "get_identity",
+    "call_api",
+    "search_api",
+    "create_project",
+    "handoff_case",
+    "paperclip_search_assigned_tools",
+    "paperclip_call_assigned_tool",
+  ]) {
+    expect(listedNames.has(required)).toBe(true);
+  }
+
+  // Some bulk connector tools were shed to stay under budget, with a diagnostic,
+  // yet remain admitted and callable via tools/call.
+  const omittedConnector = connectorTools.find(tool => !listedNames.has(tool.name));
+  expect(omittedConnector).toBeDefined();
+  expect(bridge.admittedToolNames).toContain(omittedConnector!.name);
+  expect(diagnostics.some(line => line.includes("tool_list_budget_trimmed"))).toBe(true);
+
+  const callResult = await rpc(bridge, {
+    id: 2,
+    method: "tools/call",
+    params: { name: omittedConnector!.name, arguments: { channel: "C123", endpointId: "ep-1" } },
+  });
+  expect(callResult.result.isError).not.toBe(true);
+  expect(called).toContain(omittedConnector!.name);
+
+  // Canonicalized names (preserveToolNames: false) still keep assigned-tool discovery
+  // in high priority under a tighter multi-server budget.
+  expect(antigravityBridgeToolListBudget(0).maxBytes).toBe(82_000);
+  expect(antigravityBridgeToolListBudget(1).maxBytes).toBe(66_000);
+  expect(antigravityBridgeToolListBudget(8).maxBytes).toBe(20_000);
+  const canonicalBridge = await startRunnerToolBridge({
+    preserveToolNames: false,
+    schemaPatternDialect: "re2",
+    compactToolSchemas: true,
+    toolListBudget: antigravityBridgeToolListBudget(4),
+    tools: [...connectorTools, ...catalogTools, ...serverBridgeTools],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(canonicalBridge);
+  const canonicalListed = (await rpc(canonicalBridge, { id: 1, method: "tools/list" })).result.tools! as Array<{
+    name: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  expect(estimateToolListBytes(canonicalListed, ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes))
+    .toBeLessThanOrEqual(antigravityBridgeToolListBudget(4).maxBytes);
+  const canonicalNames = new Set(canonicalListed.map(tool => tool.name));
+  expect(canonicalNames.has("paperclip_finish")).toBe(true);
+  expect(canonicalNames.has("paperclip_block")).toBe(true);
+  expect(canonicalNames.has("search_assigned_tools")).toBe(true);
+  expect(canonicalNames.has("call_assigned_tool")).toBe(true);
 });
