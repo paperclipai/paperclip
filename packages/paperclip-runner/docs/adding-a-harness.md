@@ -44,16 +44,19 @@ validation is `PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES` in
 `@paperclipai/adapter-utils`. Native process boundaries validate the pinned
 provider value again; they must not silently accept an unknown mode.
 
-OpenCode agents can also set `opencodePermissionRules`, an OpenCode
-`permission` object limited to `bash`, `edit`, `read`, `glob`, `grep`, `task`,
-`skill`, `lsp`, `webfetch` and `websearch`. Each value is `allow`, `ask`,
-`deny`, or a map of up to 64 patterns to those actions. Runner writes the
-`opencodePermissionMode` default as `"*"` first, the agent rules next, and its
-own `question`, Paperclip tool and `external_directory` rules last. OpenCode
-applies the last matching rule, so agent rules override the default but cannot
-change the Paperclip tools or the workspace boundary. Runner rejects rules for
-those keys, unknown keys, and patterns that are only digits (JSON reorders
-numeric keys). The rules use native execution input v11.
+OpenCode agents can also set `opencodePermissionRules`, keyed by the OpenCode
+permissions `bash`, `edit`, `read`, `glob`, `grep`, `task`, `skill`, `lsp`,
+`webfetch` and `websearch`. Each value is `allow`, `ask`, `deny`, or an ordered
+list of up to 256 `{ "pattern": ..., "action": ... }` entries. OpenCode applies
+the last matching pattern, so the order is part of the rule; it is a list
+because agent configuration is stored as Postgres `jsonb`, which does not keep
+object key order. Runner writes the `opencodePermissionMode` default as `"*"`
+first, the agent rules next in list order, and its own `question`, Paperclip
+tool and `external_directory` rules last, so agent rules override the default
+but cannot change the Paperclip tools or the workspace boundary. Runner rejects
+rules for those keys, unknown keys, pattern maps given as objects, repeated
+patterns, and patterns that are only digits (OpenCode's config object would
+reorder them). The rules use native execution input v11.
 
 “Full auto” means the harness does not pause for a duplicate approval inside
 the environment assigned to the run. It does not grant host-wide filesystem

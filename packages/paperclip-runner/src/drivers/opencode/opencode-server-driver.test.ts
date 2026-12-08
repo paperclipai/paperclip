@@ -520,7 +520,7 @@ describe("OpenCodeServerDriver", () => {
     const driver = new OpenCodeServerDriver({
       model: "openrouter/test-model", command: fixture, runtimeDirectory: root, environment: { PATH: process.env.PATH },
       permissionMode: "deny",
-      permissionRules: { bash: { "*": "ask", "git status *": "allow" }, webfetch: "allow" },
+      permissionRules: { bash: [{ pattern: "*", action: "ask" }, { pattern: "git status *", action: "allow" }], webfetch: "allow" },
     });
     const session = await driver.openSession({ runId: "rules", normalizedSessionId: "rules", workingDirectory: root });
     try {

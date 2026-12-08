@@ -281,7 +281,7 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
   });
   it.each([
     ["opencodePermissionMode", "allow"],
-    ["opencodePermissionRules", { bash: { "*": "allow" } }],
+    ["opencodePermissionRules", { bash: [{ pattern: "*", action: "allow" }] }],
     ["acpxPermissionMode", "approve-all"],
   ] as const)("refuses an agent setting the operator-owned permission setting %s", async (key, value) => {
     const app = await createApp({ type: "agent", agentId: "11111111-1111-4111-8111-111111111111", companyId: "company-1", source: "agent_jwt" });
@@ -293,7 +293,7 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
   it("refuses an agent removing operator permission rules by replacing its adapter config", async () => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableNativeRunner: true });
     mockAgentService.getById.mockResolvedValue({ ...(await mockAgentService.getById()), adapterType: "paperclip_runner",
-      adapterConfig: { provider: "opencode", model: "google-vertex/gemini-4-hydrogen", opencodePermissionRules: { bash: { "rm *": "deny" } } } });
+      adapterConfig: { provider: "opencode", model: "google-vertex/gemini-4-hydrogen", opencodePermissionRules: { bash: [{ pattern: "rm *", action: "deny" }] } } });
     const app = await createApp({ type: "agent", agentId: "11111111-1111-4111-8111-111111111111", companyId: "company-1", source: "agent_jwt" });
     const response = await requestApp(app, baseUrl => request(baseUrl).patch("/api/agents/11111111-1111-4111-8111-111111111111")
       .send({ replaceAdapterConfig: true, adapterConfig: { provider: "opencode", model: "google-vertex/gemini-4-hydrogen" } }));
