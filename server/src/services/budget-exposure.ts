@@ -202,14 +202,15 @@ export async function computeObservedSpend(db: Db, policy: SpendPolicy, now = ne
   return (await computeObservedSpends(db, [policy], now))[0];
 }
 
-export function computeObservedSpends(db: Db, policies: SpendPolicy[], now = new Date()): Promise<ObservedSpend[]> {
+export function computeObservedSpends(db: Db, policies: SpendPolicy[], now = new Date(), maxPoliciesPerStatement = 128): Promise<ObservedSpend[]> {
   return withBudgetSpan("budget.exposure.evaluate", async () => {
     // Each policy contributes several aggregate columns. Bound statement width
     // below PostgreSQL's target-list limit. Multi-scope evaluators/reports own
     // a repeatable-read transaction; individual admission batches fit one SQL.
+    const batchSize = Math.min(128, Math.max(1, Math.floor(maxPoliciesPerStatement) || 1));
     const result: ObservedSpend[] = [];
-    for (let offset = 0; offset < policies.length; offset += 128)
-      result.push(...await readObservedSpends(db, policies.slice(offset, offset + 128), now));
+    for (let offset = 0; offset < policies.length; offset += batchSize)
+      result.push(...await readObservedSpends(db, policies.slice(offset, offset + batchSize), now));
     return result;
   }, { "budget.policy_count": policies.length });
 }

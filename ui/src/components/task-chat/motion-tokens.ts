@@ -48,6 +48,7 @@ export const MOTION_TOKENS: MotionTokenDef[] = [
 
   // State/component-scoped
   { name: "--motion-marker-enter", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
+  { name: "--motion-welcome-character-interval", group: "States", kind: "time", min: 0, max: 100, step: 1 },
   { name: "--motion-bubble-enter", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
   { name: "--motion-cot-line-stagger", group: "States", kind: "time", min: 0, max: 300, step: 5 },
   { name: "--motion-cot-collapse", group: "States", kind: "time", min: 0, max: 1500, step: 10 },
@@ -110,4 +111,10 @@ export function parseCssTimeMs(value: string): number {
   if (v.endsWith("s")) return parseFloat(v) * 1000;
   const n = parseFloat(v);
   return Number.isFinite(n) ? n : 0;
+}
+
+export function motionTokenMs(name: string): number {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(name);
+  const ms = parseCssTimeMs(raw);
+  return Number.isFinite(ms) ? ms : 0;
 }

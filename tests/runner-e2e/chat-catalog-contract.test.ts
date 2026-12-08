@@ -15,7 +15,8 @@ describe("catalog oracle contract", () => {
   });
   it("discovers each concrete implementation explicitly with its exact query and bounds", () => {
     for (const implementation of chatCatalogCases) {
-      const cells = runnerMatrix.filter(cell => cell.suite.id === "chat-features" && cell.task.id === implementation.scenarioId);
+      // Opt-in harness profiles (for example Antigravity) add separately selected cells.
+      const cells = runnerMatrix.filter(cell => cell.suite.id === "chat-features" && !cell.profile.explicitOnly && cell.task.id === implementation.scenarioId);
       expect(cells).toHaveLength(1);
       const cell = cells[0]!;
       expect(cell.task.buildPrompt("nonce")).toBe(chatCatalogScenarios.find(row => row.id === implementation.scenarioId)!.query);
@@ -34,7 +35,9 @@ describe("catalog oracle contract", () => {
     // gateways-profiles.create-gateway and rotate-token: agents keep delegated gateway/token authority and never receive token values.
     // instance-operations.instance-settings retargeted from the removed Agent Chat toggle (always on since #19360) to the Cases experiment.
     // execution-environments.choose-capable-target: the second computer is a saved SSH target advertised for Claude Code but never tested.
-    expect(chatCatalogInventoryDigest).toBe("4d056e4916ecb3b8108b6304aaaa820f2fb5829518e0ce7e0c7174519da39025");
+    // questions-and-approvals.necessary-question: the answer may shape the saved deliverable as well as the brief.
+    // tasks.assignment-conflict: the query names the Website task, since "this task" in a chat can mean the chat.
+    expect(chatCatalogInventoryDigest).toBe("ce790541ea5969983f5faf0fafc00a63413684929a2fbd342423224c3ee4b12c");
     for (const implementation of chatCatalogCases) expect(chatCatalogScenarios.some(row => row.id === implementation.scenarioId)).toBe(true);
   });
 });
