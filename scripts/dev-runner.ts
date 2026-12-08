@@ -7,6 +7,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { createCapturedOutputBuffer, parseJsonResponseWithLimit } from "./dev-runner-output.ts";
 import {
+  buildServerChildPrerequisites,
   paperclipRunnerBinaryNeedsBuild,
   resolveNativeRunnerDevBinary,
   resolveNativeRunnerRequirement,
@@ -713,8 +714,7 @@ async function stopChildForRestart() {
 }
 
 async function startServerChild() {
-  await buildPaperclipRunner();
-  await buildPluginSdk();
+  await buildServerChildPrerequisites({ buildPluginSdk, buildPaperclipRunner });
 
   const serverScript = mode === "watch" ? "dev:watch" : "dev";
   child = spawn(
