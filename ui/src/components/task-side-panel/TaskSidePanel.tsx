@@ -8,6 +8,7 @@ import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { api } from "@/api/client";
+import { describeError } from "@/api/errors";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import {
   useCallback,
@@ -26,6 +27,7 @@ import {
   type IssueDocument,
 } from "@paperclipai/shared";
 import {
+  AlertCircle,
   Globe,
   AppWindow,
   Box,
@@ -264,6 +266,8 @@ export function TaskSidePanel(props: TaskSidePanelProps) {
   return <TaskSidePanelForScope key={JSON.stringify([props.accountScope, props.issue.companyId, props.issue.id])} {...props} />;
 }
 
+const PLUGIN_RETRY_PREFIX = "plugin-availability-retry:";
+
 function TaskSidePanelForScope({
   pluginPanels: agentPanels = EMPTY_PLUGIN_PANELS,
   pluginPanelsLoading = false,
@@ -328,9 +332,13 @@ function TaskSidePanelForScope({
       ),
     })),
     // A failed refresh keeps the last answer, so an open view survives a
-    // brief outage; only an explicit `{ available: false }` removes it.
+    // brief outage; only an explicit `{ available: false }` removes it. A
+    // check that failed before any answer stays in the launcher as an error
+    // the person can retry, rather than silently dropping the view.
     combine: results => ({
       available: results.map(result => result.data?.available === true),
+      failed: results.map(result => result.status === "error" && result.data === undefined ? result.error : null),
+      refetch: results.map(result => result.refetch),
       pending: results.some(result => result.isPending),
     }),
   });
@@ -709,6 +717,12 @@ function TaskSidePanelForScope({
       primary.push({ id: `browser:${browser.id}`, label: (browsersQuery.data?.length ?? 0) > 1 ? `Browser ${index + 1}` : "Browser", description: browser.status, icon: <Globe />, alreadyOpen: controller.tabs.some(tab => tab.id === `browser:${browser.id}`) });
     }
     for (const panel of pluginPanels) primary.push({ id: taskPluginPanelId(panel), label: panel.slot.taskSidePanel?.launcherLabel ?? panel.slot.displayName, icon: <AppWindow />, alreadyOpen: controller.tabs.some(tab => tab.id === taskPluginPanelId(panel)) });
+    for (const [index, slot] of manualSlots.entries()) {
+      const error = availability.failed[index];
+      if (!error) continue;
+      primary.push({ id: `${PLUGIN_RETRY_PREFIX}${slot.pluginId}:${slot.id}`, label: slot.taskSidePanel?.launcherLabel ?? slot.displayName,
+        description: `${describeError(error).title} · Select to retry`, searchText: "retry", icon: <AlertCircle /> });
+    }
     if (fileTabsEnabled) {
       primary.push({ id: "files", label: "Files", icon: <FolderOpen />, shortcut: "G F", alreadyOpen: controller.tabs.some((tab) => tab.id === "files") });
     }
@@ -756,11 +770,15 @@ function TaskSidePanelForScope({
       });
     }
     return sections;
-  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
+  }, [pluginPanels, manualSlots, availability.failed, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
     markInteracted();
-    if (item.id.startsWith("browser:")) controller.openTab(taskPanelBrowserTab(item.id.slice(8)));
+    if (item.id.startsWith(PLUGIN_RETRY_PREFIX)) {
+      const index = manualSlots.findIndex(slot => `${PLUGIN_RETRY_PREFIX}${slot.pluginId}:${slot.id}` === item.id);
+      if (index >= 0) void availability.refetch[index]?.();
+    }
+    else if (item.id.startsWith("browser:")) controller.openTab(taskPanelBrowserTab(item.id.slice(8)));
     else if (item.id.startsWith("plugin:")) {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === item.id);
       if (panel) {

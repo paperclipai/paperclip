@@ -175,3 +175,30 @@ it("keeps an open issue view when an availability refresh fails and closes it on
   await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")).toBeNull());
   expect(post).not.toHaveBeenCalled();
 });
+
+it("shows a failed first availability check as a retryable launcher entry", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view", launcherLabel: "Open issue view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  let answer: () => Promise<unknown> = async () => { throw new Error("offline"); };
+  vi.mocked(api.get).mockImplementation(async path => String(path).endsWith("/issues/task/view") ? answer() : []);
+  const option = (text: string) =>
+    [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes(text));
+  await render([]);
+  await click("Open a new tab");
+  await vi.waitFor(() => expect(option("Select to retry")?.textContent).toContain("Open issue view"));
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+
+  answer = async () => ({ available: true });
+  await act(async () => option("Select to retry")!.click());
+  expect(option("Select to retry")).toBeUndefined();
+  await click("Open a new tab");
+  await vi.waitFor(() => {
+    expect(option("Open issue view")).toBeDefined();
+    expect(option("Select to retry")).toBeUndefined();
+  });
+  await act(async () => option("Open issue view")!.click());
+  expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+});
