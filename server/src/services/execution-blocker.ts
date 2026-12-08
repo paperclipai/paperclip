@@ -1,7 +1,7 @@
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
-import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
+import { effectiveReconciliationHoldPredicate, undispatchedCancellationPredicate } from "./pre-dispatch-execution-evidence.js";
 import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
@@ -125,7 +125,8 @@ export async function pendingRunCleanupRunIds(
       eq(heartbeatRuns.companyId, companyId),
       inArray(heartbeatRuns.id, remaining),
       sql`(
-        ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
+        (${undispatchedCancellationPredicate()} AND ${heartbeatRuns.controllerLeaseExpiresAt} > clock_timestamp())
+        OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
         OR EXISTS (SELECT 1 FROM ${environmentLeases}
           WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
             ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map((id) => sql`${id}`), sql`, `)})` : sql``}
@@ -505,7 +506,57 @@ function projectExecutionBlocker(input: {
   };
 }
 
-export async function getExecutionOwnershipBlocker(db: Db, companyId: string, issueId: string): Promise<ExecutionBlocker | null> {
+async function listUndispatchedOwnerCleanupBlockers(
+  db: Db,
+  companyId: string,
+  issuesById: ReadonlyMap<string, Pick<BlockerIssue, "executionRunId" | "checkoutRunId">>,
+): Promise<Map<string, ExecutionBlocker>> {
+  const result = new Map<string, ExecutionBlocker>();
+  const ownerIds = [...new Set([...issuesById.values()].flatMap((issue) =>
+    [issue.executionRunId, issue.checkoutRunId].filter((id): id is string => Boolean(id))))];
+  if (!ownerIds.length) return result;
+  const owners = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, ownerIds), undispatchedCancellationPredicate()));
+  if (!owners.length) return result;
+  const ownerById = new Map(owners.map((owner) => [owner.id, owner]));
+  const pendingCleanup = await pendingRunCleanupRunIds(db, companyId, owners.map((owner) => owner.id));
+  if (!pendingCleanup.size) return result;
+  for (const [issueId, issue] of issuesById) {
+    for (const runId of new Set([issue.executionRunId, issue.checkoutRunId].filter((id): id is string => Boolean(id)))) {
+      const owner = ownerById.get(runId);
+      if (owner && pendingCleanup.has(owner.id)) {
+        result.set(issueId, {
+          runId: owner.id,
+          agentId: owner.agentId,
+          recoveryActionId: null,
+          cause: "execution_owner_active",
+          nextAction: "Waiting for the previous run to release its workspace.",
+        });
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+export async function getExecutionOwnershipBlocker(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  lockedIssue?: Pick<BlockerIssue, "executionRunId" | "checkoutRunId"> | null,
+): Promise<ExecutionBlocker | null> {
+  const ownerIssue = lockedIssue !== undefined
+    ? lockedIssue
+    : await db.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+      .then((rows) => rows[0] ?? null);
+  if (ownerIssue) {
+    const undispatched = await listUndispatchedOwnerCleanupBlockers(db, companyId, new Map([[issueId, ownerIssue]]));
+    const ownerBlocker = undispatched.get(issueId);
+    if (ownerBlocker) return ownerBlocker;
+  }
   const ownership = await getConversationOwnershipBlocker(db, companyId, issueId);
   return ownership ? { ...ownership, recoveryActionId: null } : null;
 }
@@ -592,9 +643,12 @@ export async function listExecutionBlockersForIssues(
       loadWakeups(heldIssueIds),
     ]);
     for (const row of issueRows) conversationByIssue.set(row.id, row);
+    const undispatchedOwnerByIssue = options.recoveryHoldOnly
+      ? new Map<string, ExecutionBlocker>()
+      : await listUndispatchedOwnerCleanupBlockers(db, companyId, conversationByIssue);
     actionByIssue = new Map();
     for (const row of restoreHoldRows) {
-      const ownership = ownershipByIssue.get(row.sourceIssueId);
+      const ownership = undispatchedOwnerByIssue.get(row.sourceIssueId) ?? ownershipByIssue.get(row.sourceIssueId);
       if (ownership) result.set(row.sourceIssueId, ownership);
       else actionByIssue.set(row.sourceIssueId, row);
     }
@@ -630,13 +684,20 @@ export async function listExecutionBlockersForIssues(
       const cmd = resetCommentByKey.get(`${p.issueId}:${p.commentId}`);
       return cmd?.authorUserId && !cmd.deletedAt && cmd.body.trim() === "/new" ? [p.issueId] : [];
     }));
+    const undispatchedOwnerByIssue = options?.recoveryHoldOnly
+      ? new Map<string, ExecutionBlocker>()
+      : await listUndispatchedOwnerCleanupBlockers(
+        db,
+        companyId,
+        new Map([...conversationByIssue].filter(([id]) => !resetIssueIds.has(id))),
+      );
 
     actionByIssue = new Map();
     const unboundedFallbackIds: string[] = [];
     const boundedFallbackEntries: Array<{ issueId: string; boundaryCreatedAt: Date }> = [];
     for (const id of uniqueIds) {
       if (resetIssueIds.has(id)) continue;
-      const ownership = ownershipByIssue.get(id);
+      const ownership = undispatchedOwnerByIssue.get(id) ?? ownershipByIssue.get(id);
       if (ownership) { result.set(id, ownership); continue; }
       const hold = restoreHoldByIssue.get(id);
       if (hold) { actionByIssue.set(id, hold); continue; }

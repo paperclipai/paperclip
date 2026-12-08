@@ -18,6 +18,8 @@ export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`
       from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
         then ${heartbeatRuns.resultJson} else '{}'::jsonb end) as field(key, value)
       where field.key in (${sql.join(recoveryResultKeys.map(key => sql`${key}`), sql`, `)})
+        or (field.key = 'executionRecovery' and field.value @>
+          '{"kind":"bootstrap","providerWorkStarted":false,"dispatchOutcome":"undispatched"}'::jsonb)
     )
   end
 `;

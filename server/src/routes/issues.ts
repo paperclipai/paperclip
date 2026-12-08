@@ -14831,12 +14831,17 @@ export function issueRoutes(
       runId: actor.runId ?? null,
     });
     if (result.outcome !== "triggered") {
+      const messages: Partial<Record<string, string>> = {
+        previous_run_settling:
+          "The previous run is still releasing its workspace. Try Check now again after cleanup finishes.",
+        execution_reconciliation_required:
+          "The previous run's outcome needs review. Open the task's recovery details before checking again.",
+        monitor_replaced:
+          "The monitor changed during this check. Review the task's current state before trying again.",
+      };
       throw conflict(
-        result.reason === "execution_reconciliation_required"
-          ? "The previous run is still being recovered. Try again when recovery finishes."
-          : result.reason === "monitor_replaced"
-          ? "The monitor changed during this check. Review the task's current state before trying again."
-          : "The monitor check did not start. Refresh the task to see its current state.",
+        messages[result.reason] ??
+          "The monitor check did not start. Refresh the task to see its current state.",
         { code: "issue_monitor_check_deferred", reason: result.reason },
       );
     }
