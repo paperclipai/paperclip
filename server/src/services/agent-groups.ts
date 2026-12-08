@@ -282,7 +282,12 @@ export function agentGroupService(db: Db) {
     }, actor.actorInfo);
   }
 
-  async function syncConnectionAccess(companyId: string, connectionId: string, actor: AgentGroupActor) {
+  async function syncConnectionAccess(
+    companyId: string,
+    connectionId: string,
+    actor: AgentGroupActor,
+    authorizedAgentIds: ReadonlySet<string>,
+  ) {
     const access = (await readConnectionAccess(companyId, [connectionId])).get(connectionId);
     if (!access) return;
     const wanted = await agentIdsWantedByGroups(companyId, connectionId);
@@ -293,9 +298,13 @@ export function agentGroupService(db: Db) {
         eq(agentGroupConnectionAccess.companyId, companyId),
         eq(agentGroupConnectionAccess.connectionId, connectionId),
       ));
-    const staleAgentIds = recorded.map((row) => row.agentId).filter((agentId) => !wanted.has(agentId));
+    const staleAgentIds = recorded
+      .map((row) => row.agentId)
+      .filter((agentId) => !wanted.has(agentId) && authorizedAgentIds.has(agentId));
     const canGrant = connectionIdentity(access.connection) !== "dedicated" || access.dedicatedGrant !== null;
-    const additions = canGrant ? [...wanted].filter((agentId) => !agentHasAccess(access, agentId)) : [];
+    const additions = canGrant
+      ? [...wanted].filter((agentId) => authorizedAgentIds.has(agentId) && !agentHasAccess(access, agentId))
+      : [];
     const removals = staleAgentIds.filter((agentId) => access.grantedAgentIds.has(agentId));
 
     if (additions.length > 0 || removals.length > 0) {
@@ -318,9 +327,14 @@ export function agentGroupService(db: Db) {
     }
   }
 
-  async function syncConnections(companyId: string, connectionIds: string[], actor: AgentGroupActor) {
+  async function syncConnections(
+    companyId: string,
+    connectionIds: string[],
+    actor: AgentGroupActor,
+    authorizedAgentIds: ReadonlySet<string>,
+  ) {
     for (const connectionId of new Set(connectionIds)) {
-      await syncConnectionAccess(companyId, connectionId, actor);
+      await syncConnectionAccess(companyId, connectionId, actor, authorizedAgentIds);
     }
   }
 
@@ -391,7 +405,12 @@ export function agentGroupService(db: Db) {
       return hydrateOne(group);
     },
 
-    replaceMembers: async (groupId: string, agentIds: string[], actor: AgentGroupActor): Promise<AgentGroup> => {
+    replaceMembers: async (
+      groupId: string,
+      agentIds: string[],
+      actor: AgentGroupActor,
+      authorizedAgentIds: ReadonlySet<string>,
+    ): Promise<AgentGroup> => {
       const group = await requireRow(groupId);
       const requested = await assertGroupAgents(group.companyId, agentIds);
       await db.transaction(async (tx) => {
@@ -411,11 +430,16 @@ export function agentGroupService(db: Db) {
         }
         await tx.update(agentGroups).set({ updatedAt: new Date() }).where(eq(agentGroups.id, group.id));
       });
-      await syncConnections(group.companyId, await groupConnectionIds(group.id), actor);
+      await syncConnections(group.companyId, await groupConnectionIds(group.id), actor, authorizedAgentIds);
       return hydrateOne(await requireRow(group.id));
     },
 
-    assignConnection: async (groupId: string, connectionId: string, actor: AgentGroupActor): Promise<AgentGroup> => {
+    assignConnection: async (
+      groupId: string,
+      connectionId: string,
+      actor: AgentGroupActor,
+      authorizedAgentIds: ReadonlySet<string>,
+    ): Promise<AgentGroup> => {
       const group = await requireRow(groupId);
       const access = (await readConnectionAccess(group.companyId, [connectionId])).get(connectionId);
       if (!access) throw notFound("Tool connection not found");
@@ -431,26 +455,31 @@ export function agentGroupService(db: Db) {
         .insert(agentGroupConnections)
         .values({ companyId: group.companyId, groupId: group.id, connectionId, createdByUserId: actor.userId })
         .onConflictDoNothing();
-      await syncConnectionAccess(group.companyId, connectionId, actor);
+      await syncConnectionAccess(group.companyId, connectionId, actor, authorizedAgentIds);
       return hydrateOne(group);
     },
 
-    unassignConnection: async (groupId: string, connectionId: string, actor: AgentGroupActor): Promise<AgentGroup> => {
+    unassignConnection: async (
+      groupId: string,
+      connectionId: string,
+      actor: AgentGroupActor,
+      authorizedAgentIds: ReadonlySet<string>,
+    ): Promise<AgentGroup> => {
       const group = await requireRow(groupId);
       const removed = await db
         .delete(agentGroupConnections)
         .where(and(eq(agentGroupConnections.groupId, group.id), eq(agentGroupConnections.connectionId, connectionId)))
         .returning({ id: agentGroupConnections.id });
       if (removed.length === 0) throw notFound("This connection is not assigned to the group");
-      await syncConnectionAccess(group.companyId, connectionId, actor);
+      await syncConnectionAccess(group.companyId, connectionId, actor, authorizedAgentIds);
       return hydrateOne(group);
     },
 
-    remove: async (groupId: string, actor: AgentGroupActor): Promise<GroupRow> => {
+    remove: async (groupId: string, actor: AgentGroupActor, authorizedAgentIds: ReadonlySet<string>): Promise<GroupRow> => {
       const group = await requireRow(groupId);
       const connectionIds = await groupConnectionIds(group.id);
       await db.delete(agentGroups).where(eq(agentGroups.id, group.id));
-      await syncConnections(group.companyId, connectionIds, actor);
+      await syncConnections(group.companyId, connectionIds, actor, authorizedAgentIds);
       return group;
     },
   };

@@ -244,6 +244,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await sharedAgentIds(dedicated.grantId)).toEqual([company.firstAgent]);
   });
 
+  it("changes access only for the agents of the group that the request changes", async () => {
+    const company = await seedCompany();
+    const personalConnectionId = await seedConnection(company.companyId, "per_user");
+    const support = await createGroup(company.companyId, "Support", [company.secondAgent]);
+    const release = await createGroup(company.companyId, "Release", [company.firstAgent]);
+    const assign = (groupId: string) => request(app(company.companyId, "admin"))
+      .put(`/api/agent-groups/${groupId}/connections/${personalConnectionId}`);
+    await assign(support.body.id);
+    await db.delete(toolConnectionInstalls).where(and(
+      eq(toolConnectionInstalls.connectionId, personalConnectionId),
+      eq(toolConnectionInstalls.targetId, company.secondAgent),
+    ));
+
+    await assign(release.body.id);
+
+    expect(await installedAgentIds(personalConnectionId)).toEqual([company.firstAgent]);
+  });
+
   it("refuses a company owner who cannot change the settings of the group's agents", async () => {
     const company = await seedCompany();
     const personalConnectionId = await seedConnection(company.companyId, "per_user");

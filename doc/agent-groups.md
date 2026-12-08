@@ -27,6 +27,8 @@ The resolvers for managed git, `gh`, and the connection's tools do not read grou
 
 `agent_group_connection_access` records each agent that got access from a group. When an agent leaves a group, when a connection is removed from a group, or when a group is deleted, Paperclip removes only recorded access, and only when no other group of the agent still has the connection. Access that a person gave to one agent stays.
 
+Each request changes access only for the agents that the request authorized: the members of the group that it changes, or the members that it adds or removes. A change to one group never gives or takes access for an agent that only another group holds.
+
 ## Access that is missing
 
 Each connection of a group lists `missingAgentIds`: agents of the group that do not have access now. This happens when a person removes an agent on the connection's permissions page, or when a dedicated account is reconnected by another person, which clears its share list. Assign the connection again to give the access back. The request is idempotent.

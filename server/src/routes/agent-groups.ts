@@ -115,7 +115,7 @@ export function agentGroupRoutes(db: Db) {
     if (existing.connections.length > 0 && changedAgentIds.length > 0) {
       await assertConnectionAccessChange(req, existing.companyId, changedAgentIds);
     }
-    const group = await svc.replaceMembers(existing.id, [...requested], groupActor(req));
+    const group = await svc.replaceMembers(existing.id, [...requested], groupActor(req), new Set(changedAgentIds));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -133,7 +133,7 @@ export function agentGroupRoutes(db: Db) {
     assertAgentGroupManager(req, existing.companyId);
     await assertConnectionAccessChange(req, existing.companyId, existing.agentIds);
     const connectionId = req.params.connectionId as string;
-    const group = await svc.assignConnection(existing.id, connectionId, groupActor(req));
+    const group = await svc.assignConnection(existing.id, connectionId, groupActor(req), new Set(existing.agentIds));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -151,7 +151,7 @@ export function agentGroupRoutes(db: Db) {
     assertAgentGroupManager(req, existing.companyId);
     await assertConnectionAccessChange(req, existing.companyId, existing.agentIds);
     const connectionId = req.params.connectionId as string;
-    const group = await svc.unassignConnection(existing.id, connectionId, groupActor(req));
+    const group = await svc.unassignConnection(existing.id, connectionId, groupActor(req), new Set(existing.agentIds));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
@@ -170,7 +170,7 @@ export function agentGroupRoutes(db: Db) {
     if (existing.connections.length > 0) {
       await assertConnectionAccessChange(req, existing.companyId, existing.agentIds);
     }
-    const group = await svc.remove(existing.id, groupActor(req));
+    const group = await svc.remove(existing.id, groupActor(req), new Set(existing.agentIds));
     await logActivity(db, {
       companyId: group.companyId,
       ...activityActor(req),
