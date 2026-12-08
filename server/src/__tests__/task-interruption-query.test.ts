@@ -72,6 +72,87 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(historical.resultJson).toMatchObject({ providerFailure: { httpStatus: 429 } });
   });
 
+  it("says a message is saved only when the stopped run or Retry carried a person's message", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Saved input", issuePrefix: `S${companyId.slice(0, 7)}` });
+    await db.insert(agents).values([{ id: agentId, companyId, name: "Saved input agent", adapterType: "process" },
+      { id: otherAgentId, companyId, name: "Commenting agent", adapterType: "process" }]);
+    const tasks = await db.insert(issues).values(["timer", "person", "agent", "deleted", "other task", "notice", "queued"]
+      .map(title => ({ companyId, title, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const [timer, person, agentAuthored, deleted, otherTask, notice, queued] = tasks;
+    const comment = (issueId: string, values: Partial<typeof issueComments.$inferInsert> = {}) => db.insert(issueComments)
+      .values({ companyId, issueId, authorUserId: "board-user", authorType: "user", body: "Please continue", ...values })
+      .returning().then(([row]) => row!.id);
+    const refs: Record<string, Record<string, unknown>> = {
+      [timer.id]: {},
+      [person.id]: { wakeCommentId: await comment(person.id) },
+      [agentAuthored.id]: { wakeCommentIds: [await comment(agentAuthored.id,
+        { authorUserId: null, authorAgentId: otherAgentId, authorType: "agent" })] },
+      [deleted.id]: { commentId: await comment(deleted.id, { deletedAt: new Date() }) },
+      [otherTask.id]: { wakeCommentId: await comment(person.id) },
+      [notice.id]: { wakeCommentId: await comment(notice.id, { presentation: { kind: "system_notice" } as never }) },
+      [queued.id]: {},
+    };
+    for (const task of tasks) await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: task.id,
+      status: "failed", errorCode: "adapter_failed", finishedAt: new Date(Date.now() - 60_000),
+      contextSnapshot: { issueId: task.id, ...refs[task.id] } });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(Date.now() - 30_000),
+      payload: { issueId: queued.id, commentId: await comment(queued.id) } });
+    const presentations = await taskInterruptionPresentations(db, companyId, tasks);
+    for (const task of tasks) expect(presentations.get(task.id), task.title).toMatchObject({ state: "failed", canRetry: true });
+    expect(presentations.get(person.id)?.hasSavedInput).toBe(true);
+    expect(presentations.get(queued.id)?.hasSavedInput).toBe(true);
+    for (const task of [timer, agentAuthored, deleted, otherTask, notice])
+      expect(presentations.get(task.id)?.hasSavedInput, task.title).toBeUndefined();
+
+    const [timerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, timer.id));
+    const [personRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, person.id));
+    for (const [task, run] of [[timer, timerRun!], [person, personRun!]] as const)
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "task_retry",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(Date.now() - 20_000),
+        payload: { issueId: task.id, taskRetry: { sourceRunId: run.id }, executionWait: { reason: "remote_cleanup" } } });
+    const waiting = await taskInterruptionPresentations(db, companyId, [timer, person]);
+    expect(waiting.get(timer.id)?.retryWait).toEqual({ reason: "remote_cleanup",
+      message: "Retry is waiting for the previous environment to stop." });
+    expect(waiting.get(person.id)?.retryWait).toEqual({ reason: "remote_cleanup",
+      message: "Retry is waiting for the previous environment to stop. Your message is saved." });
+  });
+
+  it("answers a refused Retry with the saved-message sentence only when a message was saved", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Refused Retry", issuePrefix: `F${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Paused agent", adapterType: "process", status: "paused" });
+    const tasks = await db.insert(issues).values(["timer", "person", "retry message"]
+      .map(title => ({ companyId, title, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const [timer, person, retryMessage] = tasks;
+    const comment = (issueId: string) => db.insert(issueComments)
+      .values({ companyId, issueId, authorUserId: "board-user", authorType: "user", body: "Please continue" })
+      .returning().then(([row]) => row!.id);
+    const requests = new Map<string, string>();
+    for (const task of tasks) {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: task.id,
+        status: "failed", errorCode: "adapter_failed", finishedAt: new Date(Date.now() - 60_000),
+        contextSnapshot: { issueId: task.id, ...(task.id === person.id ? { wakeCommentId: await comment(person.id) } : {}) } }).returning();
+      const [request] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "task_retry",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(Date.now() - 20_000),
+        payload: { issueId: task.id, taskRetry: { sourceRunId: run!.id },
+          ...(task.id === retryMessage.id ? { commentId: await comment(retryMessage.id) } : {}),
+          executionWait: { reason: "previous_execution_unverified" } } }).returning();
+      requests.set(task.id, request!.id);
+    }
+    const { taskRetryRefusal } = await import("../services/task-interruption-presentation.js");
+    const presentations = await taskInterruptionPresentations(db, companyId, tasks);
+    const unverified = "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work.";
+    for (const [task, message] of [[timer, unverified], [person, `${unverified} Your message is saved.`],
+      [retryMessage, `${unverified} Your message is saved.`]] as const) {
+      expect(presentations.get(task.id), task.title).toMatchObject({ userAction: "resume" });
+      expect(presentations.get(task.id)?.retryWait, task.title).toBeUndefined();
+      expect(await taskRetryRefusal(db, companyId, requests.get(task.id)!, presentations.get(task.id)), task.title)
+        .toEqual({ reason: "previous_execution_unverified", message });
+    }
+  });
+
   it("shows a pending native same-run resume instead of a competing Retry", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Resuming task", issuePrefix: `R${companyId.slice(0, 7)}` });

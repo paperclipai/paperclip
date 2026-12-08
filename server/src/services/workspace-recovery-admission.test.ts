@@ -969,7 +969,7 @@ describe("automatic retained workspace recovery", () => {
       expect(wake.payload?.executionWait).toMatchObject({ reason: "remote_cleanup" });
       const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(await taskInterruptionPresentation(db, task)).toMatchObject({ state: "failed", canRetry: false,
-        retryWait: { reason: "remote_cleanup", message: "Retry is waiting for the previous environment to stop. Your message is saved." } });
+        retryWait: { reason: "remote_cleanup", message: "Retry is waiting for the previous environment to stop." } });
       expect((await getExecutionBlocker(db, f.companyId, f.issueId))?.canRetry).toBe(false);
       const commentId = randomUUID(), messageWakeId = randomUUID();
       await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId,
@@ -978,8 +978,8 @@ describe("automatic retained workspace recovery", () => {
         source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
         requestedByActorType: "user", requestedByActorId: "board", requestedAt: new Date(wake.requestedAt.getTime() + 1),
         payload: { issueId: f.issueId, commentId } });
-      expect(await taskInterruptionPresentation(db, task)).toMatchObject({ intentId: messageWakeId,
-        retryWait: { reason: "remote_cleanup" } });
+      expect(await taskInterruptionPresentation(db, task)).toMatchObject({ intentId: messageWakeId, hasSavedInput: true,
+        retryWait: { reason: "remote_cleanup", message: "Retry is waiting for the previous environment to stop. Your message is saved." } });
       await db.update(agentWakeupRequests).set({ status: "coalesced" }).where(eq(agentWakeupRequests.id, receipt.requestId!));
       const newInput = await taskInterruptionPresentation(db, task);
       expect(newInput).toMatchObject({ state: "working", intentId: messageWakeId });
