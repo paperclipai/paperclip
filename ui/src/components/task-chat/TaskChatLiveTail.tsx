@@ -1,6 +1,6 @@
 import { groupImageResources } from "./image-resources";
 import type { ReactElement } from "react";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMessageBody } from "./TaskChatBubble";
 import type { TaskChatItem, TaskChatRuntimeRequestDecision, TaskChatRuntimeRequestItem } from "./task-chat-model";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
@@ -62,23 +62,8 @@ function renderTailRow(
 ): ReactElement | null {
   switch (item.kind) {
     case "message": {
-      // Streamed reply text (always interstitial from the transcript adapter).
-      // Rendered as plain markdown — the settled thread later replaces it with
-      // the posted comment bubble, so no author header/bubble chrome here.
-      const text = item.text.trim();
-      if (!text) return null;
-      return (
-        <div
-          key={item.id}
-          className="px-1 text-sm text-foreground/90"
-          data-testid="task-chat-live-text"
-          data-conversation-text={item.channel === "final" ? "final" : "progress"}
-        >
-          <MarkdownBody softBreaks linkIssueReferences>
-            {item.text}
-          </MarkdownBody>
-        </div>
-      );
+      if (!item.text.trim()) return null;
+      return <TaskChatMessageBody key={item.id} item={item} testId="task-chat-live-text" />;
     }
     case "tool":
       return (

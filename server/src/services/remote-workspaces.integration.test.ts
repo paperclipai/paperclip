@@ -24,7 +24,7 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageService } from "../storage/types.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority,
   clearRemoteWorkspaceLocationForReleasedLease, createRemoteWorkspaceGitAuth, prepareRemoteWorkspaceRepository,
-  reserveRemoteWorkspace, saveRemoteWorkspace, shouldUseRemoteWorkspaces } from "./remote-workspaces.js";
+  RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, saveRemoteWorkspace, shouldUseRemoteWorkspaces } from "./remote-workspaces.js";
 import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -2287,4 +2287,115 @@ require('node:module').syncBuiltinESMExports();`);
       }
     }, 60_000,
   );
+
+  it("releases an unchanged failed legacy preparation instead of recording a restore hold", async () => {
+    const reserved = await reserve({ kind: "empty" }), first = await target("unchanged-prep-first");
+    const prepared1 = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: first });
+    await fs.writeFile(path.join(prepared1.remoteRoot, "saved.txt"), "from run 1\n");
+    const saved1 = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: await lease(), target: first, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+
+    const run2Id = randomUUID(), lease2Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run2Id, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      invocationSource: "assignment", status: "running", runtimeMode: "legacy", executionStage: "preparing",
+      contextSnapshot: { issueId: ids.issue } });
+    const [lease2] = await db.insert(environmentLeases).values({ id: lease2Id, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: run2Id, issueId: ids.issue, provider: "daytona",
+      providerLeaseId: `allocation-${lease2Id}`, status: "active" }).returning();
+    const reserved2 = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: run2Id, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+    const target2 = { ...await target("unchanged-prep-second"), leaseId: lease2Id, sandboxId: lease2!.providerLeaseId! };
+    const prepared2 = await prepareRemoteWorkspace({ db, storage, workspace: reserved2, runId: run2Id,
+      lease: lease2 as EnvironmentLease, target: target2 });
+    await db.update(heartbeatRuns).set({
+      status: "failed", errorCode: "adapter_failed", error: "Database query failed (40P01)",
+      finishedAt: new Date(),
+      resultJson: { stopReason: "adapter_failed", failureCause: "40P01",
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, run2Id));
+
+    expect(await preserveOrphanedNativeWorkspace(db, prepared2.lease)).toBe(false);
+    expect(await nativeWorkspaceExportPendingForLease(db, prepared2.lease)).toBe(false);
+    const [run2After] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run2Id));
+    expect(run2After?.resultJson).not.toHaveProperty("workspaceRestoreFailure");
+    expect(run2After?.resultJson).not.toHaveProperty("workspaceRestoreRecovery");
+    expect(run2After?.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "saved", epoch: 2, snapshotId: saved1.snapshotId });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: false, writerRunId: null, snapshotId: saved1.snapshotId,
+    });
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, ids.company))).toHaveLength(0);
+    expect(await getExecutionBlocker(db, ids.company, ids.issue)).toBeNull();
+  }, 60_000);
+
+  it("does not let a successor steal an unchanged epoch that already has a workspace restore hold", async () => {
+    const reserved = await reserve({ kind: "empty" }), first = await target("restore-hold-first");
+    const prepared1 = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: first });
+    await fs.writeFile(path.join(prepared1.remoteRoot, "saved.txt"), "from run 1\n");
+    const saved1 = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+      lease: await lease(), target: first, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, ids.run));
+
+    const run2Id = randomUUID(), lease2Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run2Id, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      invocationSource: "assignment", status: "running", runtimeMode: "legacy", executionStage: "preparing",
+      contextSnapshot: { issueId: ids.issue } });
+    const [lease2] = await db.insert(environmentLeases).values({ id: lease2Id, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: run2Id, issueId: ids.issue, provider: "daytona",
+      providerLeaseId: `allocation-${lease2Id}`, status: "active" }).returning();
+    const reserved2 = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: run2Id, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+    const target2 = { ...await target("restore-hold-second"), leaseId: lease2Id, sandboxId: lease2!.providerLeaseId! };
+    const prepared2 = await prepareRemoteWorkspace({ db, storage, workspace: reserved2, runId: run2Id,
+      lease: lease2 as EnvironmentLease, target: target2 });
+    // Simulate a restore hold already recorded on epoch 2 (e.g. from an older release or shutdown settlement).
+    await db.update(heartbeatRuns).set({
+      status: "failed", errorCode: "adapter_failed", finishedAt: new Date(),
+      resultJson: {
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [lease2Id] },
+      },
+    }).where(eq(heartbeatRuns.id, run2Id));
+
+    const run3Id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run3Id, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      invocationSource: "assignment", status: "running", runtimeMode: "native", contextSnapshot: { issueId: ids.issue } });
+    await expect(reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue,
+      runId: run3Id, agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } })).rejects.toThrow(RemoteWorkspaceWriterActiveError);
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: true, writerRunId: run2Id,
+    });
+
+    // The ownership settler must also keep the held epoch intact instead of abandoning it.
+    const { preparationOnlyWriterCondition, settlePreparationOnlyRemoteWorkspaceEpoch } = await import("./recovery/remote-workspace-unsaved-files-settlement.js");
+    const matchedByCondition = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .where(and(eq(executionWorkspaces.id, reserved.id), preparationOnlyWriterCondition()));
+    expect(matchedByCondition).toHaveLength(0);
+    const settled = await settlePreparationOnlyRemoteWorkspaceEpoch(db, {
+      recordId: reserved.id,
+      companyId: ids.company,
+      issueId: ids.issue,
+      runId: run2Id,
+      updatedAt: new Date(),
+      owner: { kind: "run", runId: run2Id },
+    }, { now: new Date(), proof: { verdict: "gone", reason: "deployment_replaced" } });
+    expect(settled).toEqual({ settled: false, reason: "workspace_recovery_required", watch: false });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: true, writerRunId: run2Id,
+      location: { leaseId: lease2Id, providerLeaseId: lease2!.providerLeaseId },
+    });
+
+    // The recovery save path itself still fast-paths unchanged epoch 2 cleanly.
+    const recovered = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: run2Id,
+      lease: prepared2.lease, target: target2, assertOwned: async () => undefined });
+    expect(recovered).toMatchObject({ snapshotId: saved1.snapshotId, unchanged: true });
+    expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+      epoch: 2, dirty: false, writerRunId: null, snapshotId: saved1.snapshotId,
+    });
+  }, 60_000);
 });

@@ -14,10 +14,90 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
 import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
+  it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    const ref = "chat-1", base = issueCommentInputFactsQueryKey(ref);
+    const batches = Array.from({ length: count }, (_, i) => [`comment-${i}`]);
+    client.setQueryData([...base, "batch-ids"], batches);
+    const reads = vi.fn(async (_id: string) => []);
+    const subscribe = (queryKey: readonly unknown[], queryFn: () => Promise<never[]>) => {
+      client.setQueryData(queryKey, []);
+      return new QueryObserver(client, { queryKey, queryFn }).subscribe(() => {});
+    };
+    const history = vi.fn(async () => []);
+    const unsubscribe = [
+      subscribe(recentIssueActivityQueryKey(ref), history),
+      ...batches.map(batch => subscribe([...base, "batch", batch], () => reads(batch[0]!))),
+    ];
+    const event = (action: string, hint = {}) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
+      { entityType: "issue", entityId: ref, action, ...hint }, { userId: "viewer", agentId: null });
+    try {
+      event("issue.updated");
+      await vi.waitFor(() => expect(history).toHaveBeenCalledOnce());
+      expect(reads).not.toHaveBeenCalled();
+      event("issue.queued_comment_steered", { commentInputId: "comment-0" });
+      await vi.waitFor(() => expect(reads.mock.calls).toEqual([["comment-0"]]));
+      event("issue.comment_added", { notificationDetails: { commentId: "new-comment" } });
+      expect(reads).toHaveBeenCalledOnce();
+      event("issue.comment_added", { notificationDetails: { commentId: "comment-0" } });
+      await vi.waitFor(() => expect(reads.mock.calls).toEqual([["comment-0"], ["comment-0"]]));
+      event("issue.queued_comment_steered");
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2 + count));
+    } finally {
+      unsubscribe.forEach(stop => stop());
+      client.clear();
+    }
+  });
+  it("replaces an initial read that started before the steer receipt arrived", async () => {
+    const client = new QueryClient();
+    const base = issueCommentInputFactsQueryKey("chat-1");
+    const batch = ["comment-1"];
+    const key = [...base, "batch", batch];
+    client.setQueryData([...base, "batch-ids"], [batch]);
+    let finishInitial!: (value: string[]) => void;
+    const original = new Promise<string[]>(resolve => { finishInitial = resolve; });
+    const read = vi.fn().mockReturnValueOnce(original).mockResolvedValue(["steered"]);
+    const stop = new QueryObserver(client, { queryKey: key, queryFn: read }).subscribe(() => {});
+    try {
+      expect(read).toHaveBeenCalledOnce();
+      __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+        action: "issue.queued_comment_steered", entityType: "issue", entityId: "chat-1", commentInputId: "comment-1",
+      }, { userId: "viewer", agentId: null });
+      await vi.waitFor(() => expect(client.getQueryData(key)).toEqual(["steered"]));
+      finishInitial([]);
+      await original;
+      expect(client.getQueryData(key)).toEqual(["steered"]);
+    } finally {
+      stop();
+      client.clear();
+    }
+  });
+
+  it("keeps linked-task panels cached on chat progress and refreshes them on task or scope changes", () => {
+    const client = new QueryClient();
+    const keys = ["chat-handoffs", "pending-questions", "decision-receipts"].map(kind => ["issues", kind, "chat-1", "viewer"]);
+    const event = (action: string, entityId: string, hint = {}) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
+      { action, entityType: "issue", entityId, ...hint }, { userId: "viewer", agentId: null });
+    for (const [action, entityId, hint, refreshed] of [
+      ["issue.updated", "chat-1", { chatTaskPanelsUnchanged: true }, false],
+      ["issue.updated", "linked-task", {}, true],
+      ["issue.status_decision_recorded", "linked-task", {}, true],
+      ["issue.status_decision_recorded", "chat-1", {}, true],
+      ["issue.updated", "chat-1", {}, true],
+      ["issue.conversation_session_started", "chat-1", {}, true],
+    ] as const) {
+      keys.forEach(key => client.setQueryData(key, []));
+      event(action, entityId, hint);
+      expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual(keys.map(() => refreshed));
+    }
+    client.clear();
+  });
+
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
     const client = new QueryClient();
     const mine = queryKeys.agentChats.list("company-1", "user-1");
@@ -379,6 +459,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      cancelQueries: vi.fn(),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1187,6 +1268,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      cancelQueries: vi.fn(),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },

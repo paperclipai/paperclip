@@ -4,6 +4,7 @@ import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, cases, caseAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
+import { issueWorkProducts } from "@paperclipai/db";
 import { initializeRunIdentity } from "../run-identity.js";
 import { beforeAll, afterAll, beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import * as nativeSetupReadiness from "./setup-readiness.js";
@@ -15,6 +16,7 @@ import { runnerApiCatalog } from "./runner-api-catalog.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES } from "./runner-api-response-limits.js";
+import * as captureLimits from "./runner-api-response-limits.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { finishPendingRunnerApiCaptureDeletes, RUNNER_API_CAPTURE_DELETE_FAILURE_METRIC } from "./runner-api-capture-retention.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
@@ -54,6 +56,30 @@ describe("runner API against real HTTP routes", () => {
       if (oldSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
       else process.env.PAPERCLIP_AGENT_JWT_SECRET = oldSecret;
     }
+  });
+
+  it("discovers and reads registered PR work products through the admitted Runner API", async () => {
+    const fixture = await server.fixture();
+    const url = "https://github.com/example/repo/pull/1";
+    await server.db.insert(issueWorkProducts).values({
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      type: "pull_request",
+      provider: "github",
+      title: "Registered pull request",
+      url,
+      status: "active",
+    });
+    const operationId = "GET /api/companies/{companyId}/issues/pull-request-work-products";
+    expect(await fixture.authority.execute({
+      tool: "search_api", callId: "discover-pr-products", arguments: { query: operationId },
+    })).toMatchObject({ results: [{ operationId }] });
+    expect(await fixture.authority.execute({
+      tool: "call_api", callId: "read-pr-products",
+      arguments: { operationId, query: { issueIds: `${fixture.issueId},${randomUUID()}` } },
+    })).toMatchObject({
+      ok: true, status: 200, data: { workProductsByIssueId: { [fixture.issueId]: [{ url }] } },
+    });
   });
 
   it.each(["http_response", "runner_response"])("counts committed effects independently after losing the %s", async boundary => {
@@ -1025,6 +1051,94 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect(await fixture.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
       operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId: fixture.artifactId }, responseText: { limitBytes: 4 },
     } })).toMatchObject({ ok: true });
+  });
+
+  it.each([false, true])("handles a waiting authenticated comment read (cancelled: %s)", async cancelled => {
+    const fixture = await server.fixture();
+    const readRunId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({
+      id: readRunId, companyId: fixture.companyId, agentId: fixture.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: fixture.blockerId, contextSnapshot: { issueId: fixture.blockerId },
+    });
+    await server.db.update(issues).set({ executionRunId: readRunId, status: "in_progress" }).where(eq(issues.id, fixture.blockerId));
+    const reader = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, runId: readRunId, issueId: fixture.blockerId });
+    const body = "a".repeat(32_000) + "end-of-comment";
+    await fixture.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: "POST /api/issues/{id}/comments", pathParams: { id: fixture.issueId }, body: { body },
+    } });
+
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { promise, resolve };
+    };
+    const holds = [gate(), gate()];
+    const occupied = gate();
+    const putFile = server.storage.putFile.bind(server.storage);
+    let saves = 0;
+    const storage = vi.spyOn(server.storage, "putFile").mockImplementation(async input => {
+      if (input.namespace === "runner-api" && saves < holds.length) {
+        const hold = holds[saves++];
+        if (saves === holds.length) occupied.resolve();
+        await hold.promise;
+      }
+      return putFile(input);
+    });
+    const read = (authority: PaperclipRunnerToolAuthority) => authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: "GET /api/issues/{id}/comments", pathParams: { id: fixture.issueId },
+    } });
+    const holders = [read(fixture.authority), read(fixture.authority)];
+    const fetchActual = globalThis.fetch;
+    const waiting = gate();
+    const waitForSlot = captureLimits.waitForRunnerApiResponseSlot;
+    const admission = vi.spyOn(captureLimits, "waitForRunnerApiResponseSlot");
+    let dispatched = 0;
+    const network = vi.spyOn(globalThis, "fetch");
+    let pending: Promise<unknown> | undefined;
+    try {
+      expect(await Promise.race([occupied.promise, ...holders])).toBeUndefined();
+      admission.mockImplementation((companyId, signal) => {
+        const slot = waitForSlot(companyId, signal);
+        waiting.resolve();
+        return slot;
+      });
+      network.mockImplementation(async (url, init) => {
+        const response = await fetchActual(url, init);
+        if (String(url) === `${fixture.apiUrl}/api/issues/${fixture.issueId}/comments` && init?.method === "GET") {
+          dispatched++;
+        }
+        return response;
+      });
+      pending = read(reader);
+      expect(await Promise.race([waiting.promise, pending])).toBeUndefined();
+      if (cancelled) {
+        await server.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, readRunId));
+      }
+      holds[0].resolve();
+      const result = await pending as { error?: string; artifact?: { artifactId: string } };
+      expect(dispatched).toBe(1);
+      if (cancelled) {
+        expect(result).toMatchObject({ ok: false, outcome: "read_failed" });
+        const reservations = await server.db.select().from(runnerApiResponseReservations).where(eq(runnerApiResponseReservations.runId, readRunId));
+        expect(reservations).toHaveLength(0);
+        return;
+      }
+      expect(result, result.error).toMatchObject({ ok: true, status: 200, artifact: { artifactId: expect.any(String) } });
+      const artifactId = result.artifact?.artifactId;
+      if (!artifactId) throw new Error("Recovered read did not return a saved artifact");
+      const [saved] = await server.db.select().from(assets).where(eq(assets.id, artifactId));
+      expect(saved.companyId).toBe(fixture.companyId);
+      const object = await server.storage.getObject(fixture.companyId, saved.objectKey);
+      const chunks: Buffer[] = [];
+      for await (const chunk of object.stream) chunks.push(chunk);
+      expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual([expect.objectContaining({ body })]);
+    } finally {
+      for (const hold of holds) hold.resolve();
+      await Promise.allSettled([...holders, pending]);
+      network.mockRestore();
+      admission.mockRestore();
+      storage.mockRestore();
+    }
   });
 
   it("reserves the run budget atomically across simultaneous captures", async () => {

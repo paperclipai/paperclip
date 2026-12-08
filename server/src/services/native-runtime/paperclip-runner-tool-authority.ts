@@ -77,9 +77,9 @@ import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
 import { casesDisabledError } from "../cases-disabled.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
-import { assertRunnerApiDispatchable, executeRunnerApi, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
+import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
-import { acquireRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -239,7 +239,6 @@ const idSimilarity = (left: string, right: string) => {
   while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix += 1;
   return Math.max(prefix, suffix);
 };
-const readOnlyApiMethod = (method: string) => ["GET", "HEAD", "OPTIONS"].includes(method);
 const toolCallKey = (callId: string) => createHash("sha256").update(callId).digest("hex");
 const toolInputDigest = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
@@ -1184,34 +1183,57 @@ export class PaperclipRunnerToolAuthority {
         if (resolvedSearch.empty) {
           return { tasks: [], limit, returnedCount: 0, hasMore: false, nextCursor: null };
         }
-        const tasks = await issueService(this.db).list(this.binding.companyId, {
-          readCondition: resolvedSearch.readCondition,
-          ...(resolvedSearch.includeChannelScope ? { scope: ["board", "agent", "channel"] } : {}),
-        });
-        const statuses = Array.isArray(input.statuses) ? new Set(input.statuses.filter((value): value is string => typeof value === "string")) : null;
-        const matching = tasks.filter((task) =>
-          (!query || `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase().includes(query))
-          && (!statuses || statuses.size === 0 || statuses.has(task.status))
-        );
-        const readable = this.binding.museRuntime ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id)) : null;
-        const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
-          this.db,
-          this.binding.companyId,
-          channelActor,
-          matching.map((task) => task.channelId),
-        );
-        // IDs keep page order stable when task activity or status changes. Every
-        // page still applies current company, privacy, channel and Muse read authority.
-        const remaining = matching.filter(task =>
-          (!readable || readable.has(task.id))
-          && (!task.channelId || !inaccessibleIds.has(task.channelId))
-          && (!cursor || task.id > cursor)
-        ).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-        const page = remaining.slice(0, limit);
-        const hasMore = remaining.length > limit;
+        const service = issueService(this.db);
+        const requestedStatuses = Array.isArray(input.statuses)
+          ? [...new Set(input.statuses.filter((value): value is string => typeof value === "string"))]
+          : [];
+        // Ignore status strings that cannot be stored as PostgreSQL text.
+        const statuses = requestedStatuses.filter(value =>
+          !value.includes("\0") && Buffer.from(value).toString() === value);
+        if (requestedStatuses.length && !statuses.length) {
+          return { tasks: [], limit, returnedCount: 0, hasMore: false, nextCursor: null };
+        }
+        const batchLimit = Math.max(32, limit + 1);
+        const page: NativeSearchTask[] = [];
+        const checkedChannelIds = new Set<string>();
+        const channelPaths = new Map<string, string>();
+        const deniedChannelIds = new Set<string>();
+        let afterId = cursor;
+        // Count only readable rows. Advance the internal cursor across rejected
+        // candidates, but return the last visible row as the public cursor.
+        while (page.length <= limit) {
+          const rows: NativeSearchTask[] = await service.listNativeSearchBatch(this.binding.companyId, {
+            ...resolvedSearch, statuses, afterId, query, limit: batchLimit,
+          });
+          const matching = rows.filter(task =>
+            !query || `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase().includes(query));
+          const readable = this.binding.museRuntime
+            ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id))
+            : null;
+          const newChannelIds = matching.flatMap(({ channelId }) =>
+            channelId && !checkedChannelIds.has(channelId) ? [channelId] : []);
+          if (newChannelIds.length) {
+            const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
+              this.db, this.binding.companyId, channelActor, newChannelIds,
+            );
+            for (const id of newChannelIds) checkedChannelIds.add(id);
+            for (const [id, path] of accessiblePaths) channelPaths.set(id, path);
+            for (const id of inaccessibleIds) deniedChannelIds.add(id);
+          }
+          for (const task of matching) {
+            if (readable && !readable.has(task.id)) continue;
+            if (task.channelId && deniedChannelIds.has(task.channelId)) continue;
+            page.push(task);
+            if (page.length > limit) break;
+          }
+          if (rows.length < batchLimit) break;
+          afterId = rows[rows.length - 1]!.id;
+        }
+        const hasMore = page.length > limit;
+        if (hasMore) page.pop();
         const searchBlocksBudget = createSchemaBlocksResponseBudget();
         return {
-          tasks: page.map((task) => redactedTask(task, accessiblePaths, inaccessibleIds, searchBlocksBudget)),
+          tasks: page.map(task => redactedTask(task, channelPaths, undefined, searchBlocksBudget)),
           limit,
           returnedCount: page.length,
           hasMore,
@@ -1693,8 +1715,8 @@ export class PaperclipRunnerToolAuthority {
     let reservationId: string | undefined;
     let storageAttempted = false;
     return {
-      reserveResponseCapture: async () => {
-        const reservation = await this.#reserveApiResponseCapture();
+      reserveResponseCapture: async (wait) => {
+        const reservation = await this.#reserveApiResponseCapture(wait);
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
@@ -1745,11 +1767,18 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  async #reserveApiResponseCapture() {
-    const release = acquireRunnerApiResponseSlot(this.binding.companyId);
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+    const release = wait
+      ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal)
+      : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
     let cleanupFailing = false;
     try {
+      if (wait) {
+        wait.signal.throwIfAborted();
+        await wait.checkAuthority?.();
+        wait.signal.throwIfAborted();
+      }
       for (let attempt = 0; id === undefined; attempt++) {
         id = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
@@ -3821,8 +3850,11 @@ function redactedActor(actor: {
   };
 }
 
+type NativeSearchTask = Awaited<ReturnType<ReturnType<typeof issueService>["listNativeSearchBatch"]>>[number];
+type RedactedTaskInput = Pick<typeof issues.$inferSelect, keyof NativeSearchTask>;
+
 function redactedTask(
-  task: typeof issues.$inferSelect,
+  task: RedactedTaskInput,
   accessibleChannelPaths?: ReadonlyMap<string, string>,
   inaccessibleChannelIds?: ReadonlySet<string>,
   responseBudget?: SchemaBlocksResponseBudget,
