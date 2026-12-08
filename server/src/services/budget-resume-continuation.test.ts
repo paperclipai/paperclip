@@ -345,6 +345,15 @@ describe.skipIf(!support.supported)("resuming after a budget hard stop", () => {
     expect(await claimOf(task.run.id)).toBeUndefined();
   });
 
+  it("never claims a run an authorized agent stopped while budget enforcement also fenced it", async () => {
+    const scope = await seedScope("agent-and-budget");
+    const task = await seedTask(scope);
+    await db.update(heartbeatRuns).set({ resultJson: { ...(task.run.resultJson ?? {}),
+      cancelledByActorType: "agent", cancelledByAgentId: scope.agent.id } }).where(eq(heartbeatRuns.id, task.run.id));
+    await resume(scope);
+    expect(await claimOf(task.run.id)).toBeUndefined();
+  });
+
   it("never claims a run a person stopped", async () => {
     const scope = await seedScope("person-stop");
     const task = await seedTask(scope, { budgetStop: false });
