@@ -179,6 +179,7 @@ function renderItem(
       const attachedTurnItem = item.attachedTurn?.standaloneHeader
         ? {
             ...item.attachedTurn,
+            hasSavedReply: true,
             agentName: item.attachedTurn.agentName ?? item.authorName,
             agentIcon: item.attachedTurn.agentIcon ?? item.agentIcon,
             agent: item.attachedTurn.agent ?? item.agent,
