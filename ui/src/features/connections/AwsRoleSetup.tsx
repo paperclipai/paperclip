@@ -60,6 +60,11 @@ export interface AwsRoleSetupProps {
   error?: string | null;
   testing?: boolean;
   onBack: () => void;
+  /**
+   * Leaves this step for the Access key method. Offered when this instance cannot
+   * use an AWS role at all, because that method sits behind a closed disclosure.
+   */
+  onUseAccessKey?: () => void;
   /** Tests the connection with the role ARN the customer pasted back. */
   onTest: (roleArn: string) => void;
   /** Shown above the footer, such as who gets access to the connection. */
@@ -93,6 +98,7 @@ export function AwsRoleSetup({
   error = null,
   testing = false,
   onBack,
+  onUseAccessKey,
   onTest,
   beforeFooter,
   companyId,
@@ -159,8 +165,17 @@ export function AwsRoleSetup({
             {UNAVAILABLE_REASON[setup.reason]} Go back and click Connect to use the current address.
           </InlineBanner>
         ) : (
-          <InlineBanner tone="warning" title="Use an access key instead">
-            {UNAVAILABLE_REASON[setup.reason]} Go back and choose Access key.
+          <InlineBanner
+            tone="warning"
+            title="Use an access key instead"
+            actions={onUseAccessKey ? (
+              <Button size="sm" variant="outline" onClick={onUseAccessKey} disabled={testing}>Use an access key</Button>
+            ) : undefined}
+          >
+            {UNAVAILABLE_REASON[setup.reason]}{" "}
+            {onUseAccessKey
+              ? "Connect with an AWS access key instead."
+              : "Go back and choose Access key."}
           </InlineBanner>
         )
       ) : null}

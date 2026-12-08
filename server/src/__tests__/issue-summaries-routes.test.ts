@@ -6,7 +6,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "@paperclipai/db/schema/index";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, chatConversations, chatEndpoints, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issueRelations, issues, issueThreadInteractions, routineRuns, routines, toolApplications, toolConnections,
+  activityLog, agents, chatConversations, chatEndpoints, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueReadStates, issueRelations, issues, issueThreadInteractions, routineRuns, routines, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import { issueRoutes } from "../routes/issues.js";
@@ -341,6 +341,7 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       parentId: f.rows[1]!.id, view: "rows", includeRoutineExecutions: "true", includeReadState: "true",
     }).expect(200);
     expect(children.body.map((row: { id: string }) => row.id)).toEqual([issue.id]);
+    expect(children.body[0].reviewAttention?.state).toBe("none");
     const count = await request(app(f.actor)).get(url(f.companyId)).query({ ids: f.rows[1]!.id, navigation: "true" }).expect(200);
     expect(count.body[0].subtaskCount).toBe(children.body.length);
     expect((await issueServices.issueService(ctx.db).getById(issue.id))?.externalConversationState).toBe("waiting");
@@ -348,6 +349,10 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     const active = (await read()).body[0];
     expect(active.externalConversationState).toBe("active");
     expect(active.updatedAt).toBe(waiting.updatedAt);
+    const activeRows = await request(app(f.actor)).get(`/api/companies/${f.companyId}/issues`).query({
+      parentId: f.rows[1]!.id, view: "rows", includeRoutineExecutions: "true", includeReadState: "true",
+    }).expect(200);
+    expect(activeRows.body[0].reviewAttention?.state).toBe("stalled");
   });
 
   it("projects the covered-blocker state so every task view picks the same queued glyph (BUG-07)", async () => {
@@ -391,5 +396,259 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(JSON.stringify(res.body)).not.toContain("Secret blocker title");
     expect(JSON.stringify(res.body)).not.toContain(privateId);
     expect(res.body[0].blockerAttention).not.toHaveProperty("terminalBlocker");
+  });
+
+  it("matches mineParticipationIssueIds and unreadForUserCondition across exclusions, chat links, pending edges, and approval withdrawal receipts", async () => {
+    const f = await fixture();
+    const user = f.actor.userId!;
+    const day = (n: number) => new Date(`2026-01-${String(n).padStart(2, "0")}T00:00:00.000Z`);
+    const [agent] = await ctx.db.insert(agents).values({
+      companyId: f.companyId, name: "Helper", role: "engineer", adapterType: "process",
+    }).returning();
+    const [application] = await ctx.db.insert(toolApplications).values({
+      companyId: f.companyId, name: "Slack", type: "chat",
+    }).returning();
+    const connectionId = randomUUID();
+    await ctx.db.insert(toolConnections).values({
+      id: connectionId, companyId: f.companyId, applicationId: application!.id,
+      uid: connectionId, name: "Slack", transport: "chat_sdk", connectionPurpose: "channel",
+    });
+    const endpointId = randomUUID();
+    await ctx.db.insert(chatEndpoints).values({
+      id: endpointId, companyId: f.companyId, connectionId, provider: "slack",
+      publicId: endpointId, assignedAgentId: agent!.id, status: "active",
+    });
+
+    const parentId = f.rows[0]!.id;
+    const names = [
+      "direct-created",
+      "assigned",
+      "activity-qualifying",
+      "activity-cleanup-excluded",
+      "activity-repair-excluded",
+      "activity-routine-touch-excluded",
+      "direct-comment",
+      "chat-inbound-comment",
+      "derived-agent-comment",
+      "pending-active",
+      "pending-done",
+      "pending-read",
+      "withdrawn-approval",
+      "withdrawn-non-participant",
+      "approved-receipt",
+      "unreadable-private-child",
+    ] as const;
+
+    const rows = await ctx.db.insert(issues).values(names.map((title) => {
+      const id = randomUUID();
+      const isPrivate = title === "unreadable-private-child";
+      return {
+        id,
+        companyId: f.companyId,
+        parentId,
+        title,
+        status: title === "pending-done" ? "done" : "todo",
+        visibility: isPrivate ? "private" : "open",
+        privacyRootIssueId: isPrivate ? id : null,
+        createdByUserId: ["direct-created", "pending-read", "withdrawn-approval", "approved-receipt"].includes(title) ? user : "other",
+        responsibleUserId: isPrivate ? "other" : user,
+        assigneeUserId: title === "assigned" ? user : null,
+        createdAt: day(1),
+        updatedAt: day(1),
+      };
+    })).returning();
+    const byName = new Map(rows.map((row) => [row.title, row]));
+    const id = (name: (typeof names)[number]) => byName.get(name)!.id;
+
+    // External comments after creation on comment-driven cases so unread reflects participation.
+    const externalCommentTargets: Array<(typeof names)[number]> = [
+      "direct-created", "assigned", "activity-qualifying", "activity-cleanup-excluded",
+      "activity-repair-excluded", "activity-routine-touch-excluded", "direct-comment",
+      "chat-inbound-comment", "derived-agent-comment", "unreadable-private-child",
+    ];
+    await ctx.db.insert(issueComments).values(externalCommentTargets.map((name) => ({
+      companyId: f.companyId, issueId: id(name), authorUserId: "other", body: "External update", createdAt: day(3),
+    })));
+
+    // Viewer comments: one direct, one linked to an inbound chat message, one derived-agent attributed.
+    const [directComment, chatComment] = await ctx.db.insert(issueComments).values([
+      { companyId: f.companyId, issueId: id("direct-comment"), authorUserId: user, body: "Direct human", createdAt: day(2) },
+      { companyId: f.companyId, issueId: id("chat-inbound-comment"), authorUserId: user, body: "Inbound Slack", createdAt: day(2) },
+      { companyId: f.companyId, issueId: id("derived-agent-comment"), authorUserId: user, derivedAuthorAgentId: agent!.id, body: "Derived agent", createdAt: day(2) },
+    ]).returning();
+    expect(directComment).toBeDefined();
+    const [conversation] = await ctx.db.insert(chatConversations).values({
+      companyId: f.companyId, endpointId, issueId: id("chat-inbound-comment"),
+      externalConversationId: "chan-1", externalThreadId: id("chat-inbound-comment"), externalLabel: "#eng", state: "active",
+    }).returning();
+    await ctx.db.insert(chatMessageLinks).values({
+      companyId: f.companyId, endpointId, conversationId: conversation!.id,
+      commentId: chatComment!.id, providerMessageId: "msg-1", direction: "inbound",
+    });
+
+    await ctx.db.insert(activityLog).values([
+      { companyId: f.companyId, entityType: "issue", entityId: id("activity-qualifying"), actorType: "user", actorId: user, action: "issue.updated", createdAt: day(2) },
+      {
+        companyId: f.companyId, entityType: "issue", entityId: id("activity-cleanup-excluded"), actorType: "user", actorId: user,
+        action: "issue.recovery_action_resolved", details: { source: "source_revalidation", trigger: "read_projection" }, createdAt: day(2),
+      },
+      {
+        companyId: f.companyId, entityType: "issue", entityId: id("activity-repair-excluded"), actorType: "user", actorId: user,
+        action: "issue.updated", details: { source: "needs_you_responsibility_repair" }, createdAt: day(2),
+      },
+      {
+        companyId: f.companyId, entityType: "issue", entityId: id("activity-routine-touch-excluded"), actorType: "user", actorId: user,
+        action: "issue.inbox_touched", details: { source: "manual_routine_run" }, createdAt: day(2),
+      },
+      // Approval-entity withdrawal receipt (entityId is approval id, not issue id).
+      {
+        companyId: f.companyId, entityType: "approval", entityId: randomUUID(), actorType: "user", actorId: "other",
+        action: "approval.cancelled", createdAt: day(4),
+        details: { handledForUserId: user, receipt: { outcome: "withdrawn", issueId: id("withdrawn-approval") } },
+      },
+      {
+        companyId: f.companyId, entityType: "issue", entityId: id("withdrawn-non-participant"), actorType: "user", actorId: "other",
+        action: "issue.thread_interaction_withdrawn", createdAt: day(4),
+        details: { handledForUserId: user, receipt: { outcome: "withdrawn", issueId: id("withdrawn-non-participant") } },
+      },
+      {
+        companyId: f.companyId, entityType: "issue", entityId: id("approved-receipt"), actorType: "user", actorId: "other",
+        action: "attention.closed", createdAt: day(4),
+        details: { handledForUserId: user, receipt: { outcome: "approved", issueId: id("approved-receipt") } },
+      },
+    ]);
+
+    await ctx.db.insert(issueThreadInteractions).values(["pending-active", "pending-done", "pending-read"].map((name) => ({
+      companyId: f.companyId, issueId: id(name as (typeof names)[number]), kind: "request_confirmation", status: "pending",
+      addresseeUserId: user, createdByUserId: "other", effectiveResolverPolicy: "anyone" as const,
+      payload: { version: 1 as const, prompt: "Confirm" }, createdAt: day(3),
+    })));
+
+    await ctx.db.insert(issueReadStates).values([
+      { companyId: f.companyId, issueId: id("pending-read"), userId: user, lastReadAt: day(4) },
+      { companyId: f.companyId, issueId: id("withdrawn-approval"), userId: user, lastReadAt: day(2) },
+      { companyId: f.companyId, issueId: id("approved-receipt"), userId: user, lastReadAt: day(2) },
+    ]);
+
+    const readableChildren = rows.filter((row) => row.title !== "unreadable-private-child");
+    const participationSubquery = issueServices.mineParticipationIssueIds(ctx.db, f.companyId, user);
+    const participantOracle = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, f.companyId),
+        inArray(issues.id, readableChildren.map((row) => row.id)),
+        inArray(issues.id, ctx.db.select({ id: participationSubquery.id }).from(participationSubquery)),
+      ));
+    const expectedParticipants = new Set(participantOracle.map((row) => row.id));
+
+    const unreadOracle = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, f.companyId),
+        inArray(issues.id, readableChildren.map((row) => row.id)),
+        issueServices.unreadForUserCondition(f.companyId, user),
+      ));
+    const expectedUnread = new Set(unreadOracle.map((row) => row.id));
+
+    expect(readableChildren.filter((row) => expectedParticipants.has(row.id)).map((row) => row.title).sort()).toEqual([
+      "activity-qualifying", "approved-receipt", "assigned", "direct-comment",
+      "direct-created", "pending-active", "pending-read", "withdrawn-approval",
+    ]);
+    expect(readableChildren.filter((row) => expectedUnread.has(row.id)).map((row) => row.title).sort()).toEqual([
+      "activity-qualifying", "assigned", "direct-comment", "direct-created", "pending-active", "withdrawn-approval",
+    ]);
+
+    const res = await request(app(f.actor)).get(url(f.companyId)).query({
+      ids: [parentId, ...rows.map((row) => row.id)].join(","),
+      navigation: "true",
+    }).expect(200);
+
+    // Unreadable private child must be omitted from both results and parent subtask counts.
+    expect(res.body.map((row: { id: string }) => row.id)).not.toContain(id("unreadable-private-child"));
+    expect(res.body[0]).toMatchObject({
+      id: parentId,
+      subtaskCount: readableChildren.length,
+      unreadSubtaskCount: expectedUnread.size,
+    });
+    for (const row of res.body.slice(1) as Array<{ id: string; title: string; isParticipantForMe: boolean; isUnreadForMe: boolean }>) {
+      expect(row.isParticipantForMe, `participant:${row.title}`).toBe(expectedParticipants.has(row.id));
+      expect(row.isUnreadForMe, `unread:${row.title}`).toBe(expectedUnread.has(row.id));
+    }
+  });
+
+  it("reuses visible IDs and lightweight read-authz queries when resolving blocked-task sample identifiers", async () => {
+    const f = await fixture();
+    const [blockedByVisible, visibleBlocker, blockedByUnrequested, unrequestedBlocker, blockedByPrivate] = await ctx.db
+      .insert(issues)
+      .values([
+        { companyId: f.companyId, title: "Blocked by visible", status: "blocked" },
+        { companyId: f.companyId, title: "Visible blocker", identifier: "VIS-1", status: "todo" },
+        { companyId: f.companyId, title: "Blocked by unrequested", status: "blocked" },
+        { companyId: f.companyId, title: "Unrequested blocker", identifier: "UNR-2", status: "todo" },
+        { companyId: f.companyId, title: "Blocked by private", status: "blocked" },
+      ])
+      .returning();
+    const privateBlockerId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: privateBlockerId, companyId: f.companyId, title: "Private blocker", identifier: "SEC-3",
+      status: "todo", visibility: "private", privacyRootIssueId: privateBlockerId,
+      createdByUserId: "someone-else", responsibleUserId: "someone-else",
+    });
+    await ctx.db.insert(issueRelations).values([
+      { companyId: f.companyId, issueId: visibleBlocker!.id, relatedIssueId: blockedByVisible!.id, type: "blocks" },
+      { companyId: f.companyId, issueId: unrequestedBlocker!.id, relatedIssueId: blockedByUnrequested!.id, type: "blocks" },
+      { companyId: f.companyId, issueId: privateBlockerId, relatedIssueId: blockedByPrivate!.id, type: "blocks" },
+    ]);
+
+    const queries: string[] = [];
+    const observedDb = drizzle(ctx.db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof ctx.db;
+    const observedApp = express();
+    observedApp.use(express.json());
+    observedApp.use((req, _res, next) => { req.actor = f.actor as Express.Request["actor"]; next(); });
+    observedApp.use("/api", issueRoutes(observedDb, {} as never));
+    observedApp.use(errorHandler);
+
+    // 1. Sampled blocker already in visible IDs: no second summary or display-status query.
+    queries.length = 0;
+    const onlyVisibleRes = await request(observedApp)
+      .get(url(f.companyId))
+      .query({ ids: `${blockedByVisible!.id},${visibleBlocker!.id}` })
+      .expect(200);
+    expect(onlyVisibleRes.body[0].blockerAttention).toMatchObject({ sampleBlockerIdentifier: "VIS-1" });
+    expect(onlyVisibleRes.body[0]).not.toHaveProperty("executionRunId");
+    expect(queries.filter((q) => q.includes("chat_conversations"))).toHaveLength(1);
+    // Blocked summary rows already carry node fields, so blocker attention does not re-query issues for blocked roots.
+    expect(
+      queries.filter((q) => q.startsWith('select "id", "company_id", "parent_id", "identifier", "title", "status", "execution_run_id"')),
+    ).toHaveLength(0);
+    const plainTiming = onlyVisibleRes.headers["server-timing"] ?? "";
+    expect(plainTiming).toMatch(/paperclip_summaries;dur=\d+\.\d/);
+    expect(plainTiming).toMatch(/summaries_access;dur=\d+\.\d/);
+    expect(plainTiming).toMatch(/summaries_summaries;dur=\d+\.\d/);
+    expect(plainTiming).toMatch(/summaries_blocker_attention;dur=\d+\.\d/);
+
+    const navTimingRes = await request(observedApp)
+      .get(url(f.companyId))
+      .query({ ids: `${blockedByVisible!.id},${visibleBlocker!.id}`, navigation: "true" })
+      .expect(200);
+    expect(navTimingRes.headers["server-timing"] ?? "").toMatch(/summaries_navigation;dur=\d+\.\d/);
+
+    // 2. Mix of visible, unrequested-readable, and private blockers: still only ONE display-status summary query.
+    queries.length = 0;
+    const mixedRes = await request(observedApp)
+      .get(url(f.companyId))
+      .query({ ids: `${blockedByVisible!.id},${visibleBlocker!.id},${blockedByUnrequested!.id},${blockedByPrivate!.id}` })
+      .expect(200);
+    const byId = new Map<string, { blockerAttention?: { sampleBlockerIdentifier: string | null } }>(
+      mixedRes.body.map((row: { id: string }) => [row.id, row]),
+    );
+    expect(byId.get(blockedByVisible!.id)?.blockerAttention?.sampleBlockerIdentifier).toBe("VIS-1");
+    expect(byId.get(blockedByUnrequested!.id)?.blockerAttention?.sampleBlockerIdentifier).toBe("UNR-2");
+    expect(byId.get(blockedByPrivate!.id)?.blockerAttention?.sampleBlockerIdentifier).toBeNull();
+    expect(JSON.stringify(mixedRes.body)).not.toContain("SEC-3");
+    // Only the initial listIssueSummaries query computes displayStatus/externalConversationState.
+    expect(queries.filter((q) => q.includes("chat_conversations"))).toHaveLength(1);
   });
 });

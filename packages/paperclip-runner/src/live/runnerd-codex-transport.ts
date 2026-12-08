@@ -69,7 +69,7 @@ import type {
 } from "../contracts/durable-recovery.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
+import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
@@ -111,7 +111,7 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
-import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY } from "../drivers/codex/codex-driver-values.js";
+import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
 import { crashPoint } from "../crash-point.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
@@ -902,6 +902,22 @@ function providerTurnIsActiveFromCommittedEvents(
     }
   }
   return active;
+}
+
+function runnerHoldsRunTerminal(
+  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
+  runId: string,
+): boolean {
+  let held = false;
+  for (const event of events) {
+    if (event.envelope.runId !== runId) continue;
+    if (event.eventType === "turn.completed") {
+      held = record(record(event.envelope.payload).payload).awaitingProviderTurn === true;
+    } else if (["run.terminal", "turn.started", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) {
+      held = false;
+    }
+  }
+  return held;
 }
 
 function turnStartResponseReady(input: {
@@ -2432,12 +2448,26 @@ export function rehydrateRunnerdThreadTokenUsage(
   return Object.keys(total).length === 0 ? null : { total };
 }
 
+function stripRunnerFallbackMarker(result: Record<string, unknown>): {
+  isRunnerFallback: boolean;
+  canonicalResult: Record<string, unknown>;
+} {
+  const isRunnerFallback = result.runnerFallback === true;
+  const canonicalResult = isRunnerFallback
+    ? Object.fromEntries(
+        Object.entries(result).filter(([key]) => key !== "runnerFallback"),
+      )
+    : result;
+  return { isRunnerFallback, canonicalResult };
+}
+
 export function rehydrateRunnerdResultNotification(
   result: Record<string, unknown>,
   openedThreadId: string,
   activeTurnId: string,
   itemId: string,
 ): Record<string, unknown> {
+  const { isRunnerFallback, canonicalResult } = stripRunnerFallbackMarker(result);
   return {
     threadId: openedThreadId,
     // The durable controller turn belongs to the runner envelope, while a
@@ -2445,7 +2475,8 @@ export function rehydrateRunnerdResultNotification(
     // is observed during the latter and must be bound to that active turn.
     turnId: activeTurnId,
     itemId,
-    result,
+    result: canonicalResult,
+    ...(isRunnerFallback ? { [RUNNERD_SYNTHESIZED_FALLBACK]: true } : {}),
   };
 }
 
@@ -4675,7 +4706,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             // runner's authoritative result with the exact retained turn,
             // rather than launching work again just to obtain a disposition.
             const id = `runner-result-${event.sourceSeq}`;
-            semanticResultItem = { turnId: observedTurn, item: { id, type: "agentMessage", text: JSON.stringify(payload) } };
+            const { isRunnerFallback, canonicalResult } = stripRunnerFallbackMarker(payload);
+            semanticResultItem = {
+              turnId: observedTurn,
+              item: {
+                id,
+                type: "agentMessage",
+                text: JSON.stringify(canonicalResult),
+                ...(isRunnerFallback ? { [RUNNERD_SYNTHESIZED_FALLBACK]: true } : {}),
+              },
+            };
           }
           if (event.eventType !== "item.completed" || observedTurn !== params.turnId) continue;
           const item = record(rehydrateRunnerdItemNotification(payload, this.#threadId, observedTurn).item);
@@ -5565,9 +5605,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       && this.options.acpxAgent === "pi"
       && state !== "unreadable"
       && (state === null || (state.activeProviderTurnId === null && state.providerSettled));
+    const releaseRunTerminal = activeProviderTurnId === null && core !== null
+      && runnerHoldsRunTerminal(core.store.state.committedEvents, core.store.state.identity.runId);
     if (
       state === "unreadable" ||
-      (activeProviderTurnId === null && !stopIdlePi && this.options.recoveryPurpose !== "stop_cleanup") ||
+      (activeProviderTurnId === null && !stopIdlePi && !releaseRunTerminal && this.options.recoveryPurpose !== "stop_cleanup") ||
       core === null
     ) {
       return false;
@@ -5586,7 +5628,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       );
       if (command?.status === "completed") {
         this.#diagnostic(
-          activeProviderTurnId === null
+          releaseRunTerminal
+            ? "ended the provider turn wait before runner suspension"
+            : activeProviderTurnId === null
             ? "stopped idle Pi provider before runner suspension"
             : `stopped active provider turn ${activeProviderTurnId} before runner suspension`,
         );
@@ -5886,11 +5930,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       runnerLifecycle: string | null;
       runnerIdentityMatches: boolean | null;
     } | null = null;
+    // A controller-side transport failure before startup finishes (for example
+    // command_journal_full while recovering held semantic tool inputs right
+    // after attach) leaves an authenticated Runner alive in lifecycle "ready".
+    // Suspend it cleanly when its connection is still open so the next recovery
+    // attempt sees a settled suspended state instead of a SIGKILLed "ready"
+    // Runner that fails process verification.
+    const preStartupConnectedFailure =
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
+      this.#core !== null &&
+      this.#core.activeRunnerConnectionCount() > 0;
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
       (adoptedRunner === undefined || this.#adoptedRunnerAuthenticated) &&
-      (this.#failure === null || this.#startupComplete)
+      (this.#failure === null || this.#startupComplete || preStartupConnectedFailure)
     ) {
       // A terminal provider frame can become visible one control loop before
       // its durable provider suffix is ACKed. Drain it before suspension so a
@@ -5900,13 +5956,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? Math.min(preparationDeadline, Date.now() + RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS) : preparationDeadline;
       if (!(await this.#runnerExitObservedWithin(exitProbeDeadline, "exitProbe"))) {
         const stopStartedAt = Date.now();
+        const stopProvider = async () => {
+          try {
+            return await this.#stopProviderBeforeSuspend(preparationDeadline);
+          } catch (error) {
+            if (!preStartupConnectedFailure) throw error;
+            return false;
+          }
+        };
         if (this.options.recoveryPurpose === "stop_cleanup") {
-          cleanupProviderStopConfirmed = await this.#stopProviderBeforeSuspend(preparationDeadline);
+          cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
         // before turn.stop can retire that tool-call identity. This shares the
         // close preparation deadline; a stuck callback never stalls cleanup.
         while (
+          !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
           Date.now() < preparationDeadline
         ) {
@@ -5920,20 +5985,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // slow-but-idle runner is not held to a tighter deadline than a
         // runner that just stopped a turn.
         if (this.options.recoveryPurpose !== "stop_cleanup") {
-          await this.#stopProviderBeforeSuspend(preparationDeadline);
+          await stopProvider();
         }
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
-        providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
-          Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
-          cleanupProviderStopConfirmed,
-        );
+        if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
+          providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
+            Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
+            cleanupProviderStopConfirmed,
+          );
+        }
         timings.drainMs = Date.now() - drainStartedAt;
       }
       // Local durable roots are reused too. Process exit alone cannot prove
       // their authority is safe to rotate; require the same exact suspension
       // barrier even when there is no remote checkpoint callback.
-      suspensionRequired = true;
+      suspensionRequired = !preStartupConnectedFailure;
       // A runnerd lost while the session was open can never answer. A queued
       // suspend would stay pending in the saved control-plane state and reach
       // the next runnerd on this root as a stale terminal command.
@@ -5977,6 +6044,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           proofSettleMs: this.options.closeProofSettleMs ?? RUNNER_SUSPENSION_PROOF_SETTLE_MS,
           onProofRefutation: (observed) => { suspensionProofRefutation = observed; },
         });
+      } catch (error) {
+        if (!preStartupConnectedFailure) throw error;
+        this.#diagnostic(`runner suspension failed after pre-startup transport failure: ${String(error)}`);
       } finally {
         stopObservingExit();
         timings.suspendMs = Date.now() - suspendStartedAt;
@@ -6011,6 +6081,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       try {
         if (runnerRetained) {
           this.#evidence.runnerExited = false;
+        } else if (preStartupConnectedFailure && !runnerSuspended) {
+          // Suspension could not complete after a pre-startup transport failure;
+          // let releaseRunnerProcessOwnership retire the route and force-stop it.
         } else if (this.#handle) {
           const result = await waitForProcess(
             this.#handle,
@@ -6653,7 +6726,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    this.#carriedCommandCount = core.store.state.commands.length;
+    this.#carriedCommandCount = Math.max(
+      core.store.state.compactedThroughControllerSeq ?? 0,
+      core.store.state.commands.at(-1)?.controllerSeq ?? 0,
+    );
     // Externally launched runners own their state directory (for example in a
     // Daytona sandbox). Do not create an empty controller-side placeholder:
     // prior-run authority checks must be able to distinguish absent remote
@@ -7239,7 +7315,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before reattaching the live runner`);
       }
     }
-    this.#carriedCommandCount = core.store.state.commands.length;
+    this.#carriedCommandCount = Math.max(
+      core.store.state.compactedThroughControllerSeq ?? 0,
+      core.store.state.commands.at(-1)?.controllerSeq ?? 0,
+    );
     // Reusing resources still requires current environment authorization. The
     // optional hook avoids re-preparation after controller storage is lost.
     // Existing consumers retain the preparation callback's authorization path.
@@ -9978,6 +10057,7 @@ export const runnerdRecoveryInternals = Object.freeze({
   RunnerSuspensionProofRefutedError,
   providerDrainStateFromSnapshot,
   providerTurnIsActiveFromCommittedEvents,
+  runnerHoldsRunTerminal,
   recoveredRunAttachment,
   cutOffRunAttachmentPayload,
   releaseRunnerProcessOwnership,

@@ -58,6 +58,7 @@ type ScopeRecord = {
 
 type PolicyRow = typeof budgetPolicies.$inferSelect;
 type IncidentRow = typeof budgetIncidents.$inferSelect;
+const overviewExposureBatchSize = 16;
 
 export type BudgetEnforcementScope = {
   companyId: string;
@@ -489,9 +490,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .orderBy(desc(budgetPolicies.updatedAt));
   }
 
-  async function buildPolicySummary(policy: PolicyRow): Promise<BudgetPolicySummary> {
+  async function buildPolicySummary(policy: PolicyRow, precomputedSpend?: ObservedSpend): Promise<BudgetPolicySummary> {
     const scope = await resolveSummaryScopeRecord(db, policy.companyId, policy.scopeType as BudgetScopeType, policy.scopeId);
-    const observed = await computeObservedSpend(db, policy, now);
+    const observed = precomputedSpend ?? await computeObservedSpend(db, policy, now);
     const { total: observedAmount, totalExact: observedAmountExact, unpricedEventCount, pendingRunCount } = observed;
     const { windowStart: start, windowEnd: end } = observed;
     const amount = policy.isActive ? policy.amount : 0;
@@ -996,7 +997,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     overview: async (companyId: string): Promise<BudgetOverview> => {
       const rows = await listPolicyRows(companyId);
-      const policies = await mapBudgetReads(rows, buildPolicySummary);
+      const spend = await computeObservedSpends(db, rows, now, overviewExposureBatchSize);
+      const summaries = rows.map((policy, index) => ({ policy, spend: spend[index] }));
+      const policies = await mapBudgetReads(summaries, ({ policy, spend }) => buildPolicySummary(policy, spend));
       const activeIncidents = await listOpenIncidents(companyId);
       return {
         companyId,

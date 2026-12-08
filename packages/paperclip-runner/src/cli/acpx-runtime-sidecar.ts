@@ -217,6 +217,7 @@ let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
+const abortedTools = new Map<string, string>();
 const normalizingTools = new Set<string>();
 const inputs = new Map<string, PendingInput>();
 const permissions = new Map<string, PendingPermission>();
@@ -615,11 +616,19 @@ async function dispatch(
     const callId = boundedIdentity(request.params.callId, "callId");
     const expectedTurnId = boundedIdentity(request.params.turnId, "turnId");
     const pending = tools.get(callId);
-    if (
-      !pending ||
-      pending.turnId !== expectedTurnId ||
-      turnId !== expectedTurnId
-    ) {
+    if (!pending) {
+      if (
+        turnId === expectedTurnId &&
+        abortedTools.get(callId) === expectedTurnId
+      ) {
+        abortedTools.delete(callId);
+        return { resolved: true };
+      }
+      throw Object.assign(new Error("tool call is stale or unknown"), {
+        code: "ACPX_TOOL_CALL_STALE",
+      });
+    }
+    if (pending.turnId !== expectedTurnId || turnId !== expectedTurnId) {
       throw Object.assign(new Error("tool call is stale or unknown"), {
         code: "ACPX_TOOL_CALL_STALE",
       });
@@ -1053,7 +1062,8 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       ? providerCallId
       : boundedIdentity(`${callIdNamespace}:${providerCallId}`, "callId");
   }
-  if (tools.has(callId) || normalizingTools.has(callId)) throw new Error("ACPX tool call is duplicated");
+  if (tools.has(callId) || normalizingTools.has(callId) || abortedTools.has(callId))
+    throw new Error("ACPX tool call is duplicated");
   const operationId = boundedIdentity(call.tool, "operationId");
   if (tools.size + normalizingTools.size >= MAX_PENDING_TOOLS) {
     throw new Error("ACPX pending tool limit reached");
@@ -1153,6 +1163,13 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       const pending = tools.get(callId);
       if (!pending || !tools.delete(callId)) return;
       pending.cleanup();
+      if (turnId === activeTurnId) {
+        if (abortedTools.size >= MAX_PENDING_TOOLS) {
+          const oldest = abortedTools.keys().next().value;
+          if (oldest !== undefined) abortedTools.delete(oldest);
+        }
+        abortedTools.set(callId, activeTurnId);
+      }
       reject(new Error("ACPX tool call was cancelled"));
     };
     call.signal.addEventListener("abort", abort, { once: true });
@@ -1314,6 +1331,9 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     if (pending.turnId !== terminalTurnId || !tools.delete(callId)) continue;
     pending.cleanup();
     pending.reject(new Error(message));
+  }
+  for (const [callId, abortedTurnId] of abortedTools) {
+    if (abortedTurnId === terminalTurnId) abortedTools.delete(callId);
   }
   for (const [requestId, pending] of inputs) {
     if (pending.turnId !== terminalTurnId || !inputs.delete(requestId))
