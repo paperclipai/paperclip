@@ -109,7 +109,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
   const label = `Open ${name}`;
   const safeHref = safeNavigableUrl(href);
   const control = to ? (
-    <Link to={to} aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
+    <Link to={to} disableIssueQuicklook aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
       {content}
     </Link>
   ) : safeHref ? (
