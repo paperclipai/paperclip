@@ -79,20 +79,25 @@ export function AppNotConnected() {
   const connectionsView = useQueryView(connectionsQuery);
   const grantsView = useQueryView(grantsQuery);
 
-  const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
-  const logoEntry = (appSourceSlug
-    ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
-    : undefined) ?? gallery.find(
-      (entry) => appDefinitionName(entry).toLowerCase() === application?.name.toLowerCase(),
-    );
+  const logoEntry = useMemo(() => {
+    const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
+    const name = application?.name.toLowerCase();
+    return (appSourceSlug
+      ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
+      : undefined) ?? gallery.find((entry) => appDefinitionName(entry).toLowerCase() === name);
+  }, [appSourceSlug, application?.name, galleryQuery.data]);
   const pluginName = logoEntry ? appDefinitionName(logoEntry) : application?.name;
-  const pluginKey = logoEntry ? `gallery:${appDefinitionSlug(logoEntry)}` : `application:${applicationId}`;
+  const pluginKey = logoEntry
+    ? `gallery:${appDefinitionSlug(logoEntry)}`
+    : application?.status === "archived" ? null : `application:${applicationId}`;
   useEffect(() => {
     if (!activeTab || !pluginName) return;
+    const tabLabel = appTabLabel(activeTab);
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
-      { label: pluginName, href: `/apps/plugin/${encodeURIComponent(pluginKey)}` },
-      { label: appTabLabel(activeTab) },
+      ...(pluginKey
+        ? [{ label: pluginName, href: `/apps/plugin/${encodeURIComponent(pluginKey)}` }, { label: tabLabel }]
+        : [{ label: `${pluginName} ${tabLabel}` }]),
     ]);
     return () => setBreadcrumbs([]);
   }, [setBreadcrumbs, pluginName, pluginKey, activeTab]);
