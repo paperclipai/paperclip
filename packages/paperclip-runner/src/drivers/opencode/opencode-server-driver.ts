@@ -292,6 +292,17 @@ const CAPABILITIES: NativeSessionCapabilities = {
   unsupported: ["steering", "goals", "threadLineage"],
 };
 
+export function openCodePermissionPrompt(title: string, permission: Record<string, unknown>): string {
+  const command = text(record(permission.metadata).command);
+  const patterns = Array.isArray(permission.patterns)
+    ? permission.patterns.filter((pattern): pattern is string => typeof pattern === "string" && pattern.length > 0)
+    : [];
+  const subject = command || patterns.join(", ");
+  return subject
+    ? `OpenCode requests permission for ${title}: ${subject}`
+    : `OpenCode requests permission for ${title}.`;
+}
+
 export class OpenCodeServerDriver implements HarnessDriver {
   readonly #options: OpenCodeServerDriverOptions;
 
@@ -1658,7 +1669,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       turnId,
       itemId: requestId,
       status: "pending",
-      prompt: `OpenCode requests permission for ${title}.`.slice(0, 4000),
+      prompt: openCodePermissionPrompt(title, permission).slice(0, 4000),
       details: bounded(permission),
       origin: { adapter: "opencode-server", provider: "opencode", method },
     };

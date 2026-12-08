@@ -43,6 +43,7 @@ import {
   openCodeServerDriverInternals,
   openCodeSessionNewestTurnPage,
   resolvePinnedOpenCodeCommand,
+  openCodePermissionPrompt,
 } from "./opencode-server-driver.js";
 import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
 
@@ -4531,5 +4532,15 @@ describe("OpenCodeServerDriver", () => {
     }).then(() => "provider unexpectedly started", (cause: unknown) => String(cause));
     expect(error).toContain("Gateway rejected [REDACTED]");
     expect(error).not.toContain(key);
+  });
+});
+
+describe("OpenCode permission prompt", () => {
+  it("names the requested command so the approver sees what will run", () => {
+    expect(openCodePermissionPrompt("bash", { metadata: { command: "psql --version" }, patterns: ["psql --version"] }))
+      .toBe("OpenCode requests permission for bash: psql --version");
+    expect(openCodePermissionPrompt("edit", { patterns: ["src/a.ts", "src/b.ts"] }))
+      .toBe("OpenCode requests permission for edit: src/a.ts, src/b.ts");
+    expect(openCodePermissionPrompt("webfetch", {})).toBe("OpenCode requests permission for webfetch.");
   });
 });
