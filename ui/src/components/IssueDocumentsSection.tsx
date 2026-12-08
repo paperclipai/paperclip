@@ -1406,7 +1406,10 @@ function AccountIssueDocumentsSection({
               />
 
               {editingInPanel && (
-                <Button type="button" size="sm" variant="outline" onClick={locatePanelEditor}>Locate editor</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => {
+                  setFoldedDocumentKeys((current) => current.filter((entry) => entry !== doc.key));
+                  locatePanelEditor?.();
+                }}>Locate editor</Button>
               )}
               {!isFolded ? (
                 <div
@@ -1701,6 +1704,9 @@ function AccountIssueDocumentsSection({
         setPanelEditingDocumentId(candidate.id);
         return true;
       }
+      // A list request started before this read could finish later with an older body.
+      // Cancel it first so the opened document stays the cached row.
+      void queryClient.cancelQueries({ queryKey: documentSubject.documentsQueryKey, exact: true });
       syncDocumentCaches(candidate);
       beginEdit(candidate.key, candidate);
       return true;

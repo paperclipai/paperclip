@@ -269,6 +269,94 @@ it("projects one document editor without replacing its draft", async () => {
   }
 });
 
+it("keeps the opened document when an older list request finishes later", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const report = createIssueDocument({ key: "report", title: "Report", body: "Original report" });
+  const fresh = { ...report, body: "Fresh report", latestRevisionId: "revision-5", latestRevisionNumber: 5 };
+  api.listDocuments.mockReset().mockResolvedValue([report]);
+  api.upsertDocument.mockReset().mockResolvedValue(fresh);
+  const container = document.body.appendChild(document.createElement("div"));
+  const other = document.body.appendChild(document.createElement("button"));
+  const root = createRoot(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let surfaces!: IssueDocumentEditorSurfaces;
+  const render = (key?: string) => act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <IssueDocumentsSection issue={createIssue()} canDeleteDocuments={false} generalDocumentsOnly renderSurfaces={(next) => {
+        surfaces = next;
+        return key ? next.document(key) : next.list();
+      }} />
+    </QueryClientProvider>,
+  ));
+  try {
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("#document-report")).not.toBeNull());
+    let finishOlderList!: (documents: IssueDocument[]) => void;
+    api.listDocuments.mockImplementationOnce(() => new Promise<IssueDocument[]>((resolve) => { finishOlderList = resolve; }));
+    await act(async () => { void client.refetchQueries({ queryKey: queryKeys.issues.documents("issue-1") }); });
+    expect(api.listDocuments).toHaveBeenCalledTimes(2);
+    await act(async () => { expect(surfaces.beginPanelEdit(fresh)).toBe(true); });
+    await act(async () => { finishOlderList([report]); });
+    await render("report");
+    const editor = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')!;
+    expect(editor.value).toBe("Fresh report");
+    expect(client.getQueryData<IssueDocument[]>(queryKeys.issues.documents("issue-1"))?.[0]?.body).toBe("Fresh report");
+    await act(async () => {
+      editor.focus();
+      other.focus();
+    });
+    expect(api.upsertDocument).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+    other.remove();
+    window.localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("unfolds a folded document when its editor is located", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const report = createIssueDocument({ key: "report", title: "Report", body: "Original report" });
+  api.listDocuments.mockReset().mockResolvedValue([report]);
+  api.upsertDocument.mockReset().mockResolvedValue(report);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const locate = vi.fn();
+  let surfaces!: IssueDocumentEditorSurfaces;
+  const render = (key?: string) => act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <IssueDocumentsSection issue={createIssue()} canDeleteDocuments={false} generalDocumentsOnly renderSurfaces={(next) => {
+        surfaces = next;
+        return key ? next.document(key) : next.list(locate);
+      }} />
+    </QueryClientProvider>,
+  ));
+  const button = (label: string) => [...container.querySelectorAll("button")]
+    .find(item => item.textContent?.trim() === label || item.getAttribute("aria-label") === label);
+  try {
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("#document-report")).not.toBeNull());
+    await act(async () => { expect(surfaces.beginPanelEdit(report)).toBe(true); });
+    await render();
+    await act(async () => button("Collapse report document")!.click());
+    expect(button("Expand report document")).toBeDefined();
+    await act(async () => button("Locate editor")!.click());
+    expect(locate).toHaveBeenCalledOnce();
+    await render("report");
+    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe("Original report");
+    expect(api.upsertDocument).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+    window.localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("focuses a located editor when its editable element is ready and stops on leaving the tab", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.body.appendChild(document.createElement("div"));
