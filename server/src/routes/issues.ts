@@ -13644,6 +13644,14 @@ export function issueRoutes(
         res.status(403).json({ error: "Only a board user can request a plugin availability email" });
         return;
       }
+      if (pluginAvailabilityNotification) {
+        const [account] = await db.select({ email: authUsers.email }).from(authUsers)
+          .where(and(eq(authUsers.id, req.actor.userId ?? ""), eq(authUsers.emailVerified, true))).limit(1);
+        if (!account || account.email.toLowerCase() !== pluginAvailabilityNotification.email.toLowerCase()) {
+          res.status(403).json({ error: "Use your verified Paperclip account email for notifications" });
+          return;
+        }
+      }
       if (rawChannel != null && rawCreateBody.scope === "chat") {
         throw unprocessable("Conversation issues cannot belong to a channel");
       }
@@ -13963,8 +13971,17 @@ export function issueRoutes(
         return db.transaction(async tx => {
         const created = await svc.create(companyId, data, tx);
         if (!deduplicationReason && pluginAvailabilityNotification) {
-          await notifyPluginAvailability(tx);
-          await tx.insert(pluginAvailabilityNotifications).values({ companyId, issueId: created.id, ...pluginAvailabilityNotification });
+          const { email, pluginName } = pluginAvailabilityNotification;
+          const key = JSON.stringify([companyId, email.toLowerCase(), pluginName.toLowerCase()]);
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+          const [existing] = await tx.select({ id: pluginAvailabilityNotifications.issueId }).from(pluginAvailabilityNotifications)
+            .where(and(eq(pluginAvailabilityNotifications.companyId, companyId),
+              sql`lower(${pluginAvailabilityNotifications.email}) = ${email.toLowerCase()}`,
+              sql`lower(${pluginAvailabilityNotifications.pluginName}) = ${pluginName.toLowerCase()}`)).limit(1);
+          if (!existing) {
+            await notifyPluginAvailability(tx);
+            await tx.insert(pluginAvailabilityNotifications).values({ companyId, issueId: created.id, email, pluginName });
+          }
         }
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,

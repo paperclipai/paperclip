@@ -118,7 +118,7 @@ POST /api/companies/{companyId}/issues
 
 `scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `channel` when `channel` is supplied, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
 
-Board users may include an optional `pluginAvailabilityNotification` object with a trimmed `pluginName` (1–240 characters) and a valid `email` (up to 320 characters). Other actors receive `403`. The subscription is saved with the new task. Replaying the same issue-create idempotency key returns the original task and subscription.
+Board users may include an optional `pluginAvailabilityNotification` object with a trimmed `pluginName` (1–240 characters) and a valid `email` (up to 320 characters). The address must match the requester’s verified account email. Other recipients or actors receive `403`. Repeated requests for the same company, address and plugin share one subscription. The subscription is saved with the new task. Replaying the same issue-create idempotency key returns the original task and subscription.
 
 Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
 

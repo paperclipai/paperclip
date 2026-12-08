@@ -101,7 +101,7 @@ export function RequestPluginDialog({ searchedName }: { searchedName: string }) 
             <Label htmlFor="requested-plugin-notify">Email me when this integration is available</Label>
           </div>
           {notify && <div className="grid gap-2">
-            <Label htmlFor="requested-plugin-email">Notification email</Label>
+            <Label htmlFor="requested-plugin-email">Verified account email</Label>
             <Input id="requested-plugin-email" name="email" type="email" autoComplete="email" required />
           </div>}
           {submission.error && <p role="alert" className="text-sm text-destructive">

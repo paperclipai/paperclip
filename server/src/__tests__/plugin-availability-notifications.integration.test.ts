@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { companies, createDb, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
+import { authUsers, companies, createDb, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -25,12 +25,15 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))));
     const email = process.env.PLUGIN_REQUEST_TEST_EMAIL ?? "requester@example.test";
+    await db.insert(authUsers).values({ id: "local-board", name: "QA", email, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     const pluginName = "Available Tomorrow QA";
     const body = { title: `Request plugin/tool: ${pluginName}`, status: "backlog", description: "Website: https://example.test", allowDuplicate: true };
     const path = `/api/companies/${company.id}/issues`;
     await request(app).post(path).send(body).expect(201);
     const optedIn = { ...body, idempotencyKey: crypto.randomUUID(), pluginAvailabilityNotification: { pluginName, email } };
+    await request(app).post(path).send({ ...optedIn, pluginAvailabilityNotification: { pluginName, email: "another@example.test" } }).expect(403);
     const saved = await request(app).post(path).send(optedIn).expect(201);
+    await request(app).post(path).send({ ...optedIn, idempotencyKey: crypto.randomUUID() }).expect(201);
     await request(app).post(path).send(optedIn).expect(200);
     const inbox: PluginNotice[] = [];
     const check = () => deliverAvailablePluginNotifications(db, company.id, async notice => {
@@ -84,6 +87,8 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
       next();
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))));
+    const email = "requester@example.test";
+    await db.insert(authUsers).values({ id: "local-board", name: "QA", email, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     const ids: string[] = [];
     for (const company of tenants) {
       const url = `/api/companies/${company.id}/issues`;

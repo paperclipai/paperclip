@@ -1,3 +1,4 @@
+import { invalidateInstanceSettingsCache } from "./services/instance-settings-cache.js";
 // Run on a trusted operator host. The adapter accepts one JSON message on stdin
 // and exits successfully only after its mail provider has accepted delivery.
 import { spawn } from "node:child_process";
@@ -21,7 +22,7 @@ function send(command: string, notice: PluginNotice): Promise<void> {
 const db = createDb(DATABASE_URL);
 const once = process.argv.includes("--once");
 let wake: () => void = () => {};
-const signal = () => wake();
+const signal = () => { invalidateInstanceSettingsCache(); wake(); };
 try {
   if (!once) await db.$client.listen(PLUGIN_NOTICE_CHANNEL, signal, signal);
   do {
