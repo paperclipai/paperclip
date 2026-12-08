@@ -136,7 +136,8 @@ export const RAILWAY_QUERIES = {
   projects: `query PaperclipRailwayProjects($workspaceId:String!,$first:Int!,$after:String) { projects(workspaceId:$workspaceId,first:$first,after:$after) { edges { node { id name workspaceId } } ${pageInfo} } }`,
   services: `query PaperclipRailwayServices($projectId:String!,$first:Int!,$after:String) { project(id:$projectId) { id services(first:$first,after:$after) { edges { node { id name projectId } } ${pageInfo} } } }`,
   environments: `query PaperclipRailwayEnvironments($projectId:String!,$first:Int!,$after:String) { project(id:$projectId) { id environments(first:$first,after:$after) { edges { node { id name projectId canAccess } } ${pageInfo} } } }`,
-  target: `query PaperclipRailwayTarget($projectId:String!,$environmentId:String!,$serviceId:String!) { project(id:$projectId) { id } environment(id:$environmentId) { id projectId } service(id:$serviceId) { id projectId } serviceInstance(environmentId:$environmentId,serviceId:$serviceId) { ${instanceFields} } }`,
+  target: `query PaperclipRailwayTarget($projectId:String!,$environmentId:String!) { project(id:$projectId) { id } environment(id:$environmentId) { id projectId } }`,
+  serviceTarget: `query PaperclipRailwayServiceTarget($environmentId:String!,$serviceId:String!) { service(id:$serviceId) { id projectId } serviceInstance(environmentId:$environmentId,serviceId:$serviceId) { ${instanceFields} } }`,
   deployment: `query PaperclipRailwayDeployment($deploymentId:String!) { deployment(id:$deploymentId) { ${deploymentFields} instances { id } } }`,
   deployments: `query PaperclipRailwayDeployments($input:DeploymentListInput!,$first:Int!,$after:String) { deployments(input:$input,first:$first,after:$after) { edges { node { ${deploymentFields} } } ${pageInfo} } }`,
   buildLogs: `query PaperclipRailwayBuildLogs($deploymentId:String!,$limit:Int!,$startDate:DateTime,$endDate:DateTime,$filter:String) { buildLogs(deploymentId:$deploymentId,limit:$limit,startDate:$startDate,endDate:$endDate,filter:$filter) { timestamp message severity } }`,
@@ -256,14 +257,18 @@ export function createRailwayClient(options: RailwayClientOptions) {
   async function validateTarget(args: Record<string, any>) {
     let data: Record<string, any>;
     try {
-      data = await query(RAILWAY_QUERIES.target, { projectId: args.projectId, environmentId: args.environmentId, serviceId: args.serviceId });
+      const project = await query(RAILWAY_QUERIES.target, { projectId: args.projectId, environmentId: args.environmentId });
+      if (project.project?.id !== args.projectId || project.environment?.id !== args.environmentId || project.environment?.projectId !== args.projectId) {
+        throw new RailwayError("railway_target_mismatch", "The environment does not belong to the selected Railway project.", 403);
+      }
+      data = await query(RAILWAY_QUERIES.serviceTarget, { environmentId: args.environmentId, serviceId: args.serviceId });
     } catch (error) {
       if (error instanceof RailwayError && error.code === "railway_api_authorization_required" && error.status === 403 && await environmentRestricted(args)) {
         throw new RailwayError("railway_environment_restricted", "This Railway environment is restricted. The connected account can see it but cannot read its services, deployments, or logs. Ask a Railway project admin for access to the environment, or use an environment the account can access. Reconnecting does not change this.", 403);
       }
       throw error;
     }
-    if (data.project?.id !== args.projectId || data.environment?.id !== args.environmentId || data.environment?.projectId !== args.projectId || data.service?.id !== args.serviceId || data.service?.projectId !== args.projectId || data.serviceInstance?.environmentId !== args.environmentId || data.serviceInstance?.serviceId !== args.serviceId) {
+    if (data.service?.id !== args.serviceId || data.service?.projectId !== args.projectId || data.serviceInstance?.environmentId !== args.environmentId || data.serviceInstance?.serviceId !== args.serviceId) {
       throw new RailwayError("railway_target_mismatch", "The service and environment do not belong to the selected Railway project.", 403);
     }
     return data.serviceInstance;

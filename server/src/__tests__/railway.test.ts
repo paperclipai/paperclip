@@ -5,7 +5,7 @@ import { deploymentData, instanceId, target, targetData } from "./fixtures/railw
 function fixture(responder?: (query: string) => Response | undefined) {
   const request = vi.fn(async (_url: string, init: RequestInit) => {
     const { query } = JSON.parse(String(init.body));
-    return responder?.(query) ?? Response.json({ data: query === RAILWAY_QUERIES.target ? targetData : query === RAILWAY_QUERIES.deployment ? deploymentData : { deploymentRestart: true } });
+    return responder?.(query) ?? Response.json({ data: (query === RAILWAY_QUERIES.target || query === RAILWAY_QUERIES.serviceTarget) ? targetData : query === RAILWAY_QUERIES.deployment ? deploymentData : { deploymentRestart: true } });
   });
   const runCommand = vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
   const controller = new AbortController();
@@ -13,6 +13,21 @@ function fixture(responder?: (query: string) => Response | undefined) {
 }
 
 describe("Railway governed operations", () => {
+  it("validates an authorized target without combining project and service root lookups", async () => {
+    const f = fixture((query) => {
+      if (query.includes("project(id:") && query.includes("service(id:")) {
+        return Response.json({ errors: [{ message: "Not Authorized", path: ["service"], extensions: { code: "INTERNAL_SERVER_ERROR" } }], data: null });
+      }
+      if (query.includes("project(id:")) return Response.json({ data: { project: targetData.project, environment: targetData.environment } });
+      if (query.includes("service(id:")) return Response.json({ data: { service: targetData.service, serviceInstance: targetData.serviceInstance } });
+    });
+    const { deploymentId: _, ...ids } = target;
+    await expect(f.client.call("paperclip-railway-service-status", ids)).resolves.toEqual(targetData.serviceInstance);
+    await expect(f.client.call("paperclip-railway-deployment-status", target)).resolves.toEqual(deploymentData.deployment);
+    await expect(f.client.call("paperclip-railway-restart", target)).resolves.toMatchObject({ deploymentRestart: true });
+    expect(f.request.mock.calls.filter(([, init]) => JSON.parse(String(init.body)).query.startsWith("mutation"))).toHaveLength(1);
+  });
+
   it("binds project listing and the access probe to an explicit workspace", async () => {
     const f = fixture(() => Response.json({ data: { projects: { edges: [] } } }));
     await expect(f.client.call("paperclip-railway-list-projects", {})).rejects.toMatchObject({ code: "railway_invalid_arguments" });
@@ -112,21 +127,43 @@ describe("Railway governed operations", () => {
   it("checks full deployment membership before a single fixed mutation", async () => {
     const f = fixture();
     await expect(f.client.call("paperclip-railway-restart", target)).resolves.toEqual({ deploymentRestart: true, targetDeploymentId: target.deploymentId });
-    expect(f.request.mock.calls.map(([, init]) => JSON.parse(String(init.body)).query)).toEqual([RAILWAY_QUERIES.target, RAILWAY_QUERIES.deployment, RAILWAY_QUERIES.restart]);
+    expect(f.request.mock.calls.map(([, init]) => JSON.parse(String(init.body)).query)).toEqual([RAILWAY_QUERIES.target, RAILWAY_QUERIES.serviceTarget, RAILWAY_QUERIES.deployment, RAILWAY_QUERIES.restart]);
     for (const [url, init] of f.request.mock.calls) {
       expect(url).toBe(RAILWAY_API_URL);
       expect(init.redirect).toBe("error");
       expect(init.headers).toMatchObject({ Authorization: "Bearer railway-fixture-secret" });
     }
-    expect(JSON.parse(String(f.request.mock.calls[2][1].body)).variables).toEqual({ deploymentId: target.deploymentId });
+    expect(JSON.parse(String(f.request.mock.calls[3][1].body)).variables).toEqual({ deploymentId: target.deploymentId });
   });
 
   it.each(["project", "environment", "service", "deployment"])("denies a mismatched %s before mutation", async (field) => {
     const f = fixture((q) => {
       if (field === "deployment" && q === RAILWAY_QUERIES.deployment) return Response.json({ data: { deployment: { ...deploymentData.deployment, serviceId: instanceId } } });
-      if (field !== "deployment" && q === RAILWAY_QUERIES.target) return Response.json({ data: { ...targetData, [field]: { ...targetData[field as keyof typeof targetData], id: instanceId } } });
+      if (field !== "deployment" && q === (field === "service" ? RAILWAY_QUERIES.serviceTarget : RAILWAY_QUERIES.target)) return Response.json({ data: { ...targetData, [field]: { ...targetData[field as keyof typeof targetData], id: instanceId } } });
     });
     await expect(f.client.call("paperclip-railway-restart", target)).rejects.toMatchObject({ code: "railway_target_mismatch" });
+    expect(f.request.mock.calls.every(([, init]) => !JSON.parse(String(init.body)).query.startsWith("mutation"))).toBe(true);
+    if (field === "project" || field === "environment") expect(f.request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["environment", "projectId", RAILWAY_QUERIES.target],
+    ["service", "projectId", RAILWAY_QUERIES.serviceTarget],
+    ["serviceInstance", "environmentId", RAILWAY_QUERIES.serviceTarget],
+    ["serviceInstance", "serviceId", RAILWAY_QUERIES.serviceTarget],
+  ] as const)("denies mismatched %s.%s across separate target queries", async (field, key, document) => {
+    const f = fixture((q) => q === document ? Response.json({ data: { ...targetData, [field]: { ...targetData[field], [key]: instanceId } } }) : undefined);
+    await expect(f.client.call("paperclip-railway-restart", target)).rejects.toMatchObject({ code: "railway_target_mismatch" });
+    expect(f.request.mock.calls.every(([, init]) => !JSON.parse(String(init.body)).query.startsWith("mutation"))).toBe(true);
+    expect(f.runCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("keeps service-query authorization failures closed (restricted: %s)", async (restricted) => {
+    const f = fixture((q) => {
+      if (q === RAILWAY_QUERIES.serviceTarget) return Response.json({ errors: [{ message: "Not Authorized" }], data: null });
+      if (q === RAILWAY_QUERIES.environments) return Response.json({ data: { project: { environments: { edges: [{ node: { id: target.environmentId, canAccess: !restricted } }] } } } });
+    });
+    await expect(f.client.call("paperclip-railway-restart", target)).rejects.toMatchObject({ code: restricted ? "railway_environment_restricted" : "railway_api_authorization_required" });
     expect(f.request.mock.calls.every(([, init]) => !JSON.parse(String(init.body)).query.startsWith("mutation"))).toBe(true);
   });
 
@@ -154,7 +191,7 @@ describe("Railway governed operations", () => {
   it("does not expose GraphQL error details or retry an ambiguous mutation", async () => {
     const f = fixture((q) => q === RAILWAY_QUERIES.restart ? Response.json({ errors: [{ message: "sensitive provider payload" }] }) : undefined);
     await expect(f.client.call("paperclip-railway-restart", target)).rejects.toMatchObject({ code: "railway_api_error" });
-    expect(f.request).toHaveBeenCalledTimes(3);
+    expect(f.request).toHaveBeenCalledTimes(4);
   });
 
   it.each([
@@ -165,7 +202,7 @@ describe("Railway governed operations", () => {
   ])("does not report an unconfirmed %s as successful", async (operation, data) => {
     const f = fixture((q) => q.startsWith("mutation") ? Response.json({ data }) : undefined);
     await expect(f.client.call(`paperclip-railway-${operation}`, target)).rejects.toMatchObject({ code: "railway_operation_unconfirmed" });
-    expect(f.request).toHaveBeenCalledTimes(3);
+    expect(f.request).toHaveBeenCalledTimes(4);
   });
 
   it("rejects oversized responses, cancelled calls and GraphQL passthrough", async () => {

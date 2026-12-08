@@ -37,7 +37,7 @@ const initialTools = [
         const { query, variables } = JSON.parse(body);
         // Workspace-scoped OAuth rejects account-wide projects even with HTTP 200.
         if (query === RAILWAY_QUERIES.projects && !variables?.workspaceId) return Response.json({ errors: [{ message: "Not Authorized", extensions: { code: "INTERNAL_SERVER_ERROR" } }], data: null });
-        return Response.json({ data: query === RAILWAY_QUERIES.target ? targetData : query === RAILWAY_QUERIES.deployment ? deploymentData : query === RAILWAY_QUERIES.restart ? { deploymentRestart: true } : { projects: { edges: [] } } });
+        return Response.json({ data: (query === RAILWAY_QUERIES.target || query === RAILWAY_QUERIES.serviceTarget) ? targetData : query === RAILWAY_QUERIES.deployment ? deploymentData : query === RAILWAY_QUERIES.restart ? { deploymentRestart: true } : { projects: { edges: [] } } });
       }
       if (url.replace(/\/$/, "") === RAILWAY_MCP_URL && init.method === "POST") {
         if (new Headers(init.headers).get("authorization") !== `Bearer ${token}`) return new Response("", { status: 401, headers: { "www-authenticate": 'Bearer resource_metadata="https://mcp.railway.com/.well-known/oauth-protected-resource"' } });
