@@ -3,7 +3,14 @@ import { api, type RequestOptions } from "./client";
 
 export type { RunLivenessState } from "@paperclipai/shared";
 
+export interface RunWorkMark {
+  at: string;
+  name: string | null;
+  kind: "tool" | "check" | "progress";
+}
+
 export interface RunForIssue {
+  workPreview?: RunWorkMark[];
   runId: string;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
