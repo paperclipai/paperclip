@@ -45,18 +45,17 @@ function activityActor(req: Request) {
 export function agentGroupRoutes(db: Db) {
   const router = Router();
   const svc = agentGroupService(db);
-  const access = accessService(db);
 
-  async function assertConnectionManager(req: Request, companyId: string) {
+  async function assertConnectionManager(req: Request, companyId: string, client: Db = db) {
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
-    if (await access.hasPermission(companyId, "user", getActorInfo(req).actorId, "tools:manage_connections")) return;
+    if (await accessService(client).hasPermission(companyId, "user", getActorInfo(req).actorId, "tools:manage_connections")) return;
     throw forbidden("Only a connection manager can change which agents use a connection");
   }
 
   function authorizeAccessChange(req: Request, companyId: string): AuthorizeAccessChange {
-    return async (agentIds) => {
-      await assertConnectionManager(req, companyId);
-      await assertAgentConnectionInstallAccess(db, req.actor, companyId, agentIds);
+    return async (tx, agentIds) => {
+      await assertConnectionManager(req, companyId, tx);
+      await assertAgentConnectionInstallAccess(tx, req.actor, companyId, agentIds);
     };
   }
 

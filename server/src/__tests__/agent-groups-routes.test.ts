@@ -84,7 +84,7 @@ const support = await getEmbeddedPostgresTestSupport();
     return { connectionId, grantId: grant!.id };
   }
 
-  function app(companyId: string, role: Role) {
+  function app(companyId: string, role: Role, client: ReturnType<typeof createDb> = db) {
     const server = express();
     server.use(express.json());
     server.use((req, _res, next) => {
@@ -95,7 +95,7 @@ const support = await getEmbeddedPostgresTestSupport();
       };
       next();
     });
-    server.use("/api", agentGroupRoutes(db));
+    server.use("/api", agentGroupRoutes(client));
     server.use(errorHandler);
     return server;
   }
@@ -306,6 +306,23 @@ const support = await getEmbeddedPostgresTestSupport();
     await Promise.all([release, support].map((group) => request(app(company.companyId, "admin"))
       .put(`/api/agent-groups/${group.body.id}/connections/${personalConnectionId}`)));
 
+    expect(await installedAgentIds(personalConnectionId)).toEqual([company.firstAgent, company.secondAgent].sort());
+  });
+
+  it("changes members with a single database connection", async () => {
+    const company = await seedCompany();
+    const personalConnectionId = await seedConnection(company.companyId, "per_user");
+    const created = await createGroup(company.companyId, "On demand", [company.firstAgent]);
+    await request(app(company.companyId, "admin")).put(`/api/agent-groups/${created.body.id}/connections/${personalConnectionId}`);
+    const singleConnectionDb = createDb(database.connectionString, { maxConnections: 1 });
+
+    try {
+      const changed = await request(app(company.companyId, "admin", singleConnectionDb))
+        .put(`/api/agent-groups/${created.body.id}/members`).send({ agentIds: [company.firstAgent, company.secondAgent] });
+      expect(changed.status).toBe(200);
+    } finally {
+      await singleConnectionDb.$client.end({ timeout: 1 });
+    }
     expect(await installedAgentIds(personalConnectionId)).toEqual([company.firstAgent, company.secondAgent].sort());
   });
 

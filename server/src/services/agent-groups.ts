@@ -9,6 +9,7 @@ import {
   connectionGrantDelegations,
   connectionGrants,
   toolAccessAuditEvents,
+  toolApplications,
   toolConnectionInstalls,
   toolConnections,
 } from "@paperclipai/db";
@@ -33,7 +34,7 @@ export interface AgentGroupActor {
   actorInfo: ActorInfo;
 }
 
-export type AuthorizeAccessChange = (agentIds: string[]) => Promise<void>;
+export type AuthorizeAccessChange = (tx: Db, agentIds: string[]) => Promise<void>;
 
 interface ConnectionAccess {
   connection: ConnectionRow;
@@ -275,20 +276,31 @@ function createAccessSync(tx: Db, actor: AgentGroupActor) {
     })));
   }
 
+  async function lockApplications(companyId: string, connectionIds: string[]) {
+    await tx.select({ id: toolApplications.id }).from(toolApplications)
+      .innerJoin(toolConnections, and(eq(toolConnections.applicationId, toolApplications.id), eq(toolConnections.companyId, toolApplications.companyId)))
+      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, connectionIds)))
+      .orderBy(toolApplications.id)
+      .for("update", { of: toolApplications });
+  }
+
   async function sync(
     companyId: string,
     connectionIds: string[],
     scopeAgentIds: ReadonlySet<string>,
     authorize: AuthorizeAccessChange,
   ) {
+    const sortedConnectionIds = [...new Set(connectionIds)].sort();
+    if (sortedConnectionIds.length === 0) return;
+    await lockApplications(companyId, sortedConnectionIds);
     const plans: AccessPlan[] = [];
-    for (const connectionId of [...new Set(connectionIds)].sort()) {
+    for (const connectionId of sortedConnectionIds) {
       const accessPlan = await plan(companyId, connectionId, scopeAgentIds);
       if (accessPlan) plans.push(accessPlan);
     }
     const changedAgentIds = new Set(plans.flatMap((accessPlan) => [...accessPlan.changedAgentIds]));
     if (changedAgentIds.size === 0) return;
-    await authorize([...changedAgentIds]);
+    await authorize(tx, [...changedAgentIds]);
     for (const accessPlan of plans) {
       await writeInstalls(companyId, accessPlan);
       await writeShares(companyId, accessPlan);
@@ -455,8 +467,10 @@ export function agentGroupService(db: Db) {
       actor: AgentGroupActor,
       authorize: AuthorizeAccessChange,
     ): Promise<AgentGroup> => {
+      const existing = await getRow(groupId);
+      if (!existing) throw notFound("Agent group not found");
+      const requested = await assertGroupAgents(existing.companyId, agentIds);
       await withLockedGroup(groupId, actor, async ({ tx, group, memberIds, connectionIds, access }) => {
-        const requested = await assertGroupAgents(group.companyId, agentIds);
         const added = requested.filter((agentId) => !memberIds.includes(agentId));
         const removed = memberIds.filter((agentId) => !requested.includes(agentId));
         if (removed.length > 0) {
