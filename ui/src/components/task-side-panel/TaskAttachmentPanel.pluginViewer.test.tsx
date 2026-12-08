@@ -21,7 +21,10 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@/api/issues", () => ({ issuesApi: { listAttachments: async () => state.attachments } }));
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: state.slots, isLoading: state.isLoading }),
+  usePluginSlots: ({ select }: { select?: (slots: ResolvedPluginSlot[]) => ResolvedPluginSlot[] }) => ({
+    slots: select ? select(state.slots as ResolvedPluginSlot[]) : state.slots,
+    isLoading: state.isLoading,
+  }),
   PluginSlotMount: ({ slot, context, componentProps, fallback }: { slot: ResolvedPluginSlot; context: unknown; componentProps: { attachment: PluginAttachmentViewerProps["attachment"] }; fallback: ReactNode }) => {
     if (state.fail) return fallback;
     state.received = componentProps.attachment;

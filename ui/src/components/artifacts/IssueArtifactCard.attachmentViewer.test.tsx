@@ -4,12 +4,18 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
+import type { ResolvedPluginSlot } from "@/plugins/slots";
 import { IssueArtifactFile } from "./IssueArtifactCard";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const state = vi.hoisted(() => ({ slots: [] as unknown[] }));
-vi.mock("@/plugins/slots", () => ({ usePluginSlots: () => ({ slots: state.slots, isLoading: false }) }));
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: ({ select }: { select?: (slots: ResolvedPluginSlot[]) => ResolvedPluginSlot[] }) => ({
+    slots: select ? select(state.slots as ResolvedPluginSlot[]) : state.slots,
+    isLoading: false,
+  }),
+}));
 
 const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const viewerSlot = {

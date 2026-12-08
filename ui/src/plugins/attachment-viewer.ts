@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback } from "react";
 import type { PluginUiSlotDeclaration } from "@paperclipai/shared";
 import { usePluginSlots, type ResolvedPluginSlot } from "./slots";
 
@@ -25,13 +25,15 @@ export function useAttachmentViewerSlot(attachment: ViewableAttachment | null | 
   slot: ResolvedPluginSlot | null;
   ready: boolean;
 } {
-  const { slots, isLoading } = usePluginSlots({ slotTypes: ["attachmentViewer"], enabled: Boolean(attachment) });
   const contentType = attachment?.contentType;
   const originalFilename = attachment?.originalFilename;
   const byteSize = attachment?.byteSize;
-  const slot = useMemo(() => {
-    if (contentType === undefined || byteSize === undefined) return null;
-    return slots.find((candidate) => matchesAttachmentViewer(candidate, { contentType, originalFilename, byteSize })) ?? null;
-  }, [byteSize, contentType, originalFilename, slots]);
+  const select = useCallback((slots: ResolvedPluginSlot[]) => {
+    if (contentType === undefined || byteSize === undefined) return [];
+    const match = slots.find((candidate) => matchesAttachmentViewer(candidate, { contentType, originalFilename, byteSize }));
+    return match ? [match] : [];
+  }, [byteSize, contentType, originalFilename]);
+  const { slots, isLoading } = usePluginSlots({ slotTypes: ["attachmentViewer"], enabled: Boolean(attachment), select });
+  const slot = slots[0] ?? null;
   return { slot, ready: slot !== null && !isLoading };
 }
