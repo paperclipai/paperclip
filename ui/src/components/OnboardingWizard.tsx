@@ -176,7 +176,7 @@ import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/a
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "@paperclipai/adapter-cursor-local";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "@paperclipai/adapter-gemini-local";
 import { DEFAULT_KIMI_LOCAL_MODEL } from "@paperclipai/adapter-kimi-local";
-import { DEFAULT_OPENCODE_LOCAL_MODEL, isValidOpenCodeModelId } from "@paperclipai/adapter-opencode-local";
+import { isValidOpenCodeModelId } from "@paperclipai/adapter-opencode-local";
 import {
   canGoBackFromOnboardingStep,
   canJumpToOnboardingStep,
@@ -312,9 +312,16 @@ function apiKeyEnvKeyFor(adapterType: string): string {
   return API_KEY_ENV_KEYS[adapterType] ?? "API_KEY";
 }
 
+/**
+ * OpenCode's first guess on this step. The step asks for an OpenRouter key, so
+ * the model has to be one that key can reach — `DEFAULT_OPENCODE_LOCAL_MODEL`
+ * names OpenCode's OpenAI provider and would need an OpenAI key instead.
+ */
+const DEFAULT_ONBOARDING_OPENCODE_MODEL = "openrouter/anthropic/claude-sonnet-4.6";
+
 /** The model an advanced harness runs on when the customer has not picked one. */
 function defaultModelFor(adapterType: string): string {
-  if (adapterType === "opencode_local") return DEFAULT_OPENCODE_LOCAL_MODEL;
+  if (adapterType === "opencode_local") return DEFAULT_ONBOARDING_OPENCODE_MODEL;
   if (adapterType === "gemini_local") return DEFAULT_GEMINI_LOCAL_MODEL;
   if (adapterType === "cursor") return DEFAULT_CURSOR_LOCAL_MODEL;
   return "";
@@ -1216,6 +1223,18 @@ function OnboardingWizardInner({
     queryFn: () => agentsApi.adapterModels(createdCompanyId!, adapterType, { environmentId: null }),
     enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4 && ONBOARDING_ADAPTER_TYPES.has(adapterType),
     });
+  /**
+   * OpenCode refuses to run a model its own `opencode models` list does not
+   * carry, and this step has no model chooser. Start from an OpenRouter model —
+   * the provider the key field asks for — as soon as the host's list says which
+   * ones exist, so a host without the guessed model can still connect.
+   */
+  useEffect(() => {
+    if (adapterType !== "opencode_local" || !adapterModels?.length) return;
+    if (adapterModels.some((entry) => entry.id === model)) return;
+    const preferred = adapterModels.find((entry) => entry.id.startsWith("openrouter/"));
+    if (preferred) setModel(preferred.id);
+  }, [adapterType, adapterModels, model]);
   // Automatic selection uses native Claude/Codex on qualified execution targets and
   // silently falls back to legacy on Windows, keeping the same onboarding UI.
   // When Windows native execution is qualified, enable it in
@@ -2546,7 +2565,7 @@ function OnboardingWizardInner({
           : adapterType === "cursor"
             ? model || DEFAULT_CURSOR_LOCAL_MODEL
             : adapterType === "opencode_local"
-              ? model || DEFAULT_OPENCODE_LOCAL_MODEL
+              ? model || DEFAULT_ONBOARDING_OPENCODE_MODEL
               : model,
       command,
       args,
