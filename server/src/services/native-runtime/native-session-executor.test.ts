@@ -13483,6 +13483,132 @@ describe("native warm session supervision", () => {
       expect(f.close).toHaveBeenCalledOnce();
       expect(f.copy.collectStopped).toHaveBeenCalledOnce();
     });
+    it("waits for an in-flight idle timeout close when reserving a warm instruction directory", async () => {
+      const name = "managed-idle-close-wait";
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      const current = { ...execution, binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 50 } } } as NativeExecutionInputV1;
+      const close = vi.fn(async () => { closeStarted(); await closeGate; });
+      const session = { close };
+      const collectStopped = vi.fn(async () => undefined);
+      const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: name, remoteCwd: `/tmp/${name}`, sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: name } };
+      const copy = { runId: current.binding.runId, root: `/tmp/${name}/home`, collectStopped, checkpointWarm: vi.fn(async () => true), hasChanges: vi.fn(async () => false) };
+      state.execute.mockReset().mockImplementationOnce(async options => { await options.onSession?.(session); return result; });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.timeoutMs = 50;
+      warmSessionReleaseWait.closeTimeoutMs = 5_000;
+      try {
+        await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name, runnerExecutionTarget: target, instructionWorkingCopy: copy });
+        await closing;
+        const canReuse = vi.fn(async () => true);
+        const followUp = reserveWarmNativeInstructionDirectory({
+          companyId: current.binding.companyId, agentId: current.binding.agentId, previousRunId: current.binding.runId,
+          runId: `${name}-two`, target, canReuse,
+        });
+        // Exceeds timeoutMs (50ms) to prove an in-flight remote close uses closeTimeoutMs.
+        setTimeout(finishClose, 120);
+        await expect(followUp).resolves.toBeNull();
+        expect(canReuse).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalledOnce();
+        expect(collectStopped).toHaveBeenCalledOnce();
+      } finally {
+        finishClose();
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
+    it("fails busy when an in-flight idle close outlasts closeTimeoutMs", async () => {
+      const f = await start("managed-idle-close-timeout");
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      f.close.mockImplementationOnce(async () => { closeStarted(); await closeGate; });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.closeTimeoutMs = 80;
+      const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: f.target.environmentId, reason: "test slow sweep" });
+      try {
+        await closing;
+        await expect(f.reserve(async () => true)).rejects.toThrow("native_session_supervisor_busy");
+      } finally {
+        finishClose();
+        await sweep;
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
+    it("waits for an in-flight environment sweep close when reserving a warm instruction directory", async () => {
+      const f = await start("managed-sweep-close-wait");
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      f.close.mockImplementationOnce(async () => { closeStarted(); await closeGate; });
+      const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: f.target.environmentId, reason: "test sweep" });
+      await closing;
+      const canReuse = vi.fn(async () => true);
+      const followUp = f.reserve(canReuse);
+      setTimeout(finishClose, 50);
+      await expect(followUp).resolves.toBeNull();
+      await sweep;
+      expect(canReuse).not.toHaveBeenCalled();
+      expect(f.close).toHaveBeenCalledOnce();
+      expect(f.copy.collectStopped).toHaveBeenCalledOnce();
+    });
+    it("waits for a settling post-turn warm release and reuses the directory once settled", async () => {
+      const name = "managed-settling-release-wait";
+      let settling!: () => void, finishRelease!: () => void;
+      const reachedSettle = new Promise<void>(resolve => { settling = resolve; });
+      const releaseGate = new Promise<void>(resolve => { finishRelease = resolve; });
+      const current = { ...execution, binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } } as NativeExecutionInputV1;
+      const close = vi.fn(async () => undefined);
+      const session = { close };
+      const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: name, remoteCwd: `/tmp/${name}`, sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: name } };
+      const copy = { runId: current.binding.runId, root: `/tmp/${name}/home`, collectStopped: vi.fn(async () => undefined),
+        checkpointWarm: vi.fn(async () => { settling(); await releaseGate; return true; }), hasChanges: vi.fn(async () => false) };
+      state.execute.mockReset().mockImplementationOnce(async options => { await options.onSession?.(session); return result; });
+      try {
+        const previous = executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name, runnerExecutionTarget: target, instructionWorkingCopy: copy });
+        await reachedSettle;
+        const followUp = reserveWarmNativeInstructionDirectory({
+          companyId: current.binding.companyId, agentId: current.binding.agentId, previousRunId: current.binding.runId,
+          runId: `${name}-two`, target, canReuse: async () => true,
+        });
+        setTimeout(finishRelease, 50);
+        const reservation = await followUp;
+        expect(reservation?.reuseRunId).toBe(current.binding.runId);
+        await previous;
+        await reservation!.release();
+      } finally {
+        finishRelease();
+      }
+    });
+    it("rejects immediately when a warm instruction directory owner is actively executing a turn", async () => {
+      const f = await start("managed-active-turn-busy");
+      const reservation = await f.reserve(async () => true);
+      const secondCopy = { ...f.copy, runId: "managed-active-turn-busy-two", collectStopped: vi.fn(async () => undefined) };
+      reservation!.adopt(secondCopy.root, secondCopy.collectStopped);
+      let turnStarted!: () => void, finishTurn!: () => void;
+      const started = new Promise<void>(resolve => { turnStarted = resolve; });
+      const turnGate = new Promise<void>(resolve => { finishTurn = resolve; });
+      state.execute.mockImplementationOnce(async options => {
+        await options.onSession?.(f.session);
+        turnStarted();
+        await turnGate;
+        return result;
+      });
+      const activeRun = f.run({ ...f.current, binding: { ...f.current.binding, runId: secondCopy.runId } }, secondCopy);
+      try {
+        await started;
+        await expect(reserveWarmNativeInstructionDirectory({
+          companyId: f.current.binding.companyId, agentId: f.current.binding.agentId, previousRunId: secondCopy.runId,
+          runId: "managed-active-turn-busy-three", target: f.target, canReuse: async () => true,
+        })).rejects.toThrow("native_session_supervisor_busy");
+      } finally {
+        finishTurn();
+        await activeRun;
+        await reservation!.release();
+      }
+    });
   });
   it.each([
     { changed: false, closeFails: false },
@@ -19052,6 +19178,127 @@ describe("runnerd provider runtime wiring", () => {
       if (admitted) { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
       else { await expect(resume).rejects.toThrow("staged_attachment_recovery_unproven"); expect(verify).not.toHaveBeenCalled(); }
     } finally { restore.mockRestore(); header.mockRestore(); verify.mockRestore(); await controller.stop(); }
+  });
+
+  it("recovers retained system instructions on reattach_remote_runner after an authorized MCP-only tool refresh", async () => {
+    const priorContext = nativeRuntimeContextFixture();
+    const refreshedContext = structuredClone(priorContext);
+    refreshedContext.mcp = { ...priorContext.mcp, assignmentSetId: `sha256:${"1".repeat(64)}`, digest: "1".repeat(64), bindingId: "native-mcp:resumed-run" };
+    refreshedContext.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshedContext);
+    const changedInstructionsContext = structuredClone(refreshedContext);
+    changedInstructionsContext.instructions.bundle.digest = "2".repeat(64);
+    changedInstructionsContext.aggregateDigest = canonicalNativeRuntimeContextDigest(changedInstructionsContext);
+
+    const current = {
+      ...scopedNativeExecution("reattach-tool-refresh-instructions"),
+      schema: "paperclip.native-execution-input.v5" as const,
+      provider: { kind: "opencode" as const, model: "openrouter/deepseek/deepseek-v4.1-flash-1017", permissionMode: "allow" as const },
+      executionMode: "default" as const,
+      planningContext: null,
+      runtimeContext: refreshedContext,
+    };
+    const root = await initializeScopedRunnerRoot(current, "reattach-tool-refresh-runner");
+    const identity = {
+      runnerInstanceId: "reattach-tool-refresh-runner",
+      environmentLeaseId: "reattach-tool-refresh-lease",
+      runId: current.binding.runId,
+      normalizedSessionId: current.session.normalizedSessionId!,
+      turnId: "reattach-turn",
+      itemId: "reattach-item",
+    };
+    const controller = new DurablePrpControlPlane({
+      stateDirectory: join(root, "control-plane"),
+      identity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const retained = "Admitted OpenCode system instructions from prior warm turn.";
+    controller.persistRunAttachTemplate({
+      provider: { kind: "opencode", instructions: retained, runtimeContext: priorContext },
+    });
+    const restartRecovery = {
+      kind: "reattach_remote_runner" as const,
+      runId: current.binding.runId,
+      leaseOwner: "controller",
+      controllerGeneration: 2,
+      providerAttempt: 1,
+      restartKind: "hard" as const,
+      recoveryRequestId: null,
+      remote: { kind: "sandbox" as const, leaseId: "reattach-tool-refresh-lease", providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+    };
+    const execute = vi.fn(async (request: { args: string[] }) => ({
+      exitCode: 0,
+      timedOut: false,
+      stderr: "",
+      stdout: request.args[1]?.includes("base64")
+        ? Buffer.from(JSON.stringify({ ...identity, lifecycle: "running" })).toString("base64")
+        : request.args[1]?.includes("cat --")
+          ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+          : "",
+    }));
+    const remoteTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId: "environment",
+      leaseId: "reattach-tool-refresh-lease",
+      providerKey: "daytona",
+      remoteCwd: "/workspace",
+      runner: { execute },
+      effectiveCapabilities: { runnerWebSocketIngress: true },
+      sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "sandbox" },
+    };
+    const controllerPersistence = {
+      bootId: "successor",
+      runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` },
+    };
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    const header = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue(null);
+    try {
+      // Without toolRefreshOnResume, the MCP-changed aggregateDigest must still fail closed.
+      await expect(createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: "reattach-tool-refresh-runner",
+        runnerIngressAuthorized: true,
+        controllerPersistence,
+        restartRecovery: restartRecovery as never,
+        runnerExecutionTarget: remoteTarget as never,
+        toolRefreshOnResume: false,
+      })).rejects.toThrow("native_runner_recovery_instructions_unavailable");
+
+      // With toolRefreshOnResume, a non-MCP change must still fail closed.
+      await expect(createRunnerdBackend({
+        db: leaseDb(current),
+        execution: { ...current, runtimeContext: changedInstructionsContext },
+        runnerInstanceId: "reattach-tool-refresh-runner",
+        runnerIngressAuthorized: true,
+        controllerPersistence,
+        restartRecovery: restartRecovery as never,
+        runnerExecutionTarget: remoteTarget as never,
+        toolRefreshOnResume: true,
+      })).rejects.toThrow("native_runner_recovery_instructions_unavailable");
+
+      // With toolRefreshOnResume and an MCP-only change, reattach recovers the admitted instructions.
+      state.createBackend.mockClear();
+      await createRunnerdBackend({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: "reattach-tool-refresh-runner",
+        runnerIngressAuthorized: true,
+        controllerPersistence,
+        restartRecovery: restartRecovery as never,
+        runnerExecutionTarget: remoteTarget as never,
+        toolRefreshOnResume: true,
+      });
+      expect(state.createBackend).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ retainedSystemInstructions: retained }),
+      );
+    } finally {
+      restore.mockRestore();
+      header.mockRestore();
+      await controller.stop();
+    }
   });
 
   it("passes the run checkpoint active turn into restart recovery", async () => {
@@ -25851,5 +26098,123 @@ describe("released native session tool authority", () => {
     await expect(admitted.dynamicToolHandler!(call(assignedTool("first").name))).rejects.toThrow("unknown tool");
     expect(first.execute).not.toHaveBeenCalled();
     expect(state.createAssignedMcpTools).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
+  it("ignores warm sessions on other sandboxes in the same environment while still gating the same providerLeaseId", async () => {
+    const environmentId = `shared-env-${randomUUID()}`;
+    const warmRunId = `warm-run-${randomUUID()}`;
+    const otherRunId = `other-run-${randomUUID()}`;
+    const warmProviderLeaseId = `sandbox-warm-${randomUUID()}`;
+    const otherProviderLeaseId = `sandbox-other-${randomUUID()}`;
+    const warmExecution: NativeExecutionInputV1 = {
+      ...execution,
+      binding: { ...execution.binding, runId: warmRunId, issueId: `issue-${randomUUID()}` },
+      session: {
+        ...execution.session,
+        normalizedSessionId: `warm-session-${randomUUID()}`,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      },
+    };
+    const close = vi.fn(async () => {});
+    let sessionRegistered!: () => void;
+    const registered = new Promise<void>(resolve => { sessionRegistered = resolve; });
+    let finishTurn!: () => void;
+    const turnGate = new Promise<void>(resolve => { finishTurn = resolve; });
+
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      sessionRegistered();
+      await turnGate;
+      return {
+        result: { summary: "done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: "turn-1",
+        normalizedSessionId: warmExecution.session.normalizedSessionId,
+        providerSessionId: null,
+        driverKind: "test",
+        driverVersion: "1",
+        nativeEventCount: 0,
+        highestContiguousSourceSeq: 0,
+      };
+    });
+
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId,
+      leaseId: `lease-${randomUUID()}`,
+      remoteCwd: "/work",
+      sandboxLeaseAcquisition: {
+        outcome: "created" as const,
+        providerLeaseId: warmProviderLeaseId,
+      },
+    };
+
+    const runPromise = executePaperclipNativeSession({
+      db: leaseDb(warmExecution),
+      execution: warmExecution,
+      runnerInstanceId: "runner-warm",
+      useRunnerd: false,
+      runnerExecutionTarget: target,
+    });
+
+    try {
+      await registered;
+
+      // While the warm session is busy on warmProviderLeaseId, destroying an unrelated
+      // sandbox or an unleased run in the same shared environment must NOT see busy: 1.
+      const unrelatedBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: otherProviderLeaseId,
+        runId: otherRunId,
+        reason: "unrelated per-turn lease destroyed",
+      });
+      expect(unrelatedBusy).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+
+      const unrelatedRunOnlyBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        runId: otherRunId,
+        reason: "unrelated unleased run destroyed",
+      });
+      expect(unrelatedRunOnlyBusy).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+
+      // Destroying the SAME sandbox must still observe busy: 1 and fail closed.
+      const sameLeaseBusy = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: warmProviderLeaseId,
+        runId: otherRunId,
+        reason: "same sandbox destroyed",
+      });
+      expect(sameLeaseBusy).toEqual({ closed: 0, busy: 1, failed: 0, failures: [] });
+
+      finishTurn();
+      await runPromise;
+
+      // Once idle, destroying an unrelated sandbox must NOT close this warm session.
+      const unrelatedIdle = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: otherProviderLeaseId,
+        runId: otherRunId,
+        reason: "unrelated per-turn lease destroyed",
+      });
+      expect(unrelatedIdle).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+      expect(close).not.toHaveBeenCalled();
+
+      // Destroying the SAME sandbox closes the idle warm session.
+      const sameLeaseIdle = await closeWarmNativeSessionsForEnvironment({
+        environmentId,
+        providerLeaseId: warmProviderLeaseId,
+        runId: otherRunId,
+        reason: "same sandbox destroyed",
+      });
+      expect(sameLeaseIdle).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      finishTurn();
+      await runPromise.catch(() => undefined);
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
+    }
   });
 });

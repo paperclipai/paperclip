@@ -6,9 +6,11 @@ import {
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { selectSearchCandidatePage } from "../services/issue-search-candidates.js";
 import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
+import { parseTaskSearch } from "../services/task-search.js";
 import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -580,6 +582,180 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     await assertSearchParity("updated-asc", { readCondition, q: "Hourly Sentry triage and repair", sortField: "updated", sortDir: "asc" }, 5);
     const emptyQuoted = await assertSearchParity("empty-quoted", { readCondition, q: '""', listProjection: "index" }, 10);
     expect(emptyQuoted).toEqual([]);
+  });
+
+  it("orders search results by created and id identically to single-phase across cutoff pruning, microsecond ties, comments, documents, fuzzy fallback, and offsets", async () => {
+    const companyId = randomUUID();
+    const userId = `srch-ord-${randomUUID()}`;
+    const otherUserId = `srch-ord-other-${randomUUID()}`;
+    await ctx.db.insert(companies).values({ id: companyId, name: "Search order candidates", issuePrefix: "CRTD" });
+
+    const makeRow = (
+      identifier: string,
+      title: string,
+      minute: number,
+      extra: Partial<typeof issues.$inferInsert> = {},
+    ): typeof issues.$inferInsert => ({
+      id: randomUUID(), companyId, identifier, title, status: "done", priority: "medium",
+      createdByUserId: userId, createdAt: at(minute), updatedAt: at(minute), ...extra,
+    });
+    const tieCreatedA = randomUUID(), tieCreatedB = randomUUID();
+    const newerCommentOnlyId = randomUUID(), newerSplitMatchId = randomUUID(), newerDescOnlyId = randomUUID();
+    const zebraCommentId = randomUUID(), zebraDocId = randomUUID();
+    const shortApiMatchId = randomUUID(), shortApiFalsePositiveId = randomUUID();
+    const fuzzyTargetId = randomUUID(), literalBlocksFuzzyId = randomUUID();
+    const privateMatchId = randomUUID(), deletedCommentIssueId = randomUUID();
+
+    await ctx.db.insert(issues).values([
+      ...Array.from({ length: 24 }, (_, i) =>
+        makeRow(`CRTD-${i + 1}`, "Hourly Sentry triage and repair", 10 + i, { priority: i % 2 === 0 ? "high" : "medium" }),
+      ),
+      makeRow("CRTD-801", "Hourly Sentry triage and repair", 50, { id: tieCreatedA, priority: "low" }),
+      makeRow("CRTD-802", "Hourly Sentry triage and repair", 50, { id: tieCreatedB, priority: "critical" }),
+      makeRow("CRTD-803", "Post-rollout follow-up", 80, { id: newerDescOnlyId, priority: "low", description: "Covers hourly sentry triage and repair checks" }),
+      makeRow("CRTD-804", "Hourly ops review", 90, { id: newerSplitMatchId, description: "Sentry alert digest attached" }),
+      makeRow("CRTD-805", "Unrelated fresh task", 100, { id: newerCommentOnlyId, priority: "low", description: "Standard handoff" }),
+      makeRow("CRTD-806", "Fresh task with deleted comment", 110, { id: deletedCommentIssueId, priority: "high" }),
+      makeRow("CRTD-901", "Ops audit", 40, { id: zebraCommentId, status: "todo" }),
+      makeRow("CRTD-902", "Quarterly runbook", 45, { id: zebraDocId, status: "todo", priority: "high" }),
+      makeRow("CRTD-903", "API gateway retry policy", 60, { id: shortApiMatchId, status: "todo" }),
+      makeRow("CRTD-904", "Capistrano deploy script", 65, { id: shortApiFalsePositiveId, status: "todo" }),
+      makeRow("CRTD-905", "Quantumflux telemetry bridge", 70, { id: fuzzyTargetId, status: "in_progress", priority: "high" }),
+      makeRow("CRTD-906", "Nebulawave router", 72, { id: literalBlocksFuzzyId, status: "in_progress" }),
+      makeRow("CRTD-907", "Hourly Sentry triage and repair", 120, {
+        id: privateMatchId, priority: "critical", visibility: "private", privacyRootIssueId: privateMatchId,
+        createdByUserId: otherUserId, responsibleUserId: otherUserId,
+      }),
+    ]);
+
+    // Two issues within the same millisecond differing only by microseconds:
+    // the comment match sits 800us newer than the title match to guard against JS Date truncation.
+    const microOlderTitleId = randomUUID(), microNewerCommentId = randomUUID();
+    await ctx.db.$client`
+      INSERT INTO issues (id, company_id, identifier, title, status, priority, created_by_user_id, created_at, updated_at)
+      VALUES
+        (${microOlderTitleId}::uuid, ${companyId}::uuid, 'CRTD-807', 'Hourly Sentry triage and repair', 'done', 'medium', ${userId}, '2026-10-01 01:15:00.123100+00'::timestamptz, '2026-10-01 01:15:00.123100+00'::timestamptz),
+        (${microNewerCommentId}::uuid, ${companyId}::uuid, 'CRTD-808', 'Microsecond comment candidate', 'done', 'medium', ${userId}, '2026-10-01 01:15:00.123900+00'::timestamptz, '2026-10-01 01:15:00.123900+00'::timestamptz)
+    `;
+
+    await ctx.db.insert(issueComments).values([
+      { companyId, issueId: newerCommentOnlyId, authorUserId: userId, body: "Hourly Sentry triage and repair completed prefixonly", createdAt: at(101) },
+      { companyId, issueId: newerSplitMatchId, authorUserId: userId, body: "Finished triage and repair steps prefixonly", createdAt: at(91) },
+      { companyId, issueId: newerDescOnlyId, authorUserId: userId, body: "Follow-up note prefixonly", createdAt: at(81) },
+      { companyId, issueId: microNewerCommentId, authorUserId: userId, body: "Hourly Sentry triage and repair microsecond check", createdAt: at(76) },
+      { companyId, issueId: deletedCommentIssueId, authorUserId: userId, body: "Hourly Sentry triage and repair deleted", deletedAt: at(111), createdAt: at(110) },
+      { companyId, issueId: zebraCommentId, authorUserId: userId, body: "Investigated zebraflux and applied repair", createdAt: at(41) },
+      { companyId, issueId: literalBlocksFuzzyId, authorUserId: userId, body: "nebulawave telemetry exact match", createdAt: at(73) },
+    ]);
+    const [doc] = await ctx.db.insert(documents).values({
+      companyId, title: "Zebraflux guide", latestBody: "Repair escalation for zebraflux", format: "markdown",
+    }).returning();
+    await ctx.db.insert(issueDocuments).values({ companyId, issueId: zebraDocId, documentId: doc!.id, key: "plan" });
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board", source: "cloud_tenant", userId, authorizingUserId: userId, isInstanceAdmin: false,
+    } as never);
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const assertParity = async (label: string, filters: IssueFilters, limit: number, offset = 0) => {
+        const unbounded = await svc.list(companyId, { ...filters, limit: undefined, offset: undefined });
+        const bounded = await svc.list(companyId, { ...filters, limit, offset });
+        const expected = unbounded.slice(offset, offset + limit);
+        expect(bounded.map((row) => row.id), label).toEqual(expected.map((row) => row.id));
+        expect(JSON.parse(JSON.stringify(bounded)), label).toEqual(JSON.parse(JSON.stringify(expected)));
+        expect(bounded.map((row) => row.id), `${label} privacy`).not.toContain(privateMatchId);
+        expect(bounded.map((row) => row.id), `${label} deleted-comment`).not.toContain(deletedCommentIssueId);
+        return bounded;
+      };
+
+      // Bounded created-desc shape: newer comment/split/desc/microsecond matches must outrank older title matches.
+      const baseHourly: IssueFilters = { readCondition, q: "Hourly Sentry triage and repair", status: "done", listProjection: "index" };
+      const top2 = await assertParity("created-desc-limit2", { ...baseHourly, sortField: "created", sortDir: "desc" }, 2);
+      expect(top2.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+      const pageWithMicro = await assertParity("created-desc-microsecond-and-offset", { ...baseHourly, sortField: "created", sortDir: "desc" }, 5, 2);
+      expect(pageWithMicro.map((row) => row.id).slice(0, 3)).toEqual([newerDescOnlyId, microNewerCommentId, microOlderTitleId]);
+
+      // Default `sortDir` semantics (`created` -> DESC, `id` -> ASC) and both explicit directions + offsets + `afterId`.
+      await assertParity("created-default-desc", { ...baseHourly, sortField: "created" }, 8, 1);
+      await assertParity("created-asc", { ...baseHourly, sortField: "created", sortDir: "asc" }, 8, 2);
+      await assertParity("id-default-asc", { ...baseHourly, sortField: "id" }, 8, 2);
+      await assertParity("id-desc", { ...baseHourly, sortField: "id", sortDir: "desc" }, 8, 2);
+      const idPage1 = await assertParity("id-asc-cursor-p1", { ...baseHourly, sortField: "id", sortDir: "asc" }, 4);
+      await assertParity("id-asc-cursor-p2", { ...baseHourly, sortField: "id", sortDir: "asc", afterId: idPage1.at(-1)!.id }, 4);
+
+      // Single common term, short word-boundary term, rare comment+doc, identifier, fuzzy fallback, and offset past literal match.
+      await assertParity("single-common-created-desc", { readCondition, q: "repair", sortField: "created", sortDir: "desc", listProjection: "index" }, 10, 2);
+      await assertParity("single-common-id-desc", { readCondition, q: "repair", sortField: "id", sortDir: "desc", listProjection: "index" }, 10, 2);
+      const apiRows = await assertParity("short-word-boundary-created", { readCondition, q: "api", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      expect(apiRows.map((row) => row.id)).toEqual([shortApiMatchId]);
+      expect(apiRows.map((row) => row.id)).not.toContain(shortApiFalsePositiveId);
+      const rareRows = await assertParity("rare-comment-doc-created", { readCondition, q: "zebraflux repair", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      expect(rareRows.map((row) => row.id)).toEqual([zebraDocId, zebraCommentId]);
+      await assertParity("ident-prefix-created", { readCondition, q: "CRTD-90", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      await assertParity("ident-compact-id", { readCondition, q: "crtd901", sortField: "id", sortDir: "asc", listProjection: "index" }, 5);
+      const fuzzyRows = await assertParity("fuzzy-created-desc", { readCondition, q: "Quantumflx telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5);
+      expect(fuzzyRows.map((row) => row.id)).toEqual([fuzzyTargetId]);
+      expect(await assertParity("offset-past-literal-no-fuzzy", { readCondition, q: "nebulawave telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5, 1)).toEqual([]);
+      expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
+
+      // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
+      const captured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
+      );
+      expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+      expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
+      expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
+
+      // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
+      const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
+      const prioritySql = sql`0`;
+      const overflowOracle = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc" });
+      const overflowRun = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("Hourly Sentry triage and repair"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 4, offset: 1, caps: { cutoffRemainingCap: 1, rareTokenProbeCap: 1 },
+        }),
+      );
+      expect(overflowRun.result.ids).toEqual(overflowOracle.slice(1, 5).map((row) => row.id));
+      expect(overflowRun.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      expect(overflowRun.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
+
+      const prefixDescOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "desc", listProjection: "index" });
+      const prefixHit = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 2, offset: 1, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
+        }),
+      );
+      expect(prefixHit.result.ids).toEqual(prefixDescOracle.slice(1, 3).map((row) => row.id));
+      expect(prefixHit.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixHit.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
+
+      const prefixAscOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "asc", listProjection: "index" });
+      const prefixFallthrough = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
+          sortField: "created", sortDir: "asc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 4 },
+        }),
+      );
+      expect(prefixFallthrough.result.ids).toEqual(prefixAscOracle.slice(0, 2).map((row) => row.id));
+      expect(prefixFallthrough.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixFallthrough.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
+
+      const prefixExhausted = await captureClientQueries(planDb, () =>
+        selectSearchCandidatePage(planDb, {
+          companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: [eq(issues.companyId, companyId), eq(issues.status, "in_progress"), readCondition], priorityOrder: prioritySql,
+          sortField: "created", sortDir: "desc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
+        }),
+      );
+      expect(prefixExhausted.result.ids).toEqual([]);
+      expect(prefixExhausted.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
+      expect(prefixExhausted.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 
   it("installs all seven concurrent indexes and chooses the inbox, activity, and project task-count partial indexes under generic prepared plans", async () => {
