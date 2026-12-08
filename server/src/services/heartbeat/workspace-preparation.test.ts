@@ -2267,6 +2267,16 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
     expect((await readWorkspace()).id).toBe(first.id);
     input.reuse.nativeRecoveryExecutionWorkspaceId = null;
+
+    // Fail the final issue update inside the binding transaction.
+    const bind = input.services.executionWorkspacesSvc.bindTaskWorkspace;
+    vi.spyOn(input.services.executionWorkspacesSvc, "bindTaskWorkspace").mockImplementationOnce(
+      (companyId, issueId, workspaceId, patch, detachedId) =>
+        bind(companyId, issueId, workspaceId, { ...patch, projectWorkspaceId: randomUUID() }, detachedId),
+    );
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow();
+    expect(await readWorkspace()).toMatchObject({ id: first.id, status: "active" });
+    await reuse(input, first);
     await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
     const second = await readWorkspace();
     expect(second.id).not.toBe(first.id);
