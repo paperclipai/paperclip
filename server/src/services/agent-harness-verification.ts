@@ -60,6 +60,9 @@ export function harnessVerificationDigest(input: {
   return `v2:hmac-sha256:${createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v2:").update(canonical).digest("hex")}`;
 }
 
+export const HARNESS_USAGE_LIMIT_RETRY_MS = 15 * 60_000;
+const USAGE_LIMIT_CHECK_RE = /_hello_probe_(usage_limited|quota_exhausted|transient_upstream)$/;
+
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
@@ -67,19 +70,22 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
+  const usageLimited = !verified && result.checks.some(check => USAGE_LIMIT_CHECK_RE.test(check.code));
   if (result.status === "fail" || authenticationFailed || incomplete) {
     const has = (suffix: string) => result.checks.some(check => check.code.endsWith(suffix));
     const code = result.checks.some(check => check.code === PLUGIN_RUNNER_AI_CONNECTION_REQUIRED) ? PLUGIN_RUNNER_AI_CONNECTION_REQUIRED
       : result.checks.some(check => check.code === RUNNER_REVISION_MISMATCH_CODE) ? RUNNER_REVISION_MISMATCH_CODE
       : result.checks.some(check => check.level === "error" && check.retryable === true) ? "test_environment_unavailable"
       : authenticationFailed ? "harness_auth_failed"
+      : usageLimited ? "harness_usage_limited"
       : has("_hello_probe_model_unavailable") || has("_model_invalid") ? "harness_model_unavailable"
       : has("_command_unresolvable") ? "harness_command_unavailable"
       : has("_cwd_invalid") ? "harness_cwd_invalid"
       : has("_hello_probe_timed_out") || has("_hello_probe_timeout") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
-    throw Object.assign(new Error("The harness test failed"), { code });
+    throw Object.assign(new Error("The harness test failed"), { code,
+      ...(code === "harness_usage_limited" ? { retryAfterMs: HARNESS_USAGE_LIMIT_RETRY_MS } : {}) });
   }
 }
 

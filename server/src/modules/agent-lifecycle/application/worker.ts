@@ -87,11 +87,15 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
           && lifecycleFailureCode(error) === "harness_test_failed"
           ? (agent.lifecycleOperation?.verificationFailures ?? 0) + 1 : undefined;
         failureContext = { ...failureContext, verificationFailures };
-        const message = lifecycleFailureMessage(failureContext, error);
+        const retryAfterMs = lifecycleFailureCode(error) === "harness_usage_limited"
+          ? (error as { retryAfterMs?: unknown }).retryAfterMs : undefined;
+        const usageLimitWaitMs = typeof retryAfterMs === "number" && retryAfterMs > 0 ? retryAfterMs : undefined;
+        const message = lifecycleFailureMessage(failureContext, error)
+          + (usageLimitWaitMs ? ` Next check at ${new Date(Date.now() + usageLimitWaitMs).toISOString()}.` : "");
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined
           ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(verificationFailures !== undefined ? { verificationFailures } : {}) })
-          : store.defer(agent, owner, message, new Date()))) continue;
+          : store.defer(agent, owner, message, new Date(), usageLimitWaitMs ? { retryAfterMs: usageLimitWaitMs } : undefined))) continue;
         return;
       } finally {
         clearInterval(renewal);

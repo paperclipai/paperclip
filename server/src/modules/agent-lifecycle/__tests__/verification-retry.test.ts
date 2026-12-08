@@ -55,6 +55,33 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     return { agent: await current(agent.id), work, driver, runHost };
   }
 
+  it("waits out a provider usage limit with no attempt limit and completes once the probe passes", async () => {
+    let limited = true;
+    const runHost = vi.fn(async (agent: LifecycleAgent) => {
+      if (agent.lifecycleState === "verifying" && limited)
+        throw Object.assign(new Error("The harness test failed"), { code: "harness_usage_limited", retryAfterMs: 15 * 60_000 });
+      return "complete" as const;
+    });
+    const driver = { requiredPluginIds: async () => [], runHost, runPlugin: async () => "complete" as const };
+    const work = configureAgentLifecycle(db, driver); workers.push(work);
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Usage limited", adapterType: "process" });
+    const before = Date.now();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await work.process(agent.id);
+      const held = await current(agent.id);
+      expect(held.lifecycleState).toBe("verifying");
+      expect(held.lifecycleOperation?.retryRequired).toBeUndefined();
+      expect(held.lifecycleOperation?.verificationFailures).toBeUndefined();
+      expect(Date.parse(String(held.lifecycleOperation?.retryAt))).toBeGreaterThanOrEqual(before + 14 * 60_000);
+      expect(held.lifecycleError).toContain("usage limit");
+      expect(held.lifecycleError).not.toContain("Retry now");
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+    }
+    limited = false;
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+  });
+
   it("parks a real missing-default selection across restart and permits repair through the normal ready handoff", async () => {
     const userId = randomUUID();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active" });
