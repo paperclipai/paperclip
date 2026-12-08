@@ -40,6 +40,13 @@ vi.mock("../services/index.js", () => ({
       reason: "allow_explicit_grant",
       explanation: "Allowed by test grant.",
     })),
+    decideReads: vi.fn(async (_actor: unknown, resources: unknown[]) =>
+      resources.map(() => ({
+        allowed: true,
+        action: "issue:read",
+        reason: "allow_explicit_grant",
+        explanation: "Allowed by test grant.",
+      }))),
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
