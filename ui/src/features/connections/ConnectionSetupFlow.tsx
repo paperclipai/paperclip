@@ -3941,7 +3941,7 @@ function KeyStep({
   const capabilityGroups = useMemo(() => {
     if (!methods.some((candidate) => candidate.capabilityProfile)) return [];
     return Array.from(methods.reduce((groups, candidate) => {
-      const key = candidate.capabilityProfile!.key;
+      const key = candidate.capabilityProfile?.key ?? candidate.key;
       const existing = groups.get(key);
       if (existing) {
         existing.methods.push(candidate);

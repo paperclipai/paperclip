@@ -1900,6 +1900,10 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       transport: "mcp_remote",
       auth: "oauth",
       ownershipModes: ["dcr", "customer"],
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
       defaults: {
         serverUrl: "https://mcp.buffer.com/mcp",
         scopesHint: [
@@ -1927,6 +1931,10 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       transport: "mcp_remote",
       auth: "api_key",
       ownershipModes: ["customer"],
+      capabilityProfile: {
+        key: "write",
+        label: "Read, draft, and schedule",
+      },
       defaults: { serverUrl: "https://mcp.buffer.com/mcp" },
       keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
       riskTier: "S4",

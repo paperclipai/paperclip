@@ -134,7 +134,12 @@
         "keys": "https://publish.buffer.com/settings/api",
         "docs": "https://developers.buffer.com/guides/integrations/other-ai-tools.html"
       },
-      "riskTier": "S4"
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read, draft, and schedule",
+        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates with write and destructive actions starting on Ask first."
+      }
     }
   ]
 }
