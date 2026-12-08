@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { companies, createDb, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import type { AddressInfo } from "node:net";
@@ -21,6 +21,7 @@ const mockProjectService = vi.hoisted(() => ({
   removeWorkspace: vi.fn(),
   remove: vi.fn(),
   assertDeletionAllowed: vi.fn(),
+  reopenAfterDeletionDrain: vi.fn(),
   resolveByReference: vi.fn(),
 }));
 const mockSecretService = vi.hoisted(() => ({
@@ -497,6 +498,107 @@ describe("project env routes", () => {
           deletionClaimToken: hasClaim ? project.deletionClaimToken : expect.any(String),
         }]);
       } finally {
+        await database.cleanup();
+      }
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  it.skipIf(!embeddedPostgresSupport.supported)(
+    "reopens an interrupted deletion only after its claim expires and execution drains",
+    async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-project-recovery-");
+      try {
+        const [{ createDb }, { projectService }] = await Promise.all([
+          import("@paperclipai/db"),
+          vi.importActual<typeof import("../services/projects.js")>("../services/projects.js"),
+        ]);
+        const db = createDb(database.connectionString);
+        const service = projectService(db);
+        const companyId = randomUUID();
+        await db.insert(companies).values({ id: companyId, name: "Recovery", issuePrefix: "REC" });
+        const [project] = await db.insert(projects).values({
+          companyId, name: "Interrupted project", status: "deleting",
+          deletionClaimToken: randomUUID(),
+          deletionClaimExpiresAt: new Date(Date.now() + 60_000),
+        }).returning();
+        const [agent] = await db.insert(agents).values({ companyId, name: "Worker" }).returning();
+        const [run] = await db.insert(heartbeatRuns).values({
+          companyId, agentId: agent.id, status: "cancelled", contextSnapshot: { projectId: project.id },
+        }).returning();
+        const [retry] = await db.insert(heartbeatRuns).values({
+          companyId, agentId: agent.id, status: "scheduled_retry", contextSnapshot: { projectId: project.id },
+        }).returning();
+        mockHeartbeatService.cancelRun.mockResolvedValue(undefined);
+        mockProjectService.getById.mockImplementation(service.getById);
+        mockProjectService.update.mockImplementation(service.update);
+        mockProjectService.reopenAfterDeletionDrain.mockImplementation(service.reopenAfterDeletionDrain);
+        const app = await createApp(db as unknown as Record<string, any>);
+        const endpoint = `/api/projects/${project.id}`;
+        const readProject = async () => (await db.select().from(projects).where(eq(projects.id, project.id)))[0];
+
+        mockAccessService.decide.mockResolvedValueOnce({ allowed: true })
+          .mockResolvedValueOnce({ allowed: false, explanation: "Workspace write permission required" });
+        const forbidden = await request(app).patch(endpoint).send({ status: "in_progress" });
+        expect(forbidden.status).toBe(403);
+
+        const compound = await request(app).patch(endpoint).send({ status: "in_progress", name: "New name" });
+        expect(compound.status).toBe(409);
+        expect(compound.body.error).toContain("separately");
+
+        const activeClaim = await request(app).patch(endpoint).send({ status: "in_progress" });
+        expect(activeClaim.status).toBe(409);
+        expect(activeClaim.body.error).toContain("already in progress");
+        expect(mockHeartbeatService.waitForRunExecutionDrain).not.toHaveBeenCalled();
+        expect((await readProject()).deletionClaimToken).toBe(project.deletionClaimToken);
+
+        await db.update(projects).set({ deletionClaimExpiresAt: new Date(0) }).where(eq(projects.id, project.id));
+        mockHeartbeatService.waitForRunExecutionDrain.mockResolvedValue(undefined).mockRejectedValueOnce(
+          new Error(`Timed out waiting for heartbeat run ${run.id} execution to drain`),
+        );
+        const timeout = await request(app).patch(endpoint).send({ status: "in_progress" });
+        expect(timeout.status).toBe(409);
+        expect(timeout.body.error).toContain("activity is still stopping");
+        expect(await readProject()).toMatchObject({
+          status: "deleting", deletionClaimToken: null, deletionClaimExpiresAt: null,
+        });
+
+        const drainStarted = Promise.withResolvers<void>();
+        const releaseDrain = Promise.withResolvers<void>();
+        mockHeartbeatService.waitForRunExecutionDrain.mockImplementationOnce(async () => {
+          drainStarted.resolve();
+          await releaseDrain.promise;
+        });
+        const pendingRecovery = request(app).patch(endpoint).send({ status: "in_progress" }).then((response) => response);
+        try {
+          await Promise.race([drainStarted.promise, pendingRecovery]);
+          expect(await readProject()).toMatchObject({ status: "deleting", deletionClaimToken: expect.any(String) });
+          const deletion = await request(app).delete(endpoint + "?deleteFiles=true");
+          expect(deletion.status).toBe(409);
+          expect(mockProjectService.remove).not.toHaveBeenCalled();
+        } finally {
+          releaseDrain.resolve();
+          await pendingRecovery;
+        }
+
+        const recovery = await pendingRecovery;
+        expect(recovery.status, JSON.stringify(recovery.body)).toBe(200);
+        expect(recovery.body).toMatchObject({ id: project.id, status: "in_progress" });
+        expect(recovery.body).not.toHaveProperty("deletionClaimToken");
+        expect(await readProject()).toMatchObject({
+          status: "in_progress", deletionClaimToken: null, deletionClaimExpiresAt: null,
+        });
+        expect(mockHeartbeatService.waitForRunExecutionDrain).toHaveBeenCalledWith(run.id, { timeoutMs: 30_000 });
+        expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(retry.id, expect.stringContaining("recovering"));
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalledWith(run.id, expect.any(String));
+        expect(mockProjectService.remove).not.toHaveBeenCalled();
+        expect(mockLogActivity).toHaveBeenCalledWith(db, expect.objectContaining({
+          action: "project.updated", entityId: project.id, details: { changedKeys: ["status"] },
+        }));
+      } finally {
+        mockProjectService.update.mockReset();
+        mockProjectService.reopenAfterDeletionDrain.mockReset();
+        mockHeartbeatService.waitForRunExecutionDrain.mockReset();
         await database.cleanup();
       }
     },

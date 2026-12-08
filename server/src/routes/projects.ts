@@ -30,7 +30,7 @@ import {
   updateProjectWorkspaceSchema,
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
-import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import type { ProjectStatus, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import {
@@ -123,7 +123,10 @@ export function projectRoutes(db: Db) {
     );
   }
 
-  async function stopProjectDeletionActivity(project: Awaited<ReturnType<typeof svc.getById>>) {
+  async function stopProjectDeletionActivity(
+    project: Awaited<ReturnType<typeof svc.getById>>,
+    reopening: boolean,
+  ) {
     if (!project) return;
 
     const issueRunRefs = await db
@@ -163,10 +166,13 @@ export function projectRoutes(db: Db) {
       ));
 
     const candidateRuns = [...referencedActiveRuns, ...contextualActiveRuns];
-    const activeRunIds = new Set(candidateRuns.filter((run) => run.status === "queued" || run.status === "running").map((run) => run.id));
+    const cancellableStatuses = reopening ? ["queued", "running", "scheduled_retry"] : ["queued", "running"];
+    const activeRunIds = new Set(candidateRuns.filter((run) => cancellableStatuses.includes(run.status)).map((run) => run.id));
     const drainRunIds = new Set(candidateRuns.map((run) => run.id));
     for (const runId of activeRunIds) {
-      await heartbeat.cancelRun(runId, "Cancelled because the project was deleted");
+      await heartbeat.cancelRun(runId, reopening
+        ? "Cancelled while recovering the project from interrupted deletion"
+        : "Cancelled because the project was deleted");
     }
     for (const workspace of project.workspaces) {
       await stopRuntimeServicesForProjectWorkspace({
@@ -619,6 +625,15 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    if (existing.status === "deleting" && req.body.status !== undefined) {
+      assertBoard(req);
+      if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
+      if (Object.keys(req.body).length !== 1) {
+        throw conflict("Change the project status separately to reopen it after interrupted deletion.");
+      }
+      await resolveProjectDeletion(req, res, existing, false, req.body.status);
+      return;
+    }
     const body = { ...req.body };
     if (body.visibility !== undefined) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing))) return;
@@ -1182,12 +1197,22 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     if (deleteFiles && !(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
+    await resolveProjectDeletion(req, res, existing, deleteFiles);
+  });
+
+  async function resolveProjectDeletion(
+    req: Request,
+    res: Response,
+    existing: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    deleteFiles: boolean,
+    reopenStatus?: ProjectStatus,
+  ) {
     let deletionClaimToken: string | null = null;
     let claimLost = false;
     let renewal: ReturnType<typeof setInterval> | null = null;
     let renewalInFlight: Promise<void> | null = null;
-    if (deleteFiles || existing.status === "deleting") {
-      await svc.assertDeletionAllowed(existing);
+    if (reopenStatus || deleteFiles || existing.status === "deleting") {
+      if (!reopenStatus) await svc.assertDeletionAllowed(existing);
       const claimToken = randomUUID();
       deletionClaimToken = claimToken;
       // A starting service can need the main pool to persist its result.
@@ -1196,7 +1221,7 @@ export function projectRoutes(db: Db) {
         projectIds: [existing.id],
       }, async (tx) => {
         await tx.select({ id: projects.id }).from(projects).where(eq(projects.id, existing.id)).for("update");
-        await svc.assertDeletionAllowed(existing, tx);
+        if (!reopenStatus) await svc.assertDeletionAllowed(existing, tx);
         return tx
           .update(projects)
           .set({
@@ -1208,6 +1233,7 @@ export function projectRoutes(db: Db) {
           .where(and(
             eq(projects.id, existing.id),
             eq(projects.companyId, existing.companyId),
+            reopenStatus ? eq(projects.status, "deleting") : undefined,
             or(
               isNull(projects.deletionClaimToken),
               isNull(projects.deletionClaimExpiresAt),
@@ -1237,7 +1263,10 @@ export function projectRoutes(db: Db) {
       }, PROJECT_DELETION_CLAIM_RENEW_MS);
       renewal.unref?.();
       try {
-        await stopProjectDeletionActivity(await svc.getById(existing.id));
+        await stopProjectDeletionActivity(
+          await svc.getById(existing.id),
+          reopenStatus !== undefined,
+        );
         await renewalInFlight;
         const stillClaimed = await db
           .select({ id: projects.id, expiresAt: projects.deletionClaimExpiresAt })
@@ -1256,7 +1285,11 @@ export function projectRoutes(db: Db) {
             .update(projects)
             .set({ deletionClaimToken: null, deletionClaimExpiresAt: null })
             .where(and(eq(projects.id, existing.id), eq(projects.deletionClaimToken, claimToken)));
-          res.status(409).json({ error: "Project deletion claim expired. Retry the deletion." });
+          res.status(409).json({
+            error: reopenStatus
+              ? "Project recovery claim expired. Retry changing the project status."
+              : "Project deletion claim expired. Retry the deletion.",
+          });
           return;
         }
       } catch (err) {
@@ -1268,7 +1301,9 @@ export function projectRoutes(db: Db) {
           .where(and(eq(projects.id, existing.id), eq(projects.deletionClaimToken, deletionClaimToken)));
         if (err instanceof Error && err.message.startsWith("Timed out waiting for heartbeat run ")) {
           res.status(409).json({
-            error: "Project activity is still stopping. The project remains fenced; retry the deletion after its active runs stop.",
+            error: reopenStatus
+              ? "Project activity is still stopping. Retry changing the project status after its active runs stop."
+              : "Project activity is still stopping. The project remains fenced; retry the deletion after its active runs stop.",
           });
           return;
         }
@@ -1277,7 +1312,9 @@ export function projectRoutes(db: Db) {
     }
     let project;
     try {
-      project = await svc.remove(existing.id, { deleteFiles, deletionClaimToken });
+      project = reopenStatus && deletionClaimToken
+        ? await svc.reopenAfterDeletionDrain(existing, reopenStatus, deletionClaimToken)
+        : await svc.remove(existing.id, { deleteFiles, deletionClaimToken });
     } catch (err) {
       if (renewal) clearInterval(renewal);
       await renewalInFlight;
@@ -1302,13 +1339,14 @@ export function projectRoutes(db: Db) {
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
-      action: "project.deleted",
+      action: reopenStatus ? "project.updated" : "project.deleted",
+      ...(reopenStatus ? { details: { changedKeys: ["status"] } } : {}),
       entityType: "project",
       entityId: project.id,
     });
 
     res.json(project);
-  });
+  }
 
   return router;
 }

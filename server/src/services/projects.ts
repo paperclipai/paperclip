@@ -36,6 +36,7 @@ import {
   type ProjectExecutionWorkspacePolicy,
   type ProjectGoalRef,
   type ProjectManagedByPlugin,
+  type ProjectStatus,
   type ProjectWorkspaceRuntimeConfig,
   type ProjectWorkspace,
   type WorkspaceRuntimeService,
@@ -1238,6 +1239,28 @@ export function projectService(
     },
 
     assertDeletionAllowed: (project: { id: string; companyId: string }, executor: Db | ProjectTransaction = db) => assertProjectDeletionAllowed(executor, project),
+
+    reopenAfterDeletionDrain: async (
+      { id, companyId }: { id: string; companyId: string },
+      status: ProjectStatus,
+      claimToken: string,
+    ) => {
+      await db.transaction(async (tx) => {
+        const [updated] = await tx.update(projects)
+          .set({ status, deletionClaimToken: null, deletionClaimExpiresAt: null, updatedAt: new Date() })
+          .where(and(
+            eq(projects.id, id),
+            eq(projects.companyId, companyId),
+            eq(projects.status, "deleting"),
+            eq(projects.deletionClaimToken, claimToken),
+            gt(projects.deletionClaimExpiresAt, new Date()),
+          ))
+          .returning({ companyId: projects.companyId });
+        if (!updated) throw conflict("Project recovery claim expired. Retry changing the project status.");
+        await recordProjectLifecycleEvent(tx as unknown as Db, updated.companyId, id);
+      });
+      return getProjectById(id);
+    },
 
     remove: async (
       id: string,

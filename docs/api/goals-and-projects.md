@@ -105,6 +105,12 @@ PATCH /api/projects/{projectId}
 }
 ```
 
+If an interrupted deletion leaves the project in `deleting`, a board actor
+with `project:read` and `project:write_workspace` can send a status-only PATCH
+like the one above to reopen it. Paperclip waits for project activity to stop
+before accepting new runs. A live deletion claim or a drain timeout returns
+`409 Conflict`. Reopening keeps the project and its files.
+
 Workspace storage is fixed at creation. A change of
 `executionWorkspacePolicy.storageProviderPluginId` returns `409`
 (`project_storage_locked`). Runs use the agent's environment, not a project setting.
