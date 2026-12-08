@@ -456,6 +456,7 @@ export async function selectParticipationCandidates(
         FROM ${issueComments}
         WHERE EXISTS (SELECT 1 FROM early_archived)
           AND ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
           AND ${issueComments.deletedAt} IS NULL
           AND POSITION('](user://' IN ${issueComments.body}) > 0
           AND POSITION(${`](user://${inboxArchivedByUserId})`} IN ${issueComments.body}) > 0

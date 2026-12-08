@@ -1,7 +1,7 @@
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -35,7 +35,7 @@ import { useChatConnectorsEnabled } from "./hooks/useChatConnectorsEnabled";
 import { canEnterAppsConnect } from "./pages/apps/app-connect-policy";
 import { NotFoundPage } from "./pages/NotFound";
 import { useCompany } from "./context/CompanyContext";
-import { useQueryClient } from "@tanstack/react-query";
+import { QueryClientContext } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
 import { loadLastInboxTab } from "./lib/inbox";
@@ -796,7 +796,7 @@ function isLikelyMineRoute(pathname: string, search: string): boolean {
 
 export function App() {
   const { pathname, search } = useLocation();
-  const queryClient = useQueryClient();
+  const queryClient = useContext(QueryClientContext);
   const { selectedCompanyId } = useCompany();
   const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded, userId } = useCoordinatorWorkspaceEnabled();
@@ -812,7 +812,7 @@ export function App() {
   useEffect(() => {
     // Start the Mine snapshot request as soon as company + identity resolve,
     // without waiting for ShellConfigurationGate (workspace preferences) to settle.
-    if (!selectedCompanyId || !userId) return;
+    if (!queryClient || !selectedCompanyId || !userId) return;
     if (isLikelyMineRoute(pathname, search)) {
       void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId);
     }

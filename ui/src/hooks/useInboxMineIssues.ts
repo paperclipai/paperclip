@@ -1,5 +1,5 @@
-import { useCallback, useMemo } from "react";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useContext, useMemo } from "react";
+import { QueryClientContext, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type InboxMineSnapshot, type Issue } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { isTransientError } from "@/api/errors";
@@ -67,12 +67,12 @@ export function useInboxMinePrefetchHandlers(
   companyId: string | null | undefined,
   options?: { userId?: string | null; target?: "issues" | "inbox" },
 ): Partial<IssueNavigationPrefetchHandlers> {
-  const client = useQueryClient();
+  const client = useContext(QueryClientContext);
   const userId = options?.userId;
   const target = options?.target ?? "issues";
   const prefetch = useCallback(() => {
     warmTasksRouteChunk(target);
-    void prefetchInboxMineIssues(client, companyId, userId);
+    if (client) void prefetchInboxMineIssues(client, companyId, userId);
   }, [client, companyId, target, userId]);
   return useMemo(() => ({
     onMouseEnter: () => prefetch(),
