@@ -36,12 +36,6 @@ function OpenAiBlossom({ className }: { className?: string }) {
   );
 }
 
-/**
- * Grok's mark, as a mask over `currentColor`.
- *
- * The supplied asset is monochrome, so like the blossom above it has to follow
- * the tile's text colour to stay legible in both themes.
- */
 function GrokMark({ className }: { className?: string }) {
   return (
     <span

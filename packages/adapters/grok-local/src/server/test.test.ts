@@ -222,7 +222,6 @@ describe("grok_local testEnvironment", () => {
     const unlistedErrors = unlisted.checks.filter((check: { level: string }) => check.level === "error");
     expect(unlistedErrors.map((check: { code: string }) => check.code)).toEqual(["grok_hello_probe_model_unavailable"]);
 
-    // An unlisted model whose probe fails for another reason is not a refusal.
     runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(failedProbe);
     const unrelated = await testEnvironment({
       companyId: "company-1",
@@ -233,7 +232,6 @@ describe("grok_local testEnvironment", () => {
     expect(unrelatedCodes).toContain("grok_hello_probe_failed");
     expect(unrelatedCodes).not.toContain("grok_hello_probe_model_unavailable");
 
-    // A listed model that fails is an ordinary failure, not a model refusal.
     runProcessMock.mockResolvedValueOnce(models).mockResolvedValueOnce(failedProbe);
     const listed = await testEnvironment({
       companyId: "company-1",

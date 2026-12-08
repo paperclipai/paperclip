@@ -1462,9 +1462,6 @@ function OnboardingWizardInner({
     adapterType === "opencode_local" ||
     adapterType === "pi_local" ||
     adapterType === "cursor";
-  // Every onboarding source the server has not disabled is a tile, in UI
-  // registry order. The display registry's `recommended` flag governs the Add
-  // Agent picker, not this step.
   const recommendedAdapters = useMemo(() => listUIAdapters()
     .filter((a) =>
       ONBOARDING_ADAPTER_TYPES.has(a.type) &&

@@ -24,12 +24,10 @@ export function OnboardingApiKeyField({
   onChange: (normalizedValue: string) => void;
   onSubmit: () => void;
   onSwitchProvider: (targetAdapterType: "claude_local" | "codex_local" | "grok_local") => void;
-  /** Sources this step offers. A detected provider outside it is named but not offered as a switch. */
-  availableAdapterTypes?: ReadonlySet<string>;
+  availableAdapterTypes: ReadonlySet<string>;
 }) {
   const mismatchedProvider = detectMismatchedApiKeyProvider(value, adapterType);
-  const canSwitch = Boolean(mismatchedProvider) &&
-    (!availableAdapterTypes || availableAdapterTypes.has(mismatchedProvider!.targetAdapterType));
+  const canSwitch = Boolean(mismatchedProvider) && availableAdapterTypes.has(mismatchedProvider!.targetAdapterType);
   const apiKeysHelp = rejected ? providerApiKeysHelp(adapterType) : null;
   const article =
     mismatchedProvider?.detectedLabel === "Anthropic" || mismatchedProvider?.detectedLabel === "OpenAI" || mismatchedProvider?.detectedLabel === "xAI"

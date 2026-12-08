@@ -326,7 +326,7 @@ export function AgentProviderConnection({
   const signInMark = adapterType === "claude_local" || adapterType === "codex_local" ? providerMark : (
     <span className="grid size-full place-items-center">
       {adapterType === "grok_local"
-        ? <span aria-hidden className="size-(--sz-22px) bg-current mask-[url('/brands/adapters/grok.svg')] mask-contain mask-center mask-no-repeat" />
+        ? <span className="size-(--sz-22px)"><ModelSourceMark type={adapterType} Fallback={Loader2} /></span>
         : <AdapterMark type={adapterType} className="size-5" />}
     </span>
   );

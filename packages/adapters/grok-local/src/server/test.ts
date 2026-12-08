@@ -72,11 +72,6 @@ const GROK_AUTH_REQUIRED_RE =
 const GROK_MODEL_REFUSAL_RE =
   /\bmodel\b[^\n]*\b(?:not\s+found|not\s+available|unavailable|unknown|invalid|unsupported|not\s+supported|does\s+not\s+exist|no\s+access)\b|\b(?:unknown|invalid|unsupported)\s+model\b/i;
 
-/**
- * True when the failed hello probe's own output refuses `model` by name. The
- * absence of the model from `grok models` alone does not say why a probe
- * failed: a dropped connection or exhausted quota must not read as a refusal.
- */
 export function grokOutputRefusesModel(output: string, model: string): boolean {
   return output.split(/\r?\n/).some((line) => line.includes(model) && GROK_MODEL_REFUSAL_RE.test(line));
 }
@@ -232,9 +227,6 @@ export async function testEnvironment(
       check.code !== "grok_environment_unprepared");
 
   const configuredModel = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
-  // Set when `grok models` lists models and the configured one is not among
-  // them. A failed hello probe that also refuses the model by name is then a
-  // model refusal, which lets onboarding try its next preferred model.
   let configuredModelUnlisted = false;
 
   if (canRunProbe) {
