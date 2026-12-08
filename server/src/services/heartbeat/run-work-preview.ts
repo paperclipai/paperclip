@@ -2,7 +2,7 @@ import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing
 import { sql } from "drizzle-orm";
 import { heartbeatRuns } from "@paperclipai/db";
 
-interface WorkMark {
+export interface WorkMark {
   at: string;
   name: string | null;
   kind: "tool" | "check" | "progress";

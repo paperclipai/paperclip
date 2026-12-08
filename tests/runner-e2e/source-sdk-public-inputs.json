@@ -204,6 +204,7 @@
     "packages/shared/src/attention-audience.ts": "4a580bde5e4193fb351dacd6a2e5677c318fbf72",
     "packages/shared/src/attention-card-type.test.ts": "3703168f58df3c9d28a43e5b594555f6c4bb83f0",
     "packages/shared/src/board-bootstrap.ts": "ab315655af80b11cd6340ec3bb86ae034e055e71",
+    "packages/shared/src/bridge-call-pairing.ts": "e6fc4bbbcbeec619c51fea5c78d23b9facbb239d",
     "packages/shared/src/browser-use.ts": "9b02bc40c340eca46453ea9e92074e53a492c91f",
     "packages/shared/src/case-handoffs.test.ts": "78a8115c35ab1719af288427dafcd62ca7080f25",
     "packages/shared/src/case-handoffs.ts": "1db7e288c4b4a912407d9f23b6d19f5504967291",
