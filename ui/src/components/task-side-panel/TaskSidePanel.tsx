@@ -326,10 +326,11 @@ function TaskSidePanelForScope({
         `/plugins/${encodeURIComponent(slot.pluginId)}/api${slot.taskSidePanel!.availabilityPath.replace(":entityId", encodeURIComponent(issue.id))}`,
         { signal, cache: "no-store" },
       ),
-      retry: false,
     })),
+    // A failed refresh keeps the last answer, so an open view survives a
+    // brief outage; only an explicit `{ available: false }` removes it.
     combine: results => ({
-      available: results.map(result => result.isSuccess && result.data.available === true),
+      available: results.map(result => result.data?.available === true),
       pending: results.some(result => result.isPending),
     }),
   });

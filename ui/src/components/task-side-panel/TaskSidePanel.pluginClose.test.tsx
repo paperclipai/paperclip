@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
 import { api } from "@/api/client";
-import type { TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
+import { taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { taskPanelPluginTab, writeTaskSidePanelState } from "@/lib/task-side-panel-state";
 import type { ResolvedPluginSlot } from "@/plugins/slots";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -146,5 +146,32 @@ it("only offers an available issue view and mounts it when selected", async () =
   const entry = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent?.includes("Open issue view"))!;
   await act(async () => entry.click());
   expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("keeps an open issue view when an availability refresh fails and closes it only when the plugin says it is gone", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  const issueView: TaskPluginPanel = { slot: taskSlot, entityId: issue.id, entityType: "issue", autoOpen: false };
+  seed([issueView], taskPluginPanelId(issueView));
+  let answer: () => Promise<unknown> = async () => ({ available: true });
+  const get = vi.mocked(api.get).mockImplementation(async path =>
+    String(path).endsWith("/issues/task/view") ? answer() : []);
+  await render([]);
+  await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue"));
+
+  answer = async () => { throw new Error("offline"); };
+  await act(async () => client.refetchQueries({ queryKey: ["task-plugin-availability"] }));
+  await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+  expect(get.mock.calls.filter(([path]) => String(path).endsWith("/issues/task/view"))).toHaveLength(2);
+  expect(client.getQueryCache().findAll({ queryKey: ["task-plugin-availability"] }).map(query => query.state.status)).toEqual(["error"]);
+  expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
+
+  answer = async () => ({ available: false });
+  await act(async () => client.refetchQueries({ queryKey: ["task-plugin-availability"] }));
+  await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")).toBeNull());
   expect(post).not.toHaveBeenCalled();
 });
