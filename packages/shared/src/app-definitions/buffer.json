@@ -33,18 +33,25 @@
       "list_ideas",
       "list_idea_groups",
       "list_post_templates",
-      "get_post_template"
+      "get_post_template",
+      "list_tags",
+      "get_tag",
+      "list_assets"
     ],
     "write": [
       "create_post",
       "edit_post",
       "create_idea",
       "create_post_template",
-      "update_post_template"
+      "update_post_template",
+      "create_tag",
+      "update_tag",
+      "upload_asset"
     ],
     "destructive": [
       "delete_post",
-      "delete_post_template"
+      "delete_post_template",
+      "delete_tag"
     ],
     "unlisted": "write",
     "quarantineNewEntries": true
@@ -83,7 +90,7 @@
       "guidanceMd": "Sign in to Buffer and approve access for your account. Paperclip requests only the scopes needed for channels, posts, drafts, ideas, templates, metrics, and offline refresh. If you are running Paperclip on plain HTTP localhost or need post analytics through a custom OAuth app, use the Buffer API key method instead.",
       "warnings": [
         "The connection reaches every organization and channel in the signed-in Buffer account; Buffer does not support per-organization OAuth scoping.",
-        "create_post can publish immediately (shareNow) and delete_post or delete_post_template cannot be undone. New connections start write and destructive actions on Ask first, and newly added tools are quarantined on refresh until reviewed.",
+        "create_post can publish immediately (shareNow) and delete_post or delete_post_template cannot be undone. Discovered read and write actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed.",
         "Buffer requires HTTPS redirect URIs for OAuth apps (including localhost). Use the API key method on plain HTTP local setups."
       ],
       "consoleLinks": {
@@ -95,7 +102,7 @@
       "capabilityProfile": {
         "key": "write",
         "label": "Read, draft, and schedule",
-        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates with write and destructive actions starting on Ask first."
+        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates."
       }
     },
     {
@@ -118,7 +125,7 @@
           "required": true,
           "placeholder": "Paste your Buffer API key",
           "secret": true,
-          "helperMd": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access. New connections start write and destructive actions on Ask first."
+          "helperMd": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access."
         }
       ],
       "keyPlacement": {
@@ -129,7 +136,7 @@
       "guidanceMd": "Create a personal API key in Buffer under Settings → API, then paste it here. Paperclip sends it as a Bearer token to https://mcp.buffer.com/mcp. Personal API keys include post metrics access and work on local HTTP Paperclip instances.",
       "warnings": [
         "Personal API keys reach every organization and channel in your Buffer account and share one rate-limit bucket with all other Buffer API keys and MCP connections.",
-        "create_post can publish immediately (shareNow) and delete_post or delete_post_template cannot be undone. New connections start write and destructive actions on Ask first, and newly added tools are quarantined on refresh until reviewed."
+        "create_post can publish immediately (shareNow) and delete_post or delete_post_template cannot be undone. Discovered read and write actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed."
       ],
       "consoleLinks": {
         "keys": "https://publish.buffer.com/settings/api",
@@ -139,7 +146,7 @@
       "capabilityProfile": {
         "key": "write",
         "label": "Read, draft, and schedule",
-        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates with write and destructive actions starting on Ask first."
+        "description": "Inspect channels, queue, drafts, ideas, templates, and aggregated metrics, and create, edit, or delete posts, ideas, and templates."
       }
     }
   ]

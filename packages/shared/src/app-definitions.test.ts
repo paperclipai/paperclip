@@ -844,7 +844,6 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
-          app.slug === "buffer" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1878,6 +1877,9 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
         "list_idea_groups",
         "list_post_templates",
         "get_post_template",
+        "list_tags",
+        "get_tag",
+        "list_assets",
       ]),
     );
     expect(buffer!.reviewedTools?.write).toEqual(
@@ -1887,10 +1889,13 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
         "create_idea",
         "create_post_template",
         "update_post_template",
+        "create_tag",
+        "update_tag",
+        "upload_asset",
       ]),
     );
     expect(buffer!.reviewedTools?.destructive).toEqual(
-      expect.arrayContaining(["delete_post", "delete_post_template"]),
+      expect.arrayContaining(["delete_post", "delete_post_template", "delete_tag"]),
     );
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
@@ -1923,7 +1928,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(oauth!.defaults?.scopesHint).not.toContain("channels:write");
     expect(recommendedDefaultsForApp(buffer!, "mcp-oauth")).toEqual({
       access: "all_agents",
-      askFirstRiskLevels: ["write", "destructive"],
+      askFirstRiskLevels: [],
     });
 
     const apiKey = buffer!.methods.find((method) => method.key === "mcp-api-key");
@@ -1948,7 +1953,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     ]);
     expect(recommendedDefaultsForApp(buffer!, "mcp-api-key")).toEqual({
       access: "all_agents",
-      askFirstRiskLevels: ["write", "destructive"],
+      askFirstRiskLevels: [],
     });
   });
 });

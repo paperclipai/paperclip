@@ -3145,7 +3145,7 @@
         "offline_access"
       ],
       "capability": "write",
-      "supportedActions": "Read Buffer organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, and post templates; create, edit, and delete posts and post templates; capture ideas across the signed-in Buffer account. Unrelated account administration, channel mutation, engagement, snippet, note, and asset-upload scopes (account:write, channels:write, engagements:*, snippets:*, notes:*, assets:*) are intentionally omitted.",
+      "supportedActions": "Read Buffer organizations, channels, posts, drafts, queue, aggregated post metrics, ideas, idea groups, post templates, tags, and assets; create, edit, and delete posts, post templates, and tags; capture ideas and upload media assets across the signed-in Buffer account. Unrelated account administration, channel mutation, engagement, snippet, and note scopes (account:write, channels:write, engagements:*, snippets:*, notes:*) are intentionally omitted.",
       "evidence": [
         "https://developers.buffer.com/guides/integrations/mcp.html",
         "https://developers.buffer.com/guides/authentication.html",
@@ -3154,8 +3154,8 @@
         "https://auth.buffer.com/.well-known/oauth-authorization-server"
       ],
       "reviewedAt": "2026-12-08",
-      "liveProof": "not-run",
-      "evidenceLimit": "Public MCP and OAuth metadata, official docs, and local non-registering preflight verified. Buffer's protected-resource metadata advertises insights:read while post-metrics.html notes manually registered third-party App Clients cannot request insightsRead via OAuth; live DCR vs. customer-OAuth verification is pending account-bound live proof."
+      "liveProof": "2026-12-08: DCR OAuth completed in isolated local instance (http://localhost:3101/api/tools/oauth/callback), discovering 24 live MCP tools. Verified 8 live reads (get_account, list_channels, list_posts, list_ideas, list_idea_groups, list_post_templates, list_tags, get_aggregated_post_metrics confirming insights:read via DCR), temporary Ask-first park check, disposable create_post_template/get_post_template/delete_post_template and create_tag/delete_tag write+cleanup cycles, run-scoped agent gateway delivery (24 tools + standing instructions snapshot), fail-closed denials (cross-company, ungranted agent, quarantined tool, disabled connection, revoked grant), catalog refresh, forced live rotating refresh-token rotation + subsequent get_account read, and 0 secret leaks across 4 live token canaries in connection/grants/catalog/activity/server logs.",
+      "evidenceLimit": "Live DCR OAuth proof ran on a test Buffer account with zero connected social channels, so disposable write+cleanup exercised post templates and tags rather than create_post/delete_post. Customer-owned OAuth app registration and mcp-api-key live proof remain untested."
     },
     {
       "app": "buffer",
@@ -3173,7 +3173,7 @@
       ],
       "reviewedAt": "2026-12-08",
       "liveProof": "not-run",
-      "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access. New connections start write and destructive actions on Ask first.",
+      "keyPermissions": "Create a personal API key in Buffer under Settings → API (https://publish.buffer.com/settings/api). Personal API keys act across every organization and channel in your Buffer account and include post metrics access.",
       "evidenceLimit": "Public MCP and API documentation and schema validation verified; account-bound live API-key proof is pending."
     }
   ]

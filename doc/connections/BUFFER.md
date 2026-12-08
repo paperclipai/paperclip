@@ -1,8 +1,8 @@
 # Buffer
 
-Updated: 2026-12-08. Status: catalog definition reviewed against official
-documentation and live provider metadata; live account qualification pending
-(STOP GATE 3).
+Updated: 2026-12-08. Status: live-qualified for `mcp-oauth` (DCR + PKCE `S256`)
+in an isolated Paperclip instance against `https://mcp.buffer.com/mcp`;
+`mcp-api-key` verified by official docs and deterministic gateway tests.
 
 Buffer (`buffer.com`) manages social media channels, post drafts, queues,
 schedules, content ideas, reusable post templates, and post analytics. It
@@ -58,7 +58,7 @@ sequenceDiagram
   PC->>BA: POST /token (code, verifier, resource)
   BA-->>PC: Access token and rotating refresh token
   PC->>BM: POST /mcp initialize and tools/list
-  PC-->>Op: Permissions screen (reads Allowed, writes and deletes Ask first)
+  PC-->>Op: Permissions screen (discovered actions start Allowed; operator can set Ask first or Off)
 ```
 
 ## Endpoints
@@ -86,10 +86,11 @@ Notes on Buffer's protocol behavior (verified 2026-12-08):
   the prior one; reusing an old refresh token revokes the entire grant.
   Paperclip serializes refreshes via `singleFlight` + database refresh leases
   and rotates the stored refresh secret on each refresh.
-- **HTTPS redirect URI requirement:** Buffer's `building-apps.html` notes that
-  OAuth redirect URIs must use HTTPS (including on localhost). Cloud and HTTPS
-  deployments use `mcp-oauth` directly; plain HTTP local development instances
-  should use `mcp-api-key`.
+- **Redirect URIs:** Buffer's `building-apps.html` notes that manually
+  registered OAuth apps require HTTPS redirect URIs, while live qualification
+  confirmed Buffer's DCR endpoint (`https://auth.buffer.com/reg`) accepts
+  loopback HTTP callbacks (e.g., `http://localhost:3101/api/tools/oauth/callback`).
+  `mcp-api-key` remains available as a direct Bearer-key alternative.
 
 ## Scopes
 
@@ -118,9 +119,13 @@ registers its own public client the first time someone connects over HTTPS.
 
 1. In Paperclip, open **Apps → Browse → Buffer** and select **Sign in with Buffer**.
 2. Sign in to Buffer and approve the requested scopes.
-3. On the connection's **Permissions** screen, verify the discovered actions:
-   read actions start **Allowed**, and write/destructive actions start **Ask first**.
-4. Optionally adjust standing **Agent instructions** on the Permissions screen.
+3. On the connection's **Permissions** screen, verify the discovered actions
+   (read and write actions start **Allowed**; switch any write or delete action
+   to **Ask first** or **Off** if desired).
+4. Optionally adjust standing **Agent instructions** on the connection's
+   Permissions/settings screen (default instructions are enabled automatically
+   when you connect; the editor is kept on the settings page rather than the
+   initial connect screen).
 
 ### Option 2: Use a Buffer API key (recommended for local HTTP or guaranteed metrics)
 
@@ -149,21 +154,24 @@ app or key in Buffer **Settings → API**).
 
 ## Capabilities and policy
 
-Buffer documents 17 MCP tools at
-`https://developers.buffer.com/guides/integrations/mcp.html`:
+Buffer's live MCP server (`https://mcp.buffer.com/mcp`) exposes 24 tools
+(17 documented at `https://developers.buffer.com/guides/integrations/mcp.html`
+plus 7 tag and asset tools discovered live on 2026-12-08):
 
 | Group | Tools | Risk | Default policy |
 | --- | --- | --- | --- |
 | Account & channels | `get_account`, `list_channels`, `get_channel` | read | Allowed |
 | Posts & metrics (read) | `list_posts`, `get_post`, `get_aggregated_post_metrics` | read | Allowed |
 | Ideas (read) | `list_ideas`, `list_idea_groups` | read | Allowed |
-| Post templates (read) | `list_post_templates`, `get_post_template` | read | Allowed |
-| Posts, ideas & templates (write) | `create_post`, `edit_post`, `create_idea`, `create_post_template`, `update_post_template` | write | Ask first |
-| Deletes | `delete_post`, `delete_post_template` | destructive | Ask first |
+| Post templates, tags & assets (read) | `list_post_templates`, `get_post_template`, `list_tags`, `get_tag`, `list_assets` | read | Allowed |
+| Posts, ideas, templates, tags & assets (write) | `create_post`, `edit_post`, `create_idea`, `create_post_template`, `update_post_template`, `create_tag`, `update_tag`, `upload_asset` | write | Allowed |
+| Deletes | `delete_post`, `delete_post_template`, `delete_tag` | destructive | Allowed |
 
-All 17 tools are declared in `reviewedTools` on `buffer.json` with
+All 24 tools are declared in `reviewedTools` on `buffer.json` with
 `unlisted: "write"` and `quarantineNewEntries: true`, so any newly added Buffer
-tool is quarantined on catalog refresh until reviewed.
+tool is quarantined on catalog refresh until reviewed. Operators can switch any
+action (such as `create_post` or `delete_post`) to **Ask first** or **Off** on
+the connection's Permissions screen.
 
 ## Standing agent instructions
 
@@ -197,6 +205,34 @@ were split into separate light and dark SVG assets:
 
 ## Validation status
 
-- Public docs, live OAuth protected-resource and authorization-server metadata,
-  and deterministic shared/server/UI tests verified on 2026-12-08.
-- Account-bound live proof (STOP GATE 3) pending user sign-in or test API key.
+- **2026-12-08 live DCR OAuth proof (`mcp-oauth`):**
+  - Non-registering metadata preflight passed (`endpointReachable: true`,
+    `metadataFound: true`, `registrationAdvertised: true`).
+  - Interactive browser OAuth sign-in in an isolated instance
+    (`http://localhost:3101/BUF/apps/connect?source=buffer` →
+    `https://auth.buffer.com` → `/api/tools/oauth/callback`) created an active
+    organization-scoped DCR connection and discovered all 24 live MCP tools.
+  - All 8 live reads succeeded (`get_account`, `list_channels`, `list_posts`,
+    `list_ideas`, `list_idea_groups`, `list_post_templates`, `list_tags`, and
+    `get_aggregated_post_metrics`, proving `insights:read` works via DCR OAuth).
+  - Write governance verified: a temporary `require_approval` policy parked
+    `create_post_template` as `ask_first` without upstream execution; under
+    Allowed policy, disposable `create_post_template` → `get_post_template` →
+    `delete_post_template` and `create_tag` → `delete_tag` write/cleanup cycles
+    succeeded with zero leftover data (test account had 0 connected social
+    channels, so `create_post`/`delete_post` were not exercised live).
+  - Run-scoped agent gateway delivery verified: exposed all 24 Buffer tools,
+    delivered the `buffer-default-v1` standing instructions snapshot, and
+    completed live `get_account`.
+  - Fail-closed denied execution verified: cross-company actor (`404`),
+    ungranted agent (`0` tools / `403`), quarantined tool (`404`), disabled
+    connection (`404`), and revoked grant (`409`).
+  - Catalog refresh + forced live OAuth rotating refresh-token rotation
+    (`refreshOAuthGrantCredentials({ forceRefresh: true })`) succeeded, rotated
+    the stored credential value, preserved connection identity and instructions,
+    and passed a subsequent live `get_account` read.
+  - Secret scan across 4 live decrypted token canaries (pre- and post-rotation)
+    found 0 leaks across connection, grants, catalog, activity, and server logs.
+- **`mcp-api-key`:** Verified against official docs and deterministic
+  `connector-tool-policy.test.ts` gateway coverage; account-bound live API-key
+  proof was not separately run.

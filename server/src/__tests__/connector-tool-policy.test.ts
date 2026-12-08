@@ -187,6 +187,7 @@ const support = await getEmbeddedPostgresTestSupport();
       readTool: { name: "get_me", annotations: { readOnlyHint: true } },
       writeTool: { name: "add_prompt" },
       destructiveTool: { name: "create_research_request" },
+      expectedAskFirstWrites: true,
     },
     {
       galleryKey: "okara",
@@ -195,6 +196,7 @@ const support = await getEmbeddedPostgresTestSupport();
       readTool: { name: "audit_seo", annotations: { readOnlyHint: true } },
       writeTool: { name: "draft_reddit_post" },
       destructiveTool: { name: "publish_article" },
+      expectedAskFirstWrites: true,
     },
     {
       galleryKey: "buffer",
@@ -206,8 +208,9 @@ const support = await getEmbeddedPostgresTestSupport();
       expectedScope: "account:read posts:read posts:write ideas:read ideas:write insights:read offline_access",
       expectedPrompt: "consent",
       expectedInstructionsTemplateId: "buffer-default-v1",
+      expectedAskFirstWrites: false,
     },
-  ])("completes a fresh $galleryKey OAuth connection with Ask-first policies on write and destructive tools", async ({
+  ])("completes a fresh $galleryKey OAuth connection with reviewed risk classes and default action policies", async ({
     galleryKey,
     issuer,
     serverUrl,
@@ -217,6 +220,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expectedScope,
     expectedPrompt,
     expectedInstructionsTemplateId,
+    expectedAskFirstWrites,
   }) => {
     const [company] = await db.insert(companies).values({
       name: `${galleryKey} OAuth policy fixture`,
@@ -339,8 +343,8 @@ const support = await getEmbeddedPostgresTestSupport();
       policies.map((policy) => (policy.selectors as { catalogEntryId?: string } | null)?.catalogEntryId),
     );
     expect(askFirstIds.has(byName.get(readTool.name)!.id)).toBe(false);
-    expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(true);
-    expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(true);
+    expect(askFirstIds.has(byName.get(writeTool.name)!.id)).toBe(expectedAskFirstWrites);
+    expect(askFirstIds.has(byName.get(destructiveTool.name)!.id)).toBe(expectedAskFirstWrites);
 
     tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
@@ -350,7 +354,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   });
 
-  it("connects Buffer with a vaulted personal API key, Ask-first write/destructive defaults, agent instructions, and zero secret leakage", async () => {
+  it("connects Buffer with a vaulted personal API key, Allowed read/write defaults, agent instructions, and zero secret leakage", async () => {
     const [company] = await db.insert(companies).values({
       name: "Buffer API key policy fixture",
       issuePrefix: `BF${randomUUID().slice(0, 6)}`,
@@ -423,7 +427,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     expect(connected.suggestedDefaults).toEqual({
       access: "all_agents",
-      askFirstRiskLevels: ["write", "destructive"],
+      askFirstRiskLevels: [],
     });
     const byName = new Map(connected.catalog.map((entry) => [entry.toolName, entry]));
     expect(byName.get("get_account")).toMatchObject({ riskLevel: "read", status: "active" });
