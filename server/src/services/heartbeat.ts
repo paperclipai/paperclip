@@ -4232,7 +4232,7 @@ export function heartbeatService(
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
       if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
-      let latestRun = await getRun(run.id).catch(() => null);
+      let latestRun = await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null);
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
       try {
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
@@ -4467,7 +4467,7 @@ export function heartbeatService(
           eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
           inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"])));
 
-        latestRun = await getRun(run.id).catch(() => null);
+        latestRun = await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null);
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && !isNativeRunnerOwnershipHeld(latestRun)) {
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured",
             payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),

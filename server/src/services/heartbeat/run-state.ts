@@ -368,7 +368,7 @@ const heartbeatRunSqlAsciiSafeColumns = {
   ...getTableColumns(heartbeatRuns),
   processGroupId: heartbeatRunProcessGroupIdColumn,
   error: sql<string | null>`NULL`.as("error"),
-  resultJson: undispatchedRunResult.as("resultJson"),
+  resultJson: sql<Record<string, unknown> | null>`NULL`.as("resultJson"),
   stdoutExcerpt: sql<string | null>`NULL`.as("stdoutExcerpt"),
   stderrExcerpt: sql<string | null>`NULL`.as("stderrExcerpt"),
 } as const;
