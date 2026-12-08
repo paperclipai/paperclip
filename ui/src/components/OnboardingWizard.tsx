@@ -234,7 +234,26 @@ type Step = 0 | 1 | 2 | 3 | 4 | 5;
 // wizard's registry-driven approach rather than a fixed union.
 type AdapterType = string;
 
-const ONBOARDING_ADAPTER_TYPES = new Set(["claude_local", "codex_local"]);
+/**
+ * Harnesses offered behind the connect step's Advanced tab.
+ *
+ * All four authenticate with a single provider API key and take their model from
+ * the adapter's own default, so the step's key field and model query already
+ * cover them. Kimi, Pi and Hermes need extra per-harness fields (an environment
+ * pair, a provider/model pair, a gateway URL), which is why they are not here.
+ */
+const ADVANCED_ONBOARDING_ADAPTER_TYPES = new Set([
+  "gemini_local",
+  "grok_local",
+  "opencode_local",
+  "cursor",
+]);
+
+const ONBOARDING_ADAPTER_TYPES = new Set([
+  "claude_local",
+  "codex_local",
+  ...ADVANCED_ONBOARDING_ADAPTER_TYPES,
+]);
 
 function restoreOnboardingAdapterType(savedAdapterType: unknown, provider?: unknown, savedCopilot?: unknown): AdapterType {
   if (savedAdapterType === "paperclip_runner" && provider === "pi") return "pi_local";
@@ -281,10 +300,22 @@ function adapterConfigHasAnthropicApiKey(config: Record<string, unknown>): boole
 const API_KEY_ENV_KEYS: Record<string, string> = {
   claude_local: ANTHROPIC_API_KEY_ENV_KEY,
   codex_local: "OPENAI_API_KEY",
+  gemini_local: "GEMINI_API_KEY",
+  grok_local: "XAI_API_KEY",
+  opencode_local: "OPENROUTER_API_KEY",
+  cursor: "CURSOR_API_KEY",
 };
 
 function apiKeyEnvKeyFor(adapterType: string): string {
   return API_KEY_ENV_KEYS[adapterType] ?? "API_KEY";
+}
+
+/** The model an advanced harness runs on when the customer has not picked one. */
+function defaultModelFor(adapterType: string): string {
+  if (adapterType === "opencode_local") return DEFAULT_OPENCODE_LOCAL_MODEL;
+  if (adapterType === "gemini_local") return DEFAULT_GEMINI_LOCAL_MODEL;
+  if (adapterType === "cursor") return DEFAULT_CURSOR_LOCAL_MODEL;
+  return "";
 }
 
 export { ONBOARDING_STORAGE_KEY } from "../lib/onboarding-state";
@@ -578,6 +609,10 @@ function OnboardingWizardInner({
       && typeof saved.createdCompanyId === "string" && (!existingCompanyId || existingCompanyId === saved.createdCompanyId)
       && typeof saved.openedClaudeSessionId === "string" ? saved.openedClaudeSessionId : null);
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
+  // Which half of the source row is on screen. Only ever a presentation choice:
+  // `adapterType` is the answer, and it can name a source on either tab.
+  const [sourceTab, setSourceTab] = useState<"recommended" | "advanced">(() =>
+    ADVANCED_ONBOARDING_ADAPTER_TYPES.has(adapterType) ? "advanced" : "recommended");
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
   const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
@@ -605,7 +640,6 @@ function OnboardingWizardInner({
   const [forceUnsetAnthropicApiKey, setForceUnsetAnthropicApiKey] =
     useState(false);
   const [unsetAnthropicLoading, setUnsetAnthropicLoading] = useState(false);
-  const [showMoreAdapters, setShowMoreAdapters] = useState(false);
   /**
    * Whether the connect step is asking for a subscription sign-in or an API key.
    *
@@ -673,7 +707,10 @@ function OnboardingWizardInner({
     ? selectedSavedKey.id
     : savedKeys.options[0]?.id;
   const selectedApiKey = savedKeys.options.find((option) => option.id === selectedApiKeyId);
-  const credentialMode = credentialModeChoice ?? (
+  const isAdvancedSource = ADVANCED_ONBOARDING_ADAPTER_TYPES.has(adapterType);
+  // Advanced harnesses connect with an API key only; the subscription half of
+  // this step's card is Claude/Codex-specific.
+  const credentialMode = isAdvancedSource ? "api" : credentialModeChoice ?? (
     (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && savedKeys.storedLogin.data))
       ? "subscription" : savedKeys.options.length || adapterType === "opencode_local" ? "api" : "subscription"
   );
@@ -1463,7 +1500,7 @@ function OnboardingWizardInner({
   // Build adapter grids dynamically from the UI registry + display metadata.
   // External/plugin adapters automatically appear with generic defaults, and
   // server-disabled types are filtered out.
-  const { recommendedAdapters, moreAdapters } = useMemo(() => {
+  const { recommendedAdapters, advancedAdapters } = useMemo(() => {
     const all = listUIAdapters()
       .filter((a) =>
         ONBOARDING_ADAPTER_TYPES.has(a.type) &&
@@ -1474,9 +1511,22 @@ function OnboardingWizardInner({
 
     return {
       recommendedAdapters: all.filter((a) => a.recommended),
-      moreAdapters: all.filter((a) => !a.recommended),
+      advancedAdapters: all.filter((a) => !a.recommended),
     };
   }, [disabledTypes]);
+  const availableAdapters = useMemo(
+    () => [...recommendedAdapters, ...advancedAdapters],
+    [recommendedAdapters, advancedAdapters],
+  );
+
+  // Nothing recommended available (a cloud registry without Claude or Codex)
+  // means the only sources on the step are the advanced ones — show that tab
+  // rather than an empty row behind a dead first tab.
+  useEffect(() => {
+    if (adapterRegistryLoaded && recommendedAdapters.length === 0 && advancedAdapters.length > 0) {
+      setSourceTab("advanced");
+    }
+  }, [adapterRegistryLoaded, recommendedAdapters, advancedAdapters]);
 
   /**
    * A source chosen from the visible row. Read off the row rather than off
@@ -1484,7 +1534,7 @@ function OnboardingWizardInner({
    * no longer offers — a selection the customer cannot see.
    */
   const sourceSelected =
-    sourcePicked && recommendedAdapters.some((opt) => opt.type === adapterType);
+    sourcePicked && availableAdapters.some((opt) => opt.type === adapterType);
 
   const hasSavedSubscription = Boolean(savedSubscription || savedKeys.storedLogin.data ||
     (credentialMode !== "api" && managedBindingForStep()));
@@ -1637,6 +1687,7 @@ function OnboardingWizardInner({
             setUrl("");
           } else {
             setAdapterType(agentHarnessType(agent.adapterType, config));
+            setSourceTab(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(agentHarnessType(agent.adapterType, config)) ? "advanced" : "recommended");
             setModel(typeof config.model === "string" ? config.model : "");
             setCommand(typeof config.command === "string" ? config.command : "");
             setArgs(Array.isArray(config.args) ? config.args.join(" ") : "");
@@ -2057,7 +2108,7 @@ function OnboardingWizardInner({
     // external adapter is indistinguishable from a disabled one - and snapping
     // would replace the customer's choice with a built-in and persist it.
     if (!adapterRegistryLoaded) return;
-    const visible = [...recommendedAdapters, ...moreAdapters].filter(
+    const visible = availableAdapters.filter(
       (a) => !a.comingSoon,
     );
     if (visible.length === 0) {
@@ -2074,20 +2125,9 @@ function OnboardingWizardInner({
     // preselection this step was changed to stop doing. The saved answer was
     // unofferable, so the question is open again.
     setSourcePicked(false);
-    if (next === "opencode_local") {
-      setModel(DEFAULT_OPENCODE_LOCAL_MODEL);
-      return;
-    }
-    if (next === "gemini_local") {
-      setModel(DEFAULT_GEMINI_LOCAL_MODEL);
-      return;
-    }
-    if (next === "cursor") {
-      setModel(DEFAULT_CURSOR_LOCAL_MODEL);
-      return;
-    }
-    setModel("");
-  }, [adapterRegistryLoaded, recommendedAdapters, moreAdapters, adapterType]);
+    setSourceTab(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(next) ? "advanced" : "recommended");
+    setModel(defaultModelFor(next));
+  }, [adapterRegistryLoaded, availableAdapters, adapterType]);
 
   const COMMAND_PLACEHOLDERS: Record<string, string> = {
     claude_local: "claude",
@@ -2205,6 +2245,7 @@ function OnboardingWizardInner({
     setAgentAppearance(randomAgentAppearance());
     setAgentRole(DEFAULT_AGENT_ROLE);
     setAdapterType("claude_local");
+    setSourceTab("recommended");
     setRunner("auto");
     setModel("");
     setCommand("");
@@ -3619,17 +3660,46 @@ function OnboardingWizardInner({
                     />
                   )}
                   <div ref={modelSourceContainer}>
+                    {advancedAdapters.length > 0 && !connectCollapsed && (
+                      <div
+                        role="tablist"
+                        aria-label="Model source category"
+                        className="mb-3 flex items-center gap-4 border-b border-border"
+                      >
+                        {(["recommended", "advanced"] as const).map((tab) => (
+                          <button
+                            key={tab}
+                            type="button"
+                            role="tab"
+                            aria-selected={sourceTab === tab}
+                            onClick={() => setSourceTab(tab)}
+                            className={cn(
+                              "-mb-px cursor-pointer border-b-2 px-0.5 pb-2 text-sm transition-colors",
+                              sourceTab === tab
+                                ? "border-foreground font-medium text-foreground"
+                                : "border-transparent text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            {tab === "recommended" ? "Recommended" : "Advanced"}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     <ModelSourceTiles
                       label="Model source"
-                      sources={recommendedAdapters.map((opt) => ({
+                      sources={(sourceTab === "advanced" ? advancedAdapters : recommendedAdapters).map((opt) => ({
                         id: opt.type,
                         label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
                         icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
+                        // Advanced harnesses are API-key only on this step.
+                        ...(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(opt.type)
+                          ? { credentialMode: "api" as const }
+                          : {}),
                       }))}
                       mode={credentialMode}
                       selectedId={
                         sourcePicked &&
-                        recommendedAdapters.some((opt) => opt.type === adapterType)
+                        availableAdapters.some((opt) => opt.type === adapterType)
                           ? adapterType
                           : null
                       }
@@ -3640,10 +3710,11 @@ function OnboardingWizardInner({
                         captureOnboardingModelSourceSelected({
                           adapterType: id,
                           provider: aiProviderForAdapter(id) ?? id,
-                          credentialMode: credentialMode === "api" ? "api_key" : "subscription",
+                          credentialMode: ADVANCED_ONBOARDING_ADAPTER_TYPES.has(id) || credentialMode === "api" ? "api_key" : "subscription",
                           companyId: createdCompanyId,
                         });
                         autoConnectStartedRef.current = false;
+                        setSourceTab(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(id) ? "advanced" : "recommended");
                         setSourcePicked(true);
                         setAdapterType(id);
                         setApiKeyRejected(false);
@@ -3651,16 +3722,15 @@ function OnboardingWizardInner({
                         // Older drafts may already pair OpenAI with the Claude
                         // model retained by a previous source switch.
                         if (id !== adapterType || (id === "codex_local" && credentialMode === "subscription" && model.startsWith("claude-"))) {
-                          if (id === "opencode_local") setModel(DEFAULT_OPENCODE_LOCAL_MODEL);
-                          else setModel("");
+                          setModel(defaultModelFor(id));
                         }
                         setConnectPhase("collapsing");
                       }}
                     />
 
-                    {adapterRegistryLoaded && recommendedAdapters.length === 0 && (
+                    {adapterRegistryLoaded && availableAdapters.length === 0 && (
                       <p role="status" className="text-sm text-muted-foreground">
-                        Claude and Codex are unavailable on this instance. Ask an administrator to enable one,
+                        No model source is available on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
                     )}
@@ -3688,7 +3758,7 @@ function OnboardingWizardInner({
                       transition={{ opacity: SOURCE_LINK_EXIT, height: MAKE_ROOM }}
                     >
                       <div className="-ml-3 mt-1">
-                        <CredentialModeLink
+                        {!isAdvancedSource && <CredentialModeLink
                           mode={credentialMode}
                           onChange={(nextMode) => {
                             if (nextMode !== credentialMode) {
@@ -3701,7 +3771,7 @@ function OnboardingWizardInner({
                             }
                             setCredentialMode(nextMode);
                           }}
-                        />
+                        />}
                         {savedKeys.options.length > 0 && <p className="px-3 text-sm text-muted-foreground">{savedKeys.options.length} saved API {savedKeys.options.length === 1 ? "key available" : "keys available"}.</p>}
                         {credentialMode === "subscription" && authSignalStatus === "present" && <p className="px-3 text-sm text-muted-foreground">An existing provider connection is available.</p>}
                       </div>
