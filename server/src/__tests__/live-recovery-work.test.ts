@@ -651,7 +651,15 @@ describe("residual recovery production matrix", () => {
     await vi.waitFor(async () => expect((await getLease(orphan.id)).status).toBe("pending_cleanup"), { timeout: 15_000 });
     expect(await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, f.companyId),
       eq(environmentLeases.status, "pending_cleanup")))).toHaveLength(1);
-    for (const row of guarded) expect((await getLease(row.id)).status).toBe("active");
+    for (const row of guarded) {
+      expect((await getLease(row.id)).status).toBe("active");
+      expect((await getLease(row.id)).updatedAt.getTime()).toBe(old.getTime());
+    }
+
+    const [earlier] = await db.insert(environmentLeases).values({ companyId: f.companyId,
+      heartbeatRunId: deleted.id, status: "active", provider: "local", updatedAt: old }).returning();
+    await vi.waitFor(async () => expect((await getLease(earlier.id)).status).toBe("pending_cleanup"), { timeout: 15_000 });
+    for (const row of guarded) expect((await getLease(row.id)).updatedAt.getTime()).toBe(old.getTime());
     await quiet();
   });
   it("reactivates an orphan when a different company's physical resource owner releases it", async () => {

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 /** Provider-neutral semantic completion tools and their strict model-facing schemas. */
 export const PRP_COMPLETION_TOOL_NAME = "paperclip_finish" as const;
 export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
@@ -462,3 +464,123 @@ export const PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA = {
     blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
   },
 } as const;
+
+const advertisedVerificationSchema = {
+  type: "array",
+  description: verificationSchema.description,
+  items: {
+    type: "object",
+    additionalProperties: true,
+    required: ["status"],
+    properties: {
+      commandOrCheck: verificationSchema.items.properties.commandOrCheck,
+      status: {
+        enum: verificationSchema.items.properties.status.enum,
+        description: providerVerificationCompatibilitySchema.items.properties.status.description,
+      },
+      reasonCode: verificationSchema.items.properties.reasonCode,
+      detail: verificationSchema.items.properties.detail,
+      artifactRef: providerVerificationCompatibilitySchema.items.properties.artifactRef,
+    },
+  },
+} as const;
+
+const advertisedCommonResultProperties = {
+  summary: commonResultProperties.summary,
+  completionClaim: completionClaimSchema,
+  evidence: commonResultProperties.evidence,
+  verification: advertisedVerificationSchema,
+  artifacts: commonResultProperties.artifacts,
+} as const;
+
+/**
+ * Slimmer canonical-only schemas advertised to models in `tools/list`.
+ * Derived from the canonical output schemas so property/enum lists do not
+ * drift, while legacy aliases (extra status/disposition enums, optional
+ * `schema`, legacy verification keys, and empty `attentionRequests` on block)
+ * remain validated and normalized via `PRP_*_PROVIDER_INPUT_SCHEMA`.
+ */
+export const PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  required: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.required,
+  properties: {
+    ...advertisedCommonResultProperties,
+    reportedWorkDisposition: PRP_COMPLETION_RESULT_OUTPUT_SCHEMA.properties.reportedWorkDisposition,
+    attentionRequests: providerAttentionCompatibilitySchema,
+    continuation: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.properties.continuation,
+  },
+} as const;
+
+export const PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  required: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA.required,
+  properties: {
+    ...advertisedCommonResultProperties,
+    reportedWorkDisposition: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.reportedWorkDisposition,
+    blocker: PRP_BLOCK_RESULT_OUTPUT_SCHEMA.properties.blocker,
+  },
+} as const;
+
+const RESERVED_ADVERTISED_INPUT_SCHEMAS: ReadonlyMap<
+  string,
+  { provider: Record<string, unknown>; advertised: Record<string, unknown> }
+> = new Map([
+  [
+    PRP_COMPLETION_TOOL_NAME,
+    {
+      provider: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
+      advertised: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
+    },
+  ],
+  [
+    PRP_BLOCK_TOOL_NAME,
+    {
+      provider: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
+      advertised: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
+    },
+  ],
+]);
+
+/**
+ * Return the model-facing `tools/list` schema for a runner tool without
+ * weakening `tools/call` validation:
+ * - `paperclip_finish` / `paperclip_block`: canonical-only advertised schema
+ *   when the tool uses the standard provider compatibility schema (matched
+ *   structurally so cloned/caller-supplied schemas get the same savings while
+ *   custom synthetic schemas stay untouched).
+ * - `request_human_input`: omits legacy `payload.questions` from `tools/list`
+ *   while AJV call validation continues to validate both `questionSet` and
+ *   legacy `questions` shapes.
+ */
+export function advertisedRunnerToolInputSchema(
+  toolName: string,
+  inputSchema: Record<string, unknown>,
+): Record<string, unknown> {
+  const reserved = RESERVED_ADVERTISED_INPUT_SCHEMAS.get(toolName);
+  if (reserved) {
+    return inputSchema === reserved.provider || isDeepStrictEqual(inputSchema, reserved.provider)
+      ? reserved.advertised
+      : inputSchema;
+  }
+  if (toolName !== "request_human_input") return inputSchema;
+  const properties = inputSchema.properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return inputSchema;
+  const payload = (properties as Record<string, unknown>).payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return inputSchema;
+  const payloadProperties = (payload as Record<string, unknown>).properties;
+  if (!payloadProperties || typeof payloadProperties !== "object" || Array.isArray(payloadProperties)) return inputSchema;
+  if (!Object.hasOwn(payloadProperties, "questions")) return inputSchema;
+  const { questions: _legacyQuestions, ...canonicalPayloadProperties } = payloadProperties as Record<string, unknown>;
+  return {
+    ...inputSchema,
+    properties: {
+      ...(properties as Record<string, unknown>),
+      payload: {
+        ...(payload as Record<string, unknown>),
+        properties: canonicalPayloadProperties,
+      },
+    },
+  };
+}

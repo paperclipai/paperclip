@@ -94,3 +94,27 @@ it.each(["/PAP/chats/helper", "/PAP/issues", "/PAP/issues/all", "/PAP/inbox/mine
   expect(page.fetches.filter(([url]) => String(url).includes("chat-bootstrap"))).toEqual([]);
   expect(page.win[EARLY_CHAT_BOOTSTRAP_GLOBAL]).toBeUndefined();
 });
+
+it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/:ref", () => {
+  const hook = preloadIssueDetail().transformIndexHtml;
+  if (typeof hook !== "function") throw new Error("Missing HTML transform");
+  const tags = hook.call({} as never, "", {
+    bundle: {
+      detail: { type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"], imports: ["assets/shared.js"] },
+      chat: { type: "chunk", fileName: "assets/agent-chat-fixture.js", moduleIds: ["/app/src/pages/AgentChat.tsx"], imports: ["assets/issue-detail-fixture.js"] },
+      shared: { type: "chunk", fileName: "assets/shared.js", moduleIds: [], imports: [] },
+    },
+  } as never) as { tag: string; children: string }[];
+  const run = (pathname: string) => {
+    const links: { rel: string; href: string; crossOrigin: string }[] = [];
+    runInNewContext(tags[0].children, {
+      location: { pathname, origin: "https://board.example" },
+      fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
+      window: { addEventListener: () => {} },
+      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+    });
+    return links.map((link) => link.href);
+  };
+  expect(run("/PAP/chats/codie")).toEqual(["/assets/agent-chat-fixture.js", "/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+});

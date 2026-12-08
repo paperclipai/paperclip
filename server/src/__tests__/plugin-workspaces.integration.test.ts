@@ -795,6 +795,26 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(prepared.providerRef).not.toBeNull();
       expect(prepared.metadata?.workspaceProviderPreparationPlacement).toBeUndefined();
     });
+    it("refuses to prepare a workspace whose lifecycle changed after placement with a stable conflict code", async () => {
+      const f = await fixture();
+      const [plugin] = await db.select().from(plugins).where(eq(plugins.id, f.pluginId));
+      await db.update(plugins).set({ manifestJson: { ...plugin.manifestJson,
+        capabilities: [...plugin.manifestJson.capabilities, "environment.drivers.register"],
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", configSchema: { type: "object" },
+          supportsTasks: true, sessionHandoffVersion: 1 }],
+      } }).where(eq(plugins.id, f.pluginId));
+      const [environment] = await db.insert(environments).values({ name: `Workspace Launcher ${f.pluginId}`, driver: "plugin",
+        status: "active", config: { pluginKey: plugin.pluginKey, driverKey: "tasks" } }).returning();
+      const taskLease = { environmentId: environment.id, driverKey: "tasks", providerLeaseId: randomUUID() };
+      await expect(preparePluginWorkspace(db, f.workers, { ...f.input, environment: { ...environment, driver: "plugin" as const },
+        acquireTaskLease: async (workspace) => {
+          await db.update(executionWorkspaces).set({ metadata: sql`coalesce(${executionWorkspaces.metadata}, '{}'::jsonb) || '{"lifecycleGeneration":1}'::jsonb` })
+            .where(eq(executionWorkspaces.id, workspace.id));
+          return { leaseId: randomUUID(), taskLease };
+        } })).rejects.toMatchObject({ status: 409, message: "Workspace lifecycle changed; reopen before preparing",
+        details: { code: "plugin_workspace_lifecycle_changed" } });
+      expect(f.calls).toHaveLength(0);
+    });
     it("reconciles an unfinished reservation before applying PR-only cleanup eligibility", async () => {
       const f = await fixture();
       const [plugin] = await db.select().from(plugins).where(eq(plugins.id, f.pluginId));

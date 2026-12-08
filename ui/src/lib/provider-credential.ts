@@ -10,6 +10,11 @@ export const PROVIDER_ENV_KEYS: Record<string, string> = {
   opencode: "OPENCODE_API_KEY",
 };
 
+const PROVIDER_ENV_KEY_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  GEMINI_API_KEY: ["GOOGLE_GENERATIVE_AI_API_KEY"],
+  GOOGLE_GENERATIVE_AI_API_KEY: ["GEMINI_API_KEY"],
+};
+
 /** New organization credentials get a distinct key; never rotate another agent's secret. */
 export async function storeOrganizationApiKey(
   companyId: string,
@@ -65,4 +70,112 @@ export async function storeProviderApiKey(
     },
     remove,
   };
+}
+
+export type SetupCredentialBinding =
+  | { type: "secret_ref"; secretId: string; version: "latest" | number }
+  | { type: "user_secret_ref"; key: string; version: "latest" | number };
+
+/**
+ * Resolve which saved secret binding (if any) applies during agent setup.
+ * An explicit raw API key entered by the user always overrides any auto-selected
+ * organization or personal secret so testing/saving never fails on an unused
+ * or inaccessible secret ref.
+ */
+export function resolveSetupCredentialBinding(input: {
+  adapterType: string;
+  nativeCursorCloud: boolean;
+  apiKey: string;
+  providerBinding: SetupCredentialBinding | null;
+  savedOrganizationSecretId?: string | null;
+  hasSavedUserKey?: boolean;
+  envKey: string;
+}): SetupCredentialBinding | null {
+  if (input.apiKey.trim().length > 0) return null;
+  if (input.adapterType === "cursor_cloud") {
+    return input.nativeCursorCloud ? input.providerBinding : null;
+  }
+  if (input.providerBinding) return input.providerBinding;
+  if (input.savedOrganizationSecretId) {
+    return {
+      type: "secret_ref",
+      secretId: input.savedOrganizationSecretId,
+      version: "latest",
+    };
+  }
+  if (input.hasSavedUserKey) {
+    return {
+      type: "user_secret_ref",
+      key: input.envKey,
+      version: "latest",
+    };
+  }
+  return null;
+}
+
+/**
+ * Apply or clear setup credential bindings on an adapterConfig draft.
+ * When a raw API key is being tested or saved, remove any stale saved binding
+ * for `envKey` (and stale other-provider bindings on multi-provider setup drafts)
+ * so probe requests do not validate dead secret references.
+ */
+export function applySetupCredentialConfig(
+  config: Record<string, unknown>,
+  input: {
+    adapterType: string;
+    envKey: string;
+    apiKey: string;
+    binding: SetupCredentialBinding | null;
+    multiProvider: boolean;
+    isSetupDraft: boolean;
+    providerEnvKeys?: Record<string, string>;
+  },
+): void {
+  const hasRawApiKey = input.apiKey.trim().length > 0;
+  const currentEnv: Record<string, unknown> =
+    config.env && typeof config.env === "object" && !Array.isArray(config.env)
+      ? { ...(config.env as Record<string, unknown>) }
+      : {};
+  let envTouched = false;
+
+  if (input.multiProvider && input.isSetupDraft && (hasRawApiKey || input.binding)) {
+    const providerKeySet = new Set(Object.values(input.providerEnvKeys ?? PROVIDER_ENV_KEYS));
+    for (const key of [...providerKeySet]) {
+      for (const alias of PROVIDER_ENV_KEY_ALIASES[key] ?? []) {
+        providerKeySet.add(alias);
+      }
+    }
+    for (const key of providerKeySet) {
+      if (key === input.envKey) continue;
+      if (key in currentEnv) {
+        delete currentEnv[key];
+        envTouched = true;
+      }
+    }
+  }
+
+  if (hasRawApiKey) {
+    if (input.adapterType === "hermes_gateway") {
+      delete config.apiKey;
+    } else {
+      for (const key of [input.envKey, ...(PROVIDER_ENV_KEY_ALIASES[input.envKey] ?? [])]) {
+        if (key in currentEnv) {
+          delete currentEnv[key];
+          envTouched = true;
+        }
+      }
+    }
+  } else if (input.binding) {
+    if (input.adapterType === "hermes_gateway") {
+      config.apiKey = input.binding;
+    } else {
+      currentEnv[input.envKey] = input.binding;
+      envTouched = true;
+    }
+  }
+
+  if (envTouched) {
+    if (Object.keys(currentEnv).length > 0) config.env = currentEnv;
+    else delete config.env;
+  }
 }

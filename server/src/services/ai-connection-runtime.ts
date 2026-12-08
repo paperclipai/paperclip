@@ -53,7 +53,8 @@ function projectAuthConflict(files: string[]) {
 export const AI_AUTH_ENV_KEYS = [
   "COPILOT_GITHUB_TOKEN",
   "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
-  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
+  "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
   "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
   "HERMES_HOME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
@@ -66,6 +67,8 @@ export const AI_AUTH_ENV_KEYS = [
   "OPENROUTER_API_KEY",
   "XAI_API_KEY",
   "GROK_API_KEY",
+  "GROQ_API_KEY",
+  "OPENCODE_API_KEY",
   "CODEX_HOME",
   "GROK_HOME",
   "CLAUDE_CONFIG_DIR",
@@ -156,10 +159,21 @@ while :; do
   for relative in "$@"; do
     file="$directory/$relative"
     if test -f "$file"; then
-      grep -Eq "$pattern" "$file"
-      result=$?
-      if test "$result" -eq 0; then exit 42; fi
-      if test "$result" -ne 1; then exit 43; fi
+      if test "$relative" = ".codex/config.toml"; then
+        awk -v pattern="$pattern" '
+          /^[[:space:]]*#/ { next }
+          $0 ~ pattern { found=1 }
+          END { if (found) exit 42 }
+        ' "$file"
+        result=$?
+        if test "$result" -eq 42; then exit 42; fi
+        if test "$result" -ne 0; then exit 43; fi
+      else
+        grep -Eq "$pattern" "$file"
+        result=$?
+        if test "$result" -eq 0; then exit 42; fi
+        if test "$result" -ne 1; then exit 43; fi
+      fi
     fi
   done
   parent=$(dirname "$directory")
@@ -193,9 +207,12 @@ done`,
     for (const relative of files) {
       try {
         const content = await readFile(path.join(directory, relative), "utf8");
+        const inspected = relative === ".codex/config.toml"
+          ? content.split(/\r?\n/).filter(line => !/^\s*#/.test(line)).join("\n")
+          : content;
         if (
           /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
-            content,
+            inspected,
           )
         ) {
           throw projectAuthConflict([relative]);
@@ -314,7 +331,7 @@ export async function prepareManagedAiRuntime(
         `paperclip-ai-${input.companyId}-${selection.grant.id}-`,
       ),
     );
-    if (harness === "antigravity_runtime") home = await realpath(home);
+    home = await realpath(home);
     const providerHome = path.join(home, "provider");
     await mkdir(providerHome, { mode: 0o700 });
     if (retainedCleanupScope) releaseCredentialHome = bindRetainedAiCredentialHome(providerHome, retainedCleanupScope);
@@ -352,6 +369,11 @@ export async function prepareManagedAiRuntime(
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
         provider: { openrouter: { options: { apiKey: value, headers: OPENROUTER_ATTRIBUTION_HEADERS } } },
       });
+      env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
+    } else if (!routing && harness === "opencode_local" && selection.attribution.method === "api_key") {
+      if (input.binding.provider === "google") {
+        env.GOOGLE_GENERATIVE_AI_API_KEY = value;
+      }
       env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
     }
     if (!routing && input.binding.provider === "google" && harness === "gemini_local") {
@@ -583,6 +605,11 @@ export async function prepareManagedAiRuntime(
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
           versionSelector: credentialRef.versionSelector ?? "latest" } satisfies ManagedAiCredentialWritebackBinding,
       } : {}),
+      ...(antigravitySubscription && credentialRef && freshness ? {
+        credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
+          versionSelector: credentialRef.versionSelector ?? "latest",
+          google: { credentialSha256: createHash("sha256").update(originalCredential, "utf8").digest("hex") } } satisfies ManagedAiCredentialWritebackBinding,
+      } : {}),
       config: {
         ...input.config,
         ...projected?.config,
@@ -593,6 +620,8 @@ export async function prepareManagedAiRuntime(
       attribution,
       accountName: selection.connection.name,
       accountOwnerUserId: selection.grant.subjectUserId,
+      // The Google account a subscription grant signs in with; the Runner compares only its digest.
+      ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
       home,
       cleanup: cleanupRuntime,

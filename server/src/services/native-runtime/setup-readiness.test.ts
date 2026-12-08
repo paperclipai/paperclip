@@ -457,6 +457,25 @@ describe("Codex selected native account verification", () => {
     expect(nativeProbe).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
   });
+  it.each(["local", "ssh"].flatMap(transport =>
+    ["model_unavailable", "authentication", "permission", "quota_exhausted"].map(category => [transport, category]),
+  ))("preserves structured %s probe failures for subscription recovery (%s)", async (transport, category) => {
+    const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "codex", phase: "turn", category,
+      retryability: "requires_action", message: "private provider diagnostic bound-account" };
+    nativeProbe.mockImplementation(async input => {
+      await input.onCleanupConfirmed();
+      throw new Error("native probe failed", { cause: Object.assign(new Error(providerFailure.message), { providerFailure }) });
+    });
+    const selectedContext = transport === "ssh" ? sshContext : { companyId: "company", adapterType: "paperclip_runner", config: {} };
+    const result = await testNativeRunnerAuthentication({ ...selectedContext, config: { env: { OPENAI_API_KEY: "bound-account" } } }, "codex", "gpt-6.1-sol");
+    expect(result.status).toBe("fail");
+    expect(result.checks[0]).toMatchObject({ code: `runner_hello_probe_${category === "authentication" ? "auth_required" : category}`, level: "error" });
+    expect(result.checks.some(check => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE)).toBe(category === "authentication");
+    expect(JSON.stringify(result)).not.toMatch(/private provider diagnostic|bound-account/);
+    expect(nativeProbe).toHaveBeenCalledOnce();
+    expect(transport === "ssh" ? selectedRemoteRunner : selectedRunner).toHaveBeenCalledOnce();
+    await expect(stat(nativeProbeRuntimeDirectories[0]!)).rejects.toMatchObject({ code: "ENOENT" });
+  });
   it("names the ChatGPT retirement when the backend rejects a retired model", async () => {
     nativeProbe.mockRejectedValue(new Error(JSON.stringify({ type: "error", status: 400,
       error: { type: "invalid_request_error", message: "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account." } })));

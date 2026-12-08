@@ -16,7 +16,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
 import {
   applyPendingMigrations, approvals, issueApprovals, issueThreadInteractions, chatConversations, chatEndpoints, toolApplications, toolConnections,
@@ -1902,6 +1902,81 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     },
   );
 
+  async function seedLegacyConversationCancelledBeforeDispatch(fence = true) {
+    const f = await seedHistoricalCancelledPreparation();
+    await db.update(heartbeatRuns).set({ errorCode: "cancelled",
+      runtimeModeResolvedAt: fence ? null : new Date("2026-09-11T10:00:01Z"),
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+      resultJson: fence
+        ? { stopReason: "cancelled", cancelledByActorType: "user",
+          startupCancellation: { beforeNativeSelection: false, requestedAt: "2026-09-11T10:00:00Z" } }
+        : { stopReason: "cancelled", cancelledByActorType: "user" },
+    }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    return f;
+  }
+
+  it.each([true, false].flatMap(fence => ["message", "retry"].map(kind => ({ fence, kind }))))(
+    "recovers a conversation turn cancelled before dispatch through an explicit $kind (fence: $fence)", async ({ fence, kind }) => {
+      const f = await seedLegacyConversationCancelledBeforeDispatch(fence);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      expect(await admit(f, true)).toBeNull();
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      const successor = await heartbeatService(db).wakeup(f.agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: kind === "retry" ? "retry_failed_run" : "issue_commented",
+        ...(kind === "retry" ? { failedRunId: f.sourceRunId } : {}), requestedByActorType: "user", requestedByActorId: "board",
+        payload: { issueId: f.issueId, ...(kind === "message" ? { commentId: f.commentId } : {}) },
+        contextSnapshot: { issueId: f.issueId, ...(kind === "message" ? { wakeCommentId: f.commentId } : {}) },
+      });
+      expect(successor).toMatchObject({ status: "queued", contextSnapshot: kind === "retry"
+        ? { forceFreshSession: true, previousRunId: f.sourceRunId }
+        : { wakeCommentId: f.commentId } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+      expect(source).toMatchObject({ status: "cancelled", runtimeMode: "legacy", executionStage: "preparing" });
+    },
+  );
+
+  it.each([true, false].flatMap(fence => ["dispatching", "no_stage", "native_mode", "process_adapter", "runner_adapter",
+    "no_adapter", "missing_boot", "current_boot", "missing_lease", "live_lease", "session", "launch", "invoked", "coordinator",
+    "cleanup", "remote", "remote_released",
+  ].map(kind => ({ fence, kind }))))(
+    "holds a conversation turn cancelled before dispatch with contradictory or incomplete $kind evidence (fence: $fence)", async ({ fence, kind }) => {
+      const f = await seedLegacyConversationCancelledBeforeDispatch(fence);
+      const patch = kind === "dispatching" ? { executionStage: "dispatching" }
+        : kind === "no_stage" ? { executionStage: null }
+        : kind === "native_mode" ? { runtimeMode: "native" as const }
+        : kind === "process_adapter" ? { runnerProfileJson: { adapterDispatch: { adapterType: "process" } } }
+        : kind === "runner_adapter" ? { runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }
+        : kind === "no_adapter" ? { runnerProfileJson: null }
+        : kind === "missing_boot" ? { controllerBootId: null }
+        : kind === "current_boot" ? { controllerBootId: legacyControllerBootId }
+        : kind === "missing_lease" ? { controllerLeaseExpiresAt: null }
+        : kind === "live_lease" ? { controllerLeaseExpiresAt: new Date(Date.now() + 60_000) }
+        : kind === "session" ? { sessionIdAfter: randomUUID() } : {};
+      if (Object.keys(patch).length) await db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, f.sourceRunId));
+      if (kind === "launch" || kind === "invoked") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId,
+        agentId: f.agentId, runId: f.sourceRunId, seq: 1,
+        eventType: kind === "launch" ? PROCESS_START_REQUESTED : "adapter.invoke", payload: { adapterType: "codex_local" } });
+      if (kind === "coordinator") {
+        await db.update(heartbeatRuns).set({ nativeIssueId: f.issueId }).where(eq(heartbeatRuns.id, f.sourceRunId));
+        await db.insert(nativeRunFinalizations).values({ companyId: f.companyId,
+          runId: f.sourceRunId, issueId: f.issueId, phase: "observed", attempt: 0 });
+      }
+      if (kind === "cleanup" || kind === "remote") await db.insert(environmentLeases).values({ companyId: f.companyId,
+        heartbeatRunId: f.sourceRunId, provider: kind === "remote" ? "daytona" : "local",
+        providerLeaseId: kind === "remote" ? "unverified" : null, leasePolicy: "ephemeral",
+        status: "pending_cleanup", cleanupStatus: "failed" });
+      if (kind === "remote_released") await db.insert(environmentLeases).values({ companyId: f.companyId,
+        heartbeatRunId: f.sourceRunId, provider: "daytona", providerLeaseId: "released-without-receipt",
+        leasePolicy: "ephemeral", status: "expired", cleanupStatus: "success", releasedAt: new Date() });
+      const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+      expect(blocker).not.toBeNull();
+      expect(blocker?.canRetry ?? false).toBe(false);
+      if (kind !== "native_mode") expect(await admit(f)).toBeNull();
+      await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.sourceRunId));
+    },
+  );
+
   it.each(["attempt", "generation", "controller", "lease", "process", "launch", "provider", "cleanup", "remote", "preparing", "closed", "reassigned"])(
     "retains cancellation safeguards with %s evidence", async kind => {
       const f = await seedCancelledStartup();
@@ -2369,6 +2444,48 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: "board", runId: null });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+  });
+  it("saves a user message instead of deadlocking with a coordinator-first writer of its source run", async () => {
+    const f = await seed();
+    const [filler] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    const lockWaits = () => db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'
+        and query like '%from "native_run_finalizations"%for update%'`).then(rows => rows[0]?.waiting ?? 0);
+    let coordinatorHeld!: () => void, wakeSettled!: () => void;
+    const holding = new Promise<void>(resolve => { coordinatorHeld = resolve; });
+    const settled = new Promise<void>(resolve => { wakeSettled = resolve; });
+    const writer = db.transaction(async tx => {
+      await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.sourceRunId)).for("update");
+      coordinatorHeld();
+      let done = false;
+      void settled.then(() => { done = true; });
+      for (let i = 0; i < 100 && !done && await lockWaits() === 0; i += 1) await new Promise(r => setTimeout(r, 50));
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("no key update");
+    });
+    await holding;
+    const heartbeat = heartbeatService(db);
+    const wake = heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: "board",
+      payload: { issueId: f.issueId, commentId: f.commentId },
+      contextSnapshot: { issueId: f.issueId, wakeCommentId: f.commentId },
+    }).finally(wakeSettled);
+    const [admitted, written] = await Promise.allSettled([wake, writer]);
+    expect(written).toMatchObject({ status: "fulfilled" });
+    expect(admitted).toEqual({ status: "fulfilled", value: null });
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: "board", runId: null,
+      payload: { executionWait: { reason: "controller_settling" } } });
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(0) })
+      .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    await heartbeat.resumeExecutionWaitComments();
+    const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      ne(heartbeatRuns.id, f.sourceRunId), ne(heartbeatRuns.id, filler.id)));
+    expect(successors).toHaveLength(1);
+    expect(successors[0].status).toBe("queued");
+    expect(successors[0].contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId,
+      explicitUserContinuation: { commentId: f.commentId, previousRunId: f.sourceRunId } });
   });
   it("lets a new human message continue after exhausted recovery without certifying old actions", async () => {
     const f = await seed();

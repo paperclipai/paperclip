@@ -142,7 +142,8 @@ export async function runDeviceLogin(
       return { outcome: "cancelled", exitCode: null, promptSurfaced };
     }
 
-    const started = driver.start(command, onStdout);
+    // Arm the session timer before the transport can schedule its own timeout.
+    const started = Promise.resolve().then(() => driver.start(command, onStdout));
     const raced = await raceLoginRunnerExit(started, timeoutMs, signal);
 
     if (raced.kind === "timeout") {

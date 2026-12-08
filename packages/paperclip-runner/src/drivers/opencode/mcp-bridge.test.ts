@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
+  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_DESCRIPTION,
 } from "../../contracts/completion-result.js";
@@ -134,10 +136,73 @@ describe("OpenCode MCP bridge", () => {
     expect(await listed.json()).toMatchObject({
       result: { tools: [
         { name: "documents.read" },
-        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA },
-        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA },
+        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA },
+        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA },
       ] },
     });
+  });
+
+  it("advertises slimmer schemas for caller-supplied terminal tools and request_human_input while preserving full call validation", async () => {
+    const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../../semantic-tools/catalog.js");
+    const rhi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "request_human_input")!;
+    const bridge = await startOpenCodeMcpBridge({
+      secret: "session-secret",
+      tools: [
+        { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: structuredClone(PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA) },
+        { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: structuredClone(PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA) },
+        { name: "request_human_input", description: rhi.description, inputSchema: structuredClone(rhi.inputSchema as Record<string, unknown>) },
+      ],
+      handler: async () => ({ ok: true }),
+    });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+      result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+    };
+    const byName = new Map(listed.result.tools.map(tool => [tool.name, tool.inputSchema]));
+    expect(byName.get("paperclip_finish")).toEqual(PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA);
+    expect(byName.get("paperclip_block")).toEqual(PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA);
+    expect(((byName.get("request_human_input")?.properties as Record<string, { properties?: Record<string, unknown> }>)?.payload?.properties)).not.toHaveProperty("questions");
+
+    // Supplied call validator still admits legacy aliases on paperclip_finish.
+    const legacyFinish = await (await rpc(bridge, {
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "paperclip_finish",
+        arguments: {
+          schema: "paperclip_finish",
+          reportedWorkDisposition: "completed",
+          summary: "Done.",
+          completionClaim: {
+            contractRevision: "rev-1",
+            objectiveSatisfied: true,
+            criteria: [{ criterionId: "c1", status: "passed", evidenceRefs: ["e1"] }],
+            remainingWork: [],
+          },
+          evidence: [{ ref: "e1" }],
+          verification: [{ command: "pnpm test", status: "pass" }],
+        },
+      },
+    })).json() as { result: { isError?: boolean } };
+    expect(legacyFinish.result.isError).not.toBe(true);
+
+    // Supplied call validator still rejects malformed legacy payload.questions shapes.
+    const malformedLegacyQuestions = await (await rpc(bridge, {
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "request_human_input",
+        arguments: {
+          idempotencyKey: "bad-legacy-q",
+          interactionKind: "questions",
+          title: "Pick one",
+          prompt: "Choose",
+          continuationPolicy: "wake_assignee",
+          payload: { questions: [{ id: "q1", prompt: "Missing selectionMode and options" }] },
+        },
+      },
+    })).json() as { result: { isError?: boolean } };
+    expect(malformedLegacyQuestions.result.isError).toBe(true);
   });
 
   it("delivers a complete large assigned-tool result and replays its receipt without repeating the action", async () => {

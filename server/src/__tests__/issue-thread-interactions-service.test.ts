@@ -4841,5 +4841,190 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         status: "accepted",
       });
     });
+
+    it("listByIds evaluates acceptance readiness per issue, expires terminal issues, and skips ZodError legacy rows", async () => {
+      const {
+        companyId,
+        projectId,
+        executionWorkspaceId: unfinalizedWorkspaceId,
+        issueId: unfinalizedIssueId,
+        goalId,
+        interactionId: unfinalizedInteractionId,
+        sourceRunId,
+      } = await seedAcceptGateFixture({ sourceRunStatus: "running" });
+
+      const finalizedWorkspaceId = randomUUID();
+      const finalizedIssueId = randomUUID();
+      const noWorkspaceIssueId = randomUUID();
+      const closedIssueId = randomUUID();
+      const [projectWorkspace] = await db
+        .select({ id: projectWorkspaces.id })
+        .from(projectWorkspaces)
+        .where(eq(projectWorkspaces.companyId, companyId));
+
+      await db.insert(executionWorkspaces).values({
+        id: finalizedWorkspaceId,
+        companyId,
+        projectId,
+        projectWorkspaceId: projectWorkspace!.id,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "exec-finalized",
+        status: "active",
+        providerType: "git_worktree",
+      });
+
+      await db.insert(issues).values([
+        {
+          id: finalizedIssueId,
+          companyId,
+          projectId,
+          goalId,
+          title: "Issue with finalized workspace",
+          status: "in_progress",
+          priority: "medium",
+          executionWorkspaceId: finalizedWorkspaceId,
+        },
+        {
+          id: noWorkspaceIssueId,
+          companyId,
+          projectId,
+          goalId,
+          title: "Issue without workspace",
+          status: "in_progress",
+          priority: "medium",
+          executionWorkspaceId: null,
+        },
+        {
+          id: closedIssueId,
+          companyId,
+          projectId,
+          goalId,
+          title: "Closed issue",
+          status: "done",
+          priority: "medium",
+          executionWorkspaceId: null,
+        },
+      ]);
+
+      // Same sourceRunId is unfinalized on unfinalizedWorkspaceId, but finalized on finalizedWorkspaceId.
+      await db.insert(workspaceOperations).values([
+        {
+          companyId,
+          executionWorkspaceId: unfinalizedWorkspaceId,
+          heartbeatRunId: sourceRunId!,
+          phase: "worktree_prepare",
+          status: "succeeded",
+        },
+        {
+          companyId,
+          executionWorkspaceId: finalizedWorkspaceId,
+          heartbeatRunId: sourceRunId!,
+          phase: "worktree_prepare",
+          status: "succeeded",
+        },
+        {
+          companyId,
+          executionWorkspaceId: finalizedWorkspaceId,
+          heartbeatRunId: sourceRunId!,
+          phase: "workspace_finalize",
+          status: "succeeded",
+        },
+      ]);
+
+      const finalizedInteraction = await interactionsSvc.create(
+        { id: finalizedIssueId, companyId },
+        {
+          kind: "request_confirmation",
+          continuationPolicy: "wake_assignee",
+          sourceRunId: sourceRunId!,
+          payload: { version: 1, prompt: "Accept finalized workspace card?" },
+        },
+        { userId: "local-board" },
+      );
+      const noWorkspaceInteraction = await interactionsSvc.create(
+        { id: noWorkspaceIssueId, companyId },
+        {
+          kind: "request_confirmation",
+          continuationPolicy: "wake_assignee",
+          sourceRunId: sourceRunId!,
+          payload: { version: 1, prompt: "Accept workspace-less card?" },
+        },
+        { userId: "local-board" },
+      );
+      const [closedIssueInteraction] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId: closedIssueId,
+          kind: "request_confirmation",
+          status: "pending",
+          payload: { version: 1, prompt: "Stale card on closed issue?" },
+        })
+        .returning();
+      const [malformedLegacyRow] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId: unfinalizedIssueId,
+          kind: "request_confirmation",
+          status: "pending",
+          // Missing required prompt -> triggers z.ZodError during hydration.
+          payload: { version: 1 } as unknown as IssueThreadInteractionPayload,
+        })
+        .returning();
+
+      const allIds = [
+        finalizedInteraction.id,
+        unfinalizedInteractionId,
+        noWorkspaceInteraction.id,
+        closedIssueInteraction!.id,
+        malformedLegacyRow!.id,
+      ];
+
+      for (const orderedIds of [allIds, [...allIds].reverse()]) {
+        const result = await interactionsSvc.listByIds(companyId, orderedIds);
+        expect(result.get(unfinalizedInteractionId)).toMatchObject({
+          id: unfinalizedInteractionId,
+          status: "pending",
+          acceptanceBlocker: "workspace_sync_pending",
+        });
+        expect(result.get(finalizedInteraction.id)?.acceptanceBlocker).toBeUndefined();
+        expect(result.get(noWorkspaceInteraction.id)?.acceptanceBlocker).toBeUndefined();
+        expect(result.get(closedIssueInteraction!.id)).toMatchObject({
+          id: closedIssueInteraction!.id,
+          status: "expired",
+          result: { outcome: "issue_closed" },
+        });
+        expect(result.has(malformedLegacyRow!.id)).toBe(false);
+      }
+    });
+
+    it("listByIds rethrows non-ZodError hydration failures instead of swallowing them", async () => {
+      const { companyId, issueId } = await seedConfirmationIssue("listByIds non-Zod rethrow");
+      const valid = await interactionsSvc.create(
+        { id: issueId, companyId },
+        {
+          kind: "request_confirmation",
+          continuationPolicy: "wake_assignee",
+          payload: { version: 1, prompt: "Valid card" },
+        },
+        { userId: "local-board" },
+      );
+      const [unknownKindRow] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId,
+          kind: "unknown_future_kind",
+          status: "pending",
+          payload: { version: 1 } as unknown as IssueThreadInteractionPayload,
+        })
+        .returning();
+
+      await expect(
+        interactionsSvc.listByIds(companyId, [valid.id, unknownKindRow!.id]),
+      ).rejects.toThrow("Unknown interaction kind: unknown_future_kind");
+    });
   });
 });

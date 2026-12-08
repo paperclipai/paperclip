@@ -6,6 +6,7 @@ import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recov
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { abandonedWorkspaceFilesHeldOnLease } from "../remote-workspace-abandoned-files-hold.js";
 import { matchPreparedRemoteWorkspaceSource, preparedRemoteWorkspaceSource, type WorkspaceSourceLease } from "../remote-workspace-lifecycle.js";
+import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 
 /** File-only recovery for setup that never reached native admission. The live
  * preparer must still own its controller; orphan repair accepts terminal runs
@@ -40,6 +41,13 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
     if (options.assertOwned && run.controllerBootId !== null
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt.getTime() <= Date.now())) return null;
     if (hasRequiredWorkspaceRecovery(run.resultJson)) return run;
+    // A terminal preparation that never changed its files has nothing to keep:
+    // hand the workspace on at its saved version instead of creating a restore hold.
+    if (!options.assertOwned && await releaseUnchangedRemoteWorkspaceWriterById(tx, {
+      companyId: lease.companyId,
+      workspaceId: current.reference.workspaceId,
+      runId: run.id,
+    })) return null;
     return await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run,
       { workspaceRestoreFailure: "restore_failed" }, current.lease);
   });

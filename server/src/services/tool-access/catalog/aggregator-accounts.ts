@@ -6,8 +6,8 @@ import { AGGREGATOR_NAMES, isAppAggregator, type AggregatorAppsResponse, type Ar
 import { resolveAggregatorApp, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
 import { AggregatorDiscoveryUnavailableError, discoverArcadeApps, discoverExecutorApps, type DiscoveredApp } from "../../aggregator-app-discovery.js";
 import { COMPOSIO_APP_TOOLKITS, findComposioCatalogApp } from "@paperclipai/shared/aggregator-app-catalog";
-import type { ComposioAppAccount, ComposioAppAccountInput, ComposioAppSetupInput, ComposioAppSetupResult, ComposioAppSnapshot, ComposioAppsResponse } from "@paperclipai/shared";
-import { composioAppAccounts, composioAppSetupResult } from "../../composio-app-setup.js";
+import { COMPOSIO_SIGN_IN_LINK_MISSING, type ComposioAppAccount, type ComposioAppAccountInput, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppSnapshot, type ComposioAppsResponse } from "@paperclipai/shared";
+import { composioAddAccountLink, composioAppAccounts, composioAppSetupResult } from "../../composio-app-setup.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -454,7 +454,11 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         result = composioAppSetupResult(await opened.manage([{ name: toolkit, action: "list" }]), toolkit);
         if (input.action === "start" && result.status !== "connected") {
           result = composioAppSetupResult(await opened.manage([{ name: toolkit, action: "add" }]), toolkit);
-          if (result.status === "not_connected") throw unprocessable("Composio did not return a sign-in link for this app. Manage it in Composio to check its setup requirements.");
+          if (result.status === "not_connected") {
+            throw unprocessable("Composio did not return a sign-in link for this app. Manage it in Composio to check its setup requirements.", {
+              code: COMPOSIO_SIGN_IN_LINK_MISSING,
+            });
+          }
         }
       } catch (error) {
         requested("failed");
@@ -535,14 +539,16 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       }
       let result: ReturnType<typeof composioAppSetupResult>;
       try {
-        result = composioAppSetupResult(payload, toolkit); // Reject provider errors before reporting success.
+        if (input.action === "add") {
+          const authorizationUrl = composioAddAccountLink(payload);
+          if (!authorizationUrl) throw unprocessable("Composio did not return a sign-in link. Check the app in Composio.");
+          result = { status: "authorization_required", authorizationUrl };
+        } else {
+          result = composioAppSetupResult(payload, toolkit); // Reject provider errors before reporting success.
+        }
       } catch (error) {
         requested("failed");
         throw error;
-      }
-      if (input.action === "add" && !result.authorizationUrl) {
-        requested("failed");
-        throw unprocessable("Composio did not return a sign-in link. Check the app in Composio.");
       }
       requested("needs_auth");
       if (input.action !== "add") {

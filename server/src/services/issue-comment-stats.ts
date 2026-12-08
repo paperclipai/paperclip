@@ -1,0 +1,149 @@
+import { sql, type SQL } from "drizzle-orm";
+import { issueComments, issueReadStates, issues } from "@paperclipai/db";
+import { directHumanCommentCondition } from "./issue-participation.js";
+
+/**
+ * Cap concurrent chunked DB queries per batch helper so unbounded callers
+ * (such as large blocked-inbox lists) cannot saturate the connection pool,
+ * while ordinary <= 1,000-row pages still execute all chunks in parallel.
+ */
+export const ISSUE_BATCH_CHUNK_CONCURRENCY = 4;
+
+export function parseSqlTimestamp(value: unknown): Date | null {
+  if (value == null) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  const parsed = new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) return;
+        results[index] = await fn(items[index]!, index);
+      }
+    }),
+  );
+  return results;
+}
+
+export type IssueUserCommentStat = {
+  issueId: string;
+  myLastCommentAt: Date | null;
+  lastExternalCommentAt: Date | null;
+  isUnreadForMe: boolean;
+};
+
+export type BuildUnreadForUserCondition = (
+  facts: {
+    lastCommentAt: SQL;
+    lastReadAt: SQL;
+    lastExternalCommentAt: SQL;
+  },
+  options: {
+    scopedIssueIds: string[];
+    alreadyTouched?: boolean;
+  },
+) => SQL<boolean>;
+
+/**
+ * Computes per-issue viewer comment timestamps and unread status in one
+ * chunked CTE pass per chunk: aggregates `issue_comments` once per chunk,
+ * joins the real `issues` table and `issue_read_states`, and evaluates the
+ * shared `unreadForUserCondition` directly against those precomputed facts.
+ */
+export async function readUserCommentStatsForIssues(
+  dbOrTx: any,
+  companyId: string,
+  userId: string,
+  issueIds: readonly string[],
+  chunkSize: number,
+  buildUnreadCondition: BuildUnreadForUserCondition,
+  options?: { alreadyTouched?: boolean },
+): Promise<IssueUserCommentStat[]> {
+  if (issueIds.length === 0) return [];
+  const chunks: string[][] = [];
+  for (let i = 0; i < issueIds.length; i += chunkSize) {
+    chunks.push(issueIds.slice(i, i + chunkSize));
+  }
+  const chunkResults = await mapWithConcurrency(
+    chunks,
+    ISSUE_BATCH_CHUNK_CONCURRENCY,
+    async (issueIdChunk) => {
+      const unread = buildUnreadCondition(
+        {
+          lastCommentAt: sql`cs.last_comment_at`,
+          lastReadAt: sql`rs.last_read_at`,
+          lastExternalCommentAt: sql`cs.last_external_comment_at`,
+        },
+        {
+          scopedIssueIds: issueIdChunk,
+          alreadyTouched: options?.alreadyTouched,
+        },
+      );
+      const rawRows = await dbOrTx.execute(sql<{
+        issueId: string;
+        myLastCommentAt: Date | string | null;
+        lastExternalCommentAt: Date | string | null;
+        isUnreadForMe: boolean;
+      }>`
+        WITH comment_stats AS MATERIALIZED (
+          SELECT
+            ${issueComments.issueId} AS id,
+            MAX(CASE WHEN ${issueComments.authorUserId} = ${userId} AND ${directHumanCommentCondition()}
+              THEN ${issueComments.createdAt} END) AS last_comment_at,
+            MAX(CASE WHEN ${issueComments.deletedAt} IS NULL
+                AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
+              THEN ${issueComments.createdAt} END) AS last_external_comment_at
+          FROM ${issueComments}
+          WHERE ${issueComments.companyId} = ${companyId}
+            AND ${issueComments.issueId} = ANY(${sql.param(issueIdChunk)}::uuid[])
+          GROUP BY ${issueComments.issueId}
+        )
+        SELECT
+          ${issues.id}::text AS "issueId",
+          cs.last_comment_at AS "myLastCommentAt",
+          cs.last_external_comment_at AS "lastExternalCommentAt",
+          COALESCE(${unread}, false) AS "isUnreadForMe"
+        FROM ${issues}
+        LEFT JOIN comment_stats cs ON cs.id = ${issues.id}
+        LEFT JOIN ${issueReadStates} rs
+          ON rs.company_id = ${companyId}
+          AND rs.issue_id = ${issues.id}
+          AND rs.user_id = ${userId}
+        WHERE ${issues.companyId} = ${companyId}
+          AND ${issues.id} = ANY(${sql.param(issueIdChunk)}::uuid[])
+      `);
+      const rows = (
+        Array.isArray(rawRows) ? rawRows : Array.from(rawRows as Iterable<unknown>)
+      ) as Array<{
+        issueId: string;
+        myLastCommentAt: Date | string | null;
+        lastExternalCommentAt: Date | string | null;
+        isUnreadForMe: boolean;
+      }>;
+      const byIssueId = new Map(rows.map((row) => [row.issueId, row]));
+      return issueIdChunk.map((issueId) => {
+        const row = byIssueId.get(issueId);
+        return {
+          issueId,
+          myLastCommentAt: parseSqlTimestamp(row?.myLastCommentAt ?? null),
+          lastExternalCommentAt: parseSqlTimestamp(row?.lastExternalCommentAt ?? null),
+          isUnreadForMe: row?.isUnreadForMe === true,
+        };
+      });
+    },
+  );
+  return chunkResults.flat();
+}

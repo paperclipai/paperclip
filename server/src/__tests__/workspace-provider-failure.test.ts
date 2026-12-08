@@ -16,7 +16,17 @@ import {
 } from "@paperclipai/plugin-sdk";
 import { HttpError } from "../errors.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
-import { findWorkspaceProviderFailure, workspaceProviderCallFailure } from "../services/workspace-provider-failure.js";
+import {
+  findRetryableWorkspaceStorageSetupCode,
+  findWorkspaceProviderFailure,
+  readWorkspaceProviderFailure,
+  workspaceProviderCallFailure,
+  workspaceProviderFailureMessage,
+} from "../services/workspace-provider-failure.js";
+import {
+  buildNoRunningExecutionNoticeSeed,
+  buildStrandedRecoveryEscalationNotice,
+} from "../services/recovery/stranded-notice.js";
 
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const params = {
@@ -85,7 +95,7 @@ describe("workspace provider call failures", () => {
   });
 
   it("gives every reason a fixed message and a retry decision", () => {
-    const transient = new Set(["storage_pending", "runtime_unavailable", "remote_incomplete", "context_changed", "deadline_exceeded"]);
+    const transient = new Set(["storage_pending", "runtime_unavailable", "runtime_updating", "remote_incomplete", "context_changed", "deadline_exceeded"]);
     for (const reason of WORKSPACE_OPERATION_FAILURE_REASONS) {
       const failure = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private provider text",
         data: { schema: "paperclip/workspace-operation-error/v1", reason } }));
@@ -107,5 +117,115 @@ describe("workspace provider call failures", () => {
     const failure = workspaceProviderCallFailure(new Error("lost"));
     expect(findWorkspaceProviderFailure(new Error("setup failed", { cause: failure }))).toBe(failure);
     expect(findWorkspaceProviderFailure(new Error("other"))).toBeNull();
+  });
+
+  it("surfaces a saved binding_mismatch failure reason in the no-running-execution stranded notice and drops unknown text", () => {
+    const inProgress = buildNoRunningExecutionNoticeSeed({
+      status: "in_progress",
+      attempts: 3,
+      workspaceProviderFailure: "binding_mismatch",
+    });
+    expect(inProgress.body).toContain("after 3 tries");
+    expect(inProgress.body).toContain("Saved workspace storage no longer matches this workspace");
+    expect(inProgress.body).toContain("Press Retry");
+
+    const todo = buildNoRunningExecutionNoticeSeed({
+      status: "todo",
+      workspaceProviderFailure: "binding_mismatch",
+    });
+    expect(todo.body).toContain("Saved workspace storage no longer matches this workspace");
+    expect(todo.body).toContain("Press Retry to start it again.");
+
+    const generic = buildNoRunningExecutionNoticeSeed({ status: "todo" });
+    expect(generic.body).toBe(
+      "Paperclip tried to start this task again, but it still could not start. Press Retry to start it again.",
+    );
+
+    // Arbitrary/raw provider strings are never echoed into user-facing notices.
+    const unknownText = buildNoRunningExecutionNoticeSeed({
+      status: "todo",
+      workspaceProviderFailure: "raw provider stack trace" as never,
+    });
+    expect(unknownText.body).toBe(generic.body);
+
+    const savedSummary = readWorkspaceProviderFailure({
+      workspaceProviderFailure: { kind: "provider", reason: "binding_mismatch", retryable: false },
+    });
+    const escalated = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", attempts: 2, workspaceProviderFailure: savedSummary }),
+      recoveryActionId: id(10),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(11),
+        status: "failed",
+        errorCode: "setup_failed",
+        errorSummary: workspaceProviderFailureMessage(savedSummary),
+      },
+    });
+    expect(escalated.body).toContain("Saved workspace storage no longer matches this workspace");
+    expect(escalated.body).toContain("after 2 tries");
+  });
+
+  it("names pending project storage without claiming a retry that recovery did not schedule", () => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(12),
+      recoveryOwner: null,
+      sourceRun: { id: id(13), status: "failed", errorCode: "workspace_storage_pending" },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Project storage was still being prepared");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
+    const saved = readWorkspaceProviderFailure({
+      workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
+    });
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
+      recoveryActionId: id(14),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(15),
+        status: "failed",
+        errorCode: "workspace_storage_incomplete",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Workspace storage operation did not finish");
+    expect(JSON.stringify(notice.metadata)).toContain("Workspace storage operation is incomplete");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("retries a timed-out workspace provider call as incomplete storage, but not a call with an unknown outcome", () => {
+    const timedOut = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "private timeout text" }));
+    expect(timedOut.summary()).toEqual({ kind: "timeout", reason: null, retryable: true });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: timedOut }))).toBe("workspace_storage_incomplete");
+    for (const failure of [
+      workspaceProviderCallFailure(new Error("Workspace provider changed the preparation deadline")),
+      workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE, message: "worker exited" })),
+    ]) expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
+  });
+
+  it("waits for an updating runtime in its own setup lane and names it when that wait ends", async () => {
+    const failure = workspaceProviderCallFailure(await providerRejection(
+      new PluginWorkspaceOperationError("runtime_updating", "private fence holder text")));
+    expect(failure.summary()).toEqual({ kind: "provider", reason: "runtime_updating", retryable: true });
+    expect(failure.message).toBe("The selected runtime is updating; retry the same workspace after the update");
+    expect(failure.message).not.toContain("private");
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_runtime_updating");
+
+    const saved = readWorkspaceProviderFailure({ workspaceProviderFailure: failure.summary() });
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
+      recoveryActionId: id(16),
+      recoveryOwner: null,
+      sourceRun: { id: id(17), status: "failed", errorCode: "workspace_runtime_updating",
+        errorSummary: workspaceProviderFailureMessage(saved) },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Agent computer was still updating");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });
 });

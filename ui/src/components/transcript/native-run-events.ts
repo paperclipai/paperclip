@@ -3,6 +3,7 @@ import type { TranscriptEntry } from "@/adapters";
 
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
+import { createBridgeCallPairing } from "./bridge-call-pairing";
 import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
@@ -46,6 +47,10 @@ function normalizedItemId(
 function normalizedItemText(payload: Record<string, unknown>): string | null {
   const item = normalizedItem(payload);
   return text(payload.text) ?? text(item.text);
+}
+
+function providerMessageId(payload: Record<string, unknown>): string | null {
+  return text(payload.providerItemId) ?? text(record(payload.update)?.providerItemId);
 }
 
 function assistantChannel(
@@ -921,6 +926,17 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       fileChangesByExecutionId.set(executionId, payload.fileChanges);
     }
   }
+  // A bridge call under its own id joins the provider's row for the same call.
+  const bridgeCalls = createBridgeCallPairing();
+  for (const event of orderedEvents) {
+    const payload = record(record(event.payload?.prpEvent)?.payload);
+    if (!payload) continue;
+    if (event.eventType.startsWith("tool.execution.")) bridgeCalls.execution(event.eventType, payload);
+    else if (event.eventType === "item.started") {
+      const tool = nativeToolItemDetails(payload);
+      if (tool?.kind === "tooluse" && tool.id) bridgeCalls.bridgeCall(tool.id, tool.details.name);
+    }
+  }
   for (const event of orderedEvents) {
     if (!isItemIdentityEvent(event.eventType)) continue;
     const envelope = record(event.payload?.prpEvent);
@@ -937,7 +953,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (!itemId) continue;
     const toolItem = nativeToolItemDetails(payload);
     if (toolItem) {
-      const toolId = toolItem.id ?? itemId;
+      const toolId = (toolItem.id && bridgeCalls.pairedExecution(toolItem.id)) ?? toolItem.id ?? itemId;
       const previous = nativeToolItemsById.get(toolId);
       nativeToolItemsById.set(toolId, {
         name: toolItem.details.name ?? previous?.name ?? null,
@@ -978,6 +994,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let usageSinceLastCompaction = false;
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
+  let lastAssistantDeltaIndex = -1;
+  let lastAssistantDeltaItemId: string | null = null;
+  let lastAssistantDeltaMessageId: string | null = null;
   for (const event of orderedEvents) {
     const envelope = record(event.payload?.prpEvent);
     if (
@@ -1048,7 +1067,24 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       // Before that point the deltas still provide the live streaming view.
       if (completedAgentMessageIds.has(itemId)) continue;
       const channel = itemIdentity.assistantChannel;
-      entries.push({ kind: "assistant", ts, text: value, delta: true, channel, itemId });
+      const messageId = providerMessageId(payload);
+      const startsNewMessage =
+        lastAssistantDeltaIndex === entries.length - 1
+        && lastAssistantDeltaItemId === itemId
+        && messageId !== null
+        && lastAssistantDeltaMessageId !== null
+        && messageId !== lastAssistantDeltaMessageId;
+      entries.push({
+        kind: "assistant",
+        ts,
+        text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
+        delta: true,
+        channel,
+        itemId,
+      });
+      lastAssistantDeltaIndex = entries.length - 1;
+      lastAssistantDeltaItemId = itemId;
+      lastAssistantDeltaMessageId = messageId;
       continue;
     }
 
@@ -1109,6 +1145,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (nativeToolEvent) {
       const toolId = nativeToolEvent.id ?? itemId;
       if (!toolId) continue;
+      // Shown on the provider's own row for the same call.
+      if (bridgeCalls.pairedExecution(toolId)) continue;
       const nativeToolItem = nativeToolItemsById.get(toolId)
         ?? nativeToolEvent.details;
       const presentation = toolPresentation({}, nativeToolItem);

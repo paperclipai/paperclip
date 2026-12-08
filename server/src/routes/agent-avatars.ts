@@ -1,7 +1,8 @@
-import { finished, pipeline } from "node:stream/promises";
+import { finished } from "node:stream/promises";
 import { Router } from "express";
 import { z } from "zod";
 import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
+import { pipelineToResponse } from "../http/response-pipeline.js";
 import { AvatarAdmissionError, createAgentAvatarService } from "../services/agent-avatars.js";
 import { createStorageProviderFromConfig } from "../storage/provider-registry.js";
 import { loadConfig } from "../config.js";
@@ -52,7 +53,7 @@ export function agentAvatarRoutes(injected?: ReturnType<typeof createAgentAvatar
         res.status(304).end(); return;
       }
       res.setHeader("Content-Length", byteSize);
-      await pipeline(stream, res);
+      await pipelineToResponse(stream, res);
     } catch (error) {
       if (!(error instanceof AvatarAdmissionError)) logger.warn({ err: error }, "Could not render agent avatar");
       if (res.headersSent || res.destroyed) { res.destroy(); return; }

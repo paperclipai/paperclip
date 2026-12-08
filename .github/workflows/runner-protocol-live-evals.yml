@@ -437,6 +437,7 @@ jobs:
   build_runner:
     name: Build portable direct-eval runner once
     needs: [authorize, target_lock, catalog]
+    if: always() && !cancelled() && needs.authorize.result == 'success' && needs.target_lock.result == 'success' && needs.catalog.result == 'success'
     runs-on: ${{ needs.authorize.outputs.test_runner }}
     timeout-minutes: 30
     permissions:
@@ -616,6 +617,7 @@ jobs:
   prepare_controller:
     name: Prepare one shared cost and trace manifest
     needs: [authorize, catalog, build_runner, build_controller]
+    if: always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.build_controller.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -751,6 +753,7 @@ jobs:
   eval_shard_0:
     name: Direct eval ${{ matrix.rosterId }} / ${{ matrix.caseId }}
     needs: [authorize, catalog, build_runner, prepare_controller]
+    if: always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.prepare_controller.result == 'success'
     runs-on: ${{ needs.authorize.outputs.test_runner }}
     timeout-minutes: 18
     permissions:
@@ -1075,7 +1078,7 @@ jobs:
 
   eval_shard_1:
     name: Direct eval ${{ matrix.rosterId }} / ${{ matrix.caseId }}
-    if: needs.catalog.outputs.matrix_1_present == 'true'
+    if: always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.prepare_controller.result == 'success' && needs.catalog.outputs.matrix_1_present == 'true'
     needs: [authorize, catalog, build_runner, prepare_controller]
     runs-on: ${{ needs.authorize.outputs.test_runner }}
     timeout-minutes: 18

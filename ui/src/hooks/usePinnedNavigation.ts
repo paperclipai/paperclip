@@ -1,10 +1,15 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
+export function projectPinKey(project: { companyId: string; id: string }) {
+  return `project:${project.companyId}:${project.id}`;
+}
+
 const UPDATED = "paperclip:pinned-navigation-updated";
 const EMPTY = "[]";
+const DEFAULT_PINS = JSON.stringify(["/apps"]);
 
 function read(key: string | null) {
-  try { return key ? localStorage.getItem(key) ?? EMPTY : EMPTY; }
+  try { return key ? localStorage.getItem(key) ?? DEFAULT_PINS : EMPTY; }
   catch { return EMPTY; }
 }
 
@@ -28,6 +33,8 @@ export function usePinnedNavigation(userId: string | null | undefined) {
   }, [key]);
   const snapshot = useSyncExternalStore(subscribe, () => read(key), () => EMPTY);
   const pins = useMemo(() => parse(snapshot), [snapshot]);
+
+  const keys = useMemo(() => new Set(pins), [pins]);
 
   function save(next: string[]) {
     if (!key) return;
@@ -56,5 +63,5 @@ export function usePinnedNavigation(userId: string | null | undefined) {
     save(current.map(entry => visible.has(entry) ? ordered[index++] : entry));
   }
 
-  return { pins, toggle, reorder, canPin: !!key, error: failure?.key === key ? failure.message : null };
+  return { pins, keys, toggle, reorder, canPin: !!key, error: failure?.key === key ? failure.message : null };
 }

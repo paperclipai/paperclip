@@ -46,7 +46,9 @@ import {
   MAX_CHILD_ISSUES_CREATED_BY_HELPER,
   ISSUE_LIST_MAX_LIMIT,
   issueService,
+  listUnfinalizedExecutionWorkspaceIds,
   readIssueCommentRunLogText,
+  runWorkspaceIsFinalized,
 } from "../services/issues.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
 import * as nativeRunLogRecovery from "../services/native-runtime/native-run-log-recovery.js";
@@ -3834,64 +3836,68 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     });
   });
 
-  it("inherits project and strategy, not the realized workspace, from an explicit source issue without creating a parent-child relationship", async () => {
-    const companyId = randomUUID();
-    const projectId = randomUUID();
-    const sourceIssueId = randomUUID();
-    const projectWorkspaceId = randomUUID();
-    const executionWorkspaceId = randomUUID();
+  it.each([true, false])(
+    "inherits project and strategy, not the realized workspace, from an explicit source issue without creating a parent-child relationship (explicit projectId=%s)",
+    async (explicitProjectId) => {
+      const companyId = randomUUID();
+      const projectId = randomUUID();
+      const sourceIssueId = randomUUID();
+      const projectWorkspaceId = randomUUID();
+      const executionWorkspaceId = randomUUID();
 
-    await seedIssueCompany(db, companyId);
-    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      await seedIssueCompany(db, companyId);
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
 
-    await seedWorkspaceProject(db, companyId, projectId);
+      await seedWorkspaceProject(db, companyId, projectId);
 
-    await db.insert(projectWorkspaces).values({
-      id: projectWorkspaceId,
-      companyId,
-      projectId,
-      name: "Primary workspace",
-    });
+      await db.insert(projectWorkspaces).values({
+        id: projectWorkspaceId,
+        companyId,
+        projectId,
+        name: "Primary workspace",
+      });
 
-    await db.insert(executionWorkspaces).values({
-      id: executionWorkspaceId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      mode: "operator_branch",
-      strategyType: "git_worktree",
-      name: "Operator branch",
-      status: "active",
-      providerType: "git_worktree",
-    });
-
-    await db.insert(issues).values({
-      id: sourceIssueId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      title: "Source issue",
-      status: "todo",
-      priority: "medium",
-      executionWorkspaceId,
-      executionWorkspacePreference: "reuse_existing",
-      executionWorkspaceSettings: {
+      await db.insert(executionWorkspaces).values({
+        id: executionWorkspaceId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
         mode: "operator_branch",
-      },
-    });
+        strategyType: "git_worktree",
+        name: "Operator branch",
+        status: "active",
+        providerType: "git_worktree",
+      });
 
-    const followUp = await svc.create(companyId, {
-      projectId,
-      title: "Follow-up issue",
-      inheritExecutionWorkspaceFromIssueId: sourceIssueId,
-    });
+      await db.insert(issues).values({
+        id: sourceIssueId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        title: "Source issue",
+        status: "todo",
+        priority: "medium",
+        executionWorkspaceId,
+        executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: {
+          mode: "operator_branch",
+        },
+      });
 
-    expect(followUp.parentId).toBeNull();
-    expect(followUp.projectWorkspaceId).toBe(projectWorkspaceId);
-    expect(followUp.executionWorkspaceId).toBeNull();
-    expect(followUp.executionWorkspacePreference).toBeNull();
-    expect(JSON.stringify(followUp.executionWorkspaceSettings ?? {})).not.toContain("operator_branch");
-  });
+      const followUp = await svc.create(companyId, {
+        ...(explicitProjectId ? { projectId } : {}),
+        title: "Follow-up issue",
+        inheritExecutionWorkspaceFromIssueId: sourceIssueId,
+      });
+
+      expect(followUp.parentId).toBeNull();
+      expect(followUp.projectId).toBe(projectId);
+      expect(followUp.projectWorkspaceId).toBe(projectWorkspaceId);
+      expect(followUp.executionWorkspaceId).toBeNull();
+      expect(followUp.executionWorkspacePreference).toBeNull();
+      expect(JSON.stringify(followUp.executionWorkspaceSettings ?? {})).not.toContain("operator_branch");
+    },
+  );
 
   it("createChild applies parent defaults, acceptance criteria, an independent workspace, and optional parent blocker chaining", async () => {
     const companyId = randomUUID();
@@ -4882,6 +4888,71 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     },
   );
 
+  it("orders blocker operations with equal start times by creation", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.003Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [f.blockerId],
+    });
+  });
+
+  it("clears a blocker operation with a foreign finalize created later at the same start time", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.foreignIssueId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+  });
+
+  it("lists a workspace as unfinalized when an operation is created after its finalize at the same start time", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    expect([...await listUnfinalizedExecutionWorkspaceIds(db, f.companyId, [f.executionWorkspaceId])])
+      .toEqual([f.executionWorkspaceId]);
+  });
+
+  it("uses the last created finalize of a run when finalize start times are equal", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.assigneeAgentId, status: "running" });
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      heartbeatRunId: runId, phase: "workspace_finalize", status: "failed", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      heartbeatRunId: runId, phase: "workspace_finalize", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await expect(runWorkspaceIsFinalized(db, f.companyId, f.executionWorkspaceId, runId)).resolves.toBe(false);
+  });
+
   it("reports dependency readiness for blocked issue chains", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);
@@ -5261,65 +5332,6 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
       mode: "inherit",
       workspaceStrategy: { type: "git_worktree" },
     });
-  });
-
-  it("inherits project and strategy, not the realized workspace, from an explicit source issue without creating a parent-child relationship", async () => {
-    const companyId = randomUUID();
-    const projectId = randomUUID();
-    const sourceIssueId = randomUUID();
-    const projectWorkspaceId = randomUUID();
-    const executionWorkspaceId = randomUUID();
-
-    await seedIssueCompany(db, companyId);
-    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
-
-    await seedWorkspaceProject(db, companyId, projectId);
-
-    await db.insert(projectWorkspaces).values({
-      id: projectWorkspaceId,
-      companyId,
-      projectId,
-      name: "Primary workspace",
-    });
-
-    await db.insert(executionWorkspaces).values({
-      id: executionWorkspaceId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      mode: "operator_branch",
-      strategyType: "git_worktree",
-      name: "Operator branch",
-      status: "active",
-      providerType: "git_worktree",
-    });
-
-    await db.insert(issues).values({
-      id: sourceIssueId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      title: "Source issue",
-      status: "todo",
-      priority: "medium",
-      executionWorkspaceId,
-      executionWorkspacePreference: "reuse_existing",
-      executionWorkspaceSettings: {
-        mode: "operator_branch",
-      },
-    });
-
-    const followUp = await svc.create(companyId, {
-      title: "Follow-up issue",
-      inheritExecutionWorkspaceFromIssueId: sourceIssueId,
-    });
-
-    expect(followUp.parentId).toBeNull();
-    expect(followUp.projectId).toBe(projectId);
-    expect(followUp.projectWorkspaceId).toBe(projectWorkspaceId);
-    expect(followUp.executionWorkspaceId).toBeNull();
-    expect(followUp.executionWorkspacePreference).toBeNull();
-    expect(JSON.stringify(followUp.executionWorkspaceSettings ?? {})).not.toContain("operator_branch");
   });
 
   it("preserves projectless organization when an update adds workspace linkage", async () => {

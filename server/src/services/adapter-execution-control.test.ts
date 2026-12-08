@@ -1,10 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AdapterStopTimeoutError } from "./adapter-stop-timeout.js";
 import {
+  abortRunPreparation,
   adapterExecutionControls,
   captureAdapterStopOwnership,
   createAdapterExecutionControl,
   registerAdapterExecutionControl,
+  registerPreparationAbortController,
   reportAdapterStopIfUnsettled,
   waitForAdapterStop,
 } from "./adapter-execution-control.js";
@@ -273,4 +275,22 @@ it("keeps a failing reporter from escaping its timer", async () => {
   await vi.advanceTimersByTimeAsync(1000);
   expect(report).toHaveBeenCalledOnce();
   control.finish();
+});
+
+it("aborts a registered preparation controller independently of adapter ownership and cleans up on unregister", () => {
+  const runId = "prep-abort-run";
+  const controller = new AbortController();
+  const unregister = registerPreparationAbortController(runId, controller);
+  expect(adapterExecutionControls.has(runId)).toBe(false);
+  expect(abortRunPreparation(runId, "Cancelled by a board operator")).toBe(true);
+  expect(controller.signal.aborted).toBe(true);
+  expect((controller.signal.reason as Error).message).toBe("Cancelled by a board operator");
+  expect(abortRunPreparation(runId, "Cancelled again")).toBe(false);
+  unregister();
+  const next = new AbortController();
+  const unregisterNext = registerPreparationAbortController(runId, next);
+  unregister();
+  expect(abortRunPreparation(runId, "Stop next")).toBe(true);
+  expect(next.signal.aborted).toBe(true);
+  unregisterNext();
 });

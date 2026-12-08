@@ -22,7 +22,7 @@ vi.mock("../services/heartbeat-run-privacy.js", () => ({
 vi.mock("../services/case-access.js", () => ({
   canActorReadCase: async (_db: unknown, _actor: unknown, record: { id: string }) => record.id !== "hidden-case",
 }));
-function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}) {
+function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}, conversationAgentId: string | null = null) {
   return { select: (fields: Record<string, unknown> = {}) => {
     let table = "";
     const query = {
@@ -33,9 +33,9 @@ function database(onPredicate: (kind: "where" | "join", condition: SQL) => void 
       then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(table === "instance_settings"
         ? [{ id: "settings", general: { censorUsernameInLogs: false }, experimental: {} }] : []).then(resolve),
       limit: async () => {
-        if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications" }];
+        if (table === "issues") return [{ id: "task", identifier: "PAP-1234", title: "Fix task notifications", conversationAgentId }];
         if (table === "company_memberships") return fields.name ? [{ name: "Alex Example", image: "/alex.png" }] : [{ id: "membership" }];
-        if (table === "issue_comments") return [{ body: "Ready for review" }];
+        if (table === "issue_comments") return fields.id ? [{ id: "verified-comment" }] : [{ body: "Ready for review" }];
         if (table === "agents") return [{ name: "Coder", appearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" } }];
         return [];
       },
@@ -239,6 +239,43 @@ describe("authenticated activity notifications", () => {
     }
   });
 
+  it("delivers personal Recents receipts only to the owner's connections, without details", async () => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => ({ userId: String(req.headers["x-test-viewer"]), companyIds: ["company"] }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`;
+    const alice = new WebSocket(url, { headers: { "x-test-viewer": "alice" } });
+    const bob = new WebSocket(url, { headers: { "x-test-viewer": "bob" } });
+    try {
+      await Promise.all([once(alice, "open"), once(bob, "open")]);
+      const bobMessages: unknown[] = [];
+      bob.on("message", (data) => bobMessages.push(JSON.parse(data.toString())));
+      const aliceMessage = once(alice, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "recent_tasks.recorded", entityType: "company", entityId: "company",
+        actorType: "user", actorId: "alice", details: { userId: "alice" },
+      } });
+      const [data] = await aliceMessage;
+      expect(JSON.parse(data.toString()).payload).toEqual({ action: "recent_tasks.recorded", entityType: "company", entityId: "company" });
+      // A later event for Bob proves the earlier one was withheld, not just slow.
+      const bobMessage = once(bob, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "recent_tasks.removed", entityType: "company", entityId: "company",
+        actorType: "user", actorId: "bob", details: { userId: "bob" },
+      } });
+      await bobMessage;
+      expect(bobMessages).toHaveLength(1);
+      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed" } });
+    } finally {
+      alice.terminate(); bob.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("uses the persisted local-board user identity for local task eligibility", async () => {
     vi.mocked(taskToastEligible).mockImplementation(async (_db, _event, userId) => userId === "local-board");
     const server = createServer();
@@ -337,7 +374,7 @@ describe("authenticated activity notifications", () => {
       } });
       await third;
       expect(messages[2].payload.taskIdentityChanged).toBe(true);
-      expect(messages[2].payload.notificationDetails).toEqual({ titleChanged: true });
+      expect(messages[2].payload.notificationDetails).toEqual({});
       if (deploymentMode === "authenticated") expect(JSON.stringify(messages[2].payload)).not.toContain("Secret new title");
     } finally {
       socket.terminate();
@@ -348,6 +385,44 @@ describe("authenticated activity notifications", () => {
 
 
 describe("activity profile query boundaries", () => {
+  it.each([
+    ["chat agent", "system", "conversation", { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 2 }, true],
+    ["chat agent", "user", "viewer", { status: "todo", source: "comment", reopened: true, reopenedFrom: "done" }, true],
+    [null, "user", "viewer", { status: "done" }, false],
+    ["chat agent", "user", "viewer", { status: "todo", projectId: "another project" }, false],
+    ["chat agent", "user", "viewer", { status: "todo", _previous: { hiddenAt: null } }, false],
+  ] as const)("classifies display updates only for a chat with a known edit (%j, %s, %s, %j)", async (agent, actorType, actorId, details, expected) => {
+    const result = await activityToastIdentity(database(undefined, agent) as never, "company-A", {
+      entityType: "issue", entityId: "task-A", action: "issue.updated", actorType, actorId, details,
+    });
+    expect("chatTaskPanelsUnchanged" in result && result.chatTaskPanelsUnchanged === true).toBe(expected);
+  });
+
+  it("passes only the native committer's top-level panel hint without a database read", async () => {
+    const db = { select: vi.fn() };
+    const event = { action: "issue.status_decision_recorded", entityType: "issue", entityId: "chat-1",
+      actorType: "system", actorId: "native-status-committer", details: { runId: "private", chatTaskPanelsUnchanged: true } };
+    const actor = { actorType: event.actorType, actorId: event.actorId };
+    expect(await activityToastIdentity(db as never, "company", event)).toEqual(actor);
+    expect(await activityToastIdentity(db as never, "company", { ...event, chatTaskPanelsUnchanged: true }))
+      .toEqual({ ...actor, chatTaskPanelsUnchanged: true });
+    expect(await activityToastIdentity(db as never, "company", { ...event, actorType: "user", chatTaskPanelsUnchanged: true }))
+      .toEqual({ ...actor, actorType: "user" });
+    expect(db.select).not.toHaveBeenCalled();
+  });
+
+  it("only sends the steered comment ID from the authorized issue and company", async () => {
+    const where = vi.fn();
+    const db = database((_kind, condition) => where(new PgDialect().sqlToQuery(condition)));
+    const commentId = "55b2f474-2895-4638-ad18-f838cc63a1e6";
+    const result = await activityToastIdentity(db as never, "company-A", {
+      action: "issue.queued_comment_steered", entityType: "issue", entityId: "task-A",
+      details: { commentId, targetRunId: "private", bodySnippet: "private" },
+    });
+    expect(result).toEqual({ actorType: null, actorId: null, commentInputId: "verified-comment" });
+    expect(where).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ params: ["company-A", "task-A", commentId] }));
+  });
+
   it("reads the task identifier within its company even when there is no actor", async () => {
     const predicates: { sql: string; params: unknown[] }[] = [];
     const db = database((_kind, condition) => {
@@ -358,10 +433,9 @@ describe("activity profile query boundaries", () => {
       action: "issue.updated", entityType: "issue", entityId: "task-A", actorType: "system",
     })).toMatchObject({ issueIdentifier: "PAP-1234" });
     expect(predicates[0]).toEqual({ sql: '("issues"."company_id" = $1 and "issues"."id" = $2)', params: ["company-A", "task-A"] });
-    expect(predicates).toHaveLength(4);
-    expect(predicates[1].params).toEqual(["company-A", "task-A"]);
-    expect(predicates[2].params).toEqual(["company-A", "task-A"]);
-    expect(predicates[3]).toEqual({ sql: '"instance_settings"."singleton_key" = $1', params: ["default"] });
+    // Titles are secret-checked on write, so a title-only toast reads no run history.
+    expect(predicates).toHaveLength(2);
+    expect(predicates[1]).toEqual({ sql: '"instance_settings"."singleton_key" = $1', params: ["default"] });
   });
 
   it("requires the exact company, human actor, and active membership before reading a person profile", async () => {

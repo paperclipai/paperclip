@@ -52,12 +52,12 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^7.0.2",
-    "vitest": "^4.1.8"
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=24.11.0"
   },
   "dependencies": {
-    "tar": "^7.5.22"
+    "tar": "^7.5.23"
   }
 }

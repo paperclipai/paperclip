@@ -100,10 +100,19 @@ export async function createOwnedSandbox(
   if (operation.id !== id && await createdSandboxStopped(db, operation)) operation = await admit(operation);
   if (operation.id !== id) {
     if (operation.state !== "attached" || !operation.leaseId) throw new Error("Sandbox creation requires reconciliation before another attempt");
-    const existing = await environmentService(db).getLeaseById(operation.leaseId);
-    if (!existing || existing.status !== "active" || !existing.providerLeaseId) throw new Error("Sandbox creation has already transferred ownership");
-    return { providerLeaseId: existing.providerLeaseId, expiresAt: existing.expiresAt?.toISOString(),
-      metadata: { ...existing.metadata, creationOperationId: operation.id } };
+    let existing = await environmentService(db).getLeaseById(operation.leaseId);
+    if (existing && existing.status !== "active" && await createdSandboxStopped(db, operation)) {
+      operation = await admit(operation);
+      if (operation.id !== id) {
+        if (operation.state !== "attached" || !operation.leaseId) throw new Error("Sandbox creation requires reconciliation before another attempt");
+        existing = await environmentService(db).getLeaseById(operation.leaseId);
+      }
+    }
+    if (operation.id !== id) {
+      if (!existing || existing.status !== "active" || !existing.providerLeaseId) throw new Error("Sandbox creation has already transferred ownership");
+      return { providerLeaseId: existing.providerLeaseId, expiresAt: existing.expiresAt?.toISOString(),
+        metadata: { ...existing.metadata, creationOperationId: operation.id } };
+    }
   }
   try {
     crashPoint("sandbox.create.after_intent_before_provider");

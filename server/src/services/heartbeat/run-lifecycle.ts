@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -59,7 +60,7 @@ import {
 import { connectionIntentService } from "../connection-intents.js";
 import {
   CONVERSATION_CONTINUATION_POLICY,
-  isConversationAdapter,
+  isConversationContinuationEligible,
 } from "../conversation-continuation.js";
 import { terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
@@ -203,6 +204,8 @@ import {
   MAX_HEARTBEAT_RUN_RUNTIME_TOOL_NAME_CHARS,
   setHeartbeatRunRuntimeStatus,
 } from "../heartbeat-run-runtime-status.js";
+import { clearRunStartupStage, getRunStartupStage } from "../run-startup-stage.js";
+import type { RunStartupStage } from "@paperclipai/shared";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";
 
@@ -280,6 +283,8 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "low_trust_runtime_services_denied",
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
+  ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
@@ -358,9 +363,12 @@ export function decorateHeartbeatRunRuntimeStatus<
   currentToolName: string | null;
   lastAssistantSnippet: string | null;
   lastEventAt: Date | null;
+  startupStage: RunStartupStage | null;
+  startupSessionResumed: boolean;
 } {
   if (isHeartbeatRunTerminalStatus(run.status)) {
     clearHeartbeatRunRuntimeStatus(run.id);
+    clearRunStartupStage(run.id);
   }
 
   const companyId = expected.companyId ?? run.companyId ?? null;
@@ -377,6 +385,10 @@ export function decorateHeartbeatRunRuntimeStatus<
           ...(issueId !== undefined ? { issueId } : {}),
         })
       : null;
+  const startup =
+    isHeartbeatRunRuntimeStatusActive(run.status)
+      ? getRunStartupStage(run.id, { companyId, agentId })
+      : null;
 
   return {
     ...run,
@@ -387,6 +399,8 @@ export function decorateHeartbeatRunRuntimeStatus<
     currentToolName: currentStatus?.currentToolName ?? null,
     lastAssistantSnippet: currentStatus?.lastAssistantSnippet ?? null,
     lastEventAt: currentStatus?.lastEventAt ?? null,
+    startupStage: startup?.stage ?? null,
+    startupSessionResumed: startup?.sessionResumed ?? false,
   };
 }
 
@@ -2954,7 +2968,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       parseObject(result?.executionCancellation).state === "acknowledged";
     return options?.conversationContinuationEligible !== false && outcome !== "succeeded" &&
       (outcome !== "cancelled" || cancellationAcknowledged) &&
-      isConversationAdapter(agent.adapterType)
+      isConversationContinuationEligible(agent.adapterType, result)
       ? { ...result, conversationContinuation: CONVERSATION_CONTINUATION_POLICY }
       : result;
   }
@@ -3171,9 +3185,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           return null;
         })
       : null;
+    const githubConnectionRequest = !authRepair?.interactionId && (run.status === "failed" || run.status === "succeeded")
+      ? await connectionIntentService(db).requestForRunGitHubAuthFailure(run.id, resultJson).catch(() => {
+          logger.warn({ runId: run.id }, "Could not attach GitHub connection request after unconfigured git auth failure");
+          return null;
+        })
+      : null;
     const classification = classifyRunLiveness({
       ...await buildRunLivenessInput(run, resultJson),
       authenticationRepairRequested: Boolean(authRepair?.interactionId),
+      githubConnectionRequested: Boolean(githubConnectionRequest?.interactionId),
     });
     return db
       .update(heartbeatRuns)

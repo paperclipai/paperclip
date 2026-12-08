@@ -142,6 +142,10 @@ function TextPreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame className="bg-card">
       <div className="absolute inset-0 overflow-hidden p-3">
+        {/* Always masked in session replay, even for a company whose work
+            content shows: the server strips hyphens and underscores from this
+            text and cuts it at 280 characters (`normalizePreviewText`), so a
+            credential in it no longer matches any format the redaction knows. */}
         <p className={cn("max-h-full overflow-hidden whitespace-pre-wrap break-words text-base leading-6 text-muted-foreground/75", ANALYTICS_MASK_CLASS)}>
           {preview}
         </p>

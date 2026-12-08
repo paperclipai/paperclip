@@ -23,8 +23,10 @@ import {
   type OAuthConnectPhase,
 } from "@/features/connections/ConnectionSetupFlow";
 import { endpointHost } from "@/pages/apps/generic-mcp-connect";
+import { withoutUnavailableActions } from "@/pages/apps/app-detail/action-permissions";
 import { McpConfigHelpDialog } from "./McpConfigHelpDialog";
 import { describeError } from "@/api/errors";
+import { oauthStartFailureMessage } from "@/features/connections/oauthFailureMessages";
 
 const SAMPLE_CONFIG = `{
   "mcpServers": {
@@ -179,9 +181,7 @@ export function PasteConfigTab({ companyId }: { companyId: string }) {
     onError: (error) => {
       authorization.cancel();
       setOAuthPhase("error");
-      setOAuthError(
-        describeError(error).body,
-      );
+      setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
     },
   });
 
@@ -232,9 +232,12 @@ export function PasteConfigTab({ companyId }: { companyId: string }) {
   const finishMutation = useMutation({
     mutationFn: () => {
       const askFirstLevels = connectResult ? askFirstLevelsFrom(connectResult) : [];
-      const enabledIds = Object.entries(enabled).filter(([, on]) => on).map(([id]) => id);
+      const enabledIds = withoutUnavailableActions(
+        Object.entries(enabled).filter(([, on]) => on).map(([id]) => id),
+        connectResult?.catalog ?? [],
+      );
       const askFirstIds = (connectResult?.actions.canMakeChanges ?? [])
-        .filter((action) => enabled[action.catalogEntryId] && askFirstLevels.includes(action.riskLevel))
+        .filter((action) => enabledIds.includes(action.catalogEntryId) && askFirstLevels.includes(action.riskLevel))
         .map((action) => action.catalogEntryId);
       return toolsApi.finishApp(companyId, connectResult!.connectionId, {
         enabledCatalogEntryIds: enabledIds,

@@ -4,9 +4,9 @@ import { connect } from "node:net";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
+  PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
-  PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA,
+  PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA,
   PRP_COMPLETION_TOOL_DESCRIPTION,
 } from "../contracts/completion-result.js";
 
@@ -81,8 +81,8 @@ describe("runner semantic MCP bridge", () => {
       result: {
         tools: [
           { name: "documents.read" },
-          { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA },
-          { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA },
+          { name: "paperclip_finish", description: PRP_COMPLETION_TOOL_DESCRIPTION, inputSchema: PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA },
+          { name: "paperclip_block", description: PRP_BLOCK_TOOL_DESCRIPTION, inputSchema: PRP_BLOCK_RESULT_ADVERTISED_INPUT_SCHEMA },
         ],
       },
     });

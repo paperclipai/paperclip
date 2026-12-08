@@ -2,11 +2,13 @@ import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { useQueryView } from "@/components/QueryView";
 import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
+import { ArrowRight, Loader2 } from "lucide-react";
 import { slackRegistrationErrorMessage } from "@paperclipai/shared";
 import { bindAccount } from "@/lib/account-scope";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SetupWizardFooter } from "@/components/SetupWizard";
@@ -15,7 +17,7 @@ import { sanitizedSetupErrorMessage } from "../chat-setup-error";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
-export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, onBusy, onSaveExit, autoStart = false, reconnect = false }: ComponentProps<typeof OwnSlackAppSetup> & { autoStart?: boolean; reconnect?: boolean }) {
+export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSaved, onBusy, onSaveExit, autoStart = false, reconnect = false }: ComponentProps<typeof OwnSlackAppSetup> & { agent?: AvatarAgent | null; autoStart?: boolean; reconnect?: boolean }) {
   const client = useQueryClient();
   const choices = useQuery({ queryKey: ["slack-managed-workspaces", endpoint.companyId], queryFn: () => chatEndpointsApi.slackSetupOptions(endpoint.companyId) });
   const choicesView = useQueryView(choices);
@@ -79,8 +81,10 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
     window.addEventListener("focus", onFocus);
     return () => { disposed = true; window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
   }, [authorizationRequested, busy, client, endpoint.id, choices.refetch, onSaved, authorizationWindow.cancel, authorizationWindow.windowRef]);
+  const autoStarted = useRef(false);
   async function run(action: () => Promise<void>) {
     if (inFlight.current) return;
+    autoStarted.current = true;
     inFlight.current = true; setBusy(true); onBusy(true); setError(null);
     try { await action(); }
     catch (failure) { authorizationWindow.cancel(); setError(sanitizedSetupErrorMessage(failure, {})); await Promise.allSettled([choices.refetch(), chatEndpointsApi.get(endpoint.id).then(onSaved)]); }
@@ -96,7 +100,6 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
     if (needsAuthorization || !grantId) {
       await authorize(); return;
     }
-    authorizationWindow.reserve();
     if (!started) await saveDetails();
     if (confirmed || registration?.status === "failed") requestId.current = crypto.randomUUID();
     const input = { requestId: requestId.current, grantId, ...(reconnect ? { reconnect: true } : {}), ...(confirmed ? { confirmedNoAppCreated: true } : {}) };
@@ -107,14 +110,18 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
     if (result.authorization) await authorizationWindow.open(result.authorization);
     else authorizationWindow.cancel();
   }
-  const autoStarted = useRef(false);
   useEffect(() => {
-    // Only fresh setup can start itself. Declines, uncertain creation, and saved
-    // registration recovery require an explicit action and never recreate an app.
+    // Only fresh setup with no saved workspace can auto-start OAuth. When at
+    // least one workspace is already connected, consume auto-start and pause so
+    // the user can confirm the target workspace or choose "Connect another
+    // Slack workspace" without a later refresh re-triggering OAuth. Declines,
+    // errors, uncertain creation, and saved registration recovery also require
+    // an explicit action and never recreate an app or re-open OAuth.
     if (!autoStart || autoStarted.current || disabled || !choices.data?.managedAvailable
       || choices.isFetching || (choicesView.kind === "error") || started || endpoint.setup?.slackManagerError
-      || workspaces.length > 1) return;
+      || busy || Boolean(error) || authorizationRequested) return;
     autoStarted.current = true;
+    if (workspaces.length > 0) return;
     void run(connect);
   });
   const setupError = (code: string) => code === "slack_manifest_update_pending"
@@ -127,21 +134,36 @@ export function ManagedSlackSetup({ endpoint, disabled, saveDetails, onSaved, on
     {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
     {busy || choices.isPending || creating ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{busy ? needsAuthorization ? "Opening Slack…" : "Connecting your agent…" : creating ? "Setting up your Slack app…" : "Loading Slack…"}</p>
       : !choices.data?.managedAvailable ? <p className="text-sm">Managed Slack setup is unavailable. Try again later.</p>
-      : reconnectWorkspace ? null : <>
-        {workspaces.length === 1 && <p className={cn("text-sm", ANALYTICS_MASK_CLASS)}>Add <strong>{endpoint.assignedAgentName}</strong> to <strong>{workspaces[0]!.workspaceName}</strong>.</p>}
-        {workspaces.length > 1 && <Select value={grantId ?? ""} onValueChange={setSelectedGrant} disabled={busy || started}>
-          <SelectTrigger className={ANALYTICS_MASK_CLASS} aria-label="Slack workspace"><SelectValue placeholder="Choose a Slack workspace" /></SelectTrigger>
-          <SelectContent className={ANALYTICS_MASK_CLASS}>{workspaces.map(workspace => <SelectItem key={workspace.grantId} value={workspace.grantId}>{workspace.workspaceName}</SelectItem>)}</SelectContent>
-        </Select>}
-        {!started && workspaces.length > 0 && <div><Button variant="link" className="h-auto p-0" disabled={busy} onClick={() => void run(authorize)}>Connect another Slack workspace</Button></div>}
-      </>}
+      : reconnectWorkspace || workspaces.length === 0 ? null : <Card className="mx-auto flex w-full max-w-md flex-col items-center gap-6 px-8 py-10 text-center">
+        <div className="flex items-center justify-center gap-4">
+          <div className={cn("flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40", ANALYTICS_MASK_CLASS)}>
+            <AgentAvatar agent={agent ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName }} size={48} />
+          </div>
+          <ArrowRight aria-hidden="true" className="size-5 shrink-0 text-muted-foreground" />
+          <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40">
+            <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-9" />
+          </div>
+        </div>
+        {workspaces.length === 1 && <div className="w-full min-w-0 space-y-2">
+          <h2 className={cn("break-words text-xl font-semibold tracking-tight", ANALYTICS_MASK_CLASS)}>Add {endpoint.assignedAgentName} to {workspaces[0]!.workspaceName}</h2>
+          {!started && <p className="text-sm text-muted-foreground">Not what you want?{" "}<Button variant="link" className="h-auto p-0 align-baseline font-medium" disabled={busy} onClick={() => void run(authorize)}>Pick another workspace</Button></p>}
+        </div>}
+        {workspaces.length > 1 && <div className="w-full min-w-0 space-y-3">
+          <h2 className={cn("break-words text-xl font-semibold tracking-tight", ANALYTICS_MASK_CLASS)}>Add {endpoint.assignedAgentName} to Slack</h2>
+          <Select value={grantId ?? ""} onValueChange={setSelectedGrant} disabled={busy || started}>
+            <SelectTrigger className={cn("w-full", ANALYTICS_MASK_CLASS)} aria-label="Slack workspace"><SelectValue placeholder="Choose a Slack workspace" /></SelectTrigger>
+            <SelectContent className={ANALYTICS_MASK_CLASS}>{workspaces.map(workspace => <SelectItem key={workspace.grantId} value={workspace.grantId}>{workspace.workspaceName}</SelectItem>)}</SelectContent>
+          </Select>
+          {!started && <p className="text-sm text-muted-foreground">Not what you want?{" "}<Button variant="link" className="h-auto p-0 align-baseline font-medium" disabled={busy} onClick={() => void run(authorize)}>Pick another workspace</Button></p>}
+        </div>}
+      </Card>}
     {uncertain && <div className="space-y-3 text-sm">
       <a className="underline underline-offset-4" href={registration?.managementUrl ?? "https://api.slack.com/apps"} target="_blank" rel="noopener noreferrer">Open Slack app settings</a>
       <label className="flex items-center gap-2"><Checkbox checked={confirmed} onCheckedChange={value => setConfirmed(value === true)} disabled={busy} />I checked Slack and no app was created. Create a new app.</label>
     </div>}
     <SetupWizardFooter onSaveExit={onSaveExit} disabled={busy}>
       {(choicesView.kind === "error") || !choices.isPending && !choices.data?.managedAvailable ? <Button disabled={busy || choices.isFetching} onClick={() => void choices.refetch()}>Retry</Button> : <Button disabled={busy || disabled || creating || choices.isPending || !choices.data?.managedAvailable || (workspaces.length > 1 && !grantId && !reconnectWorkspace) || (uncertain && !confirmed)} onClick={() => void run(connect)}>
-        {busy && <Loader2 className="size-4 animate-spin" />}{reconnectWorkspace ? "Reconnect Slack workspace" : registration?.appId ? "Continue in Slack" : "Continue"}
+        {busy && <Loader2 className="size-4 animate-spin" />}{reconnectWorkspace ? "Reconnect Slack workspace" : registration?.status === "credentials_saved" && registration.errorCode === "slack_configuration_incomplete" ? "Retry connecting" : registration?.appId ? "Continue in Slack" : "Continue"}
       </Button>}
     </SetupWizardFooter>
   </div>;

@@ -1266,6 +1266,41 @@ describe("HarnessDriverBackend", () => {
     await expect(session.snapshot()).resolves.toMatchObject({ terminal: { runTerminalState: "cancelled" } });
   });
 
+  it.each([
+    { title: "a Stop", stop: true, terminal: { turnTerminalState: "cancelled", runTerminalState: "cancelled", reportedWorkDisposition: "yielded" } },
+    { title: "anything else", stop: false, terminal: null },
+  ])("records how a wait for the provider's own next turn ended when $title ends it", async ({ stop, terminal }) => {
+    let end!: () => void;
+    const ended = new Promise<void>(resolve => { end = resolve; });
+    class WaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        await ended;
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+      }
+      async interrupt() { end(); }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new WaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ terminal: null, awaitingProviderTurn: true });
+    if (stop) await cancelSession(session, { reason: "operator stop", signal: new AbortController().signal }).cleanup;
+    else end();
+    await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "item.completed", sourceSeq: 2 } });
+    const saved = await session.snapshot();
+    if (terminal) expect(saved.terminal).toMatchObject(terminal);
+    else expect(saved.terminal).toBeNull();
+    expect(saved.awaitingProviderTurn).toBe(stop ? undefined : true);
+    await expect(session.result()).resolves.toBeNull();
+  });
+
   it("does not synthesize a fallback after explicit run cancellation", async () => {
     class CancelledProviderSession extends FakeHarnessSession {
       override async *events() {

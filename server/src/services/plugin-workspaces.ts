@@ -365,7 +365,7 @@ export async function preparePluginWorkspace(
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)
     ) {
-      throw conflict("Workspace lifecycle changed; reopen before preparing");
+      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: "plugin_workspace_lifecycle_changed" });
     }
     if (taskLease) await authorize(replacement ? workspace.id : undefined);
     const replacementScope = replacement && taskLease ? and(

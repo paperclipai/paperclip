@@ -1,7 +1,7 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
-import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
+import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
 import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
@@ -1164,18 +1164,18 @@ export interface PluginLoginPtyInputParams {
   data: string;
 }
 
-/** Read the fixed Codex result of a bound login allocation; never an arbitrary path. */
+/** Read the fixed result of a bound login allocation; never an arbitrary path. */
 export interface PluginLoginPtyReadCredentialParams {
   driverKey: string;
   companyId: string;
   environmentId: string;
   providerLeaseId: string;
-  loginCommandKey: "codex";
+  loginCommandKey: PluginLoginCommandKey;
 }
 
 export interface PluginLoginPtyReadCredentialResult {
-  kind: "codex-auth-json";
-  authJson: string;
+  kind: "auth-file";
+  content: string;
 }
 
 /** The stop request. It carries the worker session identifier. */
@@ -1815,6 +1815,12 @@ export interface WorkerToHostMethods {
       entityId?: string;
       metadata?: Record<string, unknown>;
     },
+    result: void,
+  ];
+
+  // Environment tasks
+  "environmentTasks.reportStartupStage": [
+    params: { taskId: string; stage: RunStartupStage },
     result: void,
   ];
 

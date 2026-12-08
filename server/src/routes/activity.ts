@@ -377,7 +377,7 @@ export function activityRoutes(db: Db) {
       res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
       return;
     }
-    const result = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50) : svc.forIssue(issue.id));
+    const result = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
     res.json(await svc.withActorNames(result));
   });
 

@@ -8,16 +8,23 @@ export function paperclipHumanAvatarUrl(value: string | null | undefined): strin
 export function resolveIssueChatHumanAuthor(args: {
   authorName?: string | null;
   authorUserId?: string | null;
+  actorProfile?: string | null;
   currentUserId?: string | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
 }) {
-  const { authorName, authorUserId, currentUserId, userProfileMap } = args;
+  const { authorName, authorUserId, actorProfile, currentUserId, userProfileMap } = args;
+  const trimmedActorProfile = actorProfile?.trim() || null;
   const profile = authorUserId ? userProfileMap?.get(authorUserId) : null;
-  const isCurrentUser = Boolean(authorUserId && currentUserId && authorUserId === currentUserId);
+  const isCurrentUser =
+    !trimmedActorProfile &&
+    Boolean(authorUserId && currentUserId && authorUserId === currentUserId);
   return {
     isCurrentUser,
-    authorName: profile?.label?.trim() || authorName?.trim() ||
+    authorName:
+      trimmedActorProfile ||
+      profile?.label?.trim() ||
+      authorName?.trim() ||
       (authorUserId === "local-board" ? "Board" : isCurrentUser ? "You" : "User"),
-    avatarUrl: profile?.image ?? null,
+    avatarUrl: trimmedActorProfile ? null : (profile?.image ?? null),
   };
 }

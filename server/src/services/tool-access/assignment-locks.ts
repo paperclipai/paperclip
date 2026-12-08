@@ -3,10 +3,26 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { agents, toolApplications, toolCatalogEntries, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
 import type { CreateToolProfileEntryForProfile } from "@paperclipai/shared";
 import type { ToolAccessMutationDb } from "./types.js";
+export async function lockConnectionManagedProfiles(client: ToolAccessMutationDb, companyId: string, connectionId: string) {
+  await client.select({ id: toolProfiles.id }).from(toolProfiles)
+    .where(and(
+      eq(toolProfiles.companyId, companyId),
+      or(
+        eq(toolProfiles.profileKey, `app:${connectionId}`),
+        and(
+          sql`${toolProfiles.metadata}->>'source' = 'connection_intent'`,
+          sql`${toolProfiles.metadata}->>'connectionId' = ${connectionId}`,
+        ),
+      ),
+    ))
+    .orderBy(toolProfiles.id)
+    .for("no key update");
+}
+
 export async function lockManagedAppPolicies(client: ToolAccessMutationDb, companyId: string, connectionId: string) {
   await client.select({ id: toolPolicies.id }).from(toolPolicies).where(and(
     eq(toolPolicies.companyId, companyId), eq(toolPolicies.policyType, "require_approval"),
-    sql`${toolPolicies.config}->>'source' = 'app_gallery_finish'`,
+    sql`${toolPolicies.config}->>'source' in ('app_gallery_finish', 'connection_intent')`,
     sql`${toolPolicies.config}->>'connectionId' = ${connectionId}`,
   )).orderBy(toolPolicies.id).for("no key update");
 }
@@ -30,9 +46,7 @@ export async function lockToolConnectionRuntimeInputs(client: ToolAccessMutation
     .for("update", { of: toolApplications });
   await client.select({ id: toolConnections.id }).from(toolConnections)
     .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId))).for("update");
-  await client.select({ id: toolProfiles.id }).from(toolProfiles)
-    .where(and(eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connectionId}`)))
-    .for("no key update");
+  await lockConnectionManagedProfiles(client, companyId, connectionId);
   await lockManagedAppPolicies(client, companyId, connectionId);
 }
 

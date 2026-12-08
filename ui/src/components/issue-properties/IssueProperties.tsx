@@ -109,6 +109,14 @@ import {
 } from "../WorkspaceRuntimeControls";
 import { ExternalObjectRows } from "./external-object-rows";
 import {
+  IssueChannelRow,
+  IssueClaimLeaseRow,
+  IssueKvLabelsRow,
+  IssueProfileAttributionRow,
+  IssueResultSchemaRow,
+  type KvLabelMutationPayload,
+} from "./structured-task-rows";
+import {
   asRecord,
   compactRecord,
   isMainIssueWorkspace,
@@ -220,6 +228,14 @@ interface IssuePropertiesProps {
   sidePanelContentOnly?: boolean;
   /** Overrides the fetched Context row (Storybook fixtures); null hides it. */
   contextUsage?: import("react").ReactNode;
+  canEditKvLabels?: boolean;
+  onUpdateKvLabels?: (
+    payload: KvLabelMutationPayload,
+  ) =>
+    | Promise<{ kvLabels?: Record<string, string> } | void>
+    | { kvLabels?: Record<string, string> }
+    | void;
+  leaseNowMs?: number;
 }
 
 export interface IssuePropertiesDocumentDeepLink {
@@ -259,6 +275,9 @@ export function IssueProperties({
   documentDeepLink,
   sidePanelContentOnly = false,
   contextUsage,
+  canEditKvLabels = true,
+  onUpdateKvLabels,
+  leaseNowMs,
 }: IssuePropertiesProps) {
   const policyResult = useExecutionPolicy(issue.executionPolicy);
   const policyAvailable = policyResult.success;
@@ -2472,6 +2491,14 @@ export function IssueProperties({
         >
           {labelsContent}
         </PropertyPicker>
+
+        <IssueChannelRow issue={issue} />
+
+        <IssueKvLabelsRow
+          issue={issue}
+          canEdit={canEditKvLabels}
+          onUpdateKvLabels={onUpdateKvLabels}
+        />
       </PropertySection>
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
@@ -2658,6 +2685,13 @@ export function IssueProperties({
       </PropertySection>
 
       <PropertySection title="Execution" streamlined={streamlinedPropertiesEnabled}>
+        <IssueClaimLeaseRow
+          issue={issue}
+          resolveAgentName={(id) => agentName(id)}
+          resolveUserName={(id) => actualUserLabel(id)}
+          nowMs={leaseNowMs}
+        />
+        <IssueResultSchemaRow issue={issue} />
         {/* Read-only: agents set the policy, the board does not. */}
         {reviewPolicyBadge ? (
           <PropertyRow label="Approvals">
@@ -2956,7 +2990,13 @@ export function IssueProperties({
       ) : null}
 
       <PropertySection title="About" streamlined={streamlinedPropertiesEnabled}>
-        {originatingActor ? (
+        {issue.createdByProfile?.trim() && !issue.createdByAgentId ? (
+          <IssueProfileAttributionRow
+            createdByProfile={issue.createdByProfile}
+            createdByUserId={issue.createdByUserId}
+            resolvedHumanLabel={creatorUserLabel ?? originatingUserProfile?.label ?? null}
+          />
+        ) : originatingActor ? (
           <PropertyRow label="Originating">
             {originatingActor.kind === "agent" ? (
               <Link

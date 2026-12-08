@@ -22,6 +22,10 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
+import {
+  createCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "../services/cloud-trial-inference.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
 
 const adapterExecute = vi.hoisted(() => vi.fn(async () => ({
@@ -138,6 +142,193 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     expect(adapterExecute).not.toHaveBeenCalled();
     await expect(stat(pluginOnlyCwd)).rejects.toMatchObject({ code: "ENOENT" });
   }, 20_000);
+
+  it("allows Cloud starter-trial agents through plugin Runner heartbeat admission with proxy settings while still refusing preconfigured home", async () => {
+    const companyId = randomUUID();
+    const userId = randomUUID();
+    const environmentId = randomUUID();
+    const pluginId = randomUUID();
+    const pluginKey = `acme.trial-tasks.${pluginId}`;
+    const trialAgentId = randomUUID();
+    const preconfiguredAgentId = randomUUID();
+    const issueId = randomUUID();
+    const preconfiguredIssueId = randomUUID();
+    const pluginOnlyCwd = path.join(os.tmpdir(), `paperclip-trial-plugin-only-${randomUUID()}`);
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Trial Owner",
+      email: `trial-${userId.slice(0, 8)}@example.com`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Trial tasks Co",
+      issuePrefix: `TT${companyId.slice(0, 4).toUpperCase()}`,
+      defaultResponsibleUserId: userId,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@acme/trial-tasks", version: "1.0.0", apiVersion: 1,
+      categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
+        displayName: "Trial Tasks", description: "Trial task fixture", author: "Paperclip", categories: ["automation"],
+        capabilities: ["environment.drivers.register", "workspaces.manage", "events.subscribe"], resourceLifecycle: ["project"],
+        workspaceProvider: { modes: ["shared_workspace", "isolated_workspace", "operator_branch"], strategies: ["project_primary", "git_worktree"] },
+        entrypoints: { worker: "worker.js" },
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", supportsTasks: true, warmTaskVersion: 1, configSchema: { type: "object" } }] } });
+    await db.insert(environments).values({ id: environmentId, name: "Trial Tasks Env", driver: "plugin", status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(agents).values([
+      {
+        id: trialAgentId,
+        companyId,
+        name: "Trial Chief of Staff",
+        role: "ceo",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna", lifecycleMode: "warm" },
+        runtimeConfig: { cloudTrialInference: true },
+        defaultEnvironmentId: environmentId,
+        permissions: {},
+      },
+      {
+        id: preconfiguredAgentId,
+        companyId,
+        name: "Preconfigured Trial Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "opencode", model: "openrouter/openai/gpt-6-luna", homeMode: "preconfigured", lifecycleMode: "warm" },
+        runtimeConfig: { cloudTrialInference: true },
+        defaultEnvironmentId: environmentId,
+        permissions: {},
+      },
+    ]);
+    await db.insert(issues).values([
+      {
+        id: issueId,
+        companyId,
+        title: "First chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: trialAgentId,
+        issueNumber: 1,
+        identifier: "TT-1",
+      },
+      {
+        id: preconfiguredIssueId,
+        companyId,
+        title: "Preconfigured task",
+        status: "in_progress",
+        assigneeAgentId: preconfiguredAgentId,
+        issueNumber: 2,
+        identifier: "TT-2",
+      },
+    ]);
+
+    const trialController = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-heartbeat-trial-key",
+        PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+      },
+      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ data: { limit: 1, usage: 0, limit_remaining: 1 } }), { status: 200 })),
+    });
+    const prepareSpy = vi.spyOn(trialController, "prepareCloudTrialRuntime");
+    setDefaultCloudTrialInferenceController(trialController);
+
+    try {
+      // 1. Eligible starter-trial agent passes plugin Runner admission and reaches execution with proxy env injected.
+      const callEligible = vi.fn(async (_id: string, method: string) => {
+        if (method === "workspaceOperation") return { workspacePath: pluginOnlyCwd };
+        if (method === "environmentAcquireLease") return { providerLeaseId: "trial-lease-1", metadata: { remoteCwd: "/workspace/trial" } };
+        if (method === "environmentReleaseLease") return undefined;
+        throw new Error(`Unexpected task provider call: ${method}`);
+      });
+      const enteredEligible = vi.fn(() => { throw new Error("synthetic_native_boundary_reached"); });
+      const workerManagerEligible = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["workspaceOperation", "environmentTask", "environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+        call: callEligible,
+      } as unknown as PluginWorkerManager;
+      const heartbeatEligible = heartbeatService(db, { pluginWorkerManager: workerManagerEligible, nativeSessionBackendFactory: enteredEligible });
+      heartbeats.push(heartbeatEligible);
+
+      const eligibleRun = await heartbeatEligible.wakeup(trialAgentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        contextSnapshot: { issueId, responsibleUserId: userId },
+      });
+      expect(eligibleRun).not.toBeNull();
+      await vi.waitFor(async () => {
+        const current = await heartbeatEligible.getRun(eligibleRun!.id);
+        expect(current?.status).not.toBe("queued");
+        expect(current?.status).not.toBe("running");
+      }, { timeout: 10_000 });
+      await heartbeatEligible.drainActiveRunExecutions();
+      const finishedEligible = await heartbeatEligible.getRun(eligibleRun!.id);
+      // Must NOT fail with configuration_incomplete / ai_connection_required; reaches execution with proxy settings.
+      expect(finishedEligible?.errorCode).not.toBe("configuration_incomplete");
+      expect(prepareSpy).toHaveBeenCalledOnce();
+      const preparedRuntime = await prepareSpy.mock.results[0]!.value;
+      expect(preparedRuntime.env).toMatchObject({
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: expect.stringMatching(/^pctrial_/),
+      });
+      expect(enteredEligible).toHaveBeenCalled();
+
+      // 2. Preconfigured home on a plugin Runner environment STILL fails before any plugin call.
+      const callPreconfigured = vi.fn(async (_id: string, method: string) => {
+        throw new Error(`Unexpected task provider call: ${method}`);
+      });
+      const enteredPreconfigured = vi.fn(() => { throw new Error("synthetic_native_boundary_reached"); });
+      const workerManagerPreconfigured = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["workspaceOperation", "environmentTask", "environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+        call: callPreconfigured,
+      } as unknown as PluginWorkerManager;
+      const heartbeatPreconfigured = heartbeatService(db, { pluginWorkerManager: workerManagerPreconfigured, nativeSessionBackendFactory: enteredPreconfigured });
+      heartbeats.push(heartbeatPreconfigured);
+
+      const preconfiguredRun = await heartbeatPreconfigured.wakeup(preconfiguredAgentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        contextSnapshot: { issueId: preconfiguredIssueId, responsibleUserId: userId },
+      });
+      expect(preconfiguredRun).not.toBeNull();
+      await vi.waitFor(async () => {
+        expect((await heartbeatPreconfigured.getRun(preconfiguredRun!.id))?.status).toBe("failed");
+      }, { timeout: 10_000 });
+      await heartbeatPreconfigured.drainActiveRunExecutions();
+      const failedPreconfigured = await heartbeatPreconfigured.getRun(preconfiguredRun!.id);
+      expect(failedPreconfigured).toMatchObject({
+        errorCode: "configuration_incomplete",
+        resultJson: {
+          configurationIncomplete: {
+            reason: "ai_connection_required",
+            homeMode: "preconfigured",
+            actionUrl: `/agents/${preconfiguredAgentId}/runtime`,
+          },
+        },
+      });
+      expect(callPreconfigured).not.toHaveBeenCalled();
+      expect(enteredPreconfigured).not.toHaveBeenCalled();
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+    }
+  }, 25_000);
 
   it("acquires plugin environment leases through the heartbeat execution path", async () => {
     const companyId = randomUUID();

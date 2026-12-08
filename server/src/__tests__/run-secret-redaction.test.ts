@@ -137,6 +137,31 @@ describe("batched run secret redaction", () => {
     resolveVersion.mockRejectedValueOnce(new Error("unavailable"));
     await expect(registry.redactForRuns("company", [{ id: "a", text: secret }])).rejects.toThrow("unavailable");
   });
+
+  it("uses preloaded registries without querying DB when all run IDs are covered, and falls back fail-closed if any run ID is missing", async () => {
+    const entry = { fingerprintSha256: "preloaded-one", material: { value: secret } };
+    const { registry, select } = fixture([
+      { id: "a", contextSnapshot: { paperclipSecretRedactions: [entry] } },
+      { id: "b", contextSnapshot: { paperclipSecretRedactions: [{ fingerprintSha256: "db-two", material: { value: "db-only-secret" } }] } },
+    ]);
+    const preloaded = new Map([
+      ["a", { contextSnapshot: { paperclipSecretRedactions: [entry] }, credentialConnectionName: null }],
+    ]);
+
+    const skipped = await registry.redactForRuns("company", [{ id: "a", text: `leak ${secret}` }], null, { preloadedRegistries: preloaded });
+    expect(select).not.toHaveBeenCalled();
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+    expect(skipped).toEqual([{ id: "a", text: `leak ${REDACTED_EVENT_VALUE}` }]);
+
+    const fallback = await registry.redactForRuns(
+      "company",
+      [{ id: "a", text: secret }, { id: "b", text: "db-only-secret" }],
+      null,
+      { preloadedRegistries: preloaded },
+    );
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(fallback).toEqual([{ id: "a", text: REDACTED_EVENT_VALUE }, { id: "b", text: REDACTED_EVENT_VALUE }]);
+  });
 });
 
 describe("bounded task notification redaction", () => {

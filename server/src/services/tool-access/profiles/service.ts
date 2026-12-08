@@ -11,6 +11,13 @@ import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfi
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { lockProfileEntryReferences, lockToolAssignmentAgents } from "../assignment-locks.js";
+import {
+  cleanupConnectionIntentPolicyAfterEntryDelete,
+  connectionIntentProfileScope,
+  deleteConnectionIntentPolicies,
+  lockConnectionIntentPolicies,
+  syncConnectionIntentPoliciesForProfile,
+} from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
 
@@ -584,11 +591,14 @@ export function createToolProfileService(db: Db, now: () => Date) {
               })
               .where(eq(toolProfiles.id, profileId));
             if (input.entries) {
-              await replaceProfileEntries(
-                existing.companyId,
-                profileId,
-                input.entries,
+              await replaceProfileEntries(existing.companyId, profileId, input.entries, tx);
+            }
+            if (input.entries || input.defaultAction !== undefined) {
+              await syncConnectionIntentPoliciesForProfile(
                 tx,
+                existing.companyId,
+                { ...current, defaultAction: input.defaultAction ?? current.defaultAction },
+                input.entries,
               );
             }
           });
@@ -693,6 +703,10 @@ export function createToolProfileService(db: Db, now: () => Date) {
       await tx.select({ id: toolProfiles.id }).from(toolProfiles)
         .where(and(eq(toolProfiles.companyId, existing.companyId), inArray(toolProfiles.id, [profileId, ...(input.reassignToProfileId ? [input.reassignToProfileId] : [])])))
         .orderBy(toolProfiles.id).for("update");
+      const intentScope = connectionIntentProfileScope(existing);
+      if (intentScope) {
+        await lockConnectionIntentPolicies(tx, existing.companyId, intentScope.connectionId, intentScope.agentId);
+      }
       await lockToolAssignmentAgents(tx, existing.companyId, [{ targetType: "company", targetId: existing.companyId }]);
       if (input.force && input.reassignToProfileId) {
         throw badRequest(
@@ -767,6 +781,13 @@ export function createToolProfileService(db: Db, now: () => Date) {
         }
       }
 
+      if (intentScope) {
+        await deleteConnectionIntentPolicies(tx, {
+          companyId: existing.companyId,
+          connectionId: intentScope.connectionId,
+          agentId: intentScope.agentId,
+        });
+      }
       const [deleted] = await db
         .delete(toolProfiles)
         .where(eq(toolProfiles.id, existing.id))
@@ -872,12 +893,18 @@ export function createToolProfileService(db: Db, now: () => Date) {
       const db = tx as unknown as Db;
       const [existing] = await tx.select().from(toolProfileEntries).where(eq(toolProfileEntries.id, entryId));
       if (!existing) throw notFound("Tool profile entry not found");
-      await tx.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
+      const [profile] = await tx.select({
+        id: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        defaultAction: toolProfiles.defaultAction,
+        metadata: toolProfiles.metadata,
+      }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
       const [row] = await db
         .delete(toolProfileEntries)
         .where(eq(toolProfileEntries.id, entryId))
         .returning();
       if (!row) throw notFound("Tool profile entry not found");
+      await cleanupConnectionIntentPolicyAfterEntryDelete(tx, profile, row);
       await db
         .update(toolProfiles)
         .set({ updatedAt: new Date() })

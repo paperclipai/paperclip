@@ -67,6 +67,18 @@ export type NativeTaskSessionPublicationRun = Pick<typeof heartbeatRuns.$inferSe
 export type NativeTaskSessionPublicationIssue = Pick<typeof issues.$inferSelect,
   "id" | "companyId" | "executionRunId" | "conversationAgentId" | "conversationSessionGeneration">;
 
+export async function taskSessionLinkReplaceable(tx: Transaction, lastRunId: string | null, owner: {
+  companyId: string; agentId: string; issueId: string; runId: string; startedAt: Date | null;
+}): Promise<boolean> {
+  if (!lastRunId || lastRunId === owner.runId) return true;
+  const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, lastRunId)).limit(1);
+  return Boolean(prior && prior.companyId === owner.companyId && prior.agentId === owner.agentId
+    && (prior.nativeIssueId ?? prior.issueId) === owner.issueId && prior.finishedAt && owner.startedAt
+    && prior.finishedAt <= owner.startedAt);
+}
+
 /** Caller holds coordinator → issue NO KEY UPDATE → run. This helper owns only
  * the task-row lock and UPDATE; never starts a transaction or creates a stub. */
 export async function publishNativeTaskSessionInTransaction(tx: Transaction, input: {
@@ -128,14 +140,8 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
     .filter((value): value is string => typeof value === "string" && value.length > 0)
     .map(source => `${source}:${binding.runId}`);
   if (!session.goalSourceId || !boundSources.includes(session.goalSourceId)) return receipt("suppressed_newer");
-  if (session.lastRunId && session.lastRunId !== binding.runId) {
-    const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
-    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, session.lastRunId)).limit(1);
-    if (!prior || prior.companyId !== binding.companyId || prior.agentId !== binding.agentId
-        || (prior.nativeIssueId ?? prior.issueId) !== binding.issueId || !prior.finishedAt || !run.startedAt
-        || prior.finishedAt > run.startedAt) return receipt("suppressed_newer");
-  }
+  if (!await taskSessionLinkReplaceable(tx, session.lastRunId, { companyId: binding.companyId, agentId: binding.agentId,
+    issueId: binding.issueId, runId: binding.runId, startedAt: run.startedAt })) return receipt("suppressed_newer");
   await tx.update(agentTaskSessions).set({
     sessionParamsJson: { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,

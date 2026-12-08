@@ -29,6 +29,14 @@ export function taskPluginPanelActivationKey(panel: TaskPluginPanel, accountScop
   return JSON.stringify([accountScope, issue.companyId, issue.id, panel.runId, taskPluginPanelId(panel)]);
 }
 
+export function notifyTaskPluginPanelClosed(panel: TaskPluginPanel, issueId: string) {
+  const closePath = panel.slot.taskSidePanel?.closePath;
+  if (!closePath) return;
+  const query = new URLSearchParams({ ...(panel.runId ? { runId: panel.runId } : {}), issueId });
+  void api.post(`/plugins/${encodeURIComponent(panel.slot.pluginId)}/api${closePath.replace(":entityId", encodeURIComponent(panel.entityId))}?${query}`, {})
+    .catch((error: unknown) => console.warn("Plugin panel close notification failed", error));
+}
+
 /** Plugins own their views; activity controls automatic opening. */
 export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = true): { panels: TaskPluginPanel[]; isLoading: boolean } {
   const queryClient = useQueryClient();

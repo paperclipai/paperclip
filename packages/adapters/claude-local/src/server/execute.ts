@@ -102,7 +102,7 @@ import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
-import { resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER, resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
@@ -597,6 +597,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             { path: path.join(path.dirname(sharedClaudeConfigDir), ".claude.json"), access: "rw" },
             { path: promptBundle.addDir, access: "ro" },
             { path: localMcpConfigDir, access: "ro" },
+            // The bundle links each skill to its source; mount the sources so the links resolve.
+            ...mountableSkillEntries.map((entry) => ({ path: entry.source, access: "ro" as const })),
           ],
           extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
           homeDir: filesystemScope ? path.dirname(sharedClaudeConfigDir) : null,
@@ -1181,6 +1183,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // is intentionally independent of `failed` — otherwise a refusal looks like a
       // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
       const claudeRefusal = isClaudeRefusalResult(parsed);
+      const promptBlockedReason = parsedStream.promptBlockedReason;
       const parsedIsError = asBoolean(parsed.is_error, false);
       const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
       const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
@@ -1211,7 +1214,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
         } as Record<string, unknown>)
         : null;
-      const errorMessage = failed
+      const errorMessage = promptBlockedReason
+        ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
+        : failed
         ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
         : null;
       const providerQuota =
@@ -1274,6 +1279,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? "provider_quota"
         : transientUpstream
         ? "claude_transient_upstream"
+        : promptBlockedReason
+        ? "claude_prompt_blocked_by_hook"
         : claudeRefusal
         ? "claude_refusal"
         : null;
@@ -1291,6 +1298,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
         ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
         ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
+        ...(promptBlockedReason ? { result: null, stopReason: "prompt_blocked_by_hook" } : {}),
         ...(errorFamily ? { errorFamily } : {}),
         ...(transientRetryNotBefore ? { retryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
@@ -1320,7 +1328,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         billingType,
         costUsd: parsedStream.costUsd,
         resultJson: mergedResultJson,
-        summary: parsedStream.summary || asString(parsed.result, ""),
+        summary: promptBlockedReason ? "" : parsedStream.summary || asString(parsed.result, ""),
         clearSession:
           clearSessionForMaxTurns ||
           // Clear-on-error: a poisoned previous_message_id is a deterministic
@@ -1364,7 +1372,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? `detected ${detectedCliVersion}`
           : "could not determine the installed version";
         const errorMessage =
-          `${model} requires Claude Code ${minimumCliVersion} or newer on the CLI lane; ${detected}. ` +
+          `${model} requires Claude Code ${minimumCliVersion} or newer${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER} ${detected}. ` +
           "Upgrade Claude Code or restore the default ACP lane before retrying.";
         await onLog("stderr", `[paperclip] ${errorMessage}\n`);
         return {
@@ -1379,6 +1387,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           billingType,
           resultJson: {
             stopReason: "claude_cli_version_incompatible",
+            claudeCodeEngine: "cli",
             requiredClaudeCodeVersion: minimumCliVersion,
             detectedClaudeCodeVersion: detectedCliVersion,
           },

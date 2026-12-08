@@ -474,6 +474,40 @@ describe("Paperclip Cloud connector", () => {
     else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
   });
 
+  it.each([
+    ["https://www.linkedin.com/oauth/v2/authorization?client_id=client&state=broker-state", true],
+    ["https://api.linkedin.com/oauth/v2/authorization", false],
+    ["https://www.linkedin.com/other", false],
+  ])("validates LinkedIn's exact v2 authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "linkedin",
+          prf: "linkedin.share",
+          scp: ["openid", "profile", "email", "w_member_social"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "linkedin.share",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
   it("accepts the fixed Google authorization endpoint for Google profiles", async () => {
     const keys = config();
     const connector = createPaperclipCloudConnector({

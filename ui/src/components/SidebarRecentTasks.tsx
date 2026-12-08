@@ -9,8 +9,8 @@ import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { useAccountIdentity } from "@/api/companies-query";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import {
-  pruneRecentTasks,
   recordRecentTask,
+  removeRecentTask,
   type RecentTaskEntry,
 } from "@/lib/recent-tasks";
 import { Button } from "@/components/ui/button";
@@ -101,7 +101,7 @@ function RecentTasksList({
   userId: string | null;
   liveIssueIds: ReadonlySet<string>;
 }) {
-  const { entries, storageKey } = useRecentTasks({ companyId, userId });
+  const { entries } = useRecentTasks({ companyId, userId });
   const { pathname } = useLocation();
   const queryClient = useQueryClient();
   const toastActions = useOptionalToastActions();
@@ -157,12 +157,11 @@ function RecentTasksList({
     setPendingAction("archive");
     try {
       await issuesApi.archiveFromInbox(entry.id);
-      if (storageKey) pruneRecentTasks(storageKey, companyId, new Set([entry.id]));
+      removeRecentTask(companyId, entry.id, userId);
       await refreshIssueQueries(entry.id);
       await queryClient.invalidateQueries({
         queryKey: queryKeys.sidebarBadges(companyId),
       });
-      toastActions?.pushToast({ title: "Task archived from inbox", tone: "success" });
     } catch (error) {
       toastActions?.pushToast({
         title: "Task archive failed",

@@ -275,13 +275,23 @@ export function projectRoutes(db: Db) {
   }
 
   async function filterProjectsForActor<T extends { id: string; companyId: string }>(req: Request, rows: T[]) {
-    const decisions = await Promise.all(rows.map((project) =>
-      access.decide({
-        actor: req.actor,
-        action: "project:read",
-        resource: { type: "project", companyId: project.companyId, projectId: project.id },
-      })
-    ));
+    if (rows.length === 0) return [];
+    const resources = rows.map((project) => ({
+      type: "project" as const,
+      companyId: project.companyId,
+      projectId: project.id,
+    }));
+    const decisions = typeof access.decideReads === "function"
+      ? await access.decideReads(req.actor, resources)
+      : await Promise.all(
+          resources.map((resource) =>
+            access.decide({
+              actor: req.actor,
+              action: "project:read",
+              resource,
+            }),
+          ),
+        );
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
@@ -489,6 +499,9 @@ export function projectRoutes(db: Db) {
       }
       const createdWorkspace = workspace ? await service.createWorkspace(project.id, workspace) : null;
       if (workspace && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
+      if (project.env) await secretsSvc.syncEnvBindingsForTarget?.(
+        companyId, { targetType: "project", targetId: project.id }, project.env, { db: tx },
+      );
       const hydrated = await service.getById(project.id);
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
@@ -509,7 +522,6 @@ export function projectRoutes(db: Db) {
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
-    if (result.project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: result.project.id }, result.project.env);
     if (result.duplicate) { res.status(200).json(result.project); return; }
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
@@ -544,17 +556,18 @@ export function projectRoutes(db: Db) {
     }
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
-    const project = await svc.update(id, body);
+    const project = body.env === undefined
+      ? await svc.update(id, body)
+      : await db.transaction(async (tx) => {
+        const updated = await projectService(tx as unknown as Db).update(id, body);
+        if (updated) await secretsSvc.syncEnvBindingsForTarget?.(
+          updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
+        );
+        return updated;
+      });
     if (!project) {
       res.status(404).json({ error: "Project not found" });
       return;
-    }
-    if (body.env !== undefined) {
-      await secretsSvc.syncEnvBindingsForTarget?.(
-        project.companyId,
-        { targetType: "project", targetId: project.id },
-        project.env,
-      );
     }
 
     const actor = getActorInfo(req);

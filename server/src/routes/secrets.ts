@@ -1,5 +1,6 @@
 import { Router, type Response } from "express";
-import type { Db } from "@paperclipai/db";
+import { agents, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import {
   createSecretProviderConfigSchema,
   createSecretSchema,
@@ -29,6 +30,7 @@ import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wak
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
 import { assertCanResolveProposal } from "../services/secret-proposal-authorization.js";
+import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 
 type SecretRoutesDeps = {
   heartbeat?: IssueAssignmentWakeupDeps;
@@ -1129,6 +1131,34 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const resolvedByUserId = req.actor.userId ?? "board";
     const reason = "The referenced secret was deleted.";
     const removed = await svc.remove(id, {
+      protectConnectionSignIn: true,
+      authorizeRuntimeRemoval: async (executor, bindings) => {
+        if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+        const policy = accessService(executor as Db);
+        const checked = new Set<string>();
+        for (const { targetType, targetId } of bindings) {
+          const target = `${targetType}:${targetId}`;
+          if (checked.has(target)) continue;
+          checked.add(target);
+          const companyId = existing.companyId;
+          const denied = () => forbidden("You need permission to edit the settings that use this secret. Ask an administrator to review its bindings and delete it.");
+          if (targetType === "environment") throw denied();
+          if (targetType === "agent") {
+            const decision = await policy.decide({ actor: req.actor, action: "agent_config:update",
+              resource: { type: "agent", companyId, agentId: targetId } });
+            if (!decision.allowed) throw denied();
+            const [agent] = await executor.select().from(agents)
+              .where(and(eq(agents.companyId, companyId), eq(agents.id, targetId))).limit(1);
+            if (agent && agentInstructionsBundleMode(agent) === "external") throw denied();
+          }
+          if (targetType === "project") {
+            const decision = await policy.decide({ actor: req.actor, action: "project:read",
+              resource: { type: "project", companyId, projectId: targetId } });
+            if (!decision.allowed) throw denied();
+          }
+          // Routine settings use the same company board access checked above for the secret.
+        }
+      },
       beforeDelete: async (secret) => {
         const rejected = await proposals.rejectPendingBindingsForSecret(secret.companyId, secret.id, { resolvedByUserId, reason });
         // Same signal as an ordinary rejection, so the proposing agent continues.
@@ -1149,7 +1179,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       action: "secret.deleted",
       entityType: "secret",
       entityId: removed.id,
-      details: { name: removed.name },
+      details: { name: removed.name, removedRuntimeBindings: removed.removedRuntimeBindings },
     });
 
     res.json({ ok: true });

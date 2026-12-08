@@ -1,5 +1,5 @@
 import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
-import { readOncePerRequest } from "./authorization-read-scope.js";
+import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
@@ -12,6 +12,8 @@ import {
   approvals,
   issueApprovals,
   authUsers,
+  channelAccessMembers,
+  channels,
   companyMemberships,
   chatConversations,
   chatDeliveries,
@@ -362,7 +364,7 @@ type IssueAuthorizationRow = {
   originId: string | null;
 };
 
-function evaluateAuthorizationPolicyForAssignment(
+export function evaluateAuthorizationPolicyForAssignment(
   policy: Record<string, unknown> | null | undefined,
   label: string,
 ): AssignmentPolicyEffect {
@@ -661,16 +663,36 @@ export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: 
     .limit(1).then(rows => rows.length > 0);
 }
 
+type IssuePrivacyPrincipal = NonNullable<ReturnType<typeof issuePrivacyPrincipal>>;
+
+function implicitIssueOwnerCondition(
+  columns: {
+    responsibleUserId: SQL;
+    createdByUserId: SQL;
+    assigneeUserId: SQL;
+    assigneeAgentId: SQL;
+  },
+  principal: IssuePrivacyPrincipal | null,
+): SQL<boolean> {
+  if (!principal) return sql<boolean>`false`;
+  const match = principal.type === "agent"
+    ? sql`${columns.assigneeAgentId} = ${principal.id}`
+    : sql`(${columns.responsibleUserId} = ${principal.id} or ${columns.createdByUserId} = ${principal.id} or ${columns.assigneeUserId} = ${principal.id})`;
+  // Strictly true or false: callers like approvalReadSqlCondition negate this predicate.
+  return sql<boolean>`coalesce(${match}, false)`;
+}
+
 /** One predicate for direct reads and SQL pushdown. Grants flow only from a task
  * to its privacy descendants, never from a child to its ancestors or siblings.
  * UNION bounds traversal even if historical data contains a cycle. */
 function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
   const principal = issuePrivacyPrincipal(actor);
-  const implicit = principal?.type === "agent"
-    ? sql`n.assignee_agent_id = ${principal.id}`
-    : principal?.type === "user"
-      ? sql`(n.responsible_user_id = ${principal.id} or n.created_by_user_id = ${principal.id} or n.assignee_user_id = ${principal.id})`
-      : sql`false`;
+  const implicit = implicitIssueOwnerCondition({
+    responsibleUserId: sql`n.responsible_user_id`,
+    createdByUserId: sql`n.created_by_user_id`,
+    assigneeUserId: sql`n.assignee_user_id`,
+    assigneeAgentId: sql`n.assignee_agent_id`,
+  }, principal);
   const grant = principal ? sql`exists (
     select 1 from ${issueAccessGrants} g where g.issue_id = n.id
       and g.subject_type = ${principal.type} and g.subject_id = ${principal.id}
@@ -682,12 +704,40 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
       and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
   )` : sql`false`;
-  // A standalone open task without a project has no restricted ancestor.
-  // Keep the recursive predicate for every other shape, including inherited
-  // privacy and delegated principals. This avoids one recursive walk per row
-  // in large readable-child aggregates.
-  return sql<boolean>`((${issues.visibility} = 'open'
-    and ${issues.privacyParentIssueId} is null and ${issues.projectId} is null) or exists (
+  const issueChannelMember = principal ? sql`exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+      and (
+        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${principal.id}` : sql`ch.created_by_user_id = ${principal.id}`}
+        or exists (
+          select 1 from ${channelAccessMembers} cm
+          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${principal.id}
+        )
+      )
+  )` : sql`false`;
+  const channelPrivacyGate = sql<boolean>`(${issues.channelId} is null or not exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+  ) or ${issueChannelMember})`;
+  // A task with no private ancestor (open, no privacy parent, and either no
+  // project or a non-private project) — or one where this principal already
+  // holds implicit access directly on the row — satisfies the privacy check
+  // without running the recursive ancestor walk per row. Private channel gates
+  // stay outside this OR so channel privacy is always enforced, and every branch
+  // is strictly two-valued so `NOT (readable)` never collapses to NULL.
+  const directImplicit = implicitIssueOwnerCondition({
+    responsibleUserId: sql`${issues.responsibleUserId}`,
+    createdByUserId: sql`${issues.createdByUserId}`,
+    assigneeUserId: sql`${issues.assigneeUserId}`,
+    assigneeAgentId: sql`${issues.assigneeAgentId}`,
+  }, principal);
+  const openUnrestricted = sql<boolean>`coalesce(${issues.visibility} = 'open'
+    and ${issues.privacyParentIssueId} is null
+    and (${issues.projectId} is null or not exists (
+      select 1 from ${projects} pp
+      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
+    )), false)`;
+  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -708,13 +758,21 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     )
     select 1 from privacy_ancestors n
     where ${implicit} or ${grant} or ${projectMember}
+      or (n.id = ${issues.id} and ${issueChannelMember}
+        and not exists (select 1 from projects pp where pp.id = n.project_id and pp.company_id = n.company_id and pp.visibility = 'private')
+        and not exists (
+          select 1 from privacy_ancestors restricted
+          left join projects private_project on private_project.id = restricted.project_id
+            and private_project.company_id = restricted.company_id
+          where restricted.id <> n.id and (restricted.visibility = 'private' or private_project.visibility = 'private')
+        ))
       or not exists (
         select 1 from privacy_ancestors restricted
         left join projects private_project on private_project.id = restricted.project_id
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
-  ))`;
+  )), false)`;
 }
 
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
@@ -1036,7 +1094,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
-    return db
+    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () => db
       .select()
       .from(principalPermissionGrants)
       .where(
@@ -1047,7 +1105,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           eq(principalPermissionGrants.permissionKey, permissionKey),
         ),
       )
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows[0] ?? null));
   }
 
   async function decidePrincipalGrant(input: {
@@ -1495,7 +1553,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return lowTrustDeny("Issue is outside this low-trust boundary.");
     }
 
-    if (input.action === "tasks:assign" || input.action === "project:write_workspace") {
+    if (input.action === "project:write_workspace") {
+      return lowTrustDeny("Low-trust agents cannot modify project workspaces.");
+    }
+
+    if (input.action === "tasks:assign") {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust task assignment is missing an issue resource.");
       }
@@ -3127,14 +3189,16 @@ export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: Au
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
-        select 1 from ${issues} where ${issues.id}::text = claimed.id and ${issues.companyId} = ${approvals.companyId})
+        select 1 from ${issues}
+          where ${issues.id} = ${canonicalExecutionUuid(sql`claimed.id`)}
+            and ${issues.companyId} = ${approvals.companyId}
+            and ${readable})
   ) and not exists (
-    select 1 from ${issues} where ${issues.companyId} = ${approvals.companyId}
-      and (${issues.id}::text = ${approvals.payload}->>'issueId'
-        or ${issues.id}::text = ${approvals.payload}->>'sourceIssueId'
-        or exists (select 1 from ${issueApprovals} ia where ia.approval_id = ${approvals.id}
-          and ia.company_id = ${approvals.companyId} and ia.issue_id = ${issues.id}))
-      and not (${readable})
+    select 1 from ${issueApprovals} ia
+      inner join ${issues} on ${issues.id} = ia.issue_id and ${issues.companyId} = ${approvals.companyId}
+      where ia.approval_id = ${approvals.id}
+        and ia.company_id = ${approvals.companyId}
+        and not coalesce(${readable}, false)
   )`;
 }
 
@@ -3167,7 +3231,7 @@ export async function canPublishIssueToChatAudience(
       if (!conversation?.isDirectMessage) return false;
       const recipients = await tx.selectDistinct({ principalId: chatDeliveries.principalId }).from(chatDeliveries)
         .where(and(eq(chatDeliveries.conversationId, conversation.id), eq(chatDeliveries.companyId, publication.companyId),
-          inArray(chatDeliveries.eventKind, ["message", "mention"])));
+          inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"])));
       if (!recipients.length || recipients.some(recipient => !recipient.principalId)) return false;
       for (const recipient of recipients) {
         const [link] = await tx.select().from(chatIdentityLinks).where(and(

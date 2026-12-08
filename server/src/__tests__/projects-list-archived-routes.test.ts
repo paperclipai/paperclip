@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, companies, companyMemberships, createDb, environments, projectAccessMembers, projects } from "@paperclipai/db";
+import { activityLog, companies, companyMemberships, createDb, environments, goals, issues, projectAccessMembers, projectGoals, projects, projectWorkspaces } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -138,6 +138,10 @@ describeEmbeddedPostgres("private project route visibility", { concurrent: false
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issues);
+    await db.delete(projectWorkspaces);
+    await db.delete(projectGoals);
+    await db.delete(goals);
     await db.delete(companyMemberships);
     await db.delete(projects);
     await db.delete(companies);
@@ -194,5 +198,79 @@ describeEmbeddedPostgres("private project route visibility", { concurrent: false
     const memberList = await request(memberApp).get(`/api/companies/${companyId}/projects`);
     expect(memberList.body.map((project: { id: string }) => project.id)).toContain(privateProjectId);
     await request(memberApp).get(`/api/projects/${privateProjectId}`).expect(200);
+  });
+
+  it("batches project read authorization and hydrates goals, workspaces, and task counts across open, private, and archived projects", async () => {
+    const companyId = randomUUID();
+    const openProjectId = randomUUID();
+    const allowedPrivateId = randomUUID();
+    const deniedPrivateId = randomUUID();
+    const archivedOpenId = randomUUID();
+    const memberUserId = "batch-member";
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Batch projects",
+      issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    const [goal] = await db.insert(goals).values({
+      companyId,
+      title: "Ship faster",
+      status: "active",
+    }).returning();
+    await db.insert(projects).values([
+      { id: openProjectId, companyId, name: "Open Alpha", visibility: "open", status: "in_progress" },
+      { id: allowedPrivateId, companyId, name: "Private Allowed", visibility: "private", status: "in_progress" },
+      { id: deniedPrivateId, companyId, name: "Private Denied", visibility: "private", status: "in_progress" },
+      { id: archivedOpenId, companyId, name: "Archived Open", visibility: "open", status: "completed", archivedAt: new Date() },
+    ]);
+    await db.insert(projectGoals).values({ companyId, projectId: allowedPrivateId, goalId: goal!.id });
+    await db.insert(projectWorkspaces).values({
+      companyId,
+      projectId: allowedPrivateId,
+      name: "Primary",
+      isPrimary: true,
+      cwd: "/tmp/private-allowed",
+    });
+    await db.insert(issues).values([
+      { companyId, projectId: openProjectId, title: "Task 1", status: "todo" },
+      { companyId, projectId: allowedPrivateId, title: "Task 2", status: "in_progress" },
+      { companyId, projectId: allowedPrivateId, title: "Task 3", status: "done" },
+    ]);
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: memberUserId,
+      status: "active",
+      membershipRole: "admin",
+    });
+    await db.insert(projectAccessMembers).values({
+      companyId,
+      projectId: allowedPrivateId,
+      subjectType: "user",
+      subjectId: memberUserId,
+    });
+
+    const app = createApp(db, {
+      type: "board",
+      userId: memberUserId,
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "admin", status: "active" }],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects?includeArchived=true`);
+    expect(res.status).toBe(200);
+    const byId = new Map<string, { id: string; goalIds: string[]; workspaces: unknown[]; taskCount: number }>(
+      res.body.map((project: { id: string; goalIds: string[]; workspaces: unknown[]; taskCount: number }) => [project.id, project]),
+    );
+    expect([...byId.keys()].sort()).toEqual([openProjectId, allowedPrivateId, archivedOpenId].sort());
+    expect(byId.has(deniedPrivateId)).toBe(false);
+    expect(byId.get(openProjectId)?.taskCount).toBe(1);
+    expect(byId.get(allowedPrivateId)?.taskCount).toBe(2);
+    expect(byId.get(allowedPrivateId)?.goalIds).toEqual([goal!.id]);
+    expect(byId.get(allowedPrivateId)?.workspaces).toHaveLength(1);
+    expect(byId.get(archivedOpenId)?.taskCount).toBe(0);
   });
 });

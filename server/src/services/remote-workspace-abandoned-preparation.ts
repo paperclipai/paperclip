@@ -1,10 +1,28 @@
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceRunReference } from "@paperclipai/shared";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
 import { readUnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson">;
+
+export function matchesAbandonedPreparedRemoteWorkspace(
+  runId: string,
+  reference: RemoteWorkspaceRunReference,
+  workspaceMetadata: Record<string, unknown> | null | undefined,
+): boolean {
+  const authority = readRemoteWorkspaceAuthority(workspaceMetadata);
+  if (!authority || authority.epoch <= reference.epoch || authority.writerRunId === runId) return false;
+  const receipts = Array.isArray(workspaceMetadata?.remoteWorkspaceAbandonedEpochs)
+    ? workspaceMetadata!.remoteWorkspaceAbandonedEpochs as Array<Record<string, unknown>> : [];
+  return receipts.some(receipt => {
+    const location = receipt?.location as Record<string, unknown> | undefined;
+    return receipt?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && receipt.runId === runId
+      && receipt.epoch === reference.epoch
+      && location?.leaseId === reference.leaseId && location?.providerLeaseId === reference.providerLeaseId
+      && location?.remoteCwd === reference.remoteCwd;
+  });
+}
 
 export async function isAbandonedPreparedRemoteWorkspace(db: Db, run: Run): Promise<boolean> {
   if (run.runnerProfileJson?.nativeWorkspaceSync != null) return false;
@@ -13,17 +31,7 @@ export async function isAbandonedPreparedRemoteWorkspace(db: Db, run: Run): Prom
   const reference = parsed.data;
   const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.workspaceId)));
-  const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
-  if (!authority || authority.epoch <= reference.epoch || authority.writerRunId === run.id) return false;
-  const receipts = Array.isArray(workspace?.metadata?.remoteWorkspaceAbandonedEpochs)
-    ? workspace!.metadata!.remoteWorkspaceAbandonedEpochs as Array<Record<string, unknown>> : [];
-  return receipts.some(receipt => {
-    const location = receipt?.location as Record<string, unknown> | undefined;
-    return receipt?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && receipt.runId === run.id
-      && receipt.epoch === reference.epoch
-      && location?.leaseId === reference.leaseId && location?.providerLeaseId === reference.providerLeaseId
-      && location?.remoteCwd === reference.remoteCwd;
-  });
+  return matchesAbandonedPreparedRemoteWorkspace(run.id, reference, workspace?.metadata);
 }
 
 export function abandonedPreparedRemoteWorkspaceExists() {
@@ -35,6 +43,16 @@ export function abandonedPreparedRemoteWorkspaceExists() {
       where workspace.company_id = ${heartbeatRuns.companyId} and workspace.id::text = ${reference}->>'workspaceId'
         and receipt->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA} and receipt->>'runId' = ${heartbeatRuns.id}::text
         and receipt->'epoch' = ${reference}->'epoch'))`;
+}
+
+export function matchesReleasedUnchangedRemoteWorkspace(
+  runId: string,
+  reference: RemoteWorkspaceRunReference,
+  workspaceMetadata: Record<string, unknown> | null | undefined,
+): boolean {
+  const baseline = readUnchangedBaseline(workspaceMetadata);
+  return Boolean(baseline?.releasedAt && baseline.runId === runId && baseline.epoch === reference.epoch
+    && baseline.snapshotId === reference.snapshotId);
 }
 
 /**
@@ -54,7 +72,5 @@ export async function isReleasedUnchangedRemoteWorkspace(db: Db, run: Run): Prom
   const reference = parsed.data;
   const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.workspaceId)));
-  const baseline = readUnchangedBaseline(workspace?.metadata);
-  return Boolean(baseline?.releasedAt && baseline.runId === run.id && baseline.epoch === reference.epoch
-    && baseline.snapshotId === reference.snapshotId);
+  return matchesReleasedUnchangedRemoteWorkspace(run.id, reference, workspace?.metadata);
 }

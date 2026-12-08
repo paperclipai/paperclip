@@ -889,6 +889,48 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
   });
 
+  it("excludes system cleanup of the routine's own execution workspaces", async () => {
+    const { companyId, projectId, routine, svc } = await seedFixture();
+    const windowStart = new Date(Date.now() - 60_000);
+    const now = new Date();
+    await insertDispatchedRun({ companyId, routineId: routine.id, triggeredAt: windowStart });
+    const [ownIssueId, otherIssueId] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      {
+        id: ownIssueId,
+        companyId,
+        projectId,
+        title: "Routine execution",
+        originKind: "routine_execution",
+        originId: routine.id,
+      },
+      { id: otherIssueId, companyId, projectId, title: "Board task" },
+    ]);
+    const reaperEntry = (sourceIssueId: string, offsetMs: number) => ({
+      companyId,
+      actorType: "system",
+      actorId: "workspace_terminality_reaper",
+      action: "execution_workspace.issue_terminal_archived",
+      entityType: "execution_workspace",
+      entityId: randomUUID(),
+      details: { sourceIssueId },
+      createdAt: new Date(windowStart.getTime() + offsetMs),
+    });
+    await db.insert(activityLog).values(reaperEntry(ownIssueId, 1_000));
+
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: false,
+      windowStart,
+      matchedActivity: null,
+    });
+
+    const [otherEntry] = await db.insert(activityLog).values(reaperEntry(otherIssueId, 2_000)).returning();
+    await expect(svc.evaluateActivityGate(activityGateRow(routine), now)).resolves.toMatchObject({
+      fire: true,
+      matchedActivity: { id: otherEntry!.id },
+    });
+  });
+
   it("fires for another agent running a child of the routine issue", async () => {
     const { agentId, companyId, projectId, routine, svc } = await seedFixture();
     const windowStart = new Date(Date.now() - 60_000);
@@ -2903,6 +2945,54 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(dispatchedRun(first).triggerPayload).toEqual(meeting);
 
   });
+
+  it.each([
+    "both signature headers",
+    "SHA-256 header only",
+    "legacy header only",
+  ])("accepts a signed app webhook with %s", async (headers) => {
+    const { svc, routine, trigger, secretMaterial } = await firefliesFixture(false, "app_webhook");
+    const payload = { event: "deployment.completed", deployment_id: "deploy-headers" };
+    const rawBody = Buffer.from(JSON.stringify(payload));
+    const secret = secretMaterial!.webhookSecret;
+    const signature = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+    const result = await svc.firePublicTrigger(trigger.publicId!, {
+      rawBody,
+      payload,
+      hubSignatureHeader: headers === "legacy header only" ? undefined : signature,
+      firefliesSignatureHeader: headers === "SHA-256 header only"
+        ? undefined
+        : headers === "legacy header only"
+          ? signature
+          : `sha1=${createHmac("sha1", secret).update(rawBody).digest("hex")}`,
+    });
+
+    expect(result.status).toBe("issue_created");
+    const runs = await svc.listRuns(routine.id);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].triggerPayload).toEqual(payload);
+  });
+
+  it.each(["invalid SHA-256 header", "SHA-1 header only"])(
+    "rejects an app webhook with %s despite valid bearer authorization",
+    async (headers) => {
+      const { svc, routine, trigger, secretMaterial } = await firefliesFixture(false, "app_webhook");
+      const payload = { event: "deployment.completed", deployment_id: "deploy-invalid" };
+      const rawBody = Buffer.from(JSON.stringify(payload));
+      const secret = secretMaterial!.webhookSecret;
+
+      await expect(svc.firePublicTrigger(trigger.publicId!, {
+        rawBody,
+        payload,
+        authorizationHeader: `Bearer ${secret}`,
+        hubSignatureHeader: headers === "SHA-1 header only" ? undefined : `sha256=${"0".repeat(64)}`,
+        firefliesSignatureHeader: headers === "SHA-1 header only"
+          ? `sha1=${createHmac("sha1", secret).update(rawBody).digest("hex")}`
+          : `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`,
+      })).rejects.toMatchObject({ status: 401 });
+      expect(await svc.listRuns(routine.id)).toEqual([]);
+    },
+  );
 
   it("dispatches one Fireflies run for concurrent retries and passes meeting metadata", async () => {
     const { svc, routine, trigger, delivery, wakeups } = await firefliesFixture();

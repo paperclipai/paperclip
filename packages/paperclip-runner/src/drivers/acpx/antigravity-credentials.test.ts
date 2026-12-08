@@ -29,17 +29,23 @@ it("keeps OAuth bound to its sidecar session and out of the actual native enviro
   expect(createSanitizedAcpxSpawnInput(undefined, "antigravity").env[ANTIGRAVITY_AUTH_ENV]).toBeUndefined();
 });
 
+const cliTokenJson = (refreshToken: string) => JSON.stringify({
+  token: { access_token: "fresh-at", token_type: "Bearer", refresh_token: refreshToken, expiry: "2099-01-01T00:00:00Z" },
+  auth_method: "consumer",
+});
+
 it("fences refresh owners, preserves native rotation, scrubs live files and removes stale handoffs on reuse", async () => {
-  const root = await home(), directory = join(root, "antigravity-acp");
+  const root = await home(), directory = join(root, "antigravity-acp"), cliToken = join(root, "antigravity-cli", "antigravity-oauth-token");
   const input = { agentHomeDirectory: root, environment: { [ANTIGRAVITY_AUTH_ENV]: credential } };
   const first = await stageManagedAntigravityCredential(input);
   try {
-    expect((await stat(join(directory, "acp_token.json"))).mode & 0o777).toBe(0o600);
+    expect((await stat(cliToken)).mode & 0o777).toBe(0o600);
     await expect(stageManagedAntigravityCredential(input)).rejects.toThrow(/active lease|owned/);
     const rotated = credential.replace("fixture-refresh", "rotated-refresh");
-    await writeFile(join(directory, "acp_token.json"), rotated, { mode: 0o600 });
+    await writeFile(cliToken, cliTokenJson("rotated-refresh"), { mode: 0o600 });
     await Promise.all([first.close(), first.close()]);
     expect(await readFile(join(directory, "auth-refresh.json"), "utf8")).toBe(rotated);
+    await expect(stat(cliToken)).rejects.toMatchObject({ code: "ENOENT" });
     for (const name of ["auth.json", "acp_token.json"]) await expect(stat(join(directory, name))).rejects.toMatchObject({ code: "ENOENT" });
     const second = await stageManagedAntigravityCredential(input);
     try { await expect(stat(join(directory, "auth-refresh.json"))).rejects.toMatchObject({ code: "ENOENT" }); }
@@ -48,7 +54,7 @@ it("fences refresh owners, preserves native rotation, scrubs live files and remo
 });
 
 it("retains ownership when a token is replaced by a symlink, and never reads its target", async () => {
-  const root = await home(), token = join(root, "antigravity-acp", "acp_token.json");
+  const root = await home(), token = join(root, "antigravity-cli", "antigravity-oauth-token");
   const input = { agentHomeDirectory: root, environment: { [ANTIGRAVITY_AUTH_ENV]: credential } };
   const lease = await stageManagedAntigravityCredential(input), target = join(await home(), "unrelated");
   await writeFile(target, "unrelated", { mode: 0o600 });
@@ -56,19 +62,19 @@ it("retains ownership when a token is replaced by a symlink, and never reads its
   await expect(lease.close()).rejects.toThrow();
   await expect(stageManagedAntigravityCredential(input)).rejects.toThrow(/active lease|owned/);
   expect(await readFile(target, "utf8")).toBe("unrelated");
-  await rm(token); await writeFile(token, credential, { mode: 0o600 }); await lease.close();
+  await rm(token); await writeFile(token, cliTokenJson("fixture-refresh"), { mode: 0o600 }); await lease.close();
 });
 
 it("preserves a native OAuth rotation when startup admission never succeeds", async () => {
-  const root = await home(), directory = join(root, "antigravity-acp");
+  const root = await home(), directory = join(root, "antigravity-acp"), cliToken = join(root, "antigravity-cli", "antigravity-oauth-token");
   const lease = await stageManagedAntigravityCredential({ agentHomeDirectory: root,
     environment: { [ANTIGRAVITY_AUTH_ENV]: credential }, retainRefresh: () => false });
   const rotated = credential.replace("fixture-refresh", "failed-startup-rotation");
-  await writeFile(join(directory, "acp_token.json"), rotated, { mode: 0o600 });
+  await writeFile(cliToken, cliTokenJson("failed-startup-rotation"), { mode: 0o600 });
   await lease.close();
   expect(await readFile(join(directory, "auth-refresh.json"), "utf8")).toBe(rotated);
   expect((await stat(join(directory, "auth-refresh.json"))).mode & 0o777).toBe(0o600);
-  await expect(stat(join(directory, "acp_token.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(cliToken)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it("retries the original lifetime lease after its first close fails without losing the rotated handoff", async () => {
@@ -81,11 +87,11 @@ it("retries the original lifetime lease after its first close fails without losi
       await actual.close();
     } };
   });
-  const root = await home(), directory = join(root, "antigravity-acp");
+  const root = await home(), directory = join(root, "antigravity-acp"), cliToken = join(root, "antigravity-cli", "antigravity-oauth-token");
   const input = { agentHomeDirectory: root, environment: { [ANTIGRAVITY_AUTH_ENV]: credential } };
   const lease = await stageManagedAntigravityCredential(input);
   const rotated = credential.replace("fixture-refresh", "retry-close-rotation");
-  await writeFile(join(directory, "acp_token.json"), rotated, { mode: 0o600 });
+  await writeFile(cliToken, cliTokenJson("retry-close-rotation"), { mode: 0o600 });
   try {
     await expect(lease.close()).rejects.toThrow("injected lifetime close failure");
     await expect(lease.close()).resolves.toBeUndefined();
@@ -105,19 +111,22 @@ it("leaves no unchanged OAuth handoff after failed admission or an API-key sessi
 });
 
 it("keeps the selected key while removing conflicting explicitly projected Google auth and runtime controls", () => {
-  const source = configuredEnvironmentProjection({
+  const projected = configuredEnvironmentProjection({
     GEMINI_API_KEY: "selected-key", GOOGLE_API_KEY: "other-key", GOOGLE_APPLICATION_CREDENTIALS: "/foreign/adc.json",
     GOOGLE_GENAI_USE_VERTEXAI: "true", GOOGLE_CLOUD_PROJECT: "foreign-project", GEMINI_HOME: "/foreign/home",
     AGY_LLM_GATEWAY_URL: "https://foreign.invalid", ANTIGRAVITY_HARNESS_PATH: "/foreign/helper",
     CLOUDSDK_CONFIG: "/foreign/cloud", AGY_ACP_FORCE_FILE_STORAGE: "0", TASK_INPUT: "retained",
   });
+  expect(projected.GEMINI_API_KEY).toBeUndefined();
+  expect(projected.GOOGLE_API_KEY).toBeUndefined();
+  const source = { ...projected, GEMINI_API_KEY: "selected-key" };
   const env = createSanitizedAcpxSpawnInput(source, "antigravity").env;
   expect(env.GEMINI_API_KEY).toBe("selected-key");
   expect(env.TASK_INPUT).toBe("retained");
   for (const name of Object.keys(source)) {
     if (/^(?:GOOGLE_|GEMINI_|AGY_|ANTIGRAVITY_|CLOUDSDK_)/.test(name) && name !== "GEMINI_API_KEY") expect(env[name]).toBeUndefined();
   }
-  expect(JSON.parse(env.PAPERCLIP_CONFIGURED_ENV_KEYS!)).toEqual(["GEMINI_API_KEY", "TASK_INPUT"]);
+  expect(JSON.parse(env.PAPERCLIP_CONFIGURED_ENV_KEYS!)).toEqual(["TASK_INPUT"]);
 });
 
 it("does not borrow an ambient Gemini key", () => {

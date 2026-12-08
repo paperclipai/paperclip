@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, approvals, budgetIncidents, budgetPolicies, companies, costEvents, createDb, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { agents, approvals, budgetIncidents, budgetPolicies, companies, costEvents, createDb, databaseStatementCount, projects, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { budgetService } from "../services/budgets.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -30,6 +30,35 @@ describe.skipIf(!support.supported)("budget history for deleted scopes", () => {
     await db.insert(costEvents).values({ companyId, agentId, provider: "openai", model: "history-fixture", inputTokens: 1, outputTokens: 1, costCents: 17, occurredAt: new Date() });
     return { companyId, agentId, policy: policy! };
   }
+
+  it("reads exposure in batches for a company with many budget policies", async () => {
+    const { companyId } = await fixture();
+    const fixtures = Array.from({ length: 24 }, (_, index) => ({
+      id: randomUUID(), companyId, name: `Budget agent ${index}`, role: "engineer",
+    }));
+    await db.insert(agents).values(fixtures);
+    await db.insert(budgetPolicies).values(fixtures.map(({ id }, index) => ({
+      companyId, scopeType: "agent", scopeId: id, metric: "billed_cents",
+      windowKind: index % 2 === 0 ? "calendar_month_utc" : "lifetime", amount: 300,
+    })));
+    await db.insert(costEvents).values(fixtures.map(({ id }, index) => ({
+      companyId, agentId: id, provider: "openai", model: "history-fixture",
+      inputTokens: 1, outputTokens: 1, costCents: index + 1, occurredAt: new Date(),
+    })));
+
+    const before = databaseStatementCount();
+    const overview = await budgetService(db).overview(companyId);
+    const statementCount = databaseStatementCount() - before;
+    expect(overview.policies).toHaveLength(fixtures.length + 1);
+    const policies = new Map(overview.policies.map(policy => [policy.scopeId, policy]));
+    for (const [index, agent] of fixtures.entries()) {
+      expect(policies.get(agent.id)).toMatchObject({
+        companyId, scopeName: agent.name, amount: 300, observedAmount: index + 1,
+        windowKind: index % 2 === 0 ? "calendar_month_utc" : "lifetime",
+      });
+    }
+    expect(statementCount).toBeLessThanOrEqual(overview.policies.length + 8);
+  });
 
   it.each(["agent", "project"] as const)("keeps current budgets and deleted %s policy/incident history readable without changing stored rows", async scopeType => {
     const { companyId, policy } = await fixture(), deletedId = randomUUID();

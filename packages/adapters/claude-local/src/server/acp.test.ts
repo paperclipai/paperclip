@@ -5,6 +5,7 @@ import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixt
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
+import { parseAcpxStdoutLine } from "@paperclipai/adapter-utils/acpx-engine/ui";
 
 // Wrap the shared staging seam in a call-recording spy that still delegates to
 // the real implementation (a runner-backed sandbox test exercises it end to
@@ -27,6 +28,7 @@ import { readBundledClaudeCodeVersion } from "./cli-capabilities.js";
 import {
   buildClaudeAcpConfig,
   createClaudeAcpExecutor,
+  createLocalClaudeAcpVersionCheck,
   nodeVersionMeetsClaudeAcpMinimum,
   resolveClaudeAcpBillingIdentity,
   resolveClaudeExecutionEngine,
@@ -64,7 +66,7 @@ function createLocalSandboxRunner() {
 }
 
 type FakeRuntimeOptions = Record<string, unknown>;
-type FakeRuntimeEvent = { type: string; text?: string; stream?: string; tag?: string };
+type FakeRuntimeEvent = { type: string; text?: string; stream?: string; tag?: string; messageId?: string };
 type FakeRuntimeHandle = {
   sessionKey: string;
   backend: string;
@@ -273,6 +275,30 @@ function buildContext(root: string, overrides: Partial<AdapterExecutionContext> 
 }
 
 describe("claude_local ACP lane", () => {
+  it("shows a safeguard retry as safety activity while retaining identical model text", async () => {
+    const root = await makeTempRoot("paperclip-claude-acp-safety-notice-");
+    const notice = "**Notice:** Opus 5.5's safeguards stopped the response above · continuing once with that noted";
+    const logs: string[] = [];
+    const events: FakeRuntimeEvent[] = [
+      { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: notice },
+      { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: notice, messageId: "model-1" },
+    ];
+    const execute = createClaudeAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => new FakeRuntime(options, events) as never,
+    });
+    const result = await execute(buildContext(root, {
+      onLog: async (stream, text) => { if (stream === "stdout") logs.push(text); },
+    }));
+
+    expect(result.exitCode).toBe(0);
+    expect(result.summary).toBe(notice);
+    const transcript = logs.flatMap(line => parseAcpxStdoutLine(line, "timestamp"));
+    expect(transcript.filter(entry => entry.kind === "assistant")).toMatchObject([{ text: notice }]);
+    expect(transcript.filter(entry => entry.kind === "provider_activity")).toMatchObject([
+      { family: "safety", eventType: "claude_safeguard_retry", status: "informational", summary: notice },
+    ]);
+  });
+
   it("uses the same default model in ACP startup and session identity", async () => {
     const root = await makeTempRoot("paperclip-claude-acp-default-");
     const meta: AdapterInvocationMeta[] = [];
@@ -807,6 +833,21 @@ describe("claude_local ACP lane", () => {
 
   it("reads the Claude Code version bundled with the ACP bridge", async () => {
     await expect(readBundledClaudeCodeVersion()).resolves.toMatch(/^\d+\.\d+\.\d+$/);
+  });
+
+  it("shares the bundled version read across a batch of local preflight checks", async () => {
+    const readVersion = vi.mocked(readBundledClaudeCodeVersion);
+    readVersion.mockClear().mockResolvedValueOnce("2.1.280");
+    const checkVersion = createLocalClaudeAcpVersionCheck();
+    const [compatible, tooOld] = await Promise.all([
+      checkVersion({ model: "claude-opus-5-5" }),
+      checkVersion({ model: "claude-sonnet-5-5" }),
+    ]);
+    expect(compatible).toBeNull();
+    expect(tooOld).toMatchObject({ minimumCliVersion: "2.1.284", bundledCliVersion: "2.1.280" });
+    expect(readVersion).toHaveBeenCalledTimes(1);
+    readVersion.mockResolvedValueOnce("2.1.284");
+    expect(await createLocalClaudeAcpVersionCheck()({ model: "claude-sonnet-5-5" })).toBeNull();
   });
 
   it.each([
@@ -1842,6 +1883,74 @@ describe("resolveClaudeAcpBillingIdentity", () => {
     });
   });
 
+  describe("with a managed AI connection", () => {
+    const attribution = (overrides: Record<string, unknown>) => ({
+      connectionId: "conn-1", grantId: "grant-1", mode: "shared", responsibleUserId: null, ...overrides,
+    });
+
+    it("labels a gateway api_key connection from the connection, whatever credential env it projects", () => {
+      delete process.env.ANTHROPIC_API_KEY;
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            model: "acme-claude-sonnet-gw",
+            managedAiConnection: attribution({ provider: "anthropic", method: "api_key" }),
+            managedAiRouting: { kind: "gateway", auth: "bearer", baseUrl: "https://gateway.example.test", protocol: "messages" },
+            env: { ANTHROPIC_AUTH_TOKEN: "token", ANTHROPIC_BASE_URL: "https://gateway.example.test" },
+          },
+        }),
+      ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "metered_api", preferRequestedModel: true });
+    });
+
+    it("bills an OpenRouter connection to OpenRouter", () => {
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            managedAiConnection: attribution({ provider: "openrouter", method: "api_key" }),
+            managedAiRouting: { kind: "openrouter", auth: "bearer" },
+          },
+        }),
+      ).toEqual({ provider: "openrouter", biller: "openrouter", billingType: "metered_api", preferRequestedModel: true });
+    });
+
+    it("bills a local-routing connection to its provider", () => {
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            managedAiConnection: attribution({ provider: "anthropic", method: "api_key" }),
+            managedAiRouting: { kind: "local", auth: "none" },
+          },
+        }),
+      ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "metered_api", preferRequestedModel: true });
+    });
+
+    it("keeps Bedrock routing metered", () => {
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            managedAiConnection: attribution({ provider: "anthropic", method: "api_key" }),
+            managedAiRouting: { kind: "bedrock", region: "eu-central-1" },
+          },
+        }),
+      ).toEqual({ provider: "anthropic", biller: "aws_bedrock", billingType: "metered_api", preferRequestedModel: true });
+    });
+
+    it("leaves a subscription connection with the labels it always got", () => {
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.CLAUDE_CODE_USE_BEDROCK;
+      delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
+      const identity = resolveClaudeAcpBillingIdentity({
+        config: {
+          model: "claude-sonnet-5-5",
+          managedAiConnection: attribution({ provider: "anthropic", method: "subscription" }),
+          env: { ANTHROPIC_API_KEY: "" },
+        },
+      });
+      expect(identity).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "subscription" });
+      expect(identity).not.toHaveProperty("preferRequestedModel");
+    });
+  });
+
   it("ignores host env for remote execution targets", () => {
     process.env.ANTHROPIC_API_KEY = "sk-ant-host-only";
     expect(
@@ -1850,5 +1959,37 @@ describe("resolveClaudeAcpBillingIdentity", () => {
         executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/work" },
       } as never).billingType,
     ).toBe("subscription");
+  });
+
+  it("ignores host env when managedAiConnection is configured", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-ant-host-only";
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: {
+          managedAiConnection: { provider: "anthropic", method: "subscription" },
+        },
+      }),
+    ).toEqual({
+      provider: "anthropic",
+      biller: "anthropic",
+      billingType: "subscription",
+    });
+  });
+
+  it("preserves api billing for managed api_key connections", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-ant-host-only";
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: {
+          managedAiConnection: { provider: "anthropic", method: "api_key" },
+          env: { ANTHROPIC_API_KEY: "sk-ant-managed-key" },
+        },
+      }),
+    ).toEqual({
+      provider: "anthropic",
+      biller: "anthropic",
+      billingType: "metered_api",
+      preferRequestedModel: true,
+    });
   });
 });

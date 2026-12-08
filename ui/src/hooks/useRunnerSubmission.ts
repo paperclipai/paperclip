@@ -123,5 +123,22 @@ export function useRunnerSubmission({
     });
   }, []);
 
-  return { pending, agentId: pending ? submission.agentId : null, takingLonger, begin, reject, blocked: startupBlocked };
+  const cancel = useCallback((attempt?: number | null) => {
+    setSubmission(current => {
+      if (!current) return current;
+      if (attempt !== undefined && current.attemptId !== attempt) return current;
+      return null;
+    });
+  }, []);
+
+  return {
+    pending,
+    attemptId: pending ? submission.attemptId : null,
+    agentId: pending ? submission.agentId : null,
+    takingLonger,
+    begin,
+    reject,
+    cancel,
+    blocked: startupBlocked,
+  };
 }

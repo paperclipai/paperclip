@@ -70,6 +70,7 @@ import {
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
 import {
+  abortRunPreparation,
   adapterExecutionControls,
   captureAdapterStopOwnership,
   reportAdapterStopIfUnsettled,
@@ -137,6 +138,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition } from "../native-runtime/native-runner-ownership.js";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
+import { prepareNativeStartupRequeue } from "../native-runtime/native-startup-requeue.js";
+import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import {
   withCurrentBudgetEnforcement,
   type BudgetEnforcementScope,
@@ -265,26 +268,26 @@ export async function cancelHeartbeatNativeRun(input: {
   reason: string;
   runtimeMode: string | null;
   cancellationRequestId?: string;
+  /** See CancelRunOptions.nativeStopRecovery. */
+  localExecutorExitedBeforeDispatch?: boolean;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
     return { decision: null, auditId: null };
   }
+  const options = {
+    db: input.db,
+    scope: "run" as const,
+    ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
+    ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+  };
   const cancellation = input.cancel
-    ? await input.cancel(input.runId, input.reason, {
-        db: input.db,
-        scope: "run",
-        ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
-      })
-    : await cancelNativeSession(input.runId, input.reason, {
-        db: input.db,
-        scope: "run",
-        ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
-      });
+    ? await input.cancel(input.runId, input.reason, options)
+    : await cancelNativeSession(input.runId, input.reason, options);
   if (!cancellation.decision || !cancellation.auditId) {
     throw new Error("native_cancellation_outcome_not_audited");
   }
@@ -310,6 +313,9 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
+    /** Settle a durable Stop. Only a fresh executor that exited before dispatch
+     * can acknowledge it without waiting for another controller. */
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
   };
 
 /** The same durable fence protects both individual Stop and budget fan-out.
@@ -438,27 +444,34 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const closeResult = await (
         options.closeWarmNativeSessionsForRun ??
         (async ({ runId, reason }) => {
-          const environmentIds = await db
-            .selectDistinct({ environmentId: environmentLeases.environmentId })
+          const activeLeases = await db
+            .select({
+              environmentId: environmentLeases.environmentId,
+              providerLeaseId: environmentLeases.providerLeaseId,
+            })
             .from(environmentLeases)
             .where(
               and(
+                eq(environmentLeases.companyId, input.companyId),
                 eq(environmentLeases.heartbeatRunId, runId),
                 eq(environmentLeases.status, "active"),
               ),
-            )
-            .then((rows) =>
-              rows.flatMap((row) =>
-                typeof row.environmentId === "string" &&
-                row.environmentId.length > 0
-                  ? [row.environmentId]
-                  : [],
-              ),
             );
+          const targets = new Map<string, { environmentId: string; providerLeaseId?: string }>();
+          for (const row of activeLeases) {
+            if (typeof row.environmentId !== "string" || row.environmentId.length === 0) continue;
+            const providerLeaseId = typeof row.providerLeaseId === "string" && row.providerLeaseId.length > 0
+              ? row.providerLeaseId
+              : undefined;
+            const key = `${row.environmentId}\0${providerLeaseId ?? ""}`;
+            if (!targets.has(key)) targets.set(key, { environmentId: row.environmentId, providerLeaseId });
+          }
           const aggregate = { closed: 0, busy: 0, failed: 0 };
-          for (const environmentId of environmentIds) {
+          for (const target of targets.values()) {
             const result = await closeWarmNativeSessionsForEnvironment({
-              environmentId,
+              environmentId: target.environmentId,
+              ...(target.providerLeaseId ? { providerLeaseId: target.providerLeaseId } : {}),
+              runId,
               reason,
             });
             aggregate.closed += result.closed;
@@ -1303,6 +1316,28 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       budgetEnforcement: { ...intent, deliveredAt: deliveredAt.toISOString() } } } : {};
   }
 
+  async function settleStartupCleanup(run: { id: string; companyId: string }): Promise<boolean> {
+    const scope = { companyId: run.companyId, runId: run.id };
+    const requeue = await prepareNativeStartupRequeue(db, scope);
+    if (requeue) {
+      const refusal = await dependencies.scheduleBoundedRetry(run.id, { retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
+        preserveWakeContext: true, forceFreshSession: requeue.forceFreshSession })
+        .then(retry => retry.outcome === "scheduled" ? null : { outcome: retry.outcome }, (err: unknown) => {
+          if (err instanceof HttpError && err.status < 500) return { err };
+          throw err;
+        });
+      if (refusal) logger.warn({ runId: run.id, ...refusal }, "a startup that timed out could not be queued again");
+    }
+    return acknowledgeNativeStartupCleanup(db, scope);
+  }
+
+  async function releaseStartupCleanup(run: typeof heartbeatRuns.$inferSelect, reason: string): Promise<void> {
+    await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: run.finishedAt ?? new Date(), error: reason });
+    await releaseIssueExecutionAndPromote(run);
+    await finalizeAgentStatus(run.agentId, "cancelled", undefined, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
+    await startNextQueuedRunForAgent(run.agentId);
+  }
+
   async function cancelRun(
     runId: string,
     reason: string,
@@ -1457,11 +1492,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
         await acknowledgeBudgetCancellation(run, terminationProof);
       }
+      if (run.status === "cancelled") {
+        abortRunPreparation(run.id, reason);
+      }
+      if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
+        await releaseStartupCleanup(run, reason);
+      }
       return run;
     }
     const agent = await getAgent(run.agentId);
-    const errorCode = options.errorCode ?? "cancelled";
-    const cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
+    let errorCode = options.errorCode ?? "cancelled";
+    let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
@@ -1491,7 +1532,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const [fenced] = await tx.update(heartbeatRuns).set({
           // Record handoff intent before native cancellation can finalize and release
           // the run. Only its audited stop acknowledgement suppresses recovery.
-          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution,
+          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution, preserveCancellation: Boolean(options.nativeStopRecovery),
             reassignmentStopRequested: options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true }),
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
@@ -1512,6 +1553,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return options.expectedStatus ? null : getRun(runId);
       }
       run = fenced;
+      if (options.nativeStopRecovery) {
+        cancellation = readRunCancellation(run.resultJson) ?? cancellation;
+        reason = cancellation.reason;
+        errorCode = readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) ?? errorCode;
+      }
     }
     const resultJson = { ...(agent
       ? {
@@ -1587,6 +1633,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   reason,
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
+                  ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native
@@ -1763,9 +1810,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       })();
       const cancelled = cancellation.run;
+      if (cancelled?.status === "cancelled") {
+        abortRunPreparation(run.id, reason);
+      }
 
       if (cancellation.updated && cancelled) {
-        if (readNativeStartupCleanup(cancelled)) await acknowledgeNativeStartupCleanup(db, { companyId: cancelled.companyId, runId: cancelled.id });
+        if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,

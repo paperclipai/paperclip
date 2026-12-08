@@ -233,6 +233,72 @@ describe("native provider failure observation", () => {
     expect(readNativeTurnFailureDiagnostic({ provider: "opencode", category: "server_overloaded" })).toBeNull();
   });
 
+  it("keeps the kernel memory evidence for a killed OpenCode server", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+    observed.observe({ ...event, payload: { status: "failed", error: {
+      code: "opencode_server_exited",
+      opencodeFailure: { kind: "server_exited", signal: "SIGKILL", memoryKill: "observed",
+        memoryLimitBytes: 8_589_934_592, memoryPeakBytes: 8_400_000_000 },
+    } } });
+    const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+    expect(diagnostic).toEqual({
+      provider: "opencode", category: "turn_failed", runnerFailureCode: "opencode_server_exited",
+      streamFailure: "server_exited", signal: "SIGKILL", memoryKill: "observed",
+      memoryLimitBytes: 8_589_934_592, memoryPeakBytes: 8_400_000_000,
+    });
+    expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    const base = { provider: "opencode", category: "turn_failed", streamFailure: "server_exited" };
+    expect(readNativeTurnFailureDiagnostic({ ...base, memoryKill: "private text", memoryLimitBytes: -1,
+      memoryPeakBytes: "8000" })).toEqual(base);
+  });
+
+  it("keeps the memory attribution sample for a killed OpenCode server", () => {
+    const attribution = {
+      opencodeRssBytes: 7_168_000_000, opencodePeakRssBytes: 7_680_000_000,
+      cgroupAnonBytes: 7_600_000_000, cgroupShmemBytes: 0, cgroupFileBytes: 500_000_000,
+      largestProcessName: "node", largestProcessRssBytes: 307_200_000, memorySampleAgeMs: 750,
+    };
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+    observed.observe({ ...event, payload: { status: "failed", error: {
+      code: "opencode_server_exited",
+      opencodeFailure: { kind: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...attribution },
+    } } });
+    const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+    expect(diagnostic).toEqual({
+      provider: "opencode", category: "turn_failed", runnerFailureCode: "opencode_server_exited",
+      streamFailure: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...attribution,
+    });
+    expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    const base = { provider: "opencode", category: "turn_failed", streamFailure: "server_exited" };
+    expect(readNativeTurnFailureDiagnostic({ ...base, opencodeRssBytes: -1, cgroupAnonBytes: 1.5,
+      largestProcessName: "/home/user/secret project", largestProcessRssBytes: "9", memorySampleAgeMs: null }))
+      .toEqual(base);
+  });
+
+  it("keeps the model traffic counts for a killed OpenCode server", () => {
+    const traffic = {
+      providerRequests: 4, providerResponsesCompleted: 2, providerResponsesInterrupted: 1,
+      providerRequestBytes: 120_000, providerResponseBytes: 9_000_000, providerInflightResponses: 1,
+      providerInflightResponseBytes: 8_000_000, providerInflightMs: 46_500,
+      providerInterruptedResponseBytes: 700_000, providerInterruptedMs: 3_000,
+    };
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+    observed.observe({ ...event, payload: { status: "failed", error: {
+      code: "opencode_server_exited",
+      opencodeFailure: { kind: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...traffic },
+    } } });
+    const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+    expect(diagnostic).toEqual({
+      provider: "opencode", category: "turn_failed", runnerFailureCode: "opencode_server_exited",
+      streamFailure: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...traffic,
+    });
+    expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    const base = { provider: "opencode", category: "turn_failed", streamFailure: "server_exited" };
+    expect(readNativeTurnFailureDiagnostic({ ...base, providerRequests: -1, providerResponseBytes: 2.5,
+      providerInflightMs: "46500", providerRequestBytes: Number.MAX_VALUE, providerResponsesInterrupted: -2,
+      providerInterruptedResponseBytes: 1.5, providerInterruptedMs: [] })).toEqual(base);
+  });
+
   it("records only known signal names for a lost OpenCode server", () => {
     const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
     observed.observe({ ...event, payload: { status: "failed", error: {

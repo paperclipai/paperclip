@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { toolConnections } from "@paperclipai/db";
-import { APP_DEFINITIONS } from "@paperclipai/shared";
-import { configuredOAuthClientForConnection } from "./client-settings.js";
+import { APP_DEFINITIONS, LINKEDIN_CONNECTOR_SCOPES } from "@paperclipai/shared";
+import {
+  configuredOAuthClientForConnection,
+  managedConnectorIssuer,
+  managedConnectorProfile,
+} from "./client-settings.js";
 
 type Connection = typeof toolConnections.$inferSelect;
 
@@ -30,7 +34,7 @@ describe("instance OAuth clients", () => {
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "instance-slack-id");
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "instance-slack-secret");
 
-    expect(configuredOAuthClientForConnection(slack(), "slack", "https://slack.com/api/oauth.v2.access")).toMatchObject({
+    expect(configuredOAuthClientForConnection(slack(), "slack", "https://slack.com/api/oauth.v2.user.access")).toMatchObject({
       clientId: "instance-slack-id",
       clientSecret: "instance-slack-secret",
     });
@@ -38,9 +42,9 @@ describe("instance OAuth clients", () => {
 
   it.each([
     ["a different host", "https://attacker.example/token"],
-    ["a lookalike path on the vendor host", "https://slack.com/api/oauth.v2.access/../../collect"],
-    ["plain http on the vendor host", "http://slack.com/api/oauth.v2.access"],
-    ["a vendor subdomain", "https://evil.slack.com/api/oauth.v2.access"],
+    ["a lookalike path on the vendor host", "https://slack.com/api/oauth.v2.user.access/../../collect"],
+    ["plain http on the vendor host", "http://slack.com/api/oauth.v2.user.access"],
+    ["a vendor subdomain", "https://evil.slack.com/api/oauth.v2.user.access"],
     ["no token endpoint", null],
   ])("never returns the instance secret for %s", (_label, tokenUrl) => {
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "instance-slack-id");
@@ -94,7 +98,7 @@ describe("instance OAuth clients", () => {
       expect(client.clientId).toBeNull();
       expect(client.clientSecret).toBeNull();
     }
-    expect(configuredOAuthClientForConnection(marked, "slack", "https://slack.com/api/oauth.v2.access").clientId).toBeNull();
+    expect(configuredOAuthClientForConnection(marked, "slack", "https://slack.com/api/oauth.v2.user.access").clientId).toBeNull();
   });
 
   it("never uses one app's instance client for a connection that claims another provider", () => {
@@ -128,6 +132,7 @@ describe("instance OAuth clients", () => {
 
   it.each([
     ["asana", "mcp-own-oauth", "https://app.asana.com/-/oauth_token"],
+    ["linkedin", "oauth-own-app", "https://www.linkedin.com/oauth/v2/accessToken"],
     ["railway", "mcp-oauth", "https://backboard.railway.com/oauth/token"],
   ])("allows the token endpoint that the %s definition pins", (slug, methodKey, tokenUrl) => {
     vi.stubEnv(`PAPERCLIP_TOOL_OAUTH_${slug.toUpperCase()}_CLIENT_ID`, "instance-id");
@@ -136,6 +141,19 @@ describe("instance OAuth clients", () => {
 
     expect(configuredOAuthClientForConnection(pinned, slug, tokenUrl).clientId).toBe("instance-id");
     expect(configuredOAuthClientForConnection(pinned, slug, "https://attacker.example/token").clientId).toBeNull();
+  });
+
+  it("maps managed connector profiles to their exact provider and OAuth issuer", () => {
+    const linkedIn = managedConnectorProfile("linkedin.share");
+    expect(linkedIn).toEqual({
+      id: "linkedin.share",
+      provider: "linkedin",
+      scopes: LINKEDIN_CONNECTOR_SCOPES,
+    });
+    expect(managedConnectorIssuer(linkedIn!.provider)).toBe("https://www.linkedin.com/oauth");
+    expect(managedConnectorIssuer("asana")).toBe("https://app.asana.com");
+    expect(managedConnectorIssuer("github")).toBe("https://github.com");
+    expect(managedConnectorIssuer("google")).toBe("https://accounts.google.com");
   });
 
   it("makes every customer OAuth method pin its token endpoint or name its same-host fallback", () => {

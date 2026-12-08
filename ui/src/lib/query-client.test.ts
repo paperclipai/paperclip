@@ -10,6 +10,7 @@ import {
   retryDelayFor,
   shouldReportQueryError,
   QueryNotReadyError,
+  QueryStateConflictError,
   shouldRetryRequest,
   TRANSIENT_RETRY_DELAYS_MS,
   type MutationErrorToast,
@@ -30,6 +31,10 @@ describe("retry policy", () => {
 
   it.each([400, 401, 403, 404, 409, 422])("never retries a %s", (status) => {
     expect(shouldRetryRequest(0, new ApiError("No", status, null))).toBe(false);
+  });
+
+  it("never retries a state the user must resolve", () => {
+    expect(shouldRetryRequest(0, new QueryStateConflictError("Another sign-in is active"))).toBe(false);
   });
 
   it("retries the gateway code even when it arrives with a 4xx", () => {
@@ -61,6 +66,7 @@ describe("retry policy", () => {
     expect(shouldReportQueryError(new ApiError("boom", 500, null))).toBe(true);
     expect(shouldReportQueryError(new Error("parse failure"))).toBe(true);
     expect(shouldReportQueryError(new QueryNotReadyError("Not ready"))).toBe(false);
+    expect(shouldReportQueryError(new QueryStateConflictError("Another sign-in is active"))).toBe(false);
     expect(shouldReportQueryError(gatewayDown())).toBe(false);
     expect(shouldReportQueryError(new TypeError("Failed to fetch"))).toBe(false);
     expect(shouldReportQueryError(new ApiError("Not found", 404, null))).toBe(false);

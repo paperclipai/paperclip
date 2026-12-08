@@ -29,6 +29,7 @@ import { idleDecisionHistoryChecks } from "./decision-idle-proof.js";
 import { idleWorkspaceHistoryChecks } from "./workspace-history-idle-proof.js";
 import { idleMcpHistoryChecks } from "./public-mcp/idle-history-proof.js";
 import { idleExternalAgentHistoryChecks } from "../modules/external-agents/index.js";
+import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 
 export const completedHistoryChecks = [
   ...idleChatHistoryChecks, ...idleToolActionHistoryChecks, ...idleBrowserHistoryChecks,
@@ -158,12 +159,14 @@ const WORK_CHECKS = [
   // retry after immediate evaluation failed before creating a review/run.
   workCheck("issue_watchdogs", `SELECT 1 FROM issue_watchdogs WHERE status <> 'disabled'`),
   workCheck("workspace_operations", `SELECT 1 FROM workspace_operations WHERE status NOT IN ('succeeded', 'failed', 'cancelled')`),
-  // A local directory has no independent worker. Keep unfamiliar providers,
+  // A local directory or proved saved remote workspace has no independent worker.
+  // Keep unfamiliar providers,
   // runtime/command configuration, reopen fences and due cleanup awake. Runs,
   // operations, runtime services, retained leases and backup work are checked
   // separately; inspecting the row never deletes or shortens retained data.
   workCheck("execution_workspaces", `SELECT 1 FROM execution_workspaces w WHERE (
-    w.provider_type IN ('local_fs', 'git_worktree')
+    (w.provider_type IN ('local_fs', 'git_worktree')
+      OR (w.provider_type = 'cloud_sandbox' AND (${passiveRemoteWorkspace("w")})))
     AND w.strategy_type IN ('project_primary', 'git_worktree')
     AND w.mode IN ('inherit', 'shared_workspace', 'isolated_workspace', 'operator_branch', 'reuse_existing', 'agent_default')
     AND w.status IN ('active', 'idle', 'in_review', 'archived')

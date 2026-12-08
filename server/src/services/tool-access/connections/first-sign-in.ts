@@ -79,6 +79,17 @@ async function grantEvidence(db: ToolAccessMutationDb, companyId: string, connec
     .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, connectionIds)));
 }
 
+export async function isConnectionAwaitingFirstSignIn(
+  db: ToolAccessMutationDb,
+  connection: ConnectionRow,
+): Promise<boolean> {
+  if (!connectionAwaitsFirstSignIn(connection, [])) return false;
+  return connectionAwaitsFirstSignIn(
+    connection,
+    await grantEvidence(db, connection.companyId, [connection.id]),
+  );
+}
+
 class KeptConnection {
   row: ConnectionRow | null = null;
 }

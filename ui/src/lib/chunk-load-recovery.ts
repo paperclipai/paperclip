@@ -24,6 +24,18 @@ export function isChunkLoadError(error: unknown): boolean {
 
 type ReloadStorage = Pick<Storage, "getItem" | "setItem">;
 
+/**
+ * Why a chunk-load error did or did not lead to a page reload. Error reports
+ * carry it so a report can tell which recovery step gave up.
+ */
+export type ChunkLoadRecoveryOutcome =
+  | "reload_pending"
+  | "reload_abandoned"
+  | "reload_cancelled"
+  | "retries_exhausted"
+  | "storage_unavailable"
+  | "disabled_after_abandon";
+
 function isPositiveTime(value: number): boolean {
   return Number.isFinite(value) && value > 0;
 }
@@ -60,11 +72,30 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   let pendingReloadTimer: ReturnType<typeof setTimeout> | null = null;
   let abandonTimer: ReturnType<typeof setTimeout> | null = null;
   const abandonedListeners = new Set<() => void>();
+  const outcomes = new WeakMap<Error, ChunkLoadRecoveryOutcome>();
+  const waitingErrors = new Set<Error>();
+
+  function settleWaitingErrors(outcome: ChunkLoadRecoveryOutcome) {
+    for (const error of waitingErrors) outcomes.set(error, outcome);
+    waitingErrors.clear();
+  }
+
+  function giveUp(error: Error, outcome: ChunkLoadRecoveryOutcome): false {
+    outcomes.set(error, outcome);
+    return false;
+  }
+
+  function waitForReload(error: Error): true {
+    outcomes.set(error, "reload_pending");
+    waitingErrors.add(error);
+    return true;
+  }
 
   function abandonReload() {
     abandonTimer = null;
     reloading = false;
     reloadAbandoned = true;
+    settleWaitingErrors("reload_abandoned");
     const listeners = [...abandonedListeners];
     abandonedListeners.clear();
     for (const listener of listeners) listener();
@@ -72,25 +103,28 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
 
   function reloadForChunkLoadError(error: unknown): boolean {
     if (!isChunkLoadError(error)) return false;
-    if (reloading) return true;
-    if (reloadAbandoned) return false;
+    // isChunkLoadError accepts Error instances only.
+    const chunkError = error as Error;
+    if (reloading) return waitForReload(chunkError);
+    if (reloadAbandoned) return giveUp(chunkError, "disabled_after_abandon");
     const storage = readStorage();
-    if (!storage) return false;
+    if (!storage) return giveUp(chunkError, "storage_unavailable");
     const at = now();
     let delayMs: number;
     try {
       const startedAt = Number(storage.getItem(RELOAD_AT_KEY));
       const inWindow = isPositiveTime(startedAt) && at - startedAt < RELOAD_GUARD_MS;
       const attempt = inWindow ? readAttempts(storage.getItem(RELOAD_ATTEMPTS_KEY), startedAt) : 0;
-      if (attempt >= RELOAD_DELAYS_MS.length) return false;
+      if (attempt >= RELOAD_DELAYS_MS.length) return giveUp(chunkError, "retries_exhausted");
       delayMs = RELOAD_DELAYS_MS[attempt]!;
       const windowStartedAt = inWindow ? startedAt : at;
       if (!inWindow) storage.setItem(RELOAD_AT_KEY, String(windowStartedAt));
       storage.setItem(RELOAD_ATTEMPTS_KEY, `${windowStartedAt}:${attempt + 1}`);
     } catch {
-      return false;
+      return giveUp(chunkError, "storage_unavailable");
     }
     reloading = true;
+    waitForReload(chunkError);
     if (delayMs > 0) {
       pendingReloadTimer = globalThis.setTimeout(() => {
         pendingReloadTimer = null;
@@ -113,7 +147,13 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     abandonTimer = null;
     reloading = false;
     abandonedListeners.clear();
+    settleWaitingErrors("reload_cancelled");
     return true;
+  }
+
+  /** The recovery decision recorded for this exact error, if it was a chunk-load error. */
+  function readChunkLoadRecoveryOutcome(error: unknown): ChunkLoadRecoveryOutcome | undefined {
+    return error instanceof Error ? outcomes.get(error) : undefined;
   }
 
   function onChunkLoadReloadAbandoned(listener: () => void): () => void {
@@ -135,7 +175,13 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     return () => target.removeEventListener("vite:preloadError", onPreloadError);
   }
 
-  return { reloadForChunkLoadError, cancelPendingChunkLoadReload, onChunkLoadReloadAbandoned, startChunkLoadRecovery };
+  return {
+    reloadForChunkLoadError,
+    cancelPendingChunkLoadReload,
+    onChunkLoadReloadAbandoned,
+    readChunkLoadRecoveryOutcome,
+    startChunkLoadRecovery,
+  };
 }
 
 const browserRecovery = createChunkLoadRecovery();
@@ -143,4 +189,5 @@ const browserRecovery = createChunkLoadRecovery();
 export const reloadForChunkLoadError = browserRecovery.reloadForChunkLoadError;
 export const cancelPendingChunkLoadReload = browserRecovery.cancelPendingChunkLoadReload;
 export const onChunkLoadReloadAbandoned = browserRecovery.onChunkLoadReloadAbandoned;
+export const readChunkLoadRecoveryOutcome = browserRecovery.readChunkLoadRecoveryOutcome;
 export const startChunkLoadRecovery = browserRecovery.startChunkLoadRecovery;
