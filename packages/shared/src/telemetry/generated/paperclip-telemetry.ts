@@ -11,7 +11,7 @@ agent_role: ("ceo" | "cto" | "cmo" | "cfo" | "security" | "engineer" | "designer
 }
 
 export interface PaperclipAgentTaskCompletedDimensions {
-adapter_type: ("process" | "http" | "acpx_local" | "claude_local" | "codex_local" | "cursor_cloud" | "gemini_local" | "hermes_gateway" | "hermes_local" | "opencode_local" | "pi_local" | "cursor" | "openclaw_gateway" | "grok_local" | "kimi_local" | "antigravity_runtime" | "copilot_runtime" | "aws_agentcore" | "claude_managed" | "grok_bot" | "muse" | "openai_dot" | "other")
+adapter_type: ("process" | "http" | "acpx_local" | "claude_local" | "codex_local" | "cursor_cloud" | "gemini_local" | "hermes_gateway" | "hermes_local" | "opencode_local" | "pi_local" | "cursor" | "openclaw_gateway" | "grok_local" | "kimi_local" | "copilot_local" | "antigravity_runtime" | "copilot_runtime" | "aws_agentcore" | "claude_managed" | "grok_bot" | "muse" | "openai_dot" | "other")
 agent_id: string
 agent_role: ("ceo" | "cto" | "cmo" | "cfo" | "security" | "engineer" | "designer" | "pm" | "qa" | "devops" | "researcher" | "general" | "other")
 model?: string
@@ -19,7 +19,7 @@ task_id?: string
 }
 
 export interface PaperclipAgentTaskRunDimensions {
-adapter_type?: ("process" | "http" | "acpx_local" | "claude_local" | "codex_local" | "cursor_cloud" | "gemini_local" | "hermes_gateway" | "hermes_local" | "opencode_local" | "pi_local" | "cursor" | "openclaw_gateway" | "grok_local" | "kimi_local" | "antigravity_runtime" | "copilot_runtime" | "aws_agentcore" | "claude_managed" | "grok_bot" | "muse" | "openai_dot" | "other")
+adapter_type?: ("process" | "http" | "acpx_local" | "claude_local" | "codex_local" | "cursor_cloud" | "gemini_local" | "hermes_gateway" | "hermes_local" | "opencode_local" | "pi_local" | "cursor" | "openclaw_gateway" | "grok_local" | "kimi_local" | "copilot_local" | "antigravity_runtime" | "copilot_runtime" | "aws_agentcore" | "claude_managed" | "grok_bot" | "muse" | "openai_dot" | "other")
 agent_id: string
 agent_role?: ("ceo" | "cto" | "cmo" | "cfo" | "security" | "engineer" | "designer" | "pm" | "qa" | "devops" | "researcher" | "general" | "other")
 model?: string
@@ -96,7 +96,7 @@ goal_level: ("company" | "team" | "agent" | "task" | "other")
 }
 
 export interface PaperclipInstallCompletedDimensions {
-adapter_type: ("process" | "http" | "acpx_local" | "claude_local" | "codex_local" | "cursor_cloud" | "gemini_local" | "hermes_gateway" | "hermes_local" | "opencode_local" | "pi_local" | "cursor" | "openclaw_gateway" | "grok_local" | "kimi_local" | "other")
+adapter_type: ("process" | "http" | "acpx_local" | "claude_local" | "codex_local" | "cursor_cloud" | "gemini_local" | "hermes_gateway" | "hermes_local" | "opencode_local" | "pi_local" | "cursor" | "openclaw_gateway" | "grok_local" | "kimi_local" | "copilot_local" | "other")
 }
 
 export interface PaperclipInstallStartedDimensions {
@@ -330,6 +330,7 @@ export const PAPERCLIP_ENUM_DESCRIPTIONS = {
       "openclaw_gateway": "Agent runtime uses the OpenClaw gateway adapter.",
       "grok_local": "Agent runtime uses the local Grok adapter.",
       "kimi_local": "Agent runtime uses the local Kimi adapter.",
+      "copilot_local": "Agent runtime uses the local GitHub Copilot adapter.",
       "antigravity_runtime": "Agent runs Google Antigravity through the Paperclip runner.",
       "copilot_runtime": "Agent runs GitHub Copilot through the Paperclip runner.",
       "aws_agentcore": "Agent runs on AWS Bedrock AgentCore through the Paperclip runner.",
@@ -372,6 +373,7 @@ export const PAPERCLIP_ENUM_DESCRIPTIONS = {
       "openclaw_gateway": "Agent runtime uses the OpenClaw gateway adapter.",
       "grok_local": "Agent runtime uses the local Grok adapter.",
       "kimi_local": "Agent runtime uses the local Kimi adapter.",
+      "copilot_local": "Agent runtime uses the local GitHub Copilot adapter.",
       "antigravity_runtime": "Agent runs Google Antigravity through the Paperclip runner.",
       "copilot_runtime": "Agent runs GitHub Copilot through the Paperclip runner.",
       "aws_agentcore": "Agent runs on AWS Bedrock AgentCore through the Paperclip runner.",
@@ -576,6 +578,7 @@ export const PAPERCLIP_ENUM_DESCRIPTIONS = {
       "openclaw_gateway": "Agent runtime uses the OpenClaw gateway adapter.",
       "grok_local": "Agent runtime uses the local Grok adapter.",
       "kimi_local": "Agent runtime uses the local Kimi adapter.",
+      "copilot_local": "Agent runtime uses the local GitHub Copilot adapter.",
       "other": "Fallback when the adapter type is unknown or not represented by the tracked enum."
     }
   },

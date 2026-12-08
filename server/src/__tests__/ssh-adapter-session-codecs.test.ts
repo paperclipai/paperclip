@@ -3,7 +3,7 @@ import { adapterExecutionTargetSessionIdentity, adapterExecutionTargetSessionMat
 import { getServerAdapter } from "../adapters/index.js";
 
 describe("SSH adapter saved session identity", () => {
-  it.each(["claude_local", "codex_local", "cursor", "gemini_local", "grok_local", "kimi_local", "opencode_local", "pi_local"])("keeps %s connection guards through persistence", adapterType => {
+  it.each(["claude_local", "codex_local", "copilot_local", "cursor", "gemini_local", "grok_local", "kimi_local", "opencode_local", "pi_local"])("keeps %s connection guards through persistence", adapterType => {
     const target: AdapterSshExecutionTarget = { kind: "remote", transport: "ssh", remoteCwd: "/remote/task",
       spec: { host: "ssh.example.test", port: 22, username: "fixture", remoteCwd: "/remote/task", remoteWorkspacePath: "/remote",
         useHostAuth: false, privateKey: null, knownHosts: null, strictHostKeyChecking: true } };

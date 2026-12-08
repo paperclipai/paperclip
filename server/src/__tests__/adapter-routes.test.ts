@@ -421,6 +421,16 @@ describe("adapter routes", () => {
       },
     });
 
+    const copilotAdapter = res.body.find((a: any) => a.type === "copilot_local");
+    expect(copilotAdapter).toBeDefined();
+    expect(copilotAdapter.capabilities).toMatchObject({
+      supportsInstructionsBundle: true,
+      supportsSkills: true,
+      supportsLocalAgentJwt: true,
+      requiresMaterializedRuntimeSkills: true,
+      supportsAcp: false,
+    });
+
     const grokAdapter = res.body.find((a: any) => a.type === "grok_local");
     expect(grokAdapter).toBeDefined();
     expect(grokAdapter.capabilities).toMatchObject({

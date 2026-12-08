@@ -1,11 +1,13 @@
 import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL } from "@paperclipai/adapter-claude-local";
+import { COPILOT_REASONING_EFFORTS } from "@paperclipai/adapter-copilot-local";
 import { grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
 import { codexReasoningEffortOptions } from "./codex-reasoning-effort";
 import { PROVIDER_ENV_KEYS } from "./provider-credential";
 
 /** Only controls consumed by each adapter's config builder and runtime belong here. */
 export const SETUP_CREDENTIAL_KEYS: Record<string, string> = {
+  copilot_local: "COPILOT_GITHUB_TOKEN",
   cursor: "CURSOR_API_KEY",
   cursor_cloud: "CURSOR_API_KEY",
   gemini_local: "GEMINI_API_KEY",
@@ -38,12 +40,16 @@ export function setupEfforts(adapter: string, model = ""): string[] {
       return ["off", "minimal", "low", "medium", "high", "xhigh"];
     case "grok_local":
       return [...grokLocalReasoningEffortsForModel(model)];
+    case "copilot_local":
+      return [...COPILOT_REASONING_EFFORTS];
     default:
       return [];
   }
 }
 
 export const SETUP_LOGIN_HINTS: Record<string, string> = {
+  copilot_local:
+    "GitHub Copilot CLI uses its own sign-in. Run copilot login on the selected environment's host, or use a GitHub token below, then test the connection here.",
   cursor:
     "Use a Cursor API key, or run agent login on the selected environment's host.",
   gemini_local:

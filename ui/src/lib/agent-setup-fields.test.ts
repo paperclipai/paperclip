@@ -21,4 +21,10 @@ describe("model-specific setup efforts", () => {
     expect(setupEfforts("codex_local", "gpt-6-luna")).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(setupEfforts("codex_local", "gpt-6-sol")).toContain("ultra");
   });
+
+  it("offers every Copilot effort regardless of the selected model", () => {
+    const efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    expect(setupEfforts("copilot_local", "")).toEqual(efforts);
+    expect(setupEfforts("copilot_local", "claude-sonnet-4.5")).toEqual(efforts);
+  });
 });

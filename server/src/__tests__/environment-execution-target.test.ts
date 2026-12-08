@@ -271,10 +271,11 @@ describe("resolveEnvironmentExecutionTarget", () => {
     });
   });
 
-  it("resolves sandbox targets for every remote-managed adapter, including grok_local and kimi_local", async () => {
+  it("resolves sandbox targets for every remote-managed adapter, including grok_local, kimi_local and copilot_local", async () => {
     for (const adapterType of [
       "claude_local",
       "codex_local",
+      "copilot_local",
       "cursor",
       "gemini_local",
       "grok_local",
@@ -372,7 +373,7 @@ describe("resolveEnvironmentExecutionTarget", () => {
     });
   });
 
-  it("resolves SSH execution targets for kimi_local", async () => {
+  it.each(["kimi_local", "copilot_local"])("resolves SSH execution targets for %s", async (adapterType) => {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "ssh",
       config: {
@@ -389,7 +390,7 @@ describe("resolveEnvironmentExecutionTarget", () => {
     const target = await resolveEnvironmentExecutionTarget({
       db: {} as never,
       companyId: "company-1",
-      adapterType: "kimi_local",
+      adapterType,
       environment: {
         id: "env-ssh-1",
         driver: "ssh",

@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { models as claudeFallbackModels } from "@paperclipai/adapter-claude-local";
 import { resetClaudeModelsCacheForTests } from "@paperclipai/adapter-claude-local/server";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
+import { models as copilotFallbackModels } from "@paperclipai/adapter-copilot-local";
+import { resetCopilotModelsCacheForTests } from "@paperclipai/adapter-copilot-local/server";
 import { models as cursorFallbackModels } from "@paperclipai/adapter-cursor-local";
 import { models as opencodeFallbackModels } from "@paperclipai/adapter-opencode-local";
 import { resetOpenCodeModelsCacheForTests } from "@paperclipai/adapter-opencode-local/server";
 import { listAdapterModels, listServerAdapters, refreshAdapterModels, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { canRefreshAdapterModels } from "../adapters/registry.js";
 import { resetCodexModelsCacheForTests } from "../adapters/codex-models.js";
 import { resetCursorModelsCacheForTests, setCursorModelsRunnerForTests } from "../adapters/cursor-models.js";
 
@@ -24,8 +27,10 @@ describe("adapter model listing", () => {
     delete process.env.ANTHROPIC_BEDROCK_BASE_URL;
     delete process.env.CLAUDE_CODE_USE_BEDROCK;
     delete process.env.PAPERCLIP_OPENCODE_COMMAND;
+    delete process.env.PAPERCLIP_COPILOT_COMMAND;
     resetClaudeModelsCacheForTests();
     resetCodexModelsCacheForTests();
+    resetCopilotModelsCacheForTests();
     resetCursorModelsCacheForTests();
     setCursorModelsRunnerForTests(null);
     resetOpenCodeModelsCacheForTests();
@@ -300,6 +305,22 @@ describe("adapter model listing", () => {
 
     const models = await listAdapterModels("cursor");
     expect(models).toEqual(cursorFallbackModels);
+  });
+
+  it("returns the curated Copilot models when the Copilot CLI is unavailable", async () => {
+    process.env.PAPERCLIP_COPILOT_COMMAND = "__paperclip_missing_copilot_command__";
+
+    const models = await listAdapterModels("copilot_local");
+
+    expect(models).toEqual(copilotFallbackModels);
+    expect(models[0]).toEqual({ id: "auto", label: "Auto" });
+  });
+
+  it("refreshes Copilot models through the adapter's own discovery", async () => {
+    process.env.PAPERCLIP_COPILOT_COMMAND = "__paperclip_missing_copilot_command__";
+
+    expect(canRefreshAdapterModels("copilot_local")).toBe(true);
+    expect(await refreshAdapterModels("copilot_local")).toEqual(copilotFallbackModels);
   });
 
   it("returns current provider-qualified OpenCode models when discovery is unavailable", async () => {

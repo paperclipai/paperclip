@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildTranscript, type RunLogChunk } from "./transcript";
+import { copilotLocalUIAdapter } from "./copilot-local";
 import { grokLocalUIAdapter } from "./grok-local";
 import { kimiLocalUIAdapter } from "./kimi-local";
 import type { UIAdapterModule } from "./types";
@@ -225,6 +226,24 @@ describe("buildTranscript", () => {
         isError: false,
         errors: [],
       },
+    ]);
+  });
+
+  it("renders a copilot_local run from its JSONL output", () => {
+    const line = (event: unknown) => ({ ts, stream: "stdout" as const, chunk: `${JSON.stringify(event)}\n` });
+    const entries = buildTranscript(
+      [
+        line({ type: "session.start", data: { sessionId: "sess-1", selectedModel: "auto" } }),
+        line({ type: "assistant.message", data: { content: "Done." } }),
+        line({ type: "result", sessionId: "sess-1", usage: { premiumRequests: 1 } }),
+      ],
+      copilotLocalUIAdapter,
+    );
+
+    expect(entries).toEqual([
+      { kind: "init", ts, model: "auto", sessionId: "sess-1" },
+      { kind: "assistant", ts, text: "Done." },
+      { kind: "system", ts, text: "session: sess-1 · 1 premium request so far" },
     ]);
   });
 });
