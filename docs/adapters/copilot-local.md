@@ -38,6 +38,7 @@ The model picker lists the models your Copilot account can use, read live from t
 - If the CLI cannot be reached when nothing has been cached yet, the picker shows a short built-in list instead and a warning is logged. A catalog that was read successfully keeps being served if a later refresh fails.
 - Discovery opens a Copilot session from a neutral temporary directory. The CLI keeps that empty session (`client_name: github/acp` in its `workspace.yaml`) under `$COPILOT_HOME/session-state`, and the adapter does not delete it. That is why the catalog is cached and only re-read on demand.
 - A model the account cannot use fails the run with `model_not_found`. Pick another model, or `auto`.
+- The list comes from the Copilot account signed in on the Paperclip host, and is the same for every agent, because Paperclip's model-discovery hook takes no agent settings. An agent that signs in with another account (its own `COPILOT_HOME`, or a token in `env`) or runs in a remote environment can see models that its account does not have, or miss models that it does. For those agents, choose **Use manual model** in the picker and type the model id. **Test environment** then checks that model on the agent's own target and reports `copilot_hello_probe_model_unavailable` when it is not available there.
 
 ## Headless Execution
 

@@ -186,7 +186,7 @@ async function probeHello(probe: Probe, config: Record<string, unknown>): Promis
       level: "error",
       message: "The configured model is not available to this Copilot account.",
       ...(detail ? { detail } : {}),
-      hint: 'Choose one of the models in the model picker (they are read from your Copilot account), or use "auto".',
+      hint: 'Choose a model this Copilot account can use, or use "auto". The picker lists the account on the Paperclip host, so enter the model id by hand when this agent uses another account.',
     };
   }
   return {
