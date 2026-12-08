@@ -2260,13 +2260,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "version":1,"supersedeOnUserComment":false}
                         }}),
                     )?;
-                } else if let Some(result) = &terminal_result {
-                    send(json!({
-                        "id": "terminal-result-request", "method": "item/tool/call",
-                        "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
-                            "callId": "terminal-result-call", "tool": "paperclip_finish", "arguments": result }
-                    }))?;
-                } else if tool_burst_count > 0 {
+                } else if tool_burst_count > 0 && turn_start_count == 1 {
                     for index in 0..tool_burst_count {
                         let id = format!("tool-burst-{index}");
                         send(json!({
@@ -2278,6 +2272,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }))?;
                     }
+                    if let Some(result) = &terminal_result {
+                        let id = format!("tool-burst-{tool_burst_count}");
+                        send(json!({
+                            "id": id, "method": "item/tool/call",
+                            "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
+                                "callId": id, "tool": "paperclip_finish", "arguments": result }
+                        }))?;
+                    }
+                } else if let Some(result) =
+                    terminal_result.as_ref().filter(|_| tool_burst_count == 0)
+                {
+                    send(json!({
+                        "id": "terminal-result-request", "method": "item/tool/call",
+                        "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
+                            "callId": "terminal-result-call", "tool": "paperclip_finish", "arguments": result }
+                    }))?;
                 } else if emit_tool_call {
                     send(json!({
                         "id": "tool-request-1",

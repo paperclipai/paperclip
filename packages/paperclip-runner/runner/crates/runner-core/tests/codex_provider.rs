@@ -4460,7 +4460,30 @@ fn interrupted_tool_accepts_one_authoritative_result_across_restart_and_lost_ack
 #[test]
 fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
     let directory = temporary_directory("codex-tool-burst");
-    let config = provider_config(&directory, &["--tool-burst-count", "19"]);
+    let finish_input = directory.join("finish-input.json");
+    fs::write(
+        &finish_input,
+        br#"{"reportedWorkDisposition":"done","summary":"Work completed."}"#,
+    )
+    .unwrap();
+    let config = provider_config(
+        &directory,
+        &[
+            "--tool-burst-count",
+            "18",
+            "--terminal-result-file",
+            finish_input.to_str().unwrap(),
+        ],
+    );
+    let mut authorized = task_context_tool_set();
+    authorized.operations.push(AuthorizedTool {
+        operation_id: "paperclip_finish".to_owned(),
+        version: 1,
+        description: "Report completed work.".to_owned(),
+        input_schema: json!({"type": "object"}),
+        response_schema: json!({"type": "object"}),
+    });
+    authorized.catalog_digest = authorized_tool_catalog_digest(&authorized.operations).unwrap();
     let mut executor =
         CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
     executor
@@ -4468,7 +4491,7 @@ fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
             "prepare",
             1,
             "run.prepare",
-            json!({"provider": config, "authorizedTools": task_context_tool_set()}),
+            json!({"provider": config, "authorizedTools": authorized}),
         ))
         .unwrap();
     executor
@@ -4493,10 +4516,16 @@ fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
             if event.event_type == "semantic_tool.input" {
                 inputs.push(event.payload["semantic_tool"]["callId"].clone());
             } else if event.payload["code"] == "semantic_tool_denied" {
-                rejected.push(event.payload["callId"].clone());
+                rejected.push((
+                    event.payload["callId"].clone(),
+                    event.payload["operationId"].clone(),
+                ));
             }
         }
-        if rejected.contains(&json!("tool-burst-18")) {
+        if rejected
+            .iter()
+            .any(|(call_id, _)| call_id == "tool-burst-18")
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -4507,21 +4536,38 @@ fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
             .map(|i| json!(format!("tool-burst-{i}")))
             .collect::<Vec<_>>()
     );
-    assert_eq!(rejected, vec![json!("tool-burst-18")]);
+    assert_eq!(
+        rejected,
+        vec![(json!("tool-burst-18"), json!("paperclip_finish"))]
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join("codex-provider-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["activeTerminalToolRejected"], true,
+        "an explicit finish rejection must still prevent a success fallback"
+    );
+    assert_eq!(
+        saved["activeTerminalToolRejectionRetryable"], true,
+        "a retryable reservation rejection must not suppress turn recovery"
+    );
 
+    let result_command = |sequence, settled| {
+        command(
+            &format!("result-{settled}"),
+            sequence,
+            "semantic_tool.result",
+            json!({
+                "callId": format!("tool-burst-{settled}"),
+                "operationId": "get_task_context",
+                "result": {"ok": true, "task": {"id": "task-1"}},
+                "isError": false,
+            }),
+        )
+    };
     for (sequence, settled, waiting) in [(4, 0, 10), (5, 1, 11), (6, 10, 12)] {
         let result = executor
-            .execute(&command(
-                &format!("result-{settled}"),
-                sequence,
-                "semantic_tool.result",
-                json!({
-                    "callId": format!("tool-burst-{settled}"),
-                    "operationId": "get_task_context",
-                    "result": {"ok": true, "task": {"id": "task-1"}},
-                    "isError": false,
-                }),
-            ))
+            .execute(&result_command(sequence, settled))
             .unwrap();
         assert_eq!(result.result["status"], "delivered");
         let next = wait_for_executor_event(&mut executor, "semantic_tool.input");
@@ -4530,8 +4576,10 @@ fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
             format!("tool-burst-{waiting}")
         );
     }
+    // Interrupt with a wake armed but before it can dispatch another request.
+    executor.execute(&result_command(7, 2)).unwrap();
     let stopped = executor
-        .execute(&command("interrupt", 7, "turn.interrupt", json!({})))
+        .execute(&command("interrupt", 8, "turn.interrupt", json!({})))
         .unwrap();
     assert_eq!(stopped.result["status"], "interrupt_requested");
 
@@ -4548,6 +4596,41 @@ fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
     }
     for receipt in [delivered, overflow, cancelled] {
         assert_eq!(call_count(&directory, receipt), 1, "{receipt}");
+    }
+    wait_for_executor_event(&mut executor, "turn.interrupted");
+    // The admitted calls still require their authoritative receipts. The
+    // deferred calls were never admitted and have nothing to settle.
+    for (sequence, settled) in (9..18).zip((3..10).chain([11, 12])) {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "settled_after_turn");
+    }
+    executor
+        .execute(&command(
+            "next-turn",
+            18,
+            "turn.start",
+            json!({"text": "Start a new turn."}),
+        ))
+        .unwrap();
+    let deadline = event_deadline();
+    loop {
+        let events = poll_and_ack(&mut executor).unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event.event_type != "semantic_tool.input"));
+        if events
+            .iter()
+            .any(|event| event.event_type == "turn.completed")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "next turn did not complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     executor.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();
@@ -4880,7 +4963,7 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
 
 #[test]
 fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_recovery() {
-    for rejected in [false, true] {
+    for (rejected, retryable) in [(false, false), (true, false), (true, true)] {
         let directory = temporary_directory("restart-lost-turn");
         let config = provider_config(
             &directory,
@@ -4919,6 +5002,9 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
             let state_path = directory.join("codex-provider-state.json");
             let mut saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
             saved["activeTerminalToolRejected"] = json!(true);
+            if retryable {
+                saved["activeTerminalToolRejectionRetryable"] = json!(true);
+            }
             fs::write(state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         }
         fs::write(
@@ -4945,7 +5031,7 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
         assert!(!events
             .iter()
             .any(|event| event.event_type == "run.result.proposed"));
-        if rejected {
+        if rejected && !retryable {
             let failure = events
                 .iter()
                 .position(|event| event.event_type == "session.failed")

@@ -64,4 +64,6 @@ for a result to settle before the bridge rechecks admission. Calls beyond that
 queue get a retryable rejection. The Runner records a durable semantic input
 only after admission. Interruption, turn completion, or provider loss clears
 waiting requests with their provider connection. Hard receipt limits still stop
-the turn.
+the turn. A retryable rejection of a completion tool preserves recovery after
+a lost turn. If Codex reports that the turn completed, Runner still requires
+an accepted completion report to override the rejection.

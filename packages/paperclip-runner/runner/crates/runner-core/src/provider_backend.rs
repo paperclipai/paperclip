@@ -623,7 +623,7 @@ fn admit_terminal_tool_authority(
     result_is_error: bool,
 ) -> Result<(), DurableRunnerError> {
     if result_is_error {
-        state.record_terminal_tool_rejection(operation_id);
+        state.record_terminal_tool_rejection(operation_id, false);
         return Ok(());
     }
     if !matches!(operation_id, "paperclip_finish" | "paperclip_block") {
@@ -680,7 +680,7 @@ fn admit_terminal_tool_authority(
             // second, conflicting result when the provider turn terminates.
             state.active_provider_result_fingerprint = Some(fingerprint);
             state.active_provider_result_disposition = Some(disposition);
-            state.active_terminal_tool_rejected = false;
+            state.clear_terminal_tool_rejection();
             Ok(())
         }
         (Some(existing_fingerprint), Some(existing_disposition))
@@ -844,7 +844,7 @@ fn normalize_provider_notification(
         (None, None) => {
             state.active_provider_result_fingerprint = Some(fingerprint);
             state.active_provider_result_disposition = Some(disposition);
-            state.active_terminal_tool_rejected = false;
+            state.clear_terminal_tool_rejection();
             Ok(vec![NormalizedProviderEvent {
                 event_type: "run.result.proposed".to_owned(),
                 priority: EventPriority::P0,
@@ -1354,6 +1354,8 @@ struct CodexProviderState {
     awaiting_run_attach: bool,
     #[serde(default)]
     active_terminal_tool_rejected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    active_terminal_tool_rejection_retryable: bool,
     last_agent_message: Option<String>,
     #[serde(default)]
     goal_capability: Option<SessionGoalCapability>,
@@ -1446,6 +1448,7 @@ impl CodexProviderState {
             active_provider_result_fingerprint: None,
             active_provider_result_disposition: None,
             active_terminal_tool_rejected: false,
+            active_terminal_tool_rejection_retryable: false,
             last_agent_message: None,
             goal_capability: None,
             goal: None,
@@ -1897,7 +1900,7 @@ impl CodexProviderState {
     ) -> Result<ToolCallAdmission, ProviderBridgeError> {
         let replay = self.tool_bridge.replay_result(call_id, operation_id, input);
         let replay = replay.map_err(|error| {
-            self.record_terminal_tool_rejection(operation_id);
+            self.record_terminal_tool_rejection(operation_id, false);
             error
         })?;
         if let Some(result) = replay {
@@ -1917,7 +1920,7 @@ impl CodexProviderState {
                 .begin_call(call_id.to_owned(), operation_id.to_owned(), input.clone());
         let call = call.map_err(|error| {
             if !error.is_retryable() {
-                self.record_terminal_tool_rejection(operation_id);
+                self.record_terminal_tool_rejection(operation_id, false);
             }
             error
         })?;
@@ -1932,7 +1935,7 @@ impl CodexProviderState {
         }
     }
 
-    fn record_terminal_tool_rejection(&mut self, operation_id: &str) {
+    fn record_terminal_tool_rejection(&mut self, operation_id: &str, retryable: bool) {
         if matches!(operation_id, "paperclip_finish" | "paperclip_block")
             && self.active_provider_result_fingerprint.is_none()
             && self
@@ -1940,15 +1943,26 @@ impl CodexProviderState {
                 .authorized_tools()
                 .any(|tool| tool.operation_id == operation_id)
         {
+            // Preserve an earlier permanent rejection until the tool succeeds
+            // or the turn changes. A delivered retryable rejection still
+            // prevents a successful fallback on an observed terminal.
+            self.active_terminal_tool_rejection_retryable = retryable
+                && (!self.active_terminal_tool_rejected
+                    || self.active_terminal_tool_rejection_retryable);
             self.active_terminal_tool_rejected = true;
         }
+    }
+
+    fn clear_terminal_tool_rejection(&mut self) {
+        self.active_terminal_tool_rejected = false;
+        self.active_terminal_tool_rejection_retryable = false;
     }
 
     fn reconcile_active_provider_turn(&mut self, active_provider_turn_id: Option<String>) {
         if active_provider_turn_id.is_some()
             && self.active_provider_turn_id != active_provider_turn_id
         {
-            self.active_terminal_tool_rejected = false;
+            self.clear_terminal_tool_rejection();
         }
         self.active_provider_turn_id = active_provider_turn_id;
         if self.active_provider_turn_id.is_some() {
@@ -2788,7 +2802,7 @@ impl CodexCommandExecutor {
                 state.receipt_limit_interrupt_deadline_unix_ms = None;
                 state.active_provider_result_fingerprint = None;
                 state.active_provider_result_disposition = None;
-                state.active_terminal_tool_rejected = false;
+                state.clear_terminal_tool_rejection();
                 state.last_agent_message = None;
                 state.lifecycle = "closed".to_owned();
                 let _ = state.push_terminal_event(NormalizedProviderEvent {
@@ -2843,7 +2857,7 @@ impl CodexCommandExecutor {
                 state.receipt_limit_interrupt_deadline_unix_ms = None;
                 state.active_provider_result_fingerprint = None;
                 state.active_provider_result_disposition = None;
-                state.active_terminal_tool_rejected = false;
+                state.clear_terminal_tool_rejection();
                 state.last_agent_message = None;
                 state.lifecycle = "closed".to_owned();
                 // Closing the provider is the safety boundary. Preserve that
@@ -3070,7 +3084,10 @@ impl CodexCommandExecutor {
                                 }) } else { Value::Null },
                             }),
                         };
-                        if restart_continuable && !state.active_terminal_tool_rejected {
+                        if restart_continuable
+                            && (!state.active_terminal_tool_rejected
+                                || state.active_terminal_tool_rejection_retryable)
+                        {
                             // No provider result was observed. Preserve the lost
                             // turn as a fact, but leave the run open for the
                             // controller's bounded same-conversation recovery.
@@ -3668,7 +3685,7 @@ impl CodexCommandExecutor {
         next_state.receipt_limit_interrupt_deadline_unix_ms = None;
         next_state.active_provider_result_fingerprint = None;
         next_state.active_provider_result_disposition = None;
-        next_state.active_terminal_tool_rejected = false;
+        next_state.clear_terminal_tool_rejection();
         next_state.last_agent_message = None;
         let mut attachment_accounting = Vec::new();
         let retention = if let Some(provider) = self.provider.as_mut() {
@@ -3925,7 +3942,7 @@ impl CodexCommandExecutor {
         state.receipt_limit_interrupt_deadline_unix_ms = None;
         state.active_provider_result_fingerprint = None;
         state.active_provider_result_disposition = None;
-        state.active_terminal_tool_rejected = false;
+        state.clear_terminal_tool_rejection();
         state.last_agent_message = None;
         state.lifecycle = "closed".to_owned();
         let provider_label = state.config.provider.clone();
@@ -4258,7 +4275,7 @@ impl CodexCommandExecutor {
                 state.completed_provider_turn_id = None;
                 state.active_provider_result_fingerprint = None;
                 state.active_provider_result_disposition = None;
-                state.active_terminal_tool_rejected = false;
+                state.clear_terminal_tool_rejection();
                 state.last_agent_message = None;
             }
             self.save_state()?;
@@ -4298,7 +4315,7 @@ impl CodexCommandExecutor {
         state.receipt_limit_interrupt_deadline_unix_ms = None;
         state.active_provider_result_fingerprint = None;
         state.active_provider_result_disposition = None;
-        state.active_terminal_tool_rejected = false;
+        state.clear_terminal_tool_rejection();
         state.last_agent_message = None;
         state.lifecycle = "turn_active".to_owned();
         let provider_label = state.config.provider.clone();
@@ -4420,7 +4437,7 @@ impl CodexCommandExecutor {
         state.receipt_limit_interrupt_deadline_unix_ms = None;
         state.active_provider_result_fingerprint = None;
         state.active_provider_result_disposition = None;
-        state.active_terminal_tool_rejected = false;
+        state.clear_terminal_tool_rejection();
         state.last_agent_message = None;
         // Do not let the runner.drain command that follows turn.stop restore a
         // fresh provider process. `prepared` retains the durable thread while
@@ -4712,7 +4729,7 @@ impl CodexCommandExecutor {
             .state
             .as_mut()
             .expect("Codex state remains available for a rejected tool call");
-        state.record_terminal_tool_rejection(&operation_id);
+        state.record_terminal_tool_rejection(&operation_id, error.is_retryable());
         let mut payload = json!({
             "provider": state.config.provider,
             "code": "semantic_tool_denied",
@@ -5309,7 +5326,7 @@ impl CodexCommandExecutor {
         state.receipt_limit_interrupt_deadline_unix_ms = None;
         state.active_provider_result_fingerprint = None;
         state.active_provider_result_disposition = None;
-        state.active_terminal_tool_rejected = false;
+        state.clear_terminal_tool_rejection();
         state.lifecycle = "closed".to_owned();
         let thread_id = state.thread_id.clone();
         let provider_name = state.config.provider.clone();
@@ -8067,18 +8084,21 @@ done
 
     #[test]
     fn rejected_finish_allows_a_later_accepted_finish_in_the_same_turn() {
-        let mut state = declared_finish_state();
-        let input = valid_opencode_result();
-        admit_terminal_tool_authority(&mut state, "paperclip_finish", &input, true).unwrap();
-        admit_terminal_tool_authority(&mut state, "paperclip_finish", &input, false).unwrap();
+        for retryable in [false, true] {
+            let mut state = declared_finish_state();
+            let input = valid_opencode_result();
+            state.record_terminal_tool_rejection("paperclip_finish", retryable);
+            assert_rejected_finish_terminal(&state);
+            admit_terminal_tool_authority(&mut state, "paperclip_finish", &input, false).unwrap();
 
-        let events = terminal_events(&state, "turn.completed", None);
+            let events = terminal_events(&state, "turn.completed", None);
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "run.terminal");
-        assert_eq!(events[0].payload["reportedWorkDisposition"], "done");
-        assert_eq!(events[0].payload["runTerminalState"], "succeeded");
-        assert!(state.validate().is_ok());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, "run.terminal");
+            assert_eq!(events[0].payload["reportedWorkDisposition"], "done");
+            assert_eq!(events[0].payload["runTerminalState"], "succeeded");
+            assert!(state.validate().is_ok());
+        }
     }
 
     #[test]
@@ -8473,6 +8493,7 @@ done
             active_provider_result_fingerprint: None,
             active_provider_result_disposition: None,
             active_terminal_tool_rejected: false,
+            active_terminal_tool_rejection_retryable: false,
             last_agent_message: None,
             goal_capability: None,
             goal: None,
