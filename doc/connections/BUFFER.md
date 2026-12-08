@@ -19,8 +19,8 @@ Paperclip connects to Buffer's hosted MCP server at `https://mcp.buffer.com/mcp`
   customer-registered Buffer App Client under **Advanced**.
 - `mcp-api-key`: a personal Buffer API key created in **Settings → API**
   (`https://publish.buffer.com/settings/api`), sent in the
-  `Authorization: Bearer <key>` header. Works on plain HTTP local instances and
-  includes post metrics access.
+  `Authorization: Bearer <key>` header. Works without OAuth app registration
+  and includes post metrics access.
 
 This curated connection is the preferred route for Buffer. Composio requires a
 custom Buffer OAuth app and cannot issue a hosted sign-in link; connection
@@ -115,7 +115,7 @@ analytics should use `mcp-api-key`.
 Nothing needs to be registered in Buffer for automatic OAuth: Paperclip
 registers its own public client the first time someone connects over HTTPS.
 
-### Option 1: Sign in with Buffer (OAuth, recommended on HTTPS instances)
+### Option 1: Sign in with Buffer (OAuth, recommended)
 
 1. In Paperclip, open **Apps → Browse → Buffer** and select **Sign in with Buffer**.
 2. Sign in to Buffer and approve the requested scopes.
@@ -127,7 +127,7 @@ registers its own public client the first time someone connects over HTTPS.
    when you connect; the editor is kept on the settings page rather than the
    initial connect screen).
 
-### Option 2: Use a Buffer API key (recommended for local HTTP or guaranteed metrics)
+### Option 2: Use a Buffer API key (alternative for unattended access or guaranteed metrics)
 
 1. In Buffer, open **Settings → API** (`https://publish.buffer.com/settings/api`)
    and create a personal API key.

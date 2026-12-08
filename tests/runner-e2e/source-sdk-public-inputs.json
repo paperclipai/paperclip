@@ -97,7 +97,7 @@
     "packages/shared/src/app-definitions/braintrust.json": "c7b52e8588bed8692e7e8fc02394f5f31a5ec027",
     "packages/shared/src/app-definitions/brex.json": "08fce55d3993b5368e90289432b209517c0675cc",
     "packages/shared/src/app-definitions/browser-use-cloud.json": "28ae41d20c1ed6750d8767679e6167ceed56ed5e",
-    "packages/shared/src/app-definitions/buffer.json": "78cd3b81052c669039d8d9c3c8e7bd7aea2f4a04",
+    "packages/shared/src/app-definitions/buffer.json": "45c7eaa8e3dbca72633812926fdae0ae23f25485",
     "packages/shared/src/app-definitions/calendly.json": "cdedf7bed6940ec375042b6e1982b7af6e2d7284",
     "packages/shared/src/app-definitions/candid.json": "7d9668da949918163ef3d4b4be85bf7b559613d5",
     "packages/shared/src/app-definitions/chat-completions-api.json": "021e0df41be5bdc3801f33586adf91c22bb080ae",
