@@ -200,7 +200,6 @@ describeEmbeddedPostgres("dashboard service", () => {
     await db.insert(issues).values({ id: taskId, companyId, title: "Bound active task" });
     await db.insert(heartbeatRuns).values([
       {
-        // Bound to the task only through the issue_id column; no context snapshot ids.
         id: activeRunId, companyId, agentId, status: "running", scopeKind: "issue", issueId: taskId,
         createdAt: new Date("2026-04-10T09:40:00.000Z"),
       },
@@ -210,8 +209,6 @@ describeEmbeddedPostgres("dashboard service", () => {
       },
     ]);
 
-    // The active run must share the task's card key so the sibling does not
-    // claim a second slot for the same task.
     expect(await selectDashboardRunIds(db, companyId, 3)).toEqual([activeRunId]);
   });
 
