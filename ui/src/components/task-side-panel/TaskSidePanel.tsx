@@ -3,7 +3,7 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
-import { useQueryView } from "@/components/QueryView";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
@@ -267,6 +267,7 @@ export function TaskSidePanel(props: TaskSidePanelProps) {
 }
 
 const PLUGIN_RETRY_PREFIX = "plugin-availability-retry:";
+const PLUGIN_AVAILABILITY_ACTION = "load this view";
 
 function TaskSidePanelForScope({
   pluginPanels: agentPanels = EMPTY_PLUGIN_PANELS,
@@ -342,11 +343,15 @@ function TaskSidePanelForScope({
       pending: results.some(result => result.isPending),
     }),
   });
+  const manualPanels = useMemo<TaskPluginPanel[]>(() => manualSlots.map(slot =>
+    ({ slot, entityId: issue.id, entityType: "issue" as const, autoOpen: false })), [issue.id, manualSlots]);
   const pluginPanels = useMemo<TaskPluginPanel[]>(() => [
     ...agentPanels,
-    ...manualSlots.flatMap((slot, index) => availability.available[index]
-      ? [{ slot, entityId: issue.id, entityType: "issue" as const, autoOpen: false }] : []),
-  ], [agentPanels, availability.available, issue.id, manualSlots]);
+    ...manualPanels.filter((_, index) => availability.available[index]),
+  ], [agentPanels, availability.available, manualPanels]);
+  // Tabs whose first availability check failed stay open with a retry.
+  const failedPanelIndex = useMemo(() => new Map(manualPanels.flatMap((panel, index) =>
+    availability.failed[index] ? [[taskPluginPanelId(panel), index] as const] : [])), [availability.failed, manualPanels]);
   const waitForPluginPanels = pluginPanelsLoading || taskSlotsLoading || availability.pending;
 
   const viewer = useTaskSidePanelFileRouting();
@@ -424,7 +429,7 @@ function TaskSidePanelForScope({
   const dismissedPluginPanels = dismissedPluginPanelKeys ?? localDismissedPluginPanels.current;
   const pluginPanelKey = useCallback((panel: TaskPluginPanel) => taskPluginPanelActivationKey(panel, accountScope, issue), [accountScope, issue.companyId, issue.id]);
   useEffect(() => {
-    const ids = new Set(pluginPanels.map(taskPluginPanelId));
+    const ids = new Set([...pluginPanels.map(taskPluginPanelId), ...failedPanelIndex.keys()]);
     for (const tab of controller.tabs) {
       if (!waitForPluginPanels && tab.payload.kind === "plugin-panel" && !ids.has(tab.id)) controller.closeTab(tab.id);
     }
@@ -438,7 +443,7 @@ function TaskSidePanelForScope({
       if (firstArrival) setLauncherOpen(false);
       controller.openTab(taskPanelPluginTab(panel), firstArrival);
     }
-  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, waitForPluginPanels, controller.tabs, controller.closeTab, controller.openTab]);
+  }, [dismissedPluginPanels, openedPluginPanels, pluginPanelKey, pluginPanels, failedPanelIndex, waitForPluginPanels, controller.tabs, controller.closeTab, controller.openTab]);
   const browsersQuery = useTaskBrowsers(issue.id, issue.companyId);
   const newestLiveBrowser = browsersQuery.data?.findLast((browser) => browser.status === "running" || browser.status === "idle");
   useEffect(() => {
@@ -721,7 +726,7 @@ function TaskSidePanelForScope({
       const error = availability.failed[index];
       if (!error) continue;
       primary.push({ id: `${PLUGIN_RETRY_PREFIX}${slot.pluginId}:${slot.id}`, label: slot.taskSidePanel?.launcherLabel ?? slot.displayName,
-        description: `${describeError(error).title} · Select to retry`, searchText: "retry", icon: <AlertCircle /> });
+        description: `${describeError(error, { action: PLUGIN_AVAILABILITY_ACTION }).title} · Select to retry`, searchText: "retry", icon: <AlertCircle /> });
     }
     if (fileTabsEnabled) {
       primary.push({ id: "files", label: "Files", icon: <FolderOpen />, shortcut: "G F", alreadyOpen: controller.tabs.some((tab) => tab.id === "files") });
@@ -874,8 +879,16 @@ function TaskSidePanelForScope({
     content = null; // Mounted below independently of the selected tab.
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
+    const failedIndex = failedPanelIndex.get(activeTab.id);
     content = panel ? (
       <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: panel.entityType ?? "agent" }} />
+    ) : failedIndex !== undefined ? (
+      <QueryErrorState
+        className="m-3"
+        error={availability.failed[failedIndex]}
+        action={PLUGIN_AVAILABILITY_ACTION}
+        onRetry={() => void availability.refetch[failedIndex]?.()}
+      />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {
     content = (

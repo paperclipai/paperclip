@@ -202,3 +202,26 @@ it("shows a failed first availability check as a retryable launcher entry", asyn
   await act(async () => option("Open issue view")!.click());
   expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue");
 });
+
+it("keeps a restored issue view tab when its first availability check fails and mounts it after a retry", async () => {
+  const taskSlot = {
+    ...live.slot, entityTypes: ["issue"],
+    taskSidePanel: { availabilityPath: "/issues/:entityId/view" },
+  } satisfies ResolvedPluginSlot;
+  slots = [taskSlot];
+  const issueView: TaskPluginPanel = { slot: taskSlot, entityId: issue.id, entityType: "issue", autoOpen: false };
+  seed([issueView], taskPluginPanelId(issueView));
+  let answer: () => Promise<unknown> = async () => { throw new Error("offline"); };
+  vi.mocked(api.get).mockImplementation(async path => String(path).endsWith("/issues/task/view") ? answer() : []);
+  const retry = () => [...container.querySelectorAll<HTMLButtonElement>('[role="alert"] button')].find(el => el.textContent?.includes("Retry"));
+  await render([]);
+  await vi.waitFor(() => expect(retry()).toBeDefined());
+  expect(button("Close Live view")).toBeDefined();
+  expect(container.querySelector("[data-testid=plugin-view]")).toBeNull();
+
+  answer = async () => ({ available: true });
+  await act(async () => retry()!.click());
+  await vi.waitFor(() => expect(container.querySelector("[data-testid=plugin-view]")?.getAttribute("data-entity")).toBe("issue"));
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
