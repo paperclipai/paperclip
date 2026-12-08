@@ -56,6 +56,7 @@ The Docker image pre-installs these agent CLIs so their `*_local` adapters can r
 - `codex` (OpenAI Codex CLI) — `codex_local`
 - `opencode` (OpenCode multi-provider CLI) — `opencode_local`
 - `gemini` (Google Gemini CLI) — `gemini_local` (experimental)
+- `copilot` (GitHub Copilot CLI) — `copilot_local`
 
 Pass API keys to enable local adapter runs inside the container:
 
@@ -67,11 +68,12 @@ docker run --name paperclip \
   -e OPENAI_API_KEY=sk-... \
   -e ANTHROPIC_API_KEY=sk-... \
   -e GEMINI_API_KEY=... \
+  -e COPILOT_GITHUB_TOKEN=... \
   -v "$(pwd)/data/docker-paperclip:/paperclip" \
   paperclip-local
 ```
 
-Each adapter reads its provider's standard credentials — for example `ANTHROPIC_API_KEY` (Claude), `OPENAI_API_KEY` (Codex), and `GEMINI_API_KEY` or `GOOGLE_API_KEY` (Gemini). OpenCode is multi-provider and uses whichever provider key you supply.
+Each adapter reads its provider's standard credentials — for example `ANTHROPIC_API_KEY` (Claude), `OPENAI_API_KEY` (Codex), `GEMINI_API_KEY` or `GOOGLE_API_KEY` (Gemini), and `COPILOT_GITHUB_TOKEN` (GitHub Copilot). OpenCode is multi-provider and uses whichever provider key you supply.
 
 > **Gemini key restrictions:** Google requires Gemini API keys to be *restricted* to the Gemini API (scoped in the Google Cloud console); unrestricted keys are blocked and `gemini_local` runs will fail with an auth error. Create a restricted key, or authenticate with `gemini auth login` (OAuth) and persist `~/.gemini` via the data volume so the credential survives container restarts.
 
