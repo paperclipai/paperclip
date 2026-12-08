@@ -163,6 +163,35 @@ describe("ACPX recovery identity", () => {
     expect(first.runtimeRoot).toBe(isolated.runtimeRoot);
   });
 
+  it("recovers both historical spellings of the default XDG cache and fences other homes", async () => {
+    const { input, binding } = await recoveryFixture();
+    // Freeze the old release and its profile digest as written by the pre-normalization runner.
+    const profile = { ...input.profile, agentProfileVersion: 1,
+      agentServerVersion: "0.73.0", agentRuntimeVersion: "0.3.328",
+      commandDigest: "sha256:9d73d1f0f121fb96cc8badb28c22d5bff02d8582eb2e40360a81c189e1b9422a" };
+    const home = { HOME: "/home/worker", CLAUDE_CONFIG_DIR: "/task/home/.claude" };
+    const explicit = { ...home, XDG_CACHE_HOME: "/home/worker/.cache" };
+    const legacyDigest = "sha256:7497054b56a2296d343c868fac8cdfef30c5a05e85180d21fea19884ae88a238";
+    const legacyKey = digest(JSON.stringify({
+      normalizedSessionId: input.normalizedSessionId, permissionMode: input.permissionMode,
+      profileDigest: legacyDigest, requestedModel: input.requestedModel,
+      workspaceDigest: binding.workspaceDigest, workspacePath: binding.workspacePath,
+    })).replace("sha256:", "paperclip-");
+    const bind = (homeBinding: Record<string, string>, expectedRecordId?: string) =>
+      createAcpxRecoveryBinding({ ...input, profile, homeBinding, expectedRecordId });
+    const canonical = await bind(home);
+    expect(canonical.profileDigest).toBe("sha256:6443287fcc4cdfb97e9dc47d51c781dc8c5881daf2c7622a375fc20af36ebeeb");
+    expect(await bind(explicit)).toEqual(canonical);
+    expect(await bind(explicit, canonical.profileSessionKey)).toEqual(canonical);
+    for (const environment of [home, explicit]) {
+      expect(await bind(environment, legacyKey)).toMatchObject({ profileDigest: legacyDigest, profileSessionKey: legacyKey });
+    }
+    for (const different of [{ ...home, XDG_CACHE_HOME: "/custom/cache" }, { ...home, CLAUDE_CONFIG_DIR: "/other/account" }]) {
+      expect((await bind(different, legacyKey)).profileSessionKey).not.toBe(legacyKey);
+      expect((await bind(different, canonical.profileSessionKey)).profileSessionKey).not.toBe(canonical.profileSessionKey);
+    }
+  });
+
   it("derives one stable, filesystem-safe runtime directory name", () => {
     expect(acpxRuntimeSessionDirectoryName("session/1")).toMatch(
       /^session_1-[0-9a-f]{16}$/,
