@@ -184,6 +184,8 @@ import {
   resolveRouteOnboardingOptions,
 } from "../lib/onboarding-route";
 import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useCloudHarnessPolicy } from "../hooks/useCloudHarnessPolicy";
+import { isNewAgentAdapterAllowed } from "../lib/new-agent-adapters";
 import { PillGuy } from "./onboarding/PillGuy";
 import { SleepingZs } from "./onboarding/SleepingZs";
 import {
@@ -499,6 +501,7 @@ function OnboardingWizardInner({
   // Managed stacks create organizations on Cloud, so the route below never
   // resolves into the create wizard there — see resolveRouteOnboardingOptions.
   const cloudInstance = useCloudInstance();
+  const harnessPolicy = useCloudHarnessPolicy();
   const mobileOnboardingViewport = useMobileOnboardingViewport();
 
   // Support opening the wizard from a route (e.g. /onboarding or an existing
@@ -1507,13 +1510,21 @@ function OnboardingWizardInner({
         !disabledTypes.has(a.type) &&
         isVisualAdapterChoice(a.type)
       )
+      // The same creation policy the Add agent picker uses. Recommended
+      // harnesses are what the step has always offered; the advanced ones must
+      // not appear where the deployment policy would refuse the hire.
+      .filter((a) => a.recommended || isNewAgentAdapterAllowed(a.type, {
+        cloud: Boolean(cloudInstance),
+        harnessPolicy,
+        nativeRunnerEnabled: false,
+      }))
       .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }));
 
     return {
       recommendedAdapters: all.filter((a) => a.recommended),
       advancedAdapters: all.filter((a) => !a.recommended),
     };
-  }, [disabledTypes]);
+  }, [disabledTypes, cloudInstance, harnessPolicy]);
   const availableAdapters = useMemo(
     () => [...recommendedAdapters, ...advancedAdapters],
     [recommendedAdapters, advancedAdapters],
