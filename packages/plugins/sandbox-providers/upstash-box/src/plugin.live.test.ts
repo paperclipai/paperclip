@@ -390,6 +390,25 @@ describe.skipIf(!live)("Upstash Box sandbox provider (live)", () => {
     }
   }, 120_000);
 
+  it("stops a running short command right away when a stop cancels active work", async () => {
+    const lease = await acquire(ephemeral);
+    try {
+      // Short enough for the plain exec path. The box's /bin/sh is dash, so this
+      // checks that the cancel signal really reaches the process.
+      const started = Date.now();
+      const running = run(lease, "sleep 45", { timeoutMs: 60_000 });
+      running.catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      const stopped = await timed("stop with a running quick command", () =>
+        hooks.onEnvironmentStopLease!({ ...ephemeral, providerLeaseId: lease.providerLeaseId!, cancelActiveWork: true } as never));
+      expect(stopped).toMatchObject({ state: "stopped" });
+      await running.then(() => undefined, () => undefined);
+      expect(Date.now() - started).toBeLessThan(25_000);
+    } finally {
+      await cleanup(lease.providerLeaseId);
+    }
+  }, 120_000);
+
   it("deletes on release without reuse, reports a destroyed box as expired, and leaves no boxes", async () => {
     const lease = await acquire(ephemeral);
     const id = lease.providerLeaseId!;

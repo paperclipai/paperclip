@@ -64,6 +64,8 @@ const sdk = vi.hoisted(() => {
     quickCommands: string[];
     /** Answers a quick command; defaults to exit 0 with no output. */
     quickPlan?: (command: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+    /** Signal attempts that find no PID file yet (the command has not started). */
+    pidFileMissing: number;
   }
 
   const registry = new Map<string, FakeBox>();
@@ -80,6 +82,7 @@ const sdk = vi.hoisted(() => {
       membersExit: 0,
       nextSession: { code: 0 },
       quickCommands: [],
+      pidFileMissing: 0,
       getStatus: vi.fn(),
       pause: vi.fn(),
       getPublicURL: vi.fn(async (port: number) => ({ url: `https://${id}-${port}.preview.box.upstash.com`, port, token: `tok-${++tokens.count}` })),
@@ -103,6 +106,10 @@ const sdk = vi.hoisted(() => {
         if (box.status === "paused") box.status = "idle";
         box.quickCommands.push(command);
         return box.quickPlan ? await box.quickPlan(command) : { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (command.startsWith("pid=$(cat ") && box.pidFileMissing > 0) {
+        box.pidFileMissing--;
+        return { exitCode: 3, stdout: "", stderr: "" };
       }
       if (/^cat '\/tmp\/paperclip-exec\/[0-9a-f-]+\.pid'/.test(command)) return { exitCode: 0, stdout: "4242\n", stderr: "" };
       if (box.status === "paused") box.status = "idle"; // a command resumes a paused box
@@ -2204,11 +2211,29 @@ describe("runner ingress", () => {
       const running = execute(lease, { timeoutMs: 30_000 });
       await new Promise((resolve) => setTimeout(resolve, 10));
       const release = hooks.onEnvironmentReleaseLease!({ ...base, config, providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata, cancelActiveWork: true });
-      await vi.waitFor(() => expect(box.commands.some((command) => command.includes("kill -TERM"))).toBe(true));
+      await vi.waitFor(() => expect(box.commands.some((command) => command.includes('kill -s TERM -- -"$pid" "$pid"'))).toBe(true));
       finish();
       await expect(running).rejects.toThrow("was released while the command was running");
       await release;
       expect(box.status).toBe("deleted");
+    });
+
+    it("keeps signalling a cancelled command until the box has started it", async () => {
+      const lease = await acquire();
+      const box = boxOf(lease);
+      let finish!: () => void;
+      box.quickPlan = () => new Promise((resolve) => { finish = () => resolve({ exitCode: 143, stdout: "", stderr: "" }); });
+      box.members = [0];
+      box.pidFileMissing = 2;
+      const running = execute(lease, { timeoutMs: 30_000 });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const release = hooks.onEnvironmentReleaseLease!({ ...base, config, providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata, cancelActiveWork: true });
+      const signals = () => box.commands.filter((command) => command.includes('kill -s TERM -- -"$pid" "$pid"')).length;
+      await vi.waitFor(() => expect(signals()).toBe(3), { timeout: 3_000 });
+      finish();
+      await expect(running).rejects.toThrow("was released while the command was running");
+      await release;
+      expect(signals()).toBe(3);
     });
 
     it("ends the command's processes when the connection is lost, and passes an HTTP refusal through", async () => {
@@ -2219,7 +2244,7 @@ describe("runner ingress", () => {
       const lost = await execute(lease, { timeoutMs: 30_000 });
       expect(lost).toMatchObject({ exitCode: null, timedOut: false });
       expect(lost.stderr).toContain("connection to the command was lost");
-      expect(box.commands.some((command) => command.includes("kill -TERM"))).toBe(true);
+      expect(box.commands.some((command) => command.includes('kill -s TERM -- -"$pid" "$pid"'))).toBe(true);
 
       box.quickPlan = async () => { throw new sdk.BoxError("Box not found", 404); };
       await expect(execute(lease, { timeoutMs: 30_000 })).rejects.toThrow("Box not found");

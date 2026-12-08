@@ -138,6 +138,8 @@ export const QUICK_PID_DIR = "/tmp/paperclip-exec";
 /** stdin that rides in the command line (base64), within the box's 128 KiB argument limit. */
 export const QUICK_MAX_STDIN_BYTES = 64 * 1024;
 export const QUICK_MAX_LINE = 120_000;
+const QUICK_CANCEL_ATTEMPTS = 40;
+const QUICK_CANCEL_RETRY_MS = 500;
 
 /** Tests of the session path turn the quick path off. */
 export const quickExec = { enabled: true };
@@ -207,10 +209,12 @@ async function executeQuick(
 ): Promise<PluginEnvironmentExecuteResult> {
   const startedAt = Date.now();
   let terminatedAt: number | null = null;
+  // `kill -s` with `--` works in dash, the box's /bin/sh; `kill -TERM --` does not.
+  // Resolves false when the command has not written its PID file yet.
   const signalTree = (signal: "TERM" | "KILL") =>
     getControlBox(config, box.id)
-      .then((control) => controlCommand(control, `pid=$(cat ${shellQuote(pidFile)} 2>/dev/null) && kill -${signal} -- -"$pid" "$pid" 2>/dev/null; true`))
-      .catch(() => undefined);
+      .then((control) => controlCommand(control, `pid=$(cat ${shellQuote(pidFile)} 2>/dev/null) || exit 3; kill -s ${signal} -- -"$pid" "$pid" 2>/dev/null; true`))
+      .then((run) => run.exitCode !== 3, () => false);
   const sessionOf = async (): Promise<number | null> => {
     const control = await getControlBox(config, box.id);
     const result = await controlCommand(control, `cat ${shellQuote(pidFile)} 2>/dev/null`);
@@ -223,10 +227,18 @@ async function executeQuick(
     if (sid === null) return false; // the command never started
     return await endTerminatedTree(config, box, await getControlBox(config, box.id), sid, terminatedAt ?? Date.now(), graceful);
   };
+  let settled = false;
   cancel.onRequest = () => {
     if (terminatedAt !== null) return;
     terminatedAt = Date.now();
-    void signalTree("TERM");
+    // A cancel can arrive after the request went out but before the box started
+    // the command; retry until its PID file is there or the request ends.
+    void (async () => {
+      for (let attempt = 0; attempt < QUICK_CANCEL_ATTEMPTS && !settled; attempt++) {
+        if (await signalTree("TERM")) return;
+        await new Promise((resolve) => setTimeout(resolve, QUICK_CANCEL_RETRY_MS));
+      }
+    })();
   };
 
   // A handle whose request timeout outlasts the deadline; the cap below governs.
@@ -234,7 +246,8 @@ async function executeQuick(
   if (cancel.requested) throw cancelledError();
   assertNotUnsafe(box.id);
   const request = quick.exec.command(line)
-    .then((run) => ({ run }), (error: unknown) => ({ error }));
+    .then((run) => ({ run }), (error: unknown) => ({ error }))
+    .finally(() => { settled = true; });
   // The box enforces the deadline; this cap covers a request that never answers.
   let capTimer: ReturnType<typeof setTimeout> | undefined;
   const cap = new Promise<"cap">((resolve) => {
