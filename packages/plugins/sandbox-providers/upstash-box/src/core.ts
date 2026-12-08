@@ -317,6 +317,20 @@ export class BoxLock {
   private writersWaiting = 0;
   private queue: Array<() => void> = [];
   private readonly admitted = new Set<Cancellation>();
+  private onIdle: (() => void) | undefined;
+
+  /** Runs `callback` once nothing holds or waits for this lock (now, or when the last holder leaves). */
+  retireWhenIdle(callback: () => void): void {
+    this.onIdle = callback;
+    this.retireIfIdle();
+  }
+
+  private retireIfIdle(): void {
+    if (!this.onIdle || this.readers > 0 || this.writer || this.writersWaiting > 0 || this.queue.length > 0) return;
+    const callback = this.onIdle;
+    this.onIdle = undefined;
+    callback();
+  }
 
   private wait(): Promise<void> {
     return new Promise((resolve) => this.queue.push(resolve));
@@ -344,6 +358,7 @@ export class BoxLock {
       this.admitted.delete(cancel);
       this.readers--;
       this.wake();
+      this.retireIfIdle();
     }
   }
 
@@ -402,7 +417,10 @@ export class BoxLock {
       }
     } finally {
       this.writersWaiting--;
-      if (withdrawn) this.wake();
+      if (withdrawn) {
+        this.wake();
+        this.retireIfIdle();
+      }
     }
     this.writer = true;
     try {
@@ -410,6 +428,7 @@ export class BoxLock {
     } finally {
       this.writer = false;
       this.wake();
+      this.retireIfIdle();
     }
   }
 }
@@ -439,6 +458,23 @@ export function assertLeaseOpen(boxId: string): void {
 }
 
 export const locks = new Map<string, BoxLock>();
+
+/**
+ * Forgets a deleted box's lock, closed-lease mark and quarantine generation once
+ * its lock is idle, so a long-running worker does not keep an entry per box it
+ * ever used. Work still queued on the lock keeps them until it has drained.
+ */
+function retireBoxState(boxId: string): void {
+  const lock = locks.get(boxId);
+  const forget = () => {
+    if (lock && locks.get(boxId) !== lock) return; // a new lease took the id over
+    locks.delete(boxId);
+    stoppedLeases.delete(boxId);
+    quarantineGenerations.delete(boxId);
+  };
+  if (lock) lock.retireWhenIdle(forget);
+  else forget();
+}
 
 export function lockOf(boxId: string): BoxLock {
   let lock = locks.get(boxId);
@@ -506,6 +542,7 @@ export async function destroyBox(config: UpstashBoxDriverConfig, boxId: string):
   leaseContexts.delete(boxId);
   forgetRunnerEndpoints(boxId);
   closeLoginPtysOn(boxId);
+  retireBoxState(boxId);
   return { providerLeaseId: boxId, state: "destroyed" };
 }
 

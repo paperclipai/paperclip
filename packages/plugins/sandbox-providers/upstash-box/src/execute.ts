@@ -215,17 +215,32 @@ async function executeQuick(
     getControlBox(config, box.id)
       .then((control) => controlCommand(control, `pid=$(cat ${shellQuote(pidFile)} 2>/dev/null) || exit 3; kill -s ${signal} -- -"$pid" "$pid" 2>/dev/null; true`))
       .then((run) => run.exitCode !== 3, () => false);
-  const sessionOf = async (): Promise<number | null> => {
-    const control = await getControlBox(config, box.id);
-    const result = await controlCommand(control, `cat ${shellQuote(pidFile)} 2>/dev/null`);
+  /**
+   * The command's session id, or null when the box confirms there is no PID file
+   * (the command never started). Throws when the lookup itself fails, so a lost
+   * request is never mistaken for a command that never ran.
+   */
+  const sessionOf = async (control: Box): Promise<number | null> => {
+    const result = await controlCommand(control, `[ -e ${shellQuote(pidFile)} ] || exit 3; cat ${shellQuote(pidFile)}`);
+    if (result.exitCode === 3) return null;
     const sid = Number.parseInt(result.stdout.trim(), 10);
-    return Number.isInteger(sid) && sid > 1 ? sid : null;
+    if (result.exitCode !== 0 || !Number.isInteger(sid) || sid <= 1) {
+      throw new Error(`could not read the command's PID file (exit ${result.exitCode}): ${result.stderr.trim()}`);
+    }
+    return sid;
   };
   /** Ends what is left of the command's session and confirms it gone, or fails closed. */
   const endTree = async (graceful: boolean): Promise<boolean> => {
-    const sid = await sessionOf().catch(() => null);
+    let control: Box;
+    let sid: number | null;
+    try {
+      control = await getControlBox(config, box.id);
+      sid = await sessionOf(control);
+    } catch (error) {
+      return await failClosed(config, box, `could not confirm the terminated command ended: ${formatErrorMessage(error)}`);
+    }
     if (sid === null) return false; // the command never started
-    return await endTerminatedTree(config, box, await getControlBox(config, box.id), sid, terminatedAt ?? Date.now(), graceful);
+    return await endTerminatedTree(config, box, control, sid, terminatedAt ?? Date.now(), graceful);
   };
   let settled = false;
   cancel.onRequest = () => {

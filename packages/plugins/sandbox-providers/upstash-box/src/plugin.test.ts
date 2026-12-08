@@ -66,6 +66,8 @@ const sdk = vi.hoisted(() => {
     quickPlan?: (command: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
     /** Signal attempts that find no PID file yet (the command has not started). */
     pidFileMissing: number;
+    /** When set, reading a quick command's PID file fails like a lost request. */
+    pidLookupFails?: boolean;
   }
 
   const registry = new Map<string, FakeBox>();
@@ -111,7 +113,10 @@ const sdk = vi.hoisted(() => {
         box.pidFileMissing--;
         return { exitCode: 3, stdout: "", stderr: "" };
       }
-      if (/^cat '\/tmp\/paperclip-exec\/[0-9a-f-]+\.pid'/.test(command)) return { exitCode: 0, stdout: "4242\n", stderr: "" };
+      if (/^\[ -e '\/tmp\/paperclip-exec\/[0-9a-f-]+\.pid' \] \|\| exit 3; cat /.test(command)) {
+        if (box.pidLookupFails) throw new Error("fetch failed");
+        return { exitCode: 0, stdout: "4242\n", stderr: "" };
+      }
       if (box.status === "paused") box.status = "idle"; // a command resumes a paused box
       const workspace = /; realpath -- '([^']+)'/.exec(command);
       if (workspace) return { exitCode: 0, stdout: `${box.workspaceRealpath ?? workspace[1]}\n`, stderr: "" };
@@ -275,7 +280,7 @@ import { quickExec } from "./execute.js";
 
 // Most suites below test the exec-session path; the quick path has its own suite.
 beforeEach(() => { quickExec.enabled = false; });
-import { CODEX_ACP_PACKAGE, CODEX_ACP_SHIM_PATH, RELEASE_DRAIN_MS, RESUME_LOCK_WAIT_MS, REVOKE_BUDGET_MS, REVOKE_SETTLE_WAIT_MS, workspaceCommand } from "./core.js";
+import { CODEX_ACP_PACKAGE, CODEX_ACP_SHIM_PATH, locks, quarantineGenerations, RELEASE_DRAIN_MS, RESUME_LOCK_WAIT_MS, REVOKE_BUDGET_MS, REVOKE_SETTLE_WAIT_MS, workspaceCommand } from "./core.js";
 
 /** Stand-in for the host's plugin state store, which outlives a worker. */
 const stateStore = new Map<string, unknown>();
@@ -1153,6 +1158,32 @@ function pending(promise: Promise<unknown>) {
   promise.then(() => { state.settled = true; }, () => { state.settled = true; });
   return state;
 }
+
+describe("per-box state after a delete", () => {
+  beforeEach(async () => { await hooks.setup!(fakeContext() as never); });
+
+  it("forgets a deleted box's lock and quarantine generation once its work has drained", async () => {
+    const lease = await acquire();
+    const box = boxOf(lease);
+    expect(await execute(lease, { timeoutMs: 30_000 })).toMatchObject({ exitCode: 0 });
+    quarantineGenerations.set(box.id, 1);
+    expect(locks.has(box.id)).toBe(true);
+    await hooks.onEnvironmentDestroyLease!({ ...base, config, providerLeaseId: box.id });
+    expect(box.status).toBe("deleted");
+    expect(locks.has(box.id)).toBe(false);
+    expect(quarantineGenerations.has(box.id)).toBe(false);
+  });
+
+  it("still forgets the lock when work queued behind the delete drains after it", async () => {
+    const lease = await acquire();
+    const box = boxOf(lease);
+    const destroying = hooks.onEnvironmentDestroyLease!({ ...base, config, providerLeaseId: box.id });
+    const late = execute(lease, { timeoutMs: 30_000 }).catch((error: unknown) => error);
+    await destroying;
+    await late;
+    expect(locks.has(box.id)).toBe(false);
+  });
+});
 
 describe("work that overlaps a release", () => {
   beforeEach(async () => {
@@ -2248,6 +2279,16 @@ describe("runner ingress", () => {
 
       box.quickPlan = async () => { throw new sdk.BoxError("Box not found", 404); };
       await expect(execute(lease, { timeoutMs: 30_000 })).rejects.toThrow("Box not found");
+    });
+
+    it("fails closed when it cannot read a lost command's PID file", async () => {
+      const lease = await acquire();
+      const box = boxOf(lease);
+      box.members = [0];
+      box.quickPlan = async () => { throw new Error("fetch failed"); };
+      box.pidLookupFails = true;
+      await expect(execute(lease, { timeoutMs: 30_000 })).rejects.toThrow("could not confirm the terminated command ended");
+      expect(box.status).toBe("paused");
     });
   });
 });
