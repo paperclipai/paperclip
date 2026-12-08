@@ -8567,7 +8567,7 @@ export function issueRoutes(
     }
     const parsed = issueSummariesQuerySchema.safeParse(req.query);
     if (!parsed.success) {
-      res.status(400).json({ error: `ids must contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated UUIDs; navigation=true is the only optional parameter` });
+      res.status(400).json({ error: `ids must contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated task UUIDs or identifiers; navigation=true is the only optional parameter` });
       return;
     }
     if (parsed.data.navigation && req.actor.type !== "board") {

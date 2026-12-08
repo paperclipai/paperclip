@@ -1,7 +1,7 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
-import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, isUuidLike } from "@paperclipai/shared";
 import {
   directHumanCommentCondition,
   humanCreatedIssueCondition,
@@ -20,6 +20,8 @@ export async function listIssueSummaries(
 ) {
   if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
   if (ids.length === 0) return [];
+  const uuids = ids.filter((ref) => isUuidLike(ref));
+  const identifiers = ids.filter((ref) => !isUuidLike(ref));
   const rows = await db.select({
     id: issues.id,
     companyId: issues.companyId,
@@ -36,14 +38,20 @@ export async function listIssueSummaries(
     assigneeUserId: issues.assigneeUserId,
   }).from(issues).where(and(
     eq(issues.companyId, companyId),
-    inArray(issues.id, [...ids]),
+    or(
+      uuids.length ? inArray(issues.id, uuids) : undefined,
+      identifiers.length ? inArray(issues.identifier, identifiers) : undefined,
+    ),
     isNull(issues.hiddenAt),
     readCondition,
   ));
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  return [...new Set(ids)].flatMap((id) => {
-    const row = byId.get(id);
-    return row ? [row] : [];
+  const byRef = new Map(rows.flatMap((row) => [[row.id, row], [row.identifier, row]] as const));
+  const seen = new Set<string>();
+  return [...new Set(ids)].flatMap((ref) => {
+    const row = byRef.get(ref);
+    if (!row || seen.has(row.id)) return [];
+    seen.add(row.id);
+    return [row];
   });
 }
 
