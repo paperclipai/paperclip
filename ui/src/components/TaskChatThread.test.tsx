@@ -614,6 +614,27 @@ it("shows activity during admission and clears it when the saved follow-up enter
   expect(container.textContent).not.toContain("Working");
 });
 
+it.each([["task", TaskChatThread], ["classic", IssueChatThread]] as const)(
+  "keeps a saved reply visible in %s chat while run history catches up", (_surface, Thread) => {
+    const runId = "answered";
+    const reply = { id: "reply", companyId: "company", issueId: "issue", authorType: "agent" as const,
+      authorAgentId: "agent", authorUserId: null, createdByRunId: runId, body: "The answer is here.",
+      presentation: null, metadata: null, createdAt: new Date(), updatedAt: new Date() };
+    const props = { comments: [reply], issueId: "issue", issueAssigneeAgentId: "agent", issueStatus: "in_progress",
+      agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]),
+      onAdd: async () => {} };
+    const working = { state: "working" as const, responsibility: "system" as const, userAction: null,
+      canRetry: false, nextRetryAt: null, intentId: null, sourceRunIds: [runId], observedRunId: runId };
+    render(<Thread {...props} interruption={{ ...working, observedRunStatus: "running" }} />);
+    expect(container.textContent).toContain(reply.body);
+    expect(container.textContent).not.toContain("Getting ready");
+
+    // The server has now observed completion and is genuinely preparing a retry of that run.
+    render(<Thread {...props} interruption={{ ...working, observedRunStatus: "succeeded", recoveryStep: "finishing_recovery" }} />);
+    expect(container.textContent).toContain("Getting ready");
+  },
+);
+
 it.each((["task", "legacy"] as const).flatMap(surface =>
   ([null, "failed", "resolved"] as const).map(previousState => ({ surface, previousState })),
 ))("keeps $surface admission identity through an old $previousState projection and comment acknowledgement", async ({ surface, previousState }) => {
@@ -6406,7 +6427,17 @@ describe("TaskChatThread live transcript", () => {
           },
         },
       };
+      const workingSnapshot = {
+        agentMap: new Map([[activeRun.agentId, { id: activeRun.agentId, name: activeRun.agentName, adapterType: activeRun.adapterType } as Agent]]),
+        issueAssigneeAgentId: activeRun.agentId,
+        interruption: {
+          state: "working" as const, responsibility: "system" as const, canRetry: false,
+          intentId: null, userAction: null, nextRetryAt: null, sourceRunIds: [runId],
+          observedRunId: runId, observedRunStatus: "running",
+        },
+      };
       renderThread({
+        ...workingSnapshot,
         comments: [],
         onAdd: async () => {},
         issueStatus: "in_progress",
@@ -6420,6 +6451,7 @@ describe("TaskChatThread live transcript", () => {
       // The terminal run/event query wins the race, but the canonical comment
       // request is still pending. The settled answer already owns the turn.
       renderThread({
+        ...workingSnapshot,
         comments: [],
         onAdd: async () => {},
         issueStatus: "in_progress",
@@ -6430,10 +6462,12 @@ describe("TaskChatThread live transcript", () => {
       );
       expect(container.textContent?.split(summary)).toHaveLength(2);
       expectReplyLayout();
+      expect(container.textContent).not.toContain("Getting ready");
       expect(
         container.querySelector('[data-testid="task-chat-live-transcript"]'),
       ).toBeNull();
       renderThread({
+        ...workingSnapshot,
         comments: [
           {
             id: "delayed-comment",
@@ -6460,6 +6494,7 @@ describe("TaskChatThread live transcript", () => {
       );
       expect(container.textContent?.split(summary)).toHaveLength(2);
       expectReplyLayout();
+      expect(container.textContent).not.toContain("Getting ready");
       expect(
         container.querySelector('[data-testid="task-chat-final-response"]'),
       ).toBeNull();
