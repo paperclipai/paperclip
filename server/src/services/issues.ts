@@ -7835,7 +7835,7 @@ export function issueService(db: Db) {
       ]);
       const stale =
         !existingRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(existingRun.status);
-      if (isUndispatchedCancellation(existingRun) && await hasPendingRunCleanup(tx as unknown as Db, lockedIssue.companyId, existingRun.id)) {
+      if (existingRun && isUndispatchedCancellation(existingRun) && await hasPendingRunCleanup(tx as unknown as Db, lockedIssue.companyId, existingRun.id)) {
         return { adopted: null, latest: lockedIssue };
       }
       if (isExplicitContinuationRetryClaim(lockedIssue, existingRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
@@ -7846,7 +7846,7 @@ export function issueService(db: Db) {
         const executionRun = await tx.select().from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("update")
           .then(rows => rows[0] ?? null);
-        if (isUndispatchedCancellation(executionRun) && await hasPendingRunCleanup(tx as unknown as Db, lockedIssue.companyId, executionRun.id)) {
+        if (executionRun && isUndispatchedCancellation(executionRun) && await hasPendingRunCleanup(tx as unknown as Db, lockedIssue.companyId, executionRun.id)) {
           return { adopted: null, latest: lockedIssue };
         }
         if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
@@ -7986,7 +7986,7 @@ export function issueService(db: Db) {
         .where(eq(heartbeatRuns.id, issue.executionRunId))
         .then((rows) => rows[0] ?? null);
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
-      if (isUndispatchedCancellation(run) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, run.id)) return false;
+      if (run && isUndispatchedCancellation(run) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, run.id)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
 
@@ -8043,7 +8043,7 @@ export function issueService(db: Db) {
         .where(eq(heartbeatRuns.id, issue.checkoutRunId))
         .then((rows) => rows[0] ?? null);
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
-      if (isUndispatchedCancellation(run) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, run.id)) return false;
+      if (run && isUndispatchedCancellation(run) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, run.id)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
 
@@ -8064,7 +8064,7 @@ export function issueService(db: Db) {
           !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)
         )
           return false;
-        if (isUndispatchedCancellation(executionRun) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, executionRun.id)) return false;
+        if (executionRun && isUndispatchedCancellation(executionRun) && await hasPendingRunCleanup(tx as unknown as Db, issue.companyId, executionRun.id)) return false;
         if (isExplicitContinuationRetryClaim(issue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
           { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
       }
@@ -13020,7 +13020,7 @@ export function issueService(db: Db) {
               .from(heartbeatRuns)
               .where(and(eq(heartbeatRuns.companyId, issueCompany.companyId), eq(heartbeatRuns.id, staleExecutionRunId)))
               .for("update");
-            if (isUndispatchedCancellation(lockedRun) && await hasPendingRunCleanup(tx as unknown as Db, issueCompany.companyId, staleExecutionRunId)) return null;
+            if (lockedRun && isUndispatchedCancellation(lockedRun) && await hasPendingRunCleanup(tx as unknown as Db, issueCompany.companyId, staleExecutionRunId)) return null;
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId: issueCompany.companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await notifyStatusCardIssueChange(tx, issueCompany.companyId);
@@ -13273,7 +13273,7 @@ export function issueService(db: Db) {
               .for("update")
             : [];
           if (!stale
-            || (isUndispatchedCancellation(lockedCheckoutRun) && await hasPendingRunCleanup(tx as unknown as Db, existing.companyId, existing.checkoutRunId))
+            || (lockedCheckoutRun && isUndispatchedCancellation(lockedCheckoutRun) && await hasPendingRunCleanup(tx as unknown as Db, existing.companyId, existing.checkoutRunId))
             || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId: existing.companyId, runId: existing.checkoutRunId, issueId: id })) {
             throw conflict("Only checkout run can release issue", {

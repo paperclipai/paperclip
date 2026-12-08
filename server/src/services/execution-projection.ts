@@ -346,10 +346,7 @@ export async function executionProjectionsForRuns(
     ].filter((id): id is string => !!id && id !== run.id))]);
   }
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
-  const cancellations = runs.filter(isUndispatchedCancellation);
-  const cancellationIds = cancellations.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
-    ? cancellations.map((run) => run.id)
-    : [];
+  const cancellationIds = runs.filter(isUndispatchedCancellation).map((run) => run.id);
   const cleanupCheckIds = [...new Set([
     ...(distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS ? distinctPredecessors : []),
     ...cancellationIds,
