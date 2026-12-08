@@ -3095,6 +3095,35 @@ describe("TaskChatThread runtime transcript selection", () => {
     },
   );
 
+  describe("a system wake the queued-run gate cancelled before it started", () => {
+    const staleCancellation = (marked: boolean) => ({
+      runId: "stale-dispatch",
+      runtimeMode: "legacy" as const,
+      status: "cancelled",
+      errorCode: "issue_assignee_changed",
+      startedAt: null,
+      agentId: "agent-1",
+      agentName: "Worker",
+      adapterType: "process",
+      createdAt: "2026-09-07T18:00:00.000Z",
+      finishedAt: "2026-09-07T18:00:01.000Z",
+      resultJson: { stopReason: "issue_assignee_changed", timeoutSource: "stale_queued_run_gate" },
+      ...(marked ? { systemCancellationWithoutExecution: true } : {}),
+    });
+
+    it("does not show it as a stop in the conversation", () => {
+      renderThread({ comments: [], onAdd: async () => {}, linkedRuns: [staleCancellation(true)] });
+      expect(container.textContent).not.toContain("Couldn't start");
+      expect(container.textContent).not.toContain("Execution was stopped.");
+    });
+
+    it("still shows a gate cancellation the server did not mark (for example one that carried a message)", () => {
+      renderThread({ comments: [], onAdd: async () => {}, linkedRuns: [staleCancellation(false)] });
+      expect(container.textContent).toContain("Couldn't start");
+      expect(container.textContent).toContain("Execution was stopped.");
+    });
+  });
+
   it.each(["legacy", "native"] as const)(
     "keeps a cancellation visible when the %s run had already started",
     (runtimeMode) => {

@@ -1776,7 +1776,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries.length === 0 &&
         (meta?.errorCode === "issue_not_in_progress" ||
           meta?.errorCode === "chat_completion_superseded" ||
-          (meta?.errorCode === "issue_terminal_status" && !meta.startedAt))
+          (meta?.errorCode === "issue_terminal_status" && !meta.startedAt) ||
+          // A system wake the gate cancelled because the task moved on (for
+          // example to another assignee) never ran; it is not a stop.
+          meta?.systemCancellationWithoutExecution === true)
       ) {
         settledRunIds.add(source.id);
         continue;

@@ -4,6 +4,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
+import { staleSystemDispatchCancellationCondition } from "./task-retry-eligibility.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -591,6 +592,9 @@ export function activityService(db: Db) {
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
           // A person's Task Retry links its saved request here instead of retryOfRunId.
           taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
+          // The queued-run gate cancelled this system wake before it started; the
+          // task view does not count it as an attempt (same rule as Retry).
+          systemCancellationWithoutExecution: sql<boolean>`coalesce(${staleSystemDispatchCancellationCondition()}, false)`,
         })
         .from(heartbeatRuns)
         .innerJoin(

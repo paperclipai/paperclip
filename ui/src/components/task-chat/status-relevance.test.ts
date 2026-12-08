@@ -141,3 +141,15 @@ it("keeps harness status chips in historical turns while dropping generic notice
   const kept = notice("compaction", "context_compaction");
   expect(withoutHistoricalRunStatus([kept, notice("generic", "warning")])).toEqual([kept]);
 });
+
+describe("a system wake the queued-run gate cancelled before it started", () => {
+  const stale = { ...nextRun, status: "cancelled", startedAt: null, errorCode: "issue_assignee_changed" };
+  it("does not replace an earlier failure when the server marked it", () => {
+    const policy = taskChatStatusRelevance("blocked", [oldRun, { ...stale, systemCancellationWithoutExecution: true }]);
+    expect(policy.isHistoricalRun("old")).toBe(false);
+    expect(policy.isHistoricalNotice(notice)).toBe(false);
+  });
+  it("still counts an unmarked cancellation as an attempt", () => {
+    expect(taskChatStatusRelevance("blocked", [oldRun, stale]).isHistoricalRun("old")).toBe(true);
+  });
+});
