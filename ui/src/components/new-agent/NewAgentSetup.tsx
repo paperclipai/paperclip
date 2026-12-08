@@ -30,7 +30,7 @@ import type {
   Agent,
   EnvBinding,
 } from "@paperclipai/shared";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, ANTIGRAVITY_API_KEY_DEFAULT_MODEL, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
@@ -475,14 +475,16 @@ function Setup({
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
+    options?: { allowIncompleteModel?: boolean; modelOverride?: string },
   ): Record<string, unknown> {
+    const effectiveModel = options?.modelOverride ?? model;
     const values = {
       ...defaultCreateValues,
       adapterType,
       runner,
       resolvedRunner: runner === "auto" ? setupRunner ?? defaultRunner : runner,
       model:
-        model || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
+        effectiveModel || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
       thinkingEffort: effort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
       envBindings: nextConnection?.env ?? {},
@@ -502,8 +504,14 @@ function Setup({
       ...(profile.provider === "acpx" ? { acpxPermissionMode: "approve-all" } : {}),
       ...(brandType === "pi_local" && effort ? { piThinkingLevel: effort } : {}),
     } : {};
+    const buildContext = (antigravityCandidate || options?.allowIncompleteModel)
+      ? {
+          ...(antigravityCandidate ? { candidateHarnesses: [antigravityCandidate] } : {}),
+          ...(options?.allowIncompleteModel ? { allowIncompleteModel: true } : {}),
+        }
+      : undefined;
     const config = getUIAdapter(preserveNativeHarness && runner === "paperclip" && brandType !== "pi_local" ? "paperclip_runner" : adapterType).buildAdapterConfig(preserveNativeHarness && runner === "paperclip" ? { ...values, adapterSchemaValues: nativeSchema } : values,
-      antigravityCandidate ? { candidateHarnesses: [antigravityCandidate] } : undefined);
+      buildContext);
     if (preserveNativeHarness && runner === "paperclip" && profile) {
       Object.assign(config, nativeSchema, profile.provider === "opencode" ? { opencodePermissionMode: "allow" } : profile.provider === "codex" ? { codexPermissionMode: "never" } : {}, paperclipRunnerCreationLifecycle(profile));
     }
@@ -511,7 +519,7 @@ function Setup({
       Object.assign(config, {
         provider: ["claude", "grok", "copilot", "pi", "antigravity", "kimi"].includes(runnerProvider) ? "acpx" : runnerProvider,
         ...(["claude", "grok", "copilot", "pi", "antigravity", "kimi"].includes(runnerProvider) ? { acpxAgent: runnerProvider } : {}),
-        ...(model ? { model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
       });
     if (multiProvider && created) {
       // The simplified setup page does not edit these saved runtime policies.
@@ -526,7 +534,7 @@ function Setup({
         config.piThinkingLevel = effort;
         delete config.thinking;
       }
-      config.model = model;
+      config.model = effectiveModel;
       config.env = { ...((saved.env as object) ?? {}), ...((config.env as object) ?? {}) };
     }
     if (!aiBinding && !nextConnection?.aiConnection && hasCredentialField) {
@@ -651,7 +659,11 @@ function Setup({
     if (agent.pauseReason !== "setup") { setScreen("saved"); return; }
     const config = agent.adapterConfig;
     if (multiProvider || adapterType === "cursor_cloud") setRunner(agent.adapterType === "paperclip_runner" ? "paperclip" : "legacy");
-    setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? "");
+    const binding = agent.runtimeConfig.aiConnection as AiConnectionBinding | undefined;
+    const defaultModel = brandType === "antigravity_runtime" && binding?.method === "api_key"
+      ? ANTIGRAVITY_API_KEY_DEFAULT_MODEL
+      : "";
+    setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? defaultModel);
     setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
     setEnvironmentOverride(agent.defaultEnvironmentId ?? "");
     setRepository(typeof config.repoUrl === "string" ? config.repoUrl : "");
@@ -668,18 +680,20 @@ function Setup({
     const credential = config.apiKey ?? env[providerEntry?.[1] ?? envKey];
     if (credential && typeof credential === "object" && "type" in credential
       && ["secret_ref", "user_secret_ref"].includes(String(credential.type))) setProviderBinding(credential as EnvBinding);
-    const binding = agent.runtimeConfig.aiConnection as AiConnectionBinding | undefined;
     if (binding && connectionAdapter) setConnection({ env: {}, aiConnection: binding });
     else if (binding) setRuntimeAiBinding(binding);
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
   }, [savedAgent.data, companyId, connectionAdapter, brandType]);
 
-  async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
+  async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride, modelOverride?: string) {
     if (pendingAntigravity) return;
     if (!created || completed) return;
     const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
     const { aiConnection: _previousBinding, ...runtimeConfig } = created.runtimeConfig;
-    const config = testedConfig ?? buildConfig(nextConnection);
+    const config = testedConfig ?? buildConfig(nextConnection, selectedBinding, undefined, {
+      allowIncompleteModel: true,
+      modelOverride,
+    });
     const staged: Array<{ remove: () => Promise<unknown> }> = [];
     let submitted = false;
     const rememberCredentials = () => {
@@ -1148,7 +1162,11 @@ function Setup({
                         )?.message
                       }
                       onConnected={(next) => {
-                        void saveDraft(next).then(() => {
+                        const nextModel = brandType === "antigravity_runtime" && next.aiConnection?.method === "api_key"
+                          ? (model || ANTIGRAVITY_API_KEY_DEFAULT_MODEL)
+                          : model;
+                        void saveDraft(next, false, undefined, environmentOverride, nextModel).then(() => {
+                          if (nextModel !== model) setModel(nextModel);
                           setConnection(next);
                           setRuntimeAiBinding(undefined);
                           setScreen("runtime");
@@ -1239,7 +1257,7 @@ function Setup({
                           <div className="grid items-start gap-5 sm:grid-cols-2">
                             {showModel && !usingKimiApi && (
                               <ModelDropdown
-                                presentation={brandType === "codex_local" || multiProvider || connectionModels ? "searchable" : "native"}
+                                presentation={brandType === "codex_local" || brandType === "antigravity_runtime" || multiProvider || connectionModels ? "searchable" : "native"}
                                 models={connectionModels?.models ?? models.data ?? []}
                                 loadingModels={connectionModels?.isLoading ?? models.isLoading}
                                 onRefreshModels={connectionModels?.refreshModels ?? (accountCatalogAvailable ? async () => { await models.refetch(); } : undefined)}

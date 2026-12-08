@@ -4546,8 +4546,11 @@ export function normalizePaperclipRunnerAdapterConfig(
   }
   if (next.provider === "acpx") {
     next.acpxAgent ??= "claude";
-    if (next.acpxAgent !== "pi" && next.acpxAgent !== "kimi") {
+    if (next.acpxAgent === "claude") {
       next.model = resolvePaperclipRunnerModel("acpx", config.model);
+    } else if (next.acpxAgent === "grok") {
+      const configured = typeof config.model === "string" ? config.model.trim() : "";
+      next.model = configured || "grok-4.7";
     }
   }
   // No stored lifecycle means the product default for these providers; never
