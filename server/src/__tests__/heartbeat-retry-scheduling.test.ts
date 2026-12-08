@@ -9,9 +9,11 @@ import {
   issueThreadInteractions,
   agentRuntimeState,
   agentWakeupRequests,
+  authUsers,
   activityLog,
   budgetPolicies,
   companies,
+  companyMemberships,
   companySkills,
   createDb,
   environmentLeases,
@@ -30,6 +32,7 @@ import {
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import { INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../services/execution-recovery-attempt.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
@@ -182,7 +185,9 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     await db.delete(budgetPolicies);
     await db.delete(agents);
     await db.delete(companySkills);
+    await db.delete(companyMemberships);
     await db.delete(companies);
+    await db.delete(authUsers).where(eq(authUsers.id, "provider-limit-retry-user"));
   }
 
   async function seedRetryFixture(input: {
@@ -263,6 +268,72 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await heartbeat.scheduleBoundedRetry(runId, { now, retryReason: "transient_failure", maxAttempts: 9 }))
       .toMatchObject({ outcome: "not_scheduled", reason: expect.stringContaining("Repair") });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+  });
+
+  it.each([
+    { name: "a user retries a provider-limit wait", manual: true, errorCode: "provider_limit_wait", starts: true },
+    { name: "a provider-limit retry becomes due", manual: false, errorCode: "provider_limit_wait", starts: false },
+    { name: "a user retries a connection pool wait", manual: true, errorCode: "ai_connection_pool_exhausted", starts: false },
+  ])("respects provider cooldown when $name", async ({ manual, errorCode, starts }) => {
+    const companyId = randomUUID(), agentId = randomUUID(), evidenceId = randomUUID();
+    const issueId = randomUUID(), sourceRunId = randomUUID();
+    const now = new Date();
+    const adapterType = "provider_limit_retry_test";
+    const userId = "provider-limit-retry-user";
+    const execute = vi.fn(async () => {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      return { exitCode: 0, signal: null, timedOut: false };
+    });
+    registerServerAdapter({
+      type: adapterType,
+      execute,
+      testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: now.toISOString() }),
+    });
+    try {
+      await seedRetryFixture({ companyId, agentId, runId: evidenceId, now, adapterType, errorCode: "native_provider_usage_limit" });
+      await db.insert(authUsers).values({
+        id: userId, name: "Retry operator", email: "provider-limit-retry-user@example.test", createdAt: now, updatedAt: now,
+      });
+      await db.insert(companyMemberships).values({
+        companyId, principalId: userId, principalType: "user", membershipRole: "owner",
+      });
+      await db.update(heartbeatRuns).set({ startedAt: new Date(now.getTime() - 1000) }).where(eq(heartbeatRuns.id, evidenceId));
+      await db.insert(issues).values({
+        id: issueId, companyId, title: "Retry during provider cooldown", status: "in_progress", assigneeAgentId: agentId,
+        responsibleUserId: userId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: sourceRunId, companyId, agentId, issueId, scopeKind: "issue",
+        status: "cancelled", errorCode, finishedAt: now, contextSnapshot: { issueId },
+        resultJson: { executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false } },
+      });
+      await db.update(issues).set({ executionRunId: sourceRunId }).where(eq(issues.id, issueId));
+      const scheduled = await heartbeat.scheduleBoundedRetry(sourceRunId, {
+        now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, delayMs: 60_000,
+      });
+      if (scheduled.outcome !== "scheduled") throw new Error(`Expected a scheduled retry, got ${scheduled.outcome}`);
+      const runId = scheduled.run.id;
+
+      if (manual) {
+        expect(await heartbeat.retryScheduledRetryNow({
+          issueId, manual: true, actor: { actorType: "user", actorId: userId },
+        })).toMatchObject({ outcome: "promoted", scheduledRetry: { runId } });
+      } else {
+        expect(await heartbeat.promoteDueScheduledRetries(scheduled.dueAt)).toMatchObject({ runIds: [runId] });
+      }
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await heartbeat.drainActiveRunExecutions();
+      const finished = await heartbeat.getRun(runId);
+      expect(finished).toMatchObject(starts ? {
+        status: "succeeded", invocationSource: "on_demand", triggerDetail: "manual", retryOfRunId: sourceRunId,
+      } : {
+        status: "cancelled", errorCode: "provider_limit_wait", invocationSource: "automation", triggerDetail: "system",
+      });
+      expect(execute).toHaveBeenCalledTimes(starts ? 1 : 0);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      unregisterServerAdapter(adapterType);
+    }
   });
 
   it("does not repeat a run that filled its sandbox disk on a fresh sandbox of the same size", async () => {

@@ -2033,6 +2033,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   async function retryScheduledRetryNow(input: {
     issueId: string;
+    manual?: boolean;
     actor?: {
       actorType?: "user" | "agent" | "system";
       actorId?: string | null;
@@ -2080,10 +2081,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     const updated = await db.transaction(async (tx) => {
       await notifyScheduledRetryDispatch(tx, { companyId: scheduled.run.companyId, runId: scheduled.run.id });
+      // Provider cooldown and connection pool waits share a retry reason.
+      // Only an explicit user retry of the former gets the manual exemption.
+      const { retryOfRunId, scheduledRetryReason } = scheduled.run;
+      const sourceRun = input.manual && input.actor?.actorType === "user" &&
+        scheduledRetryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON && retryOfRunId
+        ? await tx.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, retryOfRunId), eq(heartbeatRuns.companyId, issue.companyId)))
+          .then(([source]) => source)
+        : undefined;
+      const manualProviderRetry = sourceRun?.errorCode === "provider_limit_wait";
       const row = await tx
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
+          ...(manualProviderRetry ? { invocationSource: "on_demand", triggerDetail: "manual" } : {}),
           contextSnapshot,
           updatedAt: now,
         })
@@ -2113,6 +2125,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .update(agentWakeupRequests)
           .set({
             payload: wakeupPayload,
+            ...(manualProviderRetry ? { source: "on_demand", triggerDetail: "manual" } : {}),
             updatedAt: now,
           })
           .where(eq(agentWakeupRequests.id, row.wakeupRequestId));

@@ -10606,7 +10606,9 @@ export function issueRoutes(
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
-      ? await heartbeat.retryScheduledRetryNow({ issueId: issue.id, actor: { actorType: actor.actorType, actorId: actor.actorId } })
+      ? await heartbeat.retryScheduledRetryNow({
+          issueId: issue.id, manual: !agentRetry, actor: { actorType: actor.actorType, actorId: actor.actorId },
+        })
       : null;
     if (scheduledRetry) {
       await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
@@ -14860,6 +14862,7 @@ export function issueRoutes(
     const actor = getActorInfo(req);
     const result = await heartbeat.retryScheduledRetryNow({
       issueId: issue.id,
+      manual: true,
       actor: {
         actorType: actor.actorType,
         actorId: actor.actorId,
