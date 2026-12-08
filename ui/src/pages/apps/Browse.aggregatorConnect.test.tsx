@@ -172,6 +172,19 @@ function findButton(label: string | RegExp, container: ParentNode = document): H
 }
 
 describe("Browse aggregator connect dialog navigation", () => {
+  it.each([
+    ["agentmail", "AgentMail"],
+    ["github-code-review-bot", "GitHub Code Review Bot"],
+  ])("opens the %s gallery link when the connector is supplied by the native catalog", async (slug, name) => {
+    await renderBrowseAt(`/PAP/apps/plugin/gallery%3A${slug}`);
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain(name);
+      expect(host.querySelector("header")?.textContent).toContain("Connector ·");
+    });
+    expect(window.location.pathname).toBe(`/PAP/apps/plugin/gallery%3A${slug}`);
+  });
+
   it("navigates to Composio setup when clicking Composio from Plugins -> Slack -> Connect with no saved Composio gateway", async () => {
     await renderBrowseAt("/PAP/apps/plugin/aggregator%3Aslack");
 

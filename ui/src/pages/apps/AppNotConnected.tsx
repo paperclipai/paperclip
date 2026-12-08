@@ -79,16 +79,23 @@ export function AppNotConnected() {
   const connectionsView = useQueryView(connectionsQuery);
   const grantsView = useQueryView(grantsQuery);
 
-  const appName = application?.name ?? "App";
+  const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
+  const logoEntry = (appSourceSlug
+    ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
+    : undefined) ?? gallery.find(
+      (entry) => appDefinitionName(entry).toLowerCase() === application?.name.toLowerCase(),
+    );
+  const pluginName = logoEntry ? appDefinitionName(logoEntry) : application?.name;
+  const pluginKey = logoEntry ? `gallery:${appDefinitionSlug(logoEntry)}` : `application:${applicationId}`;
   useEffect(() => {
-    if (!activeTab) return;
+    if (!activeTab || !pluginName) return;
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
-      { label: appName, href: appApplicationTabHref(applicationId, "permissions") },
+      { label: pluginName, href: `/apps/plugin/${encodeURIComponent(pluginKey)}` },
       { label: appTabLabel(activeTab) },
     ]);
     return () => setBreadcrumbs([]);
-  }, [setBreadcrumbs, appName, applicationId, activeTab]);
+  }, [setBreadcrumbs, pluginName, pluginKey, activeTab]);
 
   if (tab === "activity") {
     return <Navigate to="/activity?action=tool_" replace />;
@@ -137,12 +144,6 @@ export function AppNotConnected() {
     return <Navigate to={appTabHref(activeConnection.id, activeTab)} replace />;
   }
 
-  const gallery = (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[];
-  const logoEntry = (appSourceSlug
-    ? gallery.find((entry) => appDefinitionSlug(entry) === appSourceSlug)
-    : undefined) ?? gallery.find(
-      (entry) => appDefinitionName(entry).toLowerCase() === application.name.toLowerCase(),
-    );
   const logoUrl = appDefinitionLogoUrl(logoEntry);
   const darkLogoUrl = appDefinitionDarkLogoUrl(logoEntry);
 

@@ -81,6 +81,7 @@ import {
   type ChatEndpoint,
   type ChatProvider,
 } from "@/api/chatEndpoints";
+import { chatPluginSlug } from "./chat/chat-plugin";
 import { agentsApi } from "@/api/agents";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { QueryErrorState, queryViewKind, useQueryView } from "@/components/QueryView";
@@ -857,36 +858,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       });
     }
 
-    for (const endpoint of (chatEndpointsQuery.data ?? []).filter(endpoint => chatProviderVisible(endpoint.provider, chatConnectorsEnabled))) {
-      if (endpoint.status === "archived") continue;
-      let target = [...rowsBySlug.values()].find(
-        (row) => chatProviderForSlug(row.slug) === endpoint.provider,
-      );
-      if (!target) {
-        const names = {
-          speko: "Speko",
-          slack: "Slack",
-          github: "GitHub",
-          discord: "Discord",
-          "microsoft-teams": "Microsoft Teams",
-          telegram: "Telegram",
-          "imessage-photon": "iMessage Photon",
-  agentmail: "AgentMail",
-        } as const;
-        target = {
-          key: `chat:${endpoint.provider}`,
-          slug: endpoint.provider,
-          name: names[endpoint.provider],
-          description: `Chat with agents through ${names[endpoint.provider]}.`,
-          brandKey: endpoint.provider,
-          entry: null,
-          applications: [],
-          connections: [],
-          chatEndpoints: [],
-        };
-        customRows.push(target);
-      }
-      target.chatEndpoints.push(endpoint);
+    for (const endpoint of chatEndpointsQuery.data ?? []) {
+      if (endpoint.status === "archived" || !chatProviderVisible(endpoint.provider, chatConnectorsEnabled)) continue;
+      rowsBySlug.get(chatPluginSlug(endpoint.provider))?.chatEndpoints.push(endpoint);
     }
 
     // Native definitions take precedence even when temporarily hidden or unavailable.
@@ -989,7 +963,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     upstreamAppsBySlug,
   ]);
 
-  const openRow = pluginKey ? rows.find((row) => row.key === pluginKey || row.slug === pluginKey) ?? null : null;
+  const openRow = pluginKey
+    ? rows.find((row) => row.key === pluginKey || row.slug === pluginKey)
+      ?? (pluginKey.startsWith("gallery:")
+        ? rows.find((row) => row.key === `native-chat:${pluginKey.slice("gallery:".length)}`)
+        : null)
+    : null;
   const openRowName = openRow?.name ?? null;
   useEffect(() => {
     setBreadcrumbs(pluginKey ? [{ label: "Plugins", href: "/apps" }, { label: openRowName ?? "Plugin" }]

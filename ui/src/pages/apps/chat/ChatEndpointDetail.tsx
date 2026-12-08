@@ -5,7 +5,7 @@ import { SpekoPhoneCallback } from "@/components/voice/SpekoPhoneCallback";
 import { deriveInitials } from "@/components/Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
-import { resolveAgentAppearance } from "@paperclipai/shared";
+import { getAppStoreDefinition, resolveAgentAppearance } from "@paperclipai/shared";
 import { SlackTestMessageButton } from "./SlackTestMessageButton";
 import { slackConversationUrl } from "./slack/conversation-url";
 import { useAccountIdentity } from "@/api/companies-query";
@@ -74,13 +74,10 @@ import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/route
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { chatPluginSlug } from "./chat-plugin";
 
 const tabs = ["settings", "access", "reviews", "conversations", "activity"] as const;
 type ChatTab = (typeof tabs)[number];
-const tabItems = tabs.map((value) => ({
-  value,
-  label: value[0].toUpperCase() + value.slice(1),
-}));
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
   agentmail: "AgentMail",
@@ -273,6 +270,9 @@ export function ChatEndpointDetail() {
         : false,
   });
   const endpoint = endpointQuery.data;
+  const endpointName = endpoint?.provider === "github"
+    ? endpoint.botLabel ?? endpoint.assignedAgentName
+    : endpoint?.assignedAgentName;
   const endpointView = useQueryView(endpointQuery);
   const avatarAgent = useQuery({
     queryKey: queryKeys.agents.detail(endpoint?.assignedAgentId ?? ""),
@@ -288,20 +288,19 @@ export function ChatEndpointDetail() {
 
   useEffect(() => {
     if (!endpoint || !activeTab) return;
+    const slug = chatPluginSlug(endpoint.provider);
+    const pluginName = getAppStoreDefinition(slug)?.name ?? providerNames[endpoint.provider];
+    const tabLabel = activeTab[0].toUpperCase() + activeTab.slice(1);
+    const label = `${endpointName} ${tabLabel}`;
     setBreadcrumbs([
       { label: "Plugins", href: "/apps" },
-      {
-        label: `${endpoint.assignedAgentName} · ${providerNames[endpoint.provider]}`,
-        href: `/apps/chat/${endpoint.id}/settings`,
-      },
-      ...(reviewId ? [{ label: "Reviews", href: `/apps/chat/${endpoint.id}/reviews` }, { label: "Review" }] : [{
-        label:
-          tabItems.find((item) => item.value === activeTab)?.label ??
-          "Settings",
-      }]),
+      { label: pluginName, href: `/apps/plugin/${encodeURIComponent(`gallery:${slug}`)}` },
+      ...(reviewId
+        ? [{ label, href: `/apps/chat/${endpoint.id}/reviews` }, { label: "Review" }]
+        : [{ label }]),
     ]);
     return () => setBreadcrumbs([]);
-  }, [activeTab, endpoint, reviewId, setBreadcrumbs]);
+  }, [activeTab, endpoint, endpointName, reviewId, setBreadcrumbs]);
 
   if (!activeTab)
     return <Navigate replace to={`/apps/chat/${endpointId}/settings`} />;
@@ -341,7 +340,7 @@ export function ChatEndpointDetail() {
           <div className="min-w-0">
           <h1 ref={heading} tabIndex={-1} className={endpoint.provider === "speko" ? "flex items-center gap-3 text-xl font-bold" : "text-xl font-bold"}>
             {endpoint.provider === "speko" && <AppLogo name="Speko" brandKey="speko" size={36} />}
-            {endpoint.provider === "github" ? (endpoint.botLabel ?? endpoint.assignedAgentName) : endpoint.assignedAgentName}{endpoint.provider === "speko" ? " in Speko" : ""}
+            {endpointName}{endpoint.provider === "speko" ? " in Speko" : ""}
           </h1>
           <p className={cn("mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
             {endpoint.provider === "github" ? <><AppLogo name="GitHub" brandKey="github" compact className="size-4! rounded-sm bg-transparent" /><Link to={`/agents/${endpoint.assignedAgentId}`} className="hover:underline">{endpoint.assignedAgentName}</Link>{endpoint.providerAccountLabel && <span>· {endpoint.providerAccountLabel}</span>}</> : endpoint.providerAccountLabel ?? (endpoint.provider === "agentmail" ? endpoint.botExternalId ?? "Email connection" : "Chat connection")}
