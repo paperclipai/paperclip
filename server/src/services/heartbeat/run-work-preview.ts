@@ -1,6 +1,7 @@
+import { foldableProviderActivities } from "@paperclipai/shared/provider-activity-presentations";
 import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { sql } from "drizzle-orm";
-import { heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRuns, workPreviewEventTypesSql } from "@paperclipai/db";
 
 export interface WorkMark {
   at: string;
@@ -31,6 +32,9 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
     .map(({ at, kind, name }) => ({ at, kind, name }));
 }
 
+const activityRows = sql.join(foldableProviderActivities.map(([type, { schema, idKey, name }]) =>
+  sql`(${type}::text, ${schema}::text, ${idKey}::text, ${name}::text)`), sql`, `);
+
 // Compact opens need call identities, never their arguments, output or log text.
 // Project each call once across start, progress and completion receipts.
 export const runWorkPreview = sql<WorkMark[]>`
@@ -48,28 +52,33 @@ export const runWorkPreview = sql<WorkMark[]>`
         select coalesce(envelope->>'emittedAt', to_jsonb(e.created_at)#>>'{}') observed_at, e.seq, e.event_type,
           lower(replace(i->>'type', '_', '')) item_type, p->>'namespace' namespace,
           case when e.event_type = 'verification.recorded' or p->>'kind' = 'verification' then 'check'
-               when p->>'channel' in ('progress','commentary') then 'progress'
+               when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
+               when activity.type is not null or p->>'channel' in ('progress','commentary') or p->>'kind' = 'reasoning' then 'progress'
                else 'tool' end kind,
-          coalesce(p->>'executionId', i->>'tool_use_id', i->>'id', envelope->>'itemId', e.seq::text) identity,
+          coalesce(activity.schema || ':' || (p ->> activity.id_key), p->>'executionId', i->>'tool_use_id', i->>'id', envelope->>'itemId', e.seq::text) identity,
           case when p->>'transport' = 'process' then case
             when p->>'operation' = 'search' then 'Grep'
             when p->>'operation' = 'read' and p->>'target' <> '' then 'Read'
             when p->>'operation' = 'list' and p->>'target' <> '' then 'Glob'
             else 'Bash' end
-            else left(coalesce(i->>'name', p->>'name', p->>'operation'), 160) end name,
+            else left(coalesce(activity.name, i->>'name', p->>'name', p->>'operation'), 160) end name,
           case when p ? 'executionId' then 0 else 1 end priority
         from heartbeat_run_events e
         cross join lateral (select e.payload->'prpEvent' as envelope) env
         cross join lateral (select envelope->'payload' as p) payload
         cross join lateral (select coalesce(p->'item', p) as i) item
+        left join (values ${activityRows}) activity(type, schema, id_key, name)
+          on activity.type = e.event_type and p->>'schema' = activity.schema and nullif(p ->> activity.id_key, '') is not null
         where e.company_id = ${heartbeatRuns.companyId} and e.run_id = ${heartbeatRuns.id}
+          and e.event_type in (${workPreviewEventTypesSql})
           and envelope->>'schema' = 'paperclip.prp.event.v1' and envelope->'schemaVersion' = '1'::jsonb
           and envelope->>'runId' = e.run_id::text and envelope->>'eventType' = e.event_type
           and (
             (e.event_type in ('tool.execution.started','tool.execution.progressed','tool.execution.completed') and p->>'schema' = 'paperclip.tool.execution.v1')
             or (e.event_type in ('item.started','item.completed') and lower(replace(i->>'type', '_', '')) in ('tooluse','toolresult'))
+            or activity.type is not null
             or e.event_type = 'verification.recorded'
-            or (e.event_type = 'item.completed' and (p->>'kind' = 'verification' or p->>'channel' in ('progress','commentary')))
+            or (e.event_type = 'item.completed' and (p->>'kind' = 'verification' or ((p->>'kind' = 'reasoning' or p->>'channel' in ('progress','commentary')) and nullif(trim(coalesce(p->>'text', i->>'text')), '') is not null)))
           )
       ) facts group by kind, identity
     ) calls where name is distinct from 'paperclip_finish'

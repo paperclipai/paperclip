@@ -10,8 +10,8 @@ export interface RunWorkMark {
 }
 
 export interface RunForIssue {
-  workPreview?: RunWorkMark[];
   runId: string;
+  workPreview?: RunWorkMark[];
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;

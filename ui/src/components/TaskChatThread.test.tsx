@@ -7189,7 +7189,8 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
   });
 });
 
-it("folds the work when the reply arrives and reopens that run's work after refresh", async () => {
+it.each(["Ran checks", "Activity"] as const)("reopens the same %s details after refresh", async (label) => {
+  const researchOnly = label === "Activity";
   const run = nativeRunningRun();
   const started = run.startedAt;
   const finishedAt = "2026-08-25T18:00:04.000Z";
@@ -7198,27 +7199,30 @@ it("folds the work when the reply arrives and reopens that run's work after refr
   const check = { kind: "provider_activity", ts: started, family: "verification",
     eventType: "verification.recorded", status: "completed", title: "Verification",
     summary: "Check result", payload: { verificationId: "check", commandOrCheck: "Check result", status: "passed" } };
-  const linked = { workPreview: [{ kind: "check" as const, at: finishedAt, name: null }], ...run, runId: run.id, status: "succeeded", finishedAt };
+  const history = researchOnly ? [{ kind: "provider_activity", ts: started, family: "research", eventType: "research.completed",
+    status: "completed", title: "Research", summary: "Find the source", payload: { researchId: "source", query: "Find the source" } }] : [progress, check];
+  const detail = researchOnly ? "Find the source" : "Check result";
+  const linked = { workPreview: [{ kind: researchOnly ? "progress" as const : "check" as const, at: finishedAt, name: null }], ...run, runId: run.id, status: "succeeded", finishedAt };
   const saved = { ...createLongThreadComments()[0], id: "answer", authorType: "agent" as const,
     authorAgentId: run.agentId, authorUserId: null, body: final.text, runId: run.id, createdAt: new Date(finishedAt) };
   const props = { issueId: "fold-work", compactHistory: true, onExpandHistory: vi.fn(), onAdd: async () => {} };
-  const toggle = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Ran checks" && button.parentElement?.hasAttribute("data-work-disclosure"));
+  const toggle = () => [...container.querySelectorAll("button")].find(button => button.textContent === label && button.parentElement?.hasAttribute("data-work-disclosure"));
   nativeTranscriptState.hydratedRunIds = new Set([run.id]);
-  nativeTranscriptState.transcriptByRun.set(run.id, [progress, check]);
+  nativeTranscriptState.transcriptByRun.set(run.id, history);
   render(<TaskChatThread key="live" {...props} comments={[]} activeRun={run} />);
-  expect(container.textContent).toContain(progress.text);
+  if (!researchOnly) expect(container.textContent).toContain(progress.text);
   expect(toggle()).toBeUndefined();
-  nativeTranscriptState.transcriptByRun.set(run.id, [progress, check, final]);
+  nativeTranscriptState.transcriptByRun.set(run.id, [...history, final]);
   render(<TaskChatThread key="live" {...props} comments={[]} activeRun={run} />);
   expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
   expect(container.textContent).not.toContain(progress.text);
   expect(container.textContent).toContain(final.text);
   act(() => toggle()!.click());
-  expect(container.textContent).toContain("Check result");
+  expect(container.textContent).toContain(detail);
   render(<TaskChatThread key="live" {...props} comments={[saved]} linkedRuns={[linked]} />);
   await settleThreadLayout();
   expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
-  expect(container.textContent).toContain(progress.text);
+  if (!researchOnly) expect(container.textContent).toContain(progress.text);
   nativeTranscriptState.transcriptByRun.clear();
   nativeTranscriptState.hydratedRunIds.clear();
   render(<TaskChatThread key="reload" {...props} comments={[saved]} linkedRuns={[linked]} />);
@@ -7231,11 +7235,11 @@ it("folds the work when the reply arrives and reopens that run's work after refr
   expect(container.textContent).toContain("Loading activity…");
   expect(container.textContent).toContain(final.text);
   nativeTranscriptState.hydratedRunIds.add(run.id);
-  nativeTranscriptState.transcriptByRun.set(run.id, [progress, check, final]);
+  nativeTranscriptState.transcriptByRun.set(run.id, [...history, final]);
   render(<TaskChatThread key="reload" {...props} comments={[saved]} linkedRuns={[linked]} />);
   expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
-  expect(container.textContent).toContain(progress.text);
-  expect(container.textContent).toContain("Check result");
+  if (!researchOnly) expect(container.textContent).toContain(progress.text);
+  expect(container.textContent).toContain(detail);
   expect(props.onExpandHistory).not.toHaveBeenCalled();
 });
 
