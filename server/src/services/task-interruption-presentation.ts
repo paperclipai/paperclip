@@ -17,6 +17,7 @@ import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
+import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -315,6 +316,22 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     const blocked = input.claudeCodeRetryBlock;
     return { ...base, state: "failed", canRetry: !blocked,
       retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
+  }
+  if (
+    run.status === "failed" &&
+    run.agentId === issue.assigneeAgentId &&
+    (run.errorCode === "missing_low_trust_boundary_scope" ||
+      (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))
+  ) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "missing_low_trust_boundary_scope",
+        message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
+      },
+    };
   }
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.

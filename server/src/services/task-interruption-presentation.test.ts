@@ -767,3 +767,26 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
   });
 });
+
+describe("missing low-trust boundary setup failure", () => {
+  it.each([
+    ["typed error code", { errorCode: "missing_low_trust_boundary_scope", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+    ["historical setup_failed", { errorCode: "setup_failed", error: "Low-trust review requires a concrete project, root issue, or issue-id boundary." }],
+  ])("surfaces actionable agent-settings guidance for %s", (_label, failure) => {
+    const presentation = projectTaskInterruption(issue, {
+      run: { ...run, status: "failed", ...failure },
+      agent,
+      paused: false,
+      approval: false,
+    });
+    expect(presentation).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "missing_low_trust_boundary_scope",
+      },
+    });
+    expect(presentation?.retryWait?.message).toMatch(/low-trust review/i);
+    expect(presentation?.retryWait?.message).toMatch(/boundary|Standard/i);
+  });
+});

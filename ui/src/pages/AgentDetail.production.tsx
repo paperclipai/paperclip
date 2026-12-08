@@ -1735,6 +1735,7 @@ export function ConfigurationTab({
       ) : null}
 
       {content === "configuration" ? <TrustPresetSection
+        requireBoundaryBeforeCommit
         projectAccessEditor={<AgentProjectAccessSettings agent={agent} />}
         permissions={agent.permissions}
         disabled={updatePermissions.isPending}

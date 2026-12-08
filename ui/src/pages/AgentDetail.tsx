@@ -1779,6 +1779,7 @@ export function ConfigurationTab({
 
       {content === "permissions" ? <TrustPresetSection
         layout="cards"
+        requireBoundaryBeforeCommit
         aside={companyId ? <AgentAllowedConnectors agentId={agent.id} companyId={companyId} /> : null}
         projectAccessEditor={<AgentProjectAccessSettings agent={agent} />}
         permissions={agent.permissions}
