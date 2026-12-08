@@ -3791,6 +3791,7 @@ export function heartbeatService(
             runtimeEnv,
             useHostGitHub,
             githubSelection,
+            issueAssigneeOverrides,
           },
           session: {
             runtimeSessionParamsForAdapter,
