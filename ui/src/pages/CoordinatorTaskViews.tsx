@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
+import { PageSkeleton } from "@/components/PageSkeleton";
 import { TaskViewsMenu } from "@/components/TaskViewsMenu";
 import { Button } from "@/components/ui/button";
 import { useCompany } from "@/context/CompanyContext";
@@ -10,8 +11,9 @@ import { prefetchInboxMineIssues } from "@/hooks/useInboxMineIssues";
 import { loadTaskListView, taskListViewStorageKey } from "@/lib/task-list-views";
 import { DEFAULT_TASK_VIEW, ORGANIZATION_SCOPED_PARAMS, normalizeTaskViewKey, resolveInitialTaskView, taskView, type TaskViewKey } from "@/lib/task-views";
 import { Navigate, useLocation, useNavigate, useSearchParams } from "@/lib/router";
-import { CoordinatorTasks } from "./CoordinatorTasks";
 import { Inbox } from "./Inbox";
+
+const CoordinatorTasks = lazy(() => import("./CoordinatorTasks").then((module) => ({ default: module.CoordinatorTasks })));
 
 function loadView(key: string, userId: string | null): TaskViewKey {
   try {
@@ -33,7 +35,7 @@ export function CoordinatorTaskViews() {
   const location = useLocation();
   const [params] = useSearchParams();
   const prefetchView = useCallback((next: TaskViewKey) => {
-    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId);
+    if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
   }, [queryClient, selectedCompanyId, userId]);
   const key = JSON.stringify(["paperclip:coordinator-task-view:v2", selectedCompanyId, userId]);
   const [preference, setPreference] = useState(() => ({ key, view: loadView(key, userId) }));
@@ -53,7 +55,13 @@ export function CoordinatorTaskViews() {
     return <Navigate to={`/issues?${next.toString()}${location.hash}`} replace />;
   }
   const views = <TaskViewsMenu coordinator value={view} onChange={next => navigate(`/issues?view=${next}`)} onPrefetchView={prefetchView} />;
-  if (definition.surface === "issues") return <CoordinatorTasks viewControl={views} />;
+  if (definition.surface === "issues") {
+    return (
+      <Suspense fallback={<PageSkeleton variant="issues-list" />}>
+        <CoordinatorTasks viewControl={views} />
+      </Suspense>
+    );
+  }
   return <section className="coordinator-task-list" aria-label="Tasks"><Inbox
     tab={definition.inboxTab}
     surfaceLabel="Tasks"
