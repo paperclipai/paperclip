@@ -3506,7 +3506,6 @@ export function recoveryService(
     const sourceRun = input.latestRun?.id ? await db.select()
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)))
       .limit(1).then(rows => rows[0]) : null;
-    // Keep the first successful source stable across all attempts in this episode.
     const dispositionRepairSourceRunId =
       readNonEmptyString(parseObject(input.latestRun?.contextSnapshot).dispositionRepairSourceRunId) ??
       input.latestRun?.id ?? null;

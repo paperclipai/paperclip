@@ -87,7 +87,6 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
   );
 }
 
-/** A user comment newer than the original successful run supersedes its legacy repair episode. */
 export async function hasUserCommentAfterRun(
   db: Db,
   input: { companyId: string; issueId: string; sourceRunId: string },
