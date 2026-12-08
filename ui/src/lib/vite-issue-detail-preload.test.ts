@@ -118,3 +118,30 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
   expect(run("/PAP/chats/codie")).toEqual(["/assets/agent-chat-fixture.js", "/assets/issue-detail-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
 });
+
+it("preloads the Issues and Inbox collection chunks on hard loads without preloading task detail", () => {
+  const hook = preloadIssueDetail().transformIndexHtml;
+  if (typeof hook !== "function") throw new Error("Missing HTML transform");
+  const tags = hook.call({} as never, "", {
+    bundle: {
+      detail: { type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"], imports: ["assets/shared.js"] },
+      issues: { type: "chunk", fileName: "assets/issues-fixture.js", moduleIds: ["/app/src/pages/Issues.tsx"], imports: ["assets/inbox-fixture.js"] },
+      inbox: { type: "chunk", fileName: "assets/inbox-fixture.js", moduleIds: ["/app/src/pages/Inbox.tsx"], imports: ["assets/shared.js"] },
+      shared: { type: "chunk", fileName: "assets/shared.js", moduleIds: [], imports: [] },
+    },
+  } as never) as { tag: string; children: string }[];
+  const run = (pathname: string) => {
+    const links: { rel: string; href: string; crossOrigin: string }[] = [];
+    runInNewContext(tags[0].children, {
+      location: { pathname, origin: "https://board.example" },
+      fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
+      window: { addEventListener: () => {} },
+      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+    });
+    return links.map((link) => link.href);
+  };
+  expect(run("/PAP/issues")).toEqual(["/assets/issues-fixture.js", "/assets/inbox-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/tasks")).toEqual(["/assets/issues-fixture.js", "/assets/inbox-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/inbox/mine")).toEqual(["/assets/inbox-fixture.js", "/assets/shared.js"]);
+  expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+});

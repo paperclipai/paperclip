@@ -42,6 +42,7 @@ export type IssueUserCommentStat = {
   issueId: string;
   myLastCommentAt: Date | null;
   lastExternalCommentAt: Date | null;
+  myLastReadAt: Date | null;
   isUnreadForMe: boolean;
 };
 
@@ -96,12 +97,14 @@ export async function readUserCommentStatsForIssues(
         issueId: string;
         myLastCommentAt: Date | string | null;
         lastExternalCommentAt: Date | string | null;
+        myLastReadAt: Date | string | null;
         isUnreadForMe: boolean;
       }>`
         WITH comment_stats AS MATERIALIZED (
           SELECT
             ${issueComments.issueId} AS id,
-            MAX(CASE WHEN ${issueComments.authorUserId} = ${userId} AND ${directHumanCommentCondition()}
+            MAX(CASE WHEN ${issueComments.authorUserId} = ${userId}
+                AND ${directHumanCommentCondition({ scopedIssueIds: issueIdChunk })}
               THEN ${issueComments.createdAt} END) AS last_comment_at,
             MAX(CASE WHEN ${issueComments.deletedAt} IS NULL
                 AND (${issueComments.authorUserId} IS NULL OR ${issueComments.authorUserId} <> ${userId})
@@ -115,6 +118,7 @@ export async function readUserCommentStatsForIssues(
           ${issues.id}::text AS "issueId",
           cs.last_comment_at AS "myLastCommentAt",
           cs.last_external_comment_at AS "lastExternalCommentAt",
+          rs.last_read_at AS "myLastReadAt",
           COALESCE(${unread}, false) AS "isUnreadForMe"
         FROM ${issues}
         LEFT JOIN comment_stats cs ON cs.id = ${issues.id}
@@ -131,6 +135,7 @@ export async function readUserCommentStatsForIssues(
         issueId: string;
         myLastCommentAt: Date | string | null;
         lastExternalCommentAt: Date | string | null;
+        myLastReadAt: Date | string | null;
         isUnreadForMe: boolean;
       }>;
       const byIssueId = new Map(rows.map((row) => [row.issueId, row]));
@@ -140,6 +145,7 @@ export async function readUserCommentStatsForIssues(
           issueId,
           myLastCommentAt: parseSqlTimestamp(row?.myLastCommentAt ?? null),
           lastExternalCommentAt: parseSqlTimestamp(row?.lastExternalCommentAt ?? null),
+          myLastReadAt: parseSqlTimestamp(row?.myLastReadAt ?? null),
           isUnreadForMe: row?.isUnreadForMe === true,
         };
       });
