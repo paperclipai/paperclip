@@ -75,9 +75,15 @@ function processSpaceHash(): string {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(bootSession)) return UNKNOWN_PROCESS_SPACE;
       parts.push(bootSession);
     } else if (process.platform === "win32") {
-      // Windows has one PID space per host; PID reuse across restarts or reboots
-      // is distinguished by the start-time check in owner-proof.
-      parts.push("win32");
+      // One bounded, read-only OS machine identity observation per module so
+      // Windows hosts or containers that share a hostname get distinct spaces.
+      // PID reuse across restarts or reboots is rejected by processStartedAt.
+      const out = execFileSync("reg.exe", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"], {
+        encoding: "utf8", timeout: 1_500, maxBuffer: 4_096, windowsHide: true,
+      });
+      const match = out.match(/MachineGuid\s+REG_SZ\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      if (!match) return UNKNOWN_PROCESS_SPACE;
+      parts.push(match[1].toLowerCase());
     } else {
       return UNKNOWN_PROCESS_SPACE;
     }
