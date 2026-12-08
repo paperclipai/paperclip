@@ -5927,6 +5927,70 @@ describe("TaskChatThread Paperclip Runner queue", () => {
       ),
     ).toBeNull();
   });
+
+  it("shows sender avatars to the left of Interrupt for queued messages from agents and other users, not the viewer", () => {
+    const agentComment = {
+      ...queuedComment,
+      id: "queued-agent-1",
+      authorType: "agent" as const,
+      authorAgentId: "agent-pr",
+      authorUserId: null,
+      body: "GitHub confirms PR merged into master.",
+    };
+    const otherHumanComment = {
+      ...queuedComment,
+      id: "queued-other-human-1",
+      authorType: "user" as const,
+      authorAgentId: null,
+      authorUserId: "user-other",
+      body: "Please check mobile too.",
+    };
+    const ownComment = {
+      ...queuedComment,
+      id: "queued-own-1",
+      authorType: "user" as const,
+      authorAgentId: null,
+      authorUserId: "user-1",
+      body: "My own follow-up.",
+    };
+    renderThread({
+      comments: [agentComment, otherHumanComment, ownComment],
+      onAdd: async () => {},
+      onInterruptQueued: async () => {},
+      currentUserId: "user-1",
+      agentMap: new Map([
+        ["agent-pr", { id: "agent-pr", name: "PR Follow-up" } as Agent],
+      ]),
+      userProfileMap: new Map([
+        ["user-1", { label: "Alex", image: null }],
+        ["user-other", { label: "Dana Park", image: "/api/assets/dana/content" }],
+      ]),
+      queuedCommentQueue: {
+        ...queue,
+        protocol: "legacy",
+        steeringDisposition: "unsupported",
+        entries: [
+          { comment: agentComment, position: 0, canEdit: false, canDiscard: true },
+          { comment: otherHumanComment, position: 1, canEdit: false, canDiscard: false },
+          { comment: ownComment, position: 2, canEdit: true, canDiscard: true },
+        ],
+      },
+    });
+
+    const agentSender = container.querySelector<HTMLElement>('[data-testid="task-chat-queued-sender-queued-agent-1"]');
+    const agentInterrupt = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-queued-agent-1"]');
+    expect(agentSender).not.toBeNull();
+    expect(agentSender!.getAttribute("aria-label")).toBe("Queued by PR Follow-up");
+    expect(agentSender!.nextElementSibling).toBe(agentInterrupt);
+
+    const humanSender = container.querySelector<HTMLElement>('[data-testid="task-chat-queued-sender-queued-other-human-1"]');
+    const humanInterrupt = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-queued-other-human-1"]');
+    expect(humanSender).not.toBeNull();
+    expect(humanSender!.getAttribute("aria-label")).toBe("Queued by Dana Park");
+    expect(humanSender!.nextElementSibling).toBe(humanInterrupt);
+
+    expect(container.querySelector('[data-testid="task-chat-queued-sender-queued-own-1"]')).toBeNull();
+  });
 });
 
 describe("TaskChatThread mobile composer dock", () => {
