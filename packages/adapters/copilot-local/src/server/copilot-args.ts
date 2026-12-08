@@ -20,7 +20,10 @@ export interface FilteredCopilotExtraArgs {
   dropped: string[];
 }
 
+const ATTACHED_SHORT_FLAG = /^-[a-zA-Z]./;
+
 function flagName(arg: string): string {
+  if (ATTACHED_SHORT_FLAG.test(arg)) return arg.slice(0, 2);
   const equals = arg.indexOf("=");
   return equals < 0 ? arg : arg.slice(0, equals);
 }

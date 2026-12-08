@@ -46,6 +46,19 @@ describe("filterCopilotExtraArgs", () => {
     expect(filtered.args).toEqual(["--keep"]);
     expect(filtered.dropped).toEqual(["--resume", "-r", "-i"]);
   });
+
+  it("drops attached short forms of owned flags without swallowing the next argument", () => {
+    const filtered = filterCopilotExtraArgs(["-pdo-it", "--keep", "-rabc"]);
+
+    expect(filtered.args).toEqual(["--keep"]);
+    expect(filtered.dropped).toEqual(["-p", "-r"]);
+  });
+
+  it("keeps attached short forms of flags the adapter does not own", () => {
+    const extra = ["-n5", "--keep"];
+
+    expect(filterCopilotExtraArgs(extra)).toEqual({ args: extra, dropped: [] });
+  });
 });
 
 describe("readCopilotExtraArgs", () => {
