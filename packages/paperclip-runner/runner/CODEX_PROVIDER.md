@@ -57,3 +57,11 @@ input events. Unknown notifications are ignored.
 Codex starts with an empty dynamic-tool inventory. Catalog presence is not
 authorization. The coordinator projects only the already landed, same-task
 read bindings for the exact company and native run.
+
+When parallel calls temporarily fill the result reservation, the local Codex
+bridge can hold up to eight additional JSON-RPC requests. These requests wait
+for a result to settle before the bridge rechecks admission. Calls beyond that
+queue get a retryable rejection. The Runner records a durable semantic input
+only after admission. Interruption, turn completion, or provider loss clears
+waiting requests with their provider connection. Hard receipt limits still stop
+the turn.

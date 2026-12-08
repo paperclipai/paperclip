@@ -1916,7 +1916,9 @@ impl CodexProviderState {
             self.tool_bridge
                 .begin_call(call_id.to_owned(), operation_id.to_owned(), input.clone());
         let call = call.map_err(|error| {
-            self.record_terminal_tool_rejection(operation_id);
+            if !error.is_retryable() {
+                self.record_terminal_tool_rejection(operation_id);
+            }
             error
         })?;
         if pending_replay {
@@ -5002,25 +5004,31 @@ impl CodexCommandExecutor {
         Ok(())
     }
 
-    fn handle_tool_call(
+    /// Returns a transient reservation error to the transport without replying
+    /// or accepting the request durably. All other outcomes are handled here.
+    fn dispatch_tool_call(
         &mut self,
-        call_id: String,
-        operation_id: String,
-        input: Value,
-    ) -> Result<(), DurableRunnerError> {
-        if let Err(error) = validate_semantic_tool_input(&operation_id, &input) {
-            return self.reject_tool_call(
-                call_id,
-                operation_id,
+        call: &PendingToolCall,
+    ) -> Result<Option<ProviderBridgeError>, DurableRunnerError> {
+        let PendingToolCall {
+            call_id,
+            operation_id,
+            input,
+        } = call;
+        if let Err(error) = validate_semantic_tool_input(operation_id, input) {
+            self.reject_tool_call(
+                call_id.clone(),
+                operation_id.clone(),
                 ProviderBridgeError::invalid(error.to_string()),
-            );
+            )?;
+            return Ok(None);
         }
         let identity = self.event_identity()?;
         let admission = self
             .state
             .as_mut()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider is not prepared"))?
-            .admit_tool_call(&call_id, &operation_id, &input);
+            .admit_tool_call(call_id, operation_id, input);
         match admission {
             Ok(ToolCallAdmission::CompletedReplay(result)) => {
                 self.save_before_provider_writes(true)?;
@@ -5033,23 +5041,48 @@ impl CodexCommandExecutor {
                             "failed to replay a durable semantic tool result: {error}"
                         ))
                     })?;
-                return Ok(());
             }
-            Ok(ToolCallAdmission::PendingReplay) => return Ok(()),
+            Ok(ToolCallAdmission::PendingReplay) => {}
+            Err(error) if error.is_retryable() => return Ok(Some(error)),
             Err(error) => {
                 if error.is_active_turn_receipt_limit() {
-                    return self.stop_turn_at_tool_receipt_limit(call_id, operation_id);
+                    self.stop_turn_at_tool_receipt_limit(call_id.clone(), operation_id.clone())?;
+                } else {
+                    self.reject_tool_call(call_id.clone(), operation_id.clone(), error)?;
                 }
-                return self.reject_tool_call(call_id, operation_id, error);
             }
             Ok(ToolCallAdmission::Pending(call)) => {
                 self.state
                     .as_mut()
                     .expect("Codex state remains available while accepting a tool call")
                     .push_event(semantic_input_event(&identity, &call)?)?;
-                self.save_state()
+                self.save_state()?;
             }
         }
+        Ok(None)
+    }
+
+    fn retry_deferred_tool_requests(&mut self) -> Result<(), DurableRunnerError> {
+        if !self
+            .provider
+            .as_mut()
+            .is_some_and(CodexProvider::take_deferred_tool_wake)
+        {
+            return Ok(());
+        }
+        while let Some(call) = self
+            .provider
+            .as_ref()
+            .and_then(CodexProvider::next_deferred_tool_request)
+        {
+            if self.dispatch_tool_call(&call)?.is_some() {
+                break;
+            }
+            if let Some(provider) = self.provider.as_mut() {
+                provider.advance_deferred_tool_requests();
+            }
+        }
+        Ok(())
     }
 
     fn deliver_semantic_result(
@@ -5429,6 +5462,9 @@ impl CodexCommandExecutor {
         allow_control: bool,
         receipt_limit_terminal_poll: bool,
     ) -> Result<(), DurableRunnerError> {
+        if allow_control && !receipt_limit_terminal_poll {
+            self.retry_deferred_tool_requests()?;
+        }
         for _ in 0..MAX_EVENTS_PER_POLL {
             let provider = self
                 .provider
@@ -5453,7 +5489,22 @@ impl CodexCommandExecutor {
                     operation_id,
                     input,
                 } => {
-                    self.handle_tool_call(call_id, operation_id, input)?;
+                    let call = PendingToolCall {
+                        call_id,
+                        operation_id,
+                        input,
+                    };
+                    if let Some(error) = self.dispatch_tool_call(&call)? {
+                        let PendingToolCall {
+                            call_id,
+                            operation_id,
+                            ..
+                        } = call;
+                        let provider = self.provider.as_mut().expect("provider remains present");
+                        if !provider.defer_tool_request(&call_id) {
+                            self.reject_tool_call(call_id, operation_id, error)?;
+                        }
+                    }
                 }
                 CodexProviderEvent::ProtocolFailure { diagnostic }
                 | CodexProviderEvent::ResourceLimit { diagnostic } => {

@@ -4458,6 +4458,102 @@ fn interrupted_tool_accepts_one_authoritative_result_across_restart_and_lost_ack
 }
 
 #[test]
+fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
+    let directory = temporary_directory("codex-tool-burst");
+    let config = provider_config(&directory, &["--tool-burst-count", "19"]);
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": task_context_tool_set()}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text":"Read task context."}),
+        ))
+        .unwrap();
+
+    // Ten worst-case results fit in the reserve. Do not settle any call
+    // until the last request has crossed the app-server boundary.
+    let mut inputs = Vec::new();
+    let mut rejected = Vec::new();
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut executor).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                inputs.push(event.payload["semantic_tool"]["callId"].clone());
+            } else if event.payload["code"] == "semantic_tool_denied" {
+                rejected.push(event.payload["callId"].clone());
+            }
+        }
+        if rejected.contains(&json!("tool-burst-18")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        inputs,
+        (0..10)
+            .map(|i| json!(format!("tool-burst-{i}")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rejected, vec![json!("tool-burst-18")]);
+
+    for (sequence, settled, waiting) in [(4, 0, 10), (5, 1, 11), (6, 10, 12)] {
+        let result = executor
+            .execute(&command(
+                &format!("result-{settled}"),
+                sequence,
+                "semantic_tool.result",
+                json!({
+                    "callId": format!("tool-burst-{settled}"),
+                    "operationId": "get_task_context",
+                    "result": {"ok": true, "task": {"id": "task-1"}},
+                    "isError": false,
+                }),
+            ))
+            .unwrap();
+        assert_eq!(result.result["status"], "delivered");
+        let next = wait_for_executor_event(&mut executor, "semantic_tool.input");
+        assert_eq!(
+            next.payload["semantic_tool"]["callId"],
+            format!("tool-burst-{waiting}")
+        );
+    }
+    let stopped = executor
+        .execute(&command("interrupt", 7, "turn.interrupt", json!({})))
+        .unwrap();
+    assert_eq!(stopped.result["status"], "interrupt_requested");
+
+    let delivered = "tool-burst-10:success=true:retryable=false";
+    let overflow = "tool-burst-18:success=false:retryable=true";
+    let cancelled = "tool-burst-13:success=false:retryable=false";
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline
+        && [delivered, overflow, cancelled]
+            .iter()
+            .any(|receipt| call_count(&directory, receipt) == 0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for receipt in [delivered, overflow, cancelled] {
+        assert_eq!(call_count(&directory, receipt), 1, "{receipt}");
+    }
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn durable_backend_routes_a_semantic_tool_result_back_to_codex() {
     let directory = temporary_directory("durable-dynamic-tool");
     let config = provider_config(&directory, &["--require-dynamic-tool", "--emit-tool-call"]);
