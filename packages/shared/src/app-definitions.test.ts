@@ -1824,4 +1824,15 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
       askFirstRiskLevels: ["write", "destructive"],
     });
   });
+
+  it("preserves QwenCloud via scripts/app-definition-overrides across catalog regeneration", () => {
+    const overridePath = new URL("../../../scripts/app-definition-overrides/qwencloud.json", import.meta.url);
+    const override = JSON.parse(readFileSync(overridePath, "utf8"));
+    expect(override.slug).toBe("qwencloud");
+    expect(Array.isArray(override.methods)).toBe(true);
+
+    const qwen = getConnectableAppDefinition("qwencloud");
+    expect(qwen).toBeDefined();
+    expect(qwen).toEqual(override);
+  });
 });
