@@ -296,7 +296,7 @@ describe("AppDefinition catalog", () => {
         "google-workspace-search",
       ]),
     );
-    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(66);
+    expect(SELF_SERVE_MCP_CANDIDATES).toHaveLength(67);
     expect(BLOCKED_MCP_PROVIDERS.map((entry) => entry.slug)).toEqual([
       "g2",
       "vercel",
@@ -503,15 +503,15 @@ describe("AppDefinition catalog", () => {
     expect(channel("slack")?.guidanceMd).toContain("reactions");
     expect(channel("slack")?.guidanceMd).toContain("direct messages");
   });
-  it("keeps a complete, unique, dated evidence ledger for all 70 researched MCP providers", () => {
+  it("keeps a complete, unique, dated evidence ledger for all 71 researched MCP providers", () => {
     // Ledger-wide date reflects the last full re-verification (2026-08-26);
     // later provider additions carry their own research evidence, but
     // bumping the shared date would overstate freshness for the other providers.
     expect(SELF_SERVE_MCP_RESEARCH.verifiedAt).toBe("2026-08-26");
-    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(70);
+    expect(SELF_SERVE_MCP_RESEARCH.entries).toHaveLength(71);
     expect(
       new Set(SELF_SERVE_MCP_RESEARCH.entries.map((entry) => entry.slug)),
-    ).toHaveProperty("size", 70);
+    ).toHaveProperty("size", 71);
     for (const entry of SELF_SERVE_MCP_RESEARCH.entries) {
       expect(new URL(entry.docsUrl).protocol).toBe("https:");
       expect(new URL(entry.serverUrl).protocol).toBe("https:");
@@ -953,7 +953,7 @@ describe("AppDefinition catalog", () => {
       "ticktick",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(94);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(95);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1418,6 +1418,32 @@ describe("AppDefinition catalog", () => {
       expect.stringContaining("A Circleback account"),
       expect.stringContaining("anyone with the link"),
     ]);
+  });
+  it("connects Shoplist's hosted server with browser sign-in and read-only scopes", () => {
+    const shoplist = APP_DEFINITIONS.find((app) => app.slug === "shoplist")!;
+    expect(shoplist).toMatchObject({
+      name: "Shoplist",
+      categories: ["commerce", "analytics"],
+      urlPatterns: ["https://app.shoplist.co/api/mcp"],
+      docsUrl: "https://shoplist.co/docs/mcp-setup",
+      branding: { logoUrl: "/brands/apps/shoplist.svg", darkLogoUrl: "/brands/apps/shoplist-dark.svg" },
+      redirectConstraints: "https-or-loopback-http",
+    });
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "shoplist")).toBe(true);
+    expect(shoplist.methods).toHaveLength(1);
+    expect(shoplist.methods[0]).toMatchObject({
+      key: "mcp-oauth",
+      label: "Sign in with Shoplist",
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr"],
+      riskTier: "S2",
+      // Contact reveal and notification writes are left out of v1.
+      defaults: {
+        serverUrl: "https://app.shoplist.co/api/mcp",
+        scopesHint: ["openid", "offline_access", "stores:read", "apps:read", "lists:read", "usage:read"],
+      },
+    });
   });
   it("connects Gauge's hosted server with browser sign-in or an organization API key", () => {
     const gauge = APP_DEFINITIONS.find((app) => app.slug === "gauge")!;

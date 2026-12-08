@@ -770,6 +770,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/okara.svg",
       "darkAsset": "/brands/apps/okara-dark.svg"
+    },
+    {
+      "slug": "shoplist",
+      "provider": "Shoplist",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/shoplist.svg",
+      "darkAsset": "/brands/apps/shoplist-dark.svg"
     }
   ]
 }

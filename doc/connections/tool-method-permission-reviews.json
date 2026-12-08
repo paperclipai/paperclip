@@ -3109,6 +3109,29 @@
       "reviewedAt": "2026-12-04",
       "liveProof": "not-run",
       "evidenceLimit": "Public MCP and OAuth metadata and local non-registering preflight verified. mcp:publish and mcp:spend are intentionally withheld from default OAuth scopes so external publishing and ad spend stay opt-in. No live Okara account token, tool discovery, or governed write run was completed in this change."
+    },
+    {
+      "app": "shoplist",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "offline_access",
+        "stores:read",
+        "apps:read",
+        "lists:read",
+        "usage:read"
+      ],
+      "capability": "read",
+      "supportedActions": "Search and count Shopify stores by installed app, category and country; enrich up to 20 domains; read a store's detected apps; read Shopify App Store profiles, metrics, signals, rank history, trends, listing changes and weekly charts; read the user's own saved lists and plan usage. Contact search and reveal (contacts:search, contacts:reveal) and follow-level or category-watch changes (notifications:write) are excluded in v1; on Shoplist those writes return an approval link and run only after the person approves in Shoplist.",
+      "evidence": [
+        "https://shoplist.co/docs/mcp-setup",
+        "https://app.shoplist.co/.well-known/oauth-protected-resource/api/mcp",
+        "https://app.shoplist.co/.well-known/oauth-authorization-server/api/auth"
+      ],
+      "reviewedAt": "2026-12-08",
+      "liveProof": "not-run"
     }
   ]
 }
