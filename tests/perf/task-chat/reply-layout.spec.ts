@@ -16,6 +16,26 @@ function measureReply(scroller: Locator) {
 }
 
 for (const layout of ["chat", "task"]) {
+  test(`${layout} keeps the message timestamp and following bubble in place when sending finishes`, async ({ page }) => {
+    await page.route(url => url.pathname.startsWith("/api/"), route => route.fulfill({ json: [] }));
+    await page.goto(`/tests/task-chat-perf.html?replyLayout=${layout}&sending`);
+    const messages = page.locator('[data-conversation-message="human"]');
+    const position = (label: string) => messages.first().getByText(label, { exact: true }).evaluate(async element => {
+      await document.fonts.ready;
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const rect = range.getBoundingClientRect();
+      return { right: rect.right, centerY: rect.y + rect.height / 2 };
+    });
+    const sending = await position("Sending…");
+    const following = await messages.nth(1).boundingBox();
+    await page.getByRole("button", { name: "Advance reply" }).click();
+    const saved = await position("Just now");
+    expect(saved.right).toBeCloseTo(sending.right, 2);
+    expect(saved.centerY).toBeCloseTo(sending.centerY, 2);
+    expect(await messages.nth(1).boundingBox()).toEqual(following);
+  });
+
   test(`${layout} folds completed work above the reply`, async ({ page }) => {
     await page.route(url => url.pathname.startsWith("/api/"), route => route.fulfill({ json: [] }));
     await page.goto(`/tests/task-chat-perf.html?replyLayout=${layout}&work`);
