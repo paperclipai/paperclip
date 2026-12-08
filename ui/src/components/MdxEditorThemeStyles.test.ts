@@ -16,47 +16,29 @@ function cssBlock(selector: string): string {
   return stylesheet.slice(bodyStart + 1, bodyEnd);
 }
 
-/**
- * MDXEditor ships its own theme variables on its own root class, taken from its
- * LIGHT palette — `._editorRoot_… { --baseTextContrast: var(--slate-12); }` — and
- * gates the dark values behind a `.dark-theme` class we do not apply. It then
- * paints the editor body with `color: var(--baseTextContrast)`.
- *
- * Our override lands on the SAME element as that class. A bare
- * `.paperclip-mdxeditor` selector is specificity 0,1,0, identical to the
- * package's, so the winner would be decided by stylesheet order alone — and when
- * the package's sheet is later in the bundle, editor bodies (task descriptions,
- * comment composers) render near-black on the dark background.
- *
- * The `:root` prefix takes ours to 0,2,0 so it wins regardless of order. It
- * reads like redundant decoration, which is exactly why it needs a test: these
- * assertions fail if someone "cleans it up".
- */
 describe("MDXEditor theme integration", () => {
   it("out-specifies the package's own root class rather than relying on stylesheet order", () => {
-    // A bare `.paperclip-mdxeditor { … }` block at column zero is the
-    // regression: it ties with `._editorRoot_…` instead of beating it.
-    // Descendant rules (`.paperclip-mdxeditor .foo`) are already 0,2,0 and are
-    // deliberately not matched here, nor is the indented block inside @media.
     expect(
-      /^\.paperclip-mdxeditor\s*\{/m.test(stylesheet),
-      "Theme variables must not be declared on a bare .paperclip-mdxeditor selector",
-    ).toBe(false);
-    expect(
-      /^\.paperclip-mdxeditor-scope\s*,/m.test(stylesheet),
-      "Theme variables must not be declared on a bare .paperclip-mdxeditor-scope selector",
-    ).toBe(false);
+      stylesheet.match(/^[ \t]*\.paperclip-mdxeditor(?:-scope)?[ \t]*[,{]/gm),
+      "Every root-level .paperclip-mdxeditor rule needs the :root prefix",
+    ).toBeNull();
 
     expect(stylesheet).toContain(":root .paperclip-mdxeditor-scope,\n:root .paperclip-mdxeditor {");
+  });
+
+  it("keeps the desktop font size at the same specificity as the base block", () => {
+    expect(stylesheet).toMatch(
+      /@media \(min-width: 768px\) \{\n  :root \.paperclip-mdxeditor-scope,\n  :root \.paperclip-mdxeditor \{\n    font-size: 0\.875rem;/,
+    );
   });
 
   it("maps the package's text variables onto our own theme tokens", () => {
     const block = cssBlock(":root .paperclip-mdxeditor");
 
-    // The one that caused the bug: the editor body reads --baseTextContrast.
     expect(block).toContain("--baseTextContrast: var(--foreground)");
     expect(block).toContain("--baseText: var(--muted-foreground)");
     expect(block).toContain("--baseTextEmphasis: var(--foreground)");
     expect(block).toContain("color: var(--foreground)");
+    expect(block).toContain("font-size: 1rem");
   });
 });
