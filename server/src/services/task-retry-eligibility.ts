@@ -30,9 +30,6 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
     or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
 }
 
-// The queued-run gate cancels a system wake whose task moved on before the run
-// started (closed, or handed to another assignee). Nothing ran and no person's
-// input was attached, so it is not an attempt to present or retry.
 const STALE_SYSTEM_DISPATCH_CODES = ["issue_terminal_status", "issue_assignee_changed"];
 const RUN_INPUT_KEYS = ["commentId", "wakeCommentId", "firstTurnQueuedInput", "taskRetry", "taskRetryRequestId",
   "taskRetrySourceRunId", "queuedCommentInterrupt"];
@@ -43,7 +40,6 @@ function carriesRunInput(value: SQL) {
     or ${sql.join(RUN_INPUT_LISTS.map(key => sql`coalesce(${value}->${key}, '[]'::jsonb) not in ('[]'::jsonb, 'null'::jsonb)`), sql` or `)})`;
 }
 
-/** A never-started, system-only dispatch cancellation by the queued-run gate. */
 export function staleSystemDispatchCancellationCondition() {
   return sql`(${heartbeatRuns.status} = 'cancelled'
     and ${heartbeatRuns.errorCode} in (${sql.join(STALE_SYSTEM_DISPATCH_CODES.map(code => sql`${code}`), sql`, `)})
@@ -60,9 +56,6 @@ export function staleSystemDispatchCancellationCondition() {
           or ${carriesRunInput(sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'`)})))`;
 }
 
-/** `taskAttemptCondition` for `heartbeat_runs` itself, also skipping stale
- * system dispatch cancellations. The task view, Retry eligibility and Retry
- * admission use this same rule, so they agree on the latest attempt. */
 export function latestTaskAttemptCondition() {
   return sql`(${taskAttemptCondition()} and not coalesce(${staleSystemDispatchCancellationCondition()}, false))`;
 }
