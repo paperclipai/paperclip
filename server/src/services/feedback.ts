@@ -21,6 +21,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { listAllAgentSkillKeys } from "./company-skills.js";
 import { claudeConfigDir, parseClaudeStreamJson } from "@paperclipai/adapter-claude-local/server";
 import { codexHomeDir, parseCodexJsonl } from "@paperclipai/adapter-codex-local/server";
 import { parseOpenCodeJsonl } from "@paperclipai/adapter-opencode-local/server";
@@ -1126,13 +1127,21 @@ async function buildAgentContext(
 
   const adapterConfig = asRecord(agent.adapterConfig) ?? {};
   const runtimeConfig = asRecord(agent.runtimeConfig) ?? {};
-  const desiredSkillRefs = uniqueNonEmpty(readPaperclipSkillSyncPreference(adapterConfig).desiredSkills).slice(0, MAX_SKILLS);
-  const availableSkills = desiredSkillRefs.length === 0
+  const skillRefs = uniqueNonEmpty([
+    ...readPaperclipSkillSyncPreference(adapterConfig).desiredSkills,
+    ...await listAllAgentSkillKeys(db, companyId, agent.adapterType),
+  ]);
+  const availableSkills = skillRefs.length === 0
     ? []
     : await db
       .select()
       .from(companySkills)
       .where(eq(companySkills.companyId, companyId));
+  // An alias and the canonical key of the same skill count once toward MAX_SKILLS.
+  const desiredSkillRefs = skillRefs.filter((reference, index) => {
+    const skill = availableSkills.find((candidate) => matchesSkillReference(candidate, reference));
+    return !skill || skillRefs.findIndex((other) => matchesSkillReference(skill, other)) === index;
+  }).slice(0, MAX_SKILLS);
   const matchedSkills = availableSkills
     .filter((skill) => desiredSkillRefs.some((reference) => matchesSkillReference(skill, reference)))
     .slice(0, MAX_SKILLS);

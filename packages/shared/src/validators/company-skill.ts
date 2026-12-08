@@ -42,6 +42,7 @@ export const companySkillSchema = z.object({
   homepageUrl: z.string().nullable(),
   categories: z.array(z.string().min(1)).default([]),
   sharingScope: companySkillSharingScopeSchema,
+  appliesToAllAgents: z.boolean(),
   publicShareToken: z.string().nullable(),
   forkedFromSkillId: z.string().guid().nullable(),
   forkedFromCompanyId: z.string().guid().nullable(),
@@ -227,6 +228,7 @@ export const companySkillUpdateSchema = z.object({
   homepageUrl: z.string().nullable().optional(),
   categories: z.array(z.string().min(1)).optional(),
   sharingScope: companySkillSharingScopeSchema.optional(),
+  appliesToAllAgents: z.boolean().optional(),
 }).default({});
 
 export const companySkillUpdateStatusSchema = z.object({
@@ -380,6 +382,7 @@ export const companySkillCreateSchema = z.object({
   homepageUrl: z.string().nullable().optional(),
   categories: z.array(z.string().min(1)).optional(),
   sharingScope: companySkillSharingScopeSchema.optional(),
+  appliesToAllAgents: z.boolean().optional(),
   forkedFromSkillId: z.string().guid().nullable().optional(),
 });
 

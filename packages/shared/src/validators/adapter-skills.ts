@@ -62,6 +62,7 @@ export const agentSkillSnapshotSchema = z.object({
   desiredSkillEntries: z.array(agentDesiredSkillEntrySchema).optional(),
   entries: z.array(agentSkillEntrySchema),
   warnings: z.array(z.string()),
+  allAgentSkillKeys: z.array(z.string().min(1)).optional(),
 });
 
 export const agentSkillSyncSchema = z.object({

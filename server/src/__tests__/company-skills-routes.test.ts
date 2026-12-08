@@ -1893,6 +1893,22 @@ describe("company skill mutation permissions", () => {
     );
   });
 
+  it("lets an agent allowed by skill policy apply a skill to all agents", async () => {
+    mockAccessService.decide.mockResolvedValue(allowSkillChangeDecision("allow_direct_change"));
+    mockAgentService.getById.mockResolvedValue({
+      id: "55555555-5555-4555-8555-555555555555",
+      companyId: "company-1",
+      permissions: {},
+    });
+    const agentApp = await createApp(assignedAgentActor());
+    await request(agentApp).patch("/api/companies/company-1/skills/skill-1").send({ appliesToAllAgents: true }).expect(200);
+    expect(mockCompanySkillService.updateSkill).toHaveBeenCalledWith("company-1", "skill-1", { appliesToAllAgents: true });
+    await request(agentApp).post("/api/companies/company-1/skills")
+      .send({ name: "Everyone", markdown: "# Everyone", appliesToAllAgents: true }).expect(201);
+    expect(mockCompanySkillService.createLocalSkill).toHaveBeenCalledWith(
+      "company-1", expect.objectContaining({ appliesToAllAgents: true }), expect.anything(), expect.anything());
+  });
+
   it("allows same-company agents without either legacy skill grant", async () => {
     mockAccessService.decide.mockResolvedValue(denySkillChangeDecision());
     mockAgentService.getById.mockResolvedValue({

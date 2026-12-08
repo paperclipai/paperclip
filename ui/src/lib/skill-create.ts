@@ -19,6 +19,7 @@ export type SkillCreateDraft = {
   categories: string[];
   markdown: string;
   sharingScope: Exclude<CompanySkillSharingScope, "public_link">;
+  appliesToAllAgents: boolean;
   forkedFromSkillId: string | null;
   forkedFromName: string | null;
   /** Destination folder for the new skill (null = Unfiled / top level). */
@@ -92,6 +93,7 @@ export function buildBlankSkillDraft(): SkillCreateDraft {
     categories: [],
     markdown: defaultSkillMarkdown("", ""),
     sharingScope: "company",
+    appliesToAllAgents: false,
     forkedFromSkillId: null,
     forkedFromName: null,
     folderId: null,
@@ -110,6 +112,7 @@ export function buildForkSkillDraft(skill: CompanySkillDetail): SkillCreateDraft
     categories: skill.categories,
     markdown: skill.markdown.replace(/^name:\s*.*$/m, `name: ${name}`),
     sharingScope: "company",
+    appliesToAllAgents: false,
     forkedFromSkillId: skill.id,
     forkedFromName: skill.name,
     folderId: null,
@@ -131,6 +134,7 @@ export function skillCreateDraftToPayload(draft: SkillCreateDraft): CompanySkill
     tagline: draft.tagline.trim() || null,
     categories: draft.categories,
     sharingScope: draft.sharingScope,
+    appliesToAllAgents: draft.appliesToAllAgents,
     forkedFromSkillId: draft.forkedFromSkillId,
     folderId: draft.folderId ?? undefined,
   };

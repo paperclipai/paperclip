@@ -57,6 +57,7 @@ export interface CompanySkill {
   categories: string[];
   accessSourceId?: string | null;
   sharingScope: CompanySkillSharingScope;
+  appliesToAllAgents: boolean;
   publicShareToken: string | null;
   forkedFromSkillId: string | null;
   forkedFromCompanyId: string | null;
@@ -92,6 +93,7 @@ export interface CompanySkillListItem {
   categories: string[];
   accessSourceId?: string | null;
   sharingScope: CompanySkillSharingScope;
+  appliesToAllAgents: boolean;
   publicShareToken: string | null;
   forkedFromSkillId: string | null;
   forkedFromCompanyId: string | null;
@@ -283,6 +285,7 @@ export interface CompanySkillUpdateRequest {
   homepageUrl?: string | null;
   categories?: string[];
   sharingScope?: CompanySkillSharingScope;
+  appliesToAllAgents?: boolean;
 }
 
 export interface CompanySkillUpdateStatus {
@@ -448,6 +451,7 @@ export interface CompanySkillCreateRequest {
   homepageUrl?: string | null;
   categories?: string[];
   sharingScope?: CompanySkillSharingScope;
+  appliesToAllAgents?: boolean;
   forkedFromSkillId?: string | null;
 }
 

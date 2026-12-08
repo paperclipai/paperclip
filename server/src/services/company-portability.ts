@@ -90,7 +90,7 @@ import { assetService } from "./assets.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { generateReadme } from "./company-export-readme.js";
 import { renderOrgChartPng, type OrgNode } from "../routes/org-chart-svg.js";
-import { companySkillService } from "./company-skills.js";
+import { allAgentSkillKeysForAdapter, companySkillService, listAllAgentSkillKeys } from "./company-skills.js";
 import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
@@ -4248,6 +4248,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           [agent.id, await instructions.exportFiles(agent)] as const
         )),
       );
+      const allAgentSkillKeys = await listAllAgentSkillKeys(db, companyId);
       for (const agent of agentRows) {
         const slug = idToSlug.get(agent.id)!;
         const exportedInstructions = agentInstructionsById.get(agent.id)!;
@@ -4291,9 +4292,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             .filter((inputValue) => inputValue.agentSlug === slug),
         );
         const reportsToSlug = agent.reportsTo ? (idToSlug.get(agent.reportsTo) ?? null) : null;
-        const desiredSkills = readPaperclipSkillSyncPreference(
-          (agent.adapterConfig as Record<string, unknown>) ?? {},
-        ).desiredSkills;
+        // All-agents skills run for every agent, so export them per agent like explicit assignments.
+        const desiredSkills = [...new Set([
+          ...readPaperclipSkillSyncPreference((agent.adapterConfig as Record<string, unknown>) ?? {}).desiredSkills,
+          ...allAgentSkillKeysForAdapter(allAgentSkillKeys, agent.adapterType),
+        ])];
 
         const commandValue = asString(portableAdapterConfig.command);
         if (commandValue && isAbsoluteCommand(commandValue)) {

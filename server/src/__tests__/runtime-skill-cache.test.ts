@@ -46,7 +46,7 @@ describe("runtime skill revision cache", () => {
       sourceRef: "a".repeat(40), slug: "test", markdown: contents["SKILL.md"], metadata: { owner: "org", repo: "repo", repoSkillDir: "skills/test" },
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "references/a.md", kind: "reference" }],
       key: "org/repo/test", name: "Test", description: null, trustLevel: "markdown_only", compatibility: "compatible",
-      iconUrl: null, color: null, tagline: null, authorName: null, homepageUrl: null, categories: [], sharingScope: "company",
+      iconUrl: null, color: null, tagline: null, authorName: null, homepageUrl: null, categories: [], sharingScope: "company", appliesToAllAgents: false,
       publicShareToken: null, forkedFromSkillId: null, forkedFromCompanyId: null, starCount: 0, installCount: 0, forkCount: 0,
       currentVersionId: null, createdAt: new Date(0), updatedAt: new Date(0),
     };

@@ -1294,7 +1294,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, issueId: runContext?.issue.id,
         action: "company.skill_created", entityType: "company_skill", entityId: skill.id,
         details: { slug: skill.slug, name: skill.name, description: skill.description,
-          sourceIssueId: runContext?.issue.id ?? null, versionId: skill.currentVersionId },
+          sourceIssueId: runContext?.issue.id ?? null, versionId: skill.currentVersionId,
+          appliesToAllAgents: skill.appliesToAllAgents },
       });
       const receiptKey = idempotencyKey
         ? `skill:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
@@ -1387,6 +1388,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           slug: result.slug,
           categories: result.categories,
           sharingScope: result.sharingScope,
+          appliesToAllAgents: result.appliesToAllAgents,
         },
       });
 

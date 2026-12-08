@@ -707,6 +707,28 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     expect(JSON.stringify(bundle)).not.toContain("private-workspace");
   });
 
+  it("attributes all-agents skills to the agent and counts an alias once", async () => {
+    const { companyId, issueId, targetCommentId } = await seedIssueWithRichAgentComment();
+    await db.insert(companySkills).values({
+      id: randomUUID(), companyId, key: "octo/research/everyone", slug: "everyone", name: "Everyone",
+      markdown: "# Everyone", sourceType: "catalog", fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      appliesToAllAgents: true,
+    });
+    await db.update(agents).set({
+      adapterConfig: writePaperclipSkillSyncPreference({}, ["octo/research/public-skill", "everyone"]),
+    }).where(eq(agents.companyId, companyId));
+
+    await svc.saveIssueVote({
+      issueId, targetType: "issue_comment", targetId: targetCommentId, vote: "up", authorUserId: "user-1", allowSharing: true,
+    });
+    const [trace] = await svc.listFeedbackTraces({ companyId, issueId, includePayload: true });
+    const bundle = trace?.payloadSnapshot?.bundle as Record<string, any> | null;
+    const skills = bundle?.agentContext?.skills;
+
+    expect(skills?.desiredRefs).toEqual(["octo/research/public-skill", "everyone"]);
+    expect(skills?.items.map((item: { key: string }) => item.key)).toContain("octo/research/everyone");
+  });
+
   it("keeps earlier local votes local when a later vote enables sharing", async () => {
     const { companyId, issueId, commentId: firstCommentId } = await seedIssueWithAgentComment();
     const secondCommentId = randomUUID();

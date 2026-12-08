@@ -72,6 +72,7 @@ export const library = [
   homepageUrl: null,
   categories: [],
   sharingScope: "company",
+  appliesToAllAgents: false,
   publicShareToken: null,
   forkedFromSkillId: null,
   forkedFromCompanyId: null,

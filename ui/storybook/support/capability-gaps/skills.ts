@@ -24,6 +24,7 @@ export function makeSkill(
     homepageUrl: null,
     categories: ["engineering"],
     sharingScope: "company",
+    appliesToAllAgents: false,
     publicShareToken: null,
     forkedFromSkillId: null,
     forkedFromCompanyId: null,

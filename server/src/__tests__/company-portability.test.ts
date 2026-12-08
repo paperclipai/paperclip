@@ -87,6 +87,8 @@ const routineSvc = {
   createTrigger: vi.fn(),
 };
 
+const mockListAllAgentSkillKeys = vi.fn(async (..._args: unknown[]): Promise<string[]> => []);
+
 const companySkillSvc = {
   list: vi.fn(),
   listFull: vi.fn(),
@@ -171,6 +173,8 @@ vi.mock("../services/routines.js", () => ({
 
 vi.mock("../services/company-skills.js", () => ({
   companySkillService: () => companySkillSvc,
+  listAllAgentSkillKeys: (...args: unknown[]) => mockListAllAgentSkillKeys(...args),
+  allAgentSkillKeysForAdapter: (keys: string[]) => keys,
 }));
 
 vi.mock("../services/assets.js", () => ({
@@ -225,6 +229,7 @@ describe("company portability", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockListAllAgentSkillKeys.mockResolvedValue([]);
     runnerTarget.platform = "linux";
     runnerTarget.architecture = "x64";
     agentSvc.getById.mockImplementation(async (id: string) => (await agentSvc.list()).find((agent: { id: string }) => agent.id === id) ?? null);
@@ -589,6 +594,19 @@ describe("company portability", () => {
       basePath: "gstack",
       companyPath: "gstack/COMPANY.md",
     });
+  });
+
+  it("exports all-agents skills in every agent's skills list", async () => {
+    mockListAllAgentSkillKeys.mockResolvedValue([paperclipKey, "company/company-1/everyone"]);
+    const exported = await companyPortabilityService({} as any).exportBundle("company-1", {
+      include: { company: true, agents: true, projects: false, issues: false, skills: false },
+    });
+    const claudecoder = asTextFile(exported.files["agents/claudecoder/AGENTS.md"]);
+    expect(claudecoder.split(`- "${paperclipKey}"`)).toHaveLength(2);
+    expect(claudecoder).toContain('- "company/company-1/everyone"');
+    expect(asTextFile(exported.files["agents/cmo/AGENTS.md"])).toContain('- "company/company-1/everyone"');
+    expect(mockListAllAgentSkillKeys).toHaveBeenCalledTimes(1);
+    expect(mockListAllAgentSkillKeys).toHaveBeenCalledWith(expect.anything(), "company-1");
   });
 
   it("exports referenced skills as stubs by default with sanitized Paperclip extension data", async () => {

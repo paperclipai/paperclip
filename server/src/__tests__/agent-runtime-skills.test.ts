@@ -8,6 +8,7 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { pluginAgentRuntimeState } from "../services/plugin-agent-runtime-state.js";
+import { listAllAgentSkillKeys } from "../services/company-skills.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
@@ -157,5 +158,21 @@ describeDatabase("skill runtime invalidation", () => {
     expect(await fs.readFile(path.join(latestState!.skills[0].source, "SKILL.md"), "utf8")).toBe("second version");
     await db.update(agents).set({ adapterConfig: { paperclipSkillSync: { desiredSkills: [] } } }).where(eq(agents.id, latest.id));
     expect((await pluginAgentRuntimeState(db, pluginId, companyId, latest.id))!.skills).toEqual([]);
+  });
+  it("includes all-agents skills for plugin-managed agents without storing them", async () => {
+    const version = await publish("everyone", 1);
+    const unassigned = await agent([]);
+    const before = (await events()).length;
+    await db.update(companySkills).set({ appliesToAllAgents: true }).where(eq(companySkills.id, skillId));
+    expect((await events()).length).toBeGreaterThan(before);
+    const state = await pluginAgentRuntimeState(db, pluginId, companyId, unassigned.id);
+    expect(state!.skills).toEqual([expect.objectContaining({ key, versionId: version.id })]);
+  });
+  it("never applies the legacy operational skill to runner agents", async () => {
+    const operational = "paperclipai/paperclip/paperclip";
+    await db.insert(companySkills).values({ companyId, key: operational, slug: "paperclip", name: "Paperclip", markdown: "x",
+      sourceType: "github", sourceLocator: "https://github.com/paperclipai/paperclip", appliesToAllAgents: true });
+    expect(await listAllAgentSkillKeys(db, companyId, "claude_local")).toEqual([operational]);
+    expect(await listAllAgentSkillKeys(db, companyId, "paperclip_runner")).toEqual([]);
   });
 });

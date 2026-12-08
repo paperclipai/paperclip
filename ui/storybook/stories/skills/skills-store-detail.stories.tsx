@@ -37,6 +37,7 @@ const MOCK_DETAIL: CompanySkillDetail = {
   homepageUrl: null,
   categories: ["research", "writing"],
   sharingScope: "company",
+  appliesToAllAgents: false,
   publicShareToken: null,
   forkedFromSkillId: null,
   forkedFromCompanyId: null,

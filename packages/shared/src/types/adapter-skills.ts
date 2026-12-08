@@ -45,6 +45,7 @@ export interface AgentSkillSnapshot {
   desiredSkillEntries?: AgentDesiredSkillEntry[];
   entries: AgentSkillEntry[];
   warnings: string[];
+  allAgentSkillKeys?: string[];
 }
 
 export interface AgentSkillSyncRequest {

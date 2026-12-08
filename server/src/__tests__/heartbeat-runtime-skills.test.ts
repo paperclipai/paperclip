@@ -11,6 +11,7 @@ import {
   projects,
   projectWorkspaces,
   createDb,
+  resourceLifecycleEvents,
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
@@ -373,6 +374,54 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     });
     await expect(fs.readFile(path.join(restoredSkill!.source, "SKILL.md"), "utf8"))
       .resolves.toContain("Version one.");
+  });
+
+  it("delivers all-agents skills of the agent's own company once, until the flag is cleared", async () => {
+    const companyIds = [randomUUID(), randomUUID()];
+    const agentId = randomUUID();
+    const skillIds = [randomUUID(), randomUUID()];
+    const keys = companyIds.map((companyId) => `company/${companyId}/everyone`);
+    for (const [index, companyId] of companyIds.entries()) {
+      const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-all-agents-skill-"));
+      cleanupDirs.add(skillDir);
+      await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Everyone\n", "utf8");
+      await db.insert(companies).values({
+        id: companyId,
+        name: `All agents ${index}`,
+        issuePrefix: `A${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+        defaultResponsibleUserId: "responsible-user",
+      });
+      await db.insert(companySkills).values({
+        id: skillIds[index]!, companyId, key: keys[index]!, slug: "everyone", name: "Everyone",
+        markdown: "# Everyone\n", sourceType: "local_path", sourceLocator: skillDir,
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }], metadata: { sourceKind: "local_path" },
+        appliesToAllAgents: true,
+      });
+    }
+    await db.insert(agents).values({
+      id: agentId, companyId: companyIds[0]!, name: "Never selected", role: "engineer", status: "idle",
+      adapterType: TEST_ADAPTER_TYPE, adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+
+    const heartbeat = heartbeatService(db);
+    const runAndCaptureKeys = async () => {
+      const run = await heartbeat.invoke(agentId, "on_demand", {}, "manual");
+      expect((await waitForRunToFinish(heartbeat, run!.id))?.status).toBe("succeeded");
+      return capturedRuns.at(-1)!.skills.map((entry) => entry.key);
+    };
+    const delivered = await runAndCaptureKeys();
+    expect(delivered.filter((key) => key === keys[0])).toHaveLength(1);
+    expect(delivered).not.toContain(keys[1]);
+
+    const runtimeEvents = () => db.select().from(resourceLifecycleEvents).where(eq(resourceLifecycleEvents.resourceId, agentId));
+    const eventsBefore = (await runtimeEvents()).length;
+    await companySkillService(db).updateSkill(companyIds[0]!, skillIds[0]!, { appliesToAllAgents: false });
+    // The skill trigger invalidates every live agent in the company when the flag flips.
+    expect((await runtimeEvents()).length).toBeGreaterThan(eventsBefore);
+    expect(await runAndCaptureKeys()).not.toContain(keys[0]);
+    const [stored] = await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, agentId));
+    expect(stored!.adapterConfig).toEqual({});
   });
 
   it("delivers installed connections without exposing gateway bearers in adapter config or logs", async () => {

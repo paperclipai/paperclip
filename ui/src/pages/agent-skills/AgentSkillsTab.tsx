@@ -111,7 +111,13 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     [paperclipVersions],
   );
 
+  const allAgentSkillKeys = useMemo(
+    () => new Set(skillSnapshot?.allAgentSkillKeys ?? []),
+    [skillSnapshot],
+  );
+
   const syncSkills = useMutation({
+    // The server drops all-agents keys the agent has not stored or pinned, so stored assignments and pins survive.
     mutationFn: (desiredSkills: Array<string | AgentDesiredSkillEntry>) =>
       agentsApi.syncSkills(agent.id, desiredSkills, "replace", companyId),
     onSuccess: async (snapshot) => {
@@ -352,8 +358,11 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     const legacyPaperclipBlocked = agent.adapterType === "paperclip_runner"
       && variant === "available"
       && row.key === PAPERCLIP_CORE_SKILL_KEY;
-    const rowDisabled = unsupported || legacyPaperclipBlocked;
-    const rowDisabledReason = legacyPaperclipBlocked
+    const appliesToAll = allAgentSkillKeys.has(row.key);
+    const rowDisabled = unsupported || legacyPaperclipBlocked || appliesToAll;
+    const rowDisabledReason = appliesToAll
+      ? "Applies to all agents in this company. Change it in the skill's settings."
+      : legacyPaperclipBlocked
       ? "Paperclip Runner uses native semantic coordination and cannot attach the legacy Paperclip operational skill."
       : unsupportedMessage;
     const showReleasePicker =
@@ -377,6 +386,10 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
             <Badge variant="secondary" className="text-(length:--text-nano)">
               Beta · {releaseShortLabel(pinnedRelease)}
             </Badge>
+          ) : appliesToAll ? (
+            <Badge variant="secondary" className="text-(length:--text-nano)">
+              All agents
+            </Badge>
           ) : undefined
         }
         accessory={
@@ -384,7 +397,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
             <AgentSkillReleasePicker
               releases={paperclipReleases}
               value={pinnedVersionId}
-              disabled={rowDisabled || syncSkills.isPending}
+              disabled={unsupported || legacyPaperclipBlocked || syncSkills.isPending}
               onChange={(versionId) => handleReleaseChange(row.key, versionId)}
             />
           ) : undefined
