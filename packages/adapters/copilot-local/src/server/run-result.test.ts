@@ -82,6 +82,7 @@ describe("buildCopilotRunResult", () => {
     );
 
     expect(result).not.toHaveProperty("usage");
+    expect(result.usageComplete).toBe(false);
     expect(result.sessionParams).toMatchObject({ usageTotals: reportedBefore });
   });
 
@@ -108,7 +109,7 @@ describe("buildCopilotRunResult", () => {
     expect(result.model).toBe("gpt-5.2");
     expect(result.provider).toBe("openai");
     expect(result).not.toHaveProperty("usage");
-    expect(result.usageComplete).toBe(true);
+    expect(result.usageComplete).toBe(false);
     expect(result.resultJson).toMatchObject({ aiCredits: null });
   });
 
@@ -221,6 +222,7 @@ describe("buildCopilotRunResult", () => {
 
     expect(result).not.toHaveProperty("sessionParams");
     expect(result).not.toHaveProperty("usage");
+    expect(result.usageComplete).toBe(false);
   });
 
   it("clears the saved session only when a fresh retry produced none of its own", () => {

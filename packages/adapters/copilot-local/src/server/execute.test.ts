@@ -203,6 +203,7 @@ describe("copilot_local execute", () => {
       billingType: "subscription",
       biller: "github",
       usageBasis: "per_run",
+      usageComplete: true,
       usage: { inputTokens: 600, cachedInputTokens: 400, cacheWriteTokens: 0, outputTokens: 50 },
     });
     expect(result.sessionParams).toEqual({ sessionId: SESSION_ID, cwd: root, usageTotals: USAGE_TOTALS });
@@ -377,7 +378,7 @@ describe("copilot_local execute", () => {
     expect(result.errorMessage).toBeTruthy();
   });
 
-  it("reports a timeout without a session and still closes usage accounting", async () => {
+  it("reports a timeout without a session and marks usage accounting incomplete", async () => {
     const root = await makeTempRoot();
     fakeCopilot(() => ok({ exitCode: null, signal: "SIGTERM", timedOut: true, stdout: "" }), null);
 
@@ -386,7 +387,7 @@ describe("copilot_local execute", () => {
     expect(result).toMatchObject({
       timedOut: true,
       errorMessage: "Timed out after 5s",
-      usageComplete: true,
+      usageComplete: false,
       costStatus: "unpriced",
       costUsd: null,
     });

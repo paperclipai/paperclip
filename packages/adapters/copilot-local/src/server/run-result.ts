@@ -48,7 +48,7 @@ function accountingFields(input: CopilotRunResultInput, runUsage: CopilotUsageRe
   return {
     ...(runUsage ? { usage: runUsage.usage } : {}),
     usageBasis: "per_run",
-    usageComplete: true,
+    usageComplete: runUsage !== null,
     costStatus: "unpriced",
     costUsd: null,
     billingType: input.billing.billingType,

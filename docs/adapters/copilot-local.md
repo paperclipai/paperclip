@@ -59,7 +59,7 @@ Resume is working-directory aware: if the working directory changed since the la
 
 ## Usage and Cost
 
-Token usage and AI credits are reported for each run. Copilot's usage output is cumulative for a session, so the adapter keeps the last totals it saw with the saved session and subtracts them on the next resumed run. A fresh session reports its full totals. Copilot counts cache reads inside its input tokens; the adapter reports them as cached input and keeps the rest as input, so no token is counted twice.
+Token usage and AI credits are reported for each run. Copilot's usage output is cumulative for a session, so the adapter keeps the last totals it saw with the saved session and subtracts them on the next resumed run. A fresh session reports its full totals. Copilot counts cache reads inside its input tokens; the adapter reports them as cached input and keeps the rest as input, so no token is counted twice. If the usage file cannot be read, for example after a killed process or a failed remote read, the run is recorded without token counts and its accounting is marked incomplete.
 
 Runs are recorded as subscription usage; Copilot does not report a dollar cost. Each run, and each environment-test probe, is a billable Copilot request against your plan's quota. With `auto`, Copilot picks the model per run, so a run that lands on a heavier model can use more of the quota than one on a lighter model.
 
