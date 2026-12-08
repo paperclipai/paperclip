@@ -714,6 +714,7 @@ describe("AgentMail durable email pipeline", () => {
     await f.service.tick();
     expect(f.sends).toHaveLength(1);
     expect(f.sends[0].key).toBe(input.idempotencyKey);
+    expect(f.sends[0].body).not.toHaveProperty("html");
     expect((await f.service.publication(queued.id, f.companyId)).outcome).toBe(
       "sent",
     );
@@ -730,6 +731,45 @@ describe("AgentMail durable email pipeline", () => {
       outcome: "failed",
       error: "AgentMail reported message.bounced",
     });
+  });
+
+  it("sends an optional HTML body together with the plain-text body", async () => {
+    const f = await fixture();
+    const parent = await issueService(db).create(f.companyId, {
+      title: "Parent",
+      status: "todo",
+      assigneeAgentId: f.agentId,
+    });
+    const html = '<p>Open the <a href="https://example.test/report">report</a>.</p>';
+    const input = emailSendSchema.parse({
+      endpointId: f.endpointId,
+      parentIssueId: parent.id,
+      to: ["recipient@example.test"],
+      subject: "Report",
+      text: "Open the report: https://example.test/report",
+      html,
+      idempotencyKey: randomUUID(),
+    });
+    const queued = await f.service.queueSend(f.companyId, input, {
+      userId: "email-board",
+    });
+    await expect(
+      f.service.queueSend(
+        f.companyId,
+        { ...input, html: "<p>Changed</p>" },
+        { userId: "email-board" },
+      ),
+    ).rejects.toThrow(/different content/);
+    await f.service.tick();
+    await f.service.tick();
+    expect(f.sends).toHaveLength(1);
+    expect(f.sends[0].body).toMatchObject({
+      text: "Open the report: https://example.test/report",
+      html,
+    });
+    expect((await f.service.publication(queued.id, f.companyId)).outcome).toBe(
+      "sent",
+    );
   });
 
   it("imports attachments once, bounds intake, and validates stored attachments before sending", async () => {
