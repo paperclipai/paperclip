@@ -75,7 +75,7 @@ import type {
   HarnessRuntimeRequestResolution,
   PersistedHarnessProviderIdentity,
 } from "../contracts/harness-driver.js";
-import { NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError } from "../contracts/harness-driver.js";
+import { NativeRunnerResumeStateUnavailableError, NativeRunnerSourceReconciliationRequiredError, runAttachRecoveryClass } from "../contracts/harness-driver.js";
 import {
   DurablePrpControlPlane,
   inspectStagedRunAttachment,
@@ -10232,6 +10232,7 @@ export async function waitForRunnerCommand(input: {
       const detail = record(record(command.result).result);
       const reportedResult = readProviderFailure(detail.providerFailure)
         ? { ...record(command.result), result: { code: detail.code,
+          classification: input.type === "run.attach" ? runAttachRecoveryClass(detail) : undefined,
           message: closedAcpxRejection(detail.message) ?? "Provider request failed" } } : command.result;
       const error = new Error(`PRP command ${input.type} ${command.status}: ${JSON.stringify(reportedResult,
         (key, value) => key === "providerFailure" ? undefined : value)}`) as RunnerCommandFailure;

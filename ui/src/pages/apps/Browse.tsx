@@ -81,6 +81,8 @@ import {
   type ChatEndpoint,
   type ChatProvider,
 } from "@/api/chatEndpoints";
+import { chatPluginDefinition, chatPluginDefinitions } from "./chat/chat-plugin";
+import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 import { agentsApi } from "@/api/agents";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { QueryErrorState, queryViewKind, useQueryView } from "@/components/QueryView";
@@ -152,6 +154,20 @@ export type ConnectorRowModel = {
   upstreamApps?: (ComposioAppSnapshot & Partial<Pick<AggregatorAppSnapshot, "provider" | "appSlug" | "appName" | "freshness">>)[];
   upstreamCatalogApp?: AggregatorAppCatalogEntry;
 };
+
+function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry): ConnectorRowModel {
+  return {
+    key: appGalleryPluginKey(slug),
+    slug,
+    name: definition ? appDefinitionName(definition) : slug,
+    description: definition ? appDefinitionDescription(definition) : "Manage saved chat connections.",
+    brandKey: slug,
+    entry: null,
+    applications: [],
+    connections: [],
+    chatEndpoints: [],
+  };
+}
 
 export const CATALOG_PAGE_SIZE = 50;
 
@@ -718,7 +734,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     for (const entry of gallery) {
       const slug = appDefinitionSlug(entry);
       rowsBySlug.set(slug, {
-        key: `gallery:${slug}`,
+        key: appGalleryPluginKey(slug),
         slug,
         name: appDefinitionName(entry),
         description:
@@ -734,53 +750,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         chatEndpoints: [],
       });
     }
-    const nativeChatApps = [
-      { slug: "speko", name: "Speko", description: "Talk with an agent using experimental browser voice." },
-      { slug: "agentmail", name: "AgentMail", description: "Give agents email inboxes and handle each conversation as a task." },
-      { slug: "imessage-photon", name: "iMessage Photon", description: "Message agents and share photos from Apple Messages with a dedicated Photon number." },
-      {
-        slug: "slack",
-        name: "Slack",
-        description:
-          "Chat with agents from Slack channels and direct messages.",
-      },
-      {
-        slug: "github-code-review-bot",
-        name: "GitHub Code Review Bot",
-        description:
-          "Have an agent review pull requests and respond to GitHub mentions.",
-      },
-      {
-        slug: "discord",
-        name: "Discord",
-        description:
-          "Chat with agents from Discord channels, threads, and direct messages.",
-      },
-      {
-        slug: "microsoft-teams",
-        name: "Microsoft Teams",
-        description: "Chat with agents from Teams channels and conversations.",
-      },
-      {
-        slug: "telegram",
-        name: "Telegram",
-        description:
-          "Chat with agents from Telegram direct messages, groups, and topics.",
-      },
-    ] as const;
-    for (const item of nativeChatApps.filter(item => chatProviderVisible(item.slug, chatConnectorsEnabled))) {
-      if (rowsBySlug.has(item.slug)) continue;
-      rowsBySlug.set(item.slug, {
-        key: `native-chat:${item.slug}`,
-        slug: item.slug,
-        name: item.name,
-        description: item.description,
-        brandKey: item.slug,
-        entry: null,
-        applications: [],
-        connections: [],
-        chatEndpoints: [],
-      });
+    for (const definition of chatPluginDefinitions) {
+      const { slug } = definition;
+      if (chatProviderVisible(slug, chatConnectorsEnabled) && !rowsBySlug.has(slug)) {
+        rowsBySlug.set(slug, createChatPluginRow(slug, definition));
+      }
     }
 
     const customRows: ConnectorRowModel[] = [];
@@ -857,36 +831,16 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       });
     }
 
-    for (const endpoint of (chatEndpointsQuery.data ?? []).filter(endpoint => chatProviderVisible(endpoint.provider, chatConnectorsEnabled))) {
-      if (endpoint.status === "archived") continue;
-      let target = [...rowsBySlug.values()].find(
-        (row) => chatProviderForSlug(row.slug) === endpoint.provider,
-      );
-      if (!target) {
-        const names = {
-          speko: "Speko",
-          slack: "Slack",
-          github: "GitHub",
-          discord: "Discord",
-          "microsoft-teams": "Microsoft Teams",
-          telegram: "Telegram",
-          "imessage-photon": "iMessage Photon",
-  agentmail: "AgentMail",
-        } as const;
-        target = {
-          key: `chat:${endpoint.provider}`,
-          slug: endpoint.provider,
-          name: names[endpoint.provider],
-          description: `Chat with agents through ${names[endpoint.provider]}.`,
-          brandKey: endpoint.provider,
-          entry: null,
-          applications: [],
-          connections: [],
-          chatEndpoints: [],
-        };
-        customRows.push(target);
+    for (const endpoint of chatEndpointsQuery.data ?? []) {
+      if (endpoint.status === "archived" || !chatProviderVisible(endpoint.provider, chatConnectorsEnabled)) continue;
+      const definition = chatPluginDefinition(endpoint.provider);
+      const slug = definition?.slug ?? endpoint.provider;
+      let row = rowsBySlug.get(slug);
+      if (!row) {
+        row = createChatPluginRow(slug, definition);
+        rowsBySlug.set(slug, row);
       }
-      target.chatEndpoints.push(endpoint);
+      row.chatEndpoints.push(endpoint);
     }
 
     // Native definitions take precedence even when temporarily hidden or unavailable.
@@ -989,7 +943,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     upstreamAppsBySlug,
   ]);
 
-  const openRow = pluginKey ? rows.find((row) => row.key === pluginKey || row.slug === pluginKey) ?? null : null;
+  // A saved gallery link can outlive its row when a feature or setup method becomes unavailable.
+  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
+  const openRow = pluginKey
+    ? rows.find((row) => row.key === pluginKey) ?? rows.find((row) => row.slug === openRowSlug)
+    : null;
   const openRowName = openRow?.name ?? null;
   useEffect(() => {
     setBreadcrumbs(pluginKey ? [{ label: "Plugins", href: "/apps" }, { label: openRowName ?? "Plugin" }]
@@ -1142,7 +1100,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         darkLogoUrl={row.darkLogoUrl}
         state={state}
         statusLabel={state === "attention" ? "Needs attention" : "Connected"}
-        onOpen={() => navigate(row.networkConnections ? "/apps/tailscale" : `/apps/plugin/${encodeURIComponent(row.key)}`)}
+        onOpen={() => navigate(row.networkConnections ? "/apps/tailscale" : appPluginHref(row.key))}
         action={tileAction(connectActionFor(row))}
       />
     );
