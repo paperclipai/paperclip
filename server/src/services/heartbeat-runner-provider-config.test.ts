@@ -316,7 +316,7 @@ describe("Paperclip Runner native provider configuration", () => {
     const input = resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
       adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionMode: "deny", opencodePermissionRules } });
     expect(input).toEqual({ provider: "opencode", model: "openrouter/test-model", opencodePermissionMode: "deny", opencodePermissionRules });
-    expect((input as { opencodePermissionRules: { bash: { pattern: string }[] } }).opencodePermissionRules.bash.map(rule => rule.pattern)).toEqual(["*", "git status *"]);
+    expect((input as unknown as { opencodePermissionRules: { bash: { pattern: string }[] } }).opencodePermissionRules.bash.map(rule => rule.pattern)).toEqual(["*", "git status *"]);
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "opencode_server",
       adapterConfig: { provider: "opencode", model: "openrouter/test-model", opencodePermissionRules: {} } })).not.toHaveProperty("opencodePermissionRules");
   });
