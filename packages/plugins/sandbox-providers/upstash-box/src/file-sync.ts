@@ -801,7 +801,9 @@ const LISTING_MAX_ENTRIES = 250_000;
  */
 export async function assertArchiveSafe(archivePath: string, rejectSpecialModes = false): Promise<void> {
   const rawMacEntries = rejectSpecialModes && process.platform === "darwin" && await hostTarIsBsd();
-  const child = spawn("tar", ["-tvf", archivePath, ...(rawMacEntries ? ["--options=!mac-ext"] : [])], {
+  // -P lists names and link targets as stored: without it GNU tar strips a leading "../" from
+  // hard link targets in the listing, hiding exactly the escape this check exists to catch.
+  const child = spawn("tar", ["-tvPf", archivePath, ...(rawMacEntries ? ["--options=!mac-ext"] : [])], {
     env: hostTarEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   });
