@@ -29,7 +29,6 @@ export function planStageRootSelector(native: boolean): string {
 
 export async function expectPlanStageVisible(page: Page, options: { native: boolean; revision: number | null }) {
   const root = page.locator(planStageRootSelector(options.native));
-  // The classic preview is a link. An artifact row puts the link inside its wrapper.
   const preview = root.locator(
     'a[data-testid="task-chat-plan-preview"], [data-testid="task-chat-plan-preview"] a[data-testid="task-chat-plan-preview-open"]',
   ).last();
