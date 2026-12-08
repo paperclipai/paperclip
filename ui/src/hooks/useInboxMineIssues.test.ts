@@ -138,6 +138,50 @@ describe("prefetchInboxMineIssues", () => {
     }
   });
 
+  it("discards an in-flight early Mine bootstrap that crosses the freshness limit before resolving", async () => {
+    const client = new QueryClient();
+    const fallbackSnapshot = {
+      companyId: "company-1",
+      userId: "user-1",
+      issues: [{ id: "issue-fresh-fallback", title: "Fresh fallback task" }],
+      contextIssues: [],
+      failureRuns: [],
+      failureIssueIds: [],
+    };
+    const spy = vi.spyOn(issuesApi, "inboxMine").mockResolvedValue(fallbackSnapshot as never);
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    let resolveEarly!: (value: unknown) => void;
+    const earlyPromise = new Promise((resolve) => {
+      resolveEarly = resolve;
+    });
+    vi.stubGlobal("window", {
+      [EARLY_MINE_BOOTSTRAP_GLOBAL]: {
+        prefix: "PAP",
+        startedAt: now,
+        promise: earlyPromise,
+      },
+    });
+
+    try {
+      const pending = prefetchInboxMineIssues(client, "company-1", "user-1");
+      // The entry was consumed while fresh, but crosses the 15s limit before settling.
+      now += 15_000;
+      resolveEarly({
+        ...fallbackSnapshot,
+        issues: [{ id: "issue-stale-in-flight", title: "Expired in-flight task" }],
+      });
+      await pending;
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(client.getQueryData(queryKeys.issues.listMineByMeIndex("company-1", "user-1"))).toEqual(fallbackSnapshot.issues);
+      expect(client.getQueryData(inboxMineContextKey("company-1", "user-1"))).toEqual(fallbackSnapshot);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("warms Mine auxiliary reveal sources in parallel when includeAuxiliary is enabled", async () => {
     const client = new QueryClient();
     vi.spyOn(issuesApi, "inboxMine").mockResolvedValue({

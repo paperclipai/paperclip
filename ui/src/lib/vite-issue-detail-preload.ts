@@ -4,6 +4,7 @@ import {
   EARLY_MINE_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
+import { ORGANIZATION_SCOPED_PARAMS, TASK_VIEW_PARAM } from "./task-views";
 
 export function preloadIssueDetail(): Plugin {
   return {
@@ -60,6 +61,7 @@ export function preloadIssueDetail(): Plugin {
             if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
             return null;
           };
+          const orgScopedParams = ${JSON.stringify(ORGANIZATION_SCOPED_PARAMS)};
           const minePrefix = (pathname, search) => {
             const parts = pathname.split("/").filter(Boolean);
             if (parts.length < 2) return null;
@@ -69,29 +71,15 @@ export function preloadIssueDetail(): Plugin {
               return parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
             }
             if (parts.length === 2 && (second === "issues" || second === "tasks")) {
-              const raw = (search || "").replace(/^\\?/, "");
-              if (!raw) return prefix;
-              let view = null;
-              let hasOrgParam = false;
-              const orgKeys = { q: 1, status: 1, priority: 1, assignee: 1, label: 1, project: 1, workspace: 1, workspaceId: 1, origin: 1, sortField: 1, sortDir: 1 };
               try {
-                for (const part of raw.split("&")) {
-                  if (!part) continue;
-                  const eq = part.indexOf("=");
-                  const key = decodeURIComponent(eq === -1 ? part : part.slice(0, eq));
-                  const val = eq === -1 ? "" : decodeURIComponent(part.slice(eq + 1).replace(/\\+/g, " "));
-                  if (key === "view") {
-                    if (view === null) view = val;
-                  } else if (orgKeys[key] && val) {
-                    hasOrgParam = true;
-                  }
-                }
+                const params = new URLSearchParams(search || "");
+                const view = params.get(${JSON.stringify(TASK_VIEW_PARAM)});
+                if (view === "mine" || view === "inbox") return prefix;
+                if (view !== null) return null;
+                return orgScopedParams.some(param => (params.get(param) ?? "").length > 0) ? null : prefix;
               } catch {
                 return null;
               }
-              if (view === "mine" || view === "inbox") return prefix;
-              if (view !== null) return null;
-              return hasOrgParam ? null : prefix;
             }
             return null;
           };

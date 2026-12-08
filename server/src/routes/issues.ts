@@ -9106,7 +9106,7 @@ export function issueRoutes(
           loadIssues: (issueOpts) => timing.time("issues", () => readCompact(listFilters, "index", {
             timePhase: timing.listPhases,
             ...(canReadCompanyScope && issueOpts?.onPageRows
-              ? { onPageRows: issueOpts.onPageRows }
+              ? { onPageRowRefs: issueOpts.onPageRows }
               : {}),
           })),
           loadFailures: () => timing.time("failures", async () => {

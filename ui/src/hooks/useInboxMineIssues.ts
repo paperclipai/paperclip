@@ -57,6 +57,7 @@ async function consumeEarlyMineBootstrap(
       },
     );
   });
+  if (Date.now() - startedAt >= EARLY_MINE_BOOTSTRAP_FRESH_MS) return null;
   if (
     !snapshot
     || typeof snapshot !== "object"

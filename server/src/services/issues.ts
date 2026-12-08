@@ -1926,6 +1926,13 @@ export interface IssueListOptions {
    * list enrichment.
    */
   onPageRows?: (rows: IssueRow[]) => void;
+  /**
+   * Invoked as soon as the ordered page `{ id, parentId }` references are
+   * known (either immediately after Phase 1 candidate selection or once base
+   * page rows arrive), allowing callers that only need parent IDs (such as
+   * Mine inbox parent captions) to overlap with Wave 2 + Wave 3.
+   */
+  onPageRowRefs?: (rows: ReadonlyArray<Pick<IssueRow, "id" | "parentId">>) => void;
 }
 
 const untimedIssueListPhase = <T>(_phase: IssueListPhase, read: () => Promise<T>) => read();
@@ -3417,6 +3424,25 @@ async function labelMapForIssues(
   return map;
 }
 
+function attachIssueLabels(
+  rows: IssueRow[],
+  labelsByIssueId: Map<string, IssueLabelRow[]>,
+  watchdogByIssueId?: Map<string, IssueWatchdogSummary>,
+): IssueWithLabels[] {
+  return rows.map((row) => {
+    const issueLabels = labelsByIssueId.get(row.id) ?? [];
+    const { claimTokenHash: _claimTokenHash, ...safeRow } = row as IssueRow & {
+      claimTokenHash?: unknown;
+    };
+    return {
+      ...safeRow,
+      labels: issueLabels,
+      labelIds: issueLabels.map((label) => label.id),
+      watchdog: watchdogByIssueId?.get(row.id) ?? null,
+    } as unknown as IssueWithLabels;
+  });
+}
+
 async function withIssueLabels(
   dbOrTx: any,
   rows: IssueRow[],
@@ -3430,18 +3456,7 @@ async function withIssueLabels(
       ? Promise.resolve(new Map<string, IssueWatchdogSummary>())
       : watchdogMapForIssues(dbOrTx, rows),
   ]);
-  return rows.map((row) => {
-    const issueLabels = labelsByIssueId.get(row.id) ?? [];
-    const { claimTokenHash: _claimTokenHash, ...safeRow } = row as IssueRow & {
-      claimTokenHash?: unknown;
-    };
-    return {
-      ...safeRow,
-      labels: issueLabels,
-      labelIds: issueLabels.map((label) => label.id),
-      watchdog: watchdogByIssueId.get(row.id) ?? null,
-    } as unknown as IssueWithLabels;
-  });
+  return attachIssueLabels(rows, labelsByIssueId, watchdogByIssueId);
 }
 
 async function watchdogMapForIssues(
@@ -8585,173 +8600,11 @@ export function issueService(db: Db) {
           ? candidateSelection.archiveRowsByIssueId
           : null;
 
-      // When Phase 1 already resolved `pageIds` for a compact `"index"` view
-      // without row-dependent enrichment, overlap `pageQuery` (Wave 2) with
-      // Wave 3 enrichment (and parent-caption loading via `onPageRows`) in a
-      // single parallel wave instead of paying a sequential DB round trip.
-      const overlapPageQueryWithWave3 =
-        pageIds !== null &&
-        filters?.listProjection === "index" &&
-        !includeBlockedInboxAttention &&
-        inboxArchive?.mode !== "include";
-
-      let rows: Awaited<typeof pageQuery>;
-      let withLabels: IssueWithLabels[];
-      let runMap: Map<string, IssueActiveRunRow>;
-      let statsRows: IssueUserCommentStats[];
-      let lastActivityRows: Array<{ issueId: string; latestCommentAt: Date | null; latestLogAt: Date | null }>;
-      let archiveRows: InboxArchiveAttributionRow[];
-      let activeArchiveIds: Set<string> | null;
-      let blockedByMap: Map<string, IssueRelationIssueSummary[]>;
-      let liveDescendantCountByIssueId: Map<string, LiveDescendantCounts>;
-      let blockerAttentionByIssueId: Map<string, IssueBlockerAttention>;
-      let reviewAttentionByIssueId: Map<string, IssueReviewAttention>;
-      let blockedInboxAttentionByIssueId: Map<string, IssueBlockedInboxAttention>;
-
-      if (overlapPageQueryWithWave3) {
-        if (candidateSelection?.parentIdByIssueId) {
-          options?.onPageRows?.(
-            pageIds.map((id) => ({
-              id,
-              parentId: candidateSelection.parentIdByIssueId!.get(id) ?? null,
-            })) as unknown as IssueRow[],
-          );
-        }
-        const [
-          rawPageRows,
-          labelsByIssueId,
-          userStats,
-          _readStatsPlaceholder,
-          activityRows,
-          archives,
-          blockedBy,
-          liveDescendants,
-        ] = await Promise.all([
-          timePhase("query", async () => pageQuery),
-          timePhase("labels", () => labelMapForIssues(db, pageIds)),
+      const startIdOnlyWave3 = (targetIds: string[]) =>
+        Promise.all([
           contextUserId
             ? timePhase("user_stats", () =>
-                userCommentStatsForIssues(db, companyId, contextUserId, pageIds, {
-                  alreadyTouched: participationCandidates && contextUserId === touchedByUserId,
-                }),
-              )
-            : Promise.resolve([]),
-          contextUserId
-            ? timePhase("read_stats", async () => undefined)
-            : Promise.resolve(undefined),
-          timePhase("last_activity", async () =>
-            precomputedLastActivity
-              ? pageIds.map((issueId) => ({
-                  issueId,
-                  latestCommentAt: precomputedLastActivity.get(issueId)?.latestCommentAt ?? null,
-                  latestLogAt: precomputedLastActivity.get(issueId)?.latestLogAt ?? null,
-                }))
-              : lastActivityStatsForIssues(db, companyId, pageIds),
-          ),
-          contextUserId
-            ? timePhase("archives", async () => {
-                if (precomputedArchiveRows) {
-                  return [...precomputedArchiveRows.values()];
-                }
-                const archiveTargetIds =
-                  candidateSelection?.archivedIssueIds != null &&
-                  contextUserId === inboxArchivedByUserId
-                    ? candidateSelection.archivedIssueIds
-                    : pageIds;
-                if (archiveTargetIds.length === 0) return [];
-                return inboxArchiveRowsForIssues(db, companyId, contextUserId, archiveTargetIds);
-              })
-            : Promise.resolve([]),
-          includeBlockedBy
-            ? timePhase("blocked_by", () => blockedByMapForIssues(db, companyId, pageIds))
-            : Promise.resolve(new Map<string, IssueRelationIssueSummary[]>()),
-          includeLiveDescendantSummary
-            ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, pageIds))
-            : Promise.resolve(new Map<string, LiveDescendantCounts>()),
-        ]);
-        const position = new Map(pageIds.map((id, index) => [id, index]));
-        rawPageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
-        rows = rawPageRows.map((row) => ({
-          ...row,
-          description: decodeDatabaseTextPreview(
-            row.description,
-            ISSUE_LIST_DESCRIPTION_MAX_CHARS,
-          ),
-        }));
-        if (rows.length === 0) {
-          return [] as IssueWithLabelsAndRun[];
-        }
-        if (!candidateSelection?.parentIdByIssueId) {
-          options?.onPageRows?.(rows as unknown as IssueRow[]);
-        }
-        withLabels = rows.map((row) => {
-          const issueLabels = labelsByIssueId.get(row.id) ?? [];
-          const { claimTokenHash: _claimTokenHash, ...safeRow } = row as IssueRow & {
-            claimTokenHash?: unknown;
-          };
-          return {
-            ...safeRow,
-            labels: issueLabels,
-            labelIds: issueLabels.map((label) => label.id),
-            watchdog: null,
-          } as unknown as IssueWithLabels;
-        });
-        runMap = new Map<string, IssueActiveRunRow>();
-        statsRows = userStats;
-        lastActivityRows = activityRows;
-        archiveRows = archives;
-        activeArchiveIds = null;
-        blockedByMap = blockedBy;
-        liveDescendantCountByIssueId = liveDescendants;
-        blockerAttentionByIssueId = new Map<string, IssueBlockerAttention>();
-        reviewAttentionByIssueId = new Map<string, IssueReviewAttention>();
-        blockedInboxAttentionByIssueId = new Map<string, IssueBlockedInboxAttention>();
-      } else {
-        const pageRows = await timePhase("query", async () => pageQuery);
-        if (pageIds) {
-          const position = new Map(pageIds.map((id, index) => [id, index]));
-          pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
-        }
-        rows = pageRows.map((row) => ({
-          ...row,
-          description: decodeDatabaseTextPreview(
-            row.description,
-            ISSUE_LIST_DESCRIPTION_MAX_CHARS,
-          ),
-        }));
-        if (rows.length === 0) {
-          return [] as IssueWithLabelsAndRun[];
-        }
-        options?.onPageRows?.(rows as unknown as IssueRow[]);
-
-        const issueIds = rows.map((row) => row.id);
-        // Both attention maps read external review waits for overlapping issues.
-        const readExternalReviewWaits = createExternalReviewWaitReader(db, companyId);
-        let _readStatsPlaceholder: undefined;
-        let attentionTuple: readonly [
-          Map<string, IssueBlockerAttention>,
-          Map<string, IssueReviewAttention>,
-          Map<string, IssueBlockedInboxAttention>,
-        ];
-        [
-          withLabels,
-          runMap,
-          statsRows,
-          _readStatsPlaceholder,
-          lastActivityRows,
-          archiveRows,
-          activeArchiveIds,
-          blockedByMap,
-          liveDescendantCountByIssueId,
-          attentionTuple,
-        ] = await Promise.all([
-          timePhase("labels", () => withIssueLabels(db, rows, { omitWatchdog: isCompactProjection })),
-          filters?.listProjection === "index"
-            ? Promise.resolve(new Map<string, IssueActiveRunRow>())
-            : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
-          contextUserId
-            ? timePhase("user_stats", () =>
-                userCommentStatsForIssues(db, companyId, contextUserId, issueIds, {
+                userCommentStatsForIssues(db, companyId, contextUserId, targetIds, {
                   alreadyTouched: participationCandidates && contextUserId === touchedByUserId,
                 }),
               )
@@ -8764,12 +8617,12 @@ export function issueService(db: Db) {
             : Promise.resolve(undefined),
           timePhase("last_activity", async () =>
             precomputedLastActivity
-              ? issueIds.map((issueId) => ({
+              ? targetIds.map((issueId) => ({
                   issueId,
                   latestCommentAt: precomputedLastActivity.get(issueId)?.latestCommentAt ?? null,
                   latestLogAt: precomputedLastActivity.get(issueId)?.latestLogAt ?? null,
                 }))
-              : lastActivityStatsForIssues(db, companyId, issueIds),
+              : lastActivityStatsForIssues(db, companyId, targetIds),
           ),
           contextUserId
             ? timePhase("archives", async () => {
@@ -8780,7 +8633,7 @@ export function issueService(db: Db) {
                   candidateSelection?.archivedIssueIds != null &&
                   contextUserId === inboxArchivedByUserId
                     ? candidateSelection.archivedIssueIds
-                    : issueIds;
+                    : targetIds;
                 if (archiveTargetIds.length === 0) return [];
                 return inboxArchiveRowsForIssues(db, companyId, contextUserId, archiveTargetIds);
               })
@@ -8788,40 +8641,118 @@ export function issueService(db: Db) {
           inboxArchive?.mode === "include" && archivedCondition
             ? timePhase("active_archives", async () => {
               const archived = await db.select({ id: issues.id }).from(issues)
-                .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), archivedCondition));
+                .where(and(eq(issues.companyId, companyId), inArray(issues.id, targetIds), archivedCondition));
               return new Set(archived.map(row => row.id));
             })
             : Promise.resolve(null),
           includeBlockedBy
-            ? timePhase("blocked_by", () => blockedByMapForIssues(db, companyId, issueIds))
+            ? timePhase("blocked_by", () => blockedByMapForIssues(db, companyId, targetIds))
             : Promise.resolve(new Map<string, IssueRelationIssueSummary[]>()),
           includeLiveDescendantSummary
-            ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, issueIds))
+            ? timePhase("live_descendants", () => liveDescendantCountMapForIssues(db, companyId, targetIds))
             : Promise.resolve(new Map<string, LiveDescendantCounts>()),
-          filters?.listProjection === "index" && !includeBlockedInboxAttention
-            ? Promise.resolve([
-                new Map<string, IssueBlockerAttention>(),
-                new Map<string, IssueReviewAttention>(),
-                new Map<string, IssueBlockedInboxAttention>(),
-              ] as const)
-            : timePhase("attention", () => Promise.all([
-                filters?.listProjection === "index"
-                  ? Promise.resolve(new Map<string, IssueBlockerAttention>())
-                  : timePhase("blocker_attention", () => listIssueBlockerAttentionMap(db, companyId, rows)),
-                filters?.listProjection === "index"
-                  ? Promise.resolve(new Map<string, IssueReviewAttention>())
-                  : timePhase("review_attention", () => listIssueReviewAttentionMap(db, companyId, rows, readExternalReviewWaits)),
-                includeBlockedInboxAttention
-                  ? timePhase("blocked_inbox_attention", () => listIssueBlockedInboxAttentionMap(db, companyId, rows, readExternalReviewWaits))
-                  : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
-              ] as const)),
+        ] as const);
+
+      // When Phase 1 already resolved `pageIds` for a compact `"index"` view
+      // without row-dependent enrichment, overlap `pageQuery` (Wave 2) with
+      // ID-only Wave 3 reads (and parent-caption loading via `onPageRowRefs`)
+      // in a single parallel wave instead of paying a sequential DB round trip.
+      const overlapPageQueryWithWave3 =
+        pageIds !== null &&
+        filters?.listProjection === "index" &&
+        !includeBlockedInboxAttention &&
+        inboxArchive?.mode !== "include";
+
+      if (overlapPageQueryWithWave3 && candidateSelection?.parentIdByIssueId) {
+        options?.onPageRowRefs?.(
+          pageIds.map((id) => ({
+            id,
+            parentId: candidateSelection.parentIdByIssueId!.get(id) ?? null,
+          })),
+        );
+      }
+
+      const overlappedLabelsPromise = overlapPageQueryWithWave3
+        ? timePhase("labels", () => labelMapForIssues(db, pageIds))
+        : null;
+      const overlappedWave3Promise = overlapPageQueryWithWave3
+        ? startIdOnlyWave3(pageIds)
+        : null;
+      // Attach no-op catches so a rejected `pageQuery` cannot leave unhandled
+      // rejections on overlapped reads before `Promise.all` awaits them.
+      overlappedLabelsPromise?.catch(() => {});
+      overlappedWave3Promise?.catch(() => {});
+
+      const pageRows = await timePhase("query", async () => pageQuery);
+      if (pageIds) {
+        const position = new Map(pageIds.map((id, index) => [id, index]));
+        pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
+      }
+      const rows = pageRows.map((row) => ({
+        ...row,
+        description: decodeDatabaseTextPreview(
+          row.description,
+          ISSUE_LIST_DESCRIPTION_MAX_CHARS,
+        ),
+      }));
+      if (rows.length === 0) {
+        await Promise.allSettled([
+          overlappedLabelsPromise ?? Promise.resolve(),
+          overlappedWave3Promise ?? Promise.resolve(),
         ]);
+        return [] as IssueWithLabelsAndRun[];
+      }
+      options?.onPageRows?.(rows);
+      if (!(overlapPageQueryWithWave3 && candidateSelection?.parentIdByIssueId)) {
+        options?.onPageRowRefs?.(rows);
+      }
+
+      const issueIds = rows.map((row) => row.id);
+      // Both attention maps read external review waits for overlapping issues.
+      const readExternalReviewWaits = createExternalReviewWaitReader(db, companyId);
+      const [
+        withLabels,
+        runMap,
+        [
+          statsRows,
+          _readStatsPlaceholder,
+          lastActivityRows,
+          archiveRows,
+          activeArchiveIds,
+          blockedByMap,
+          liveDescendantCountByIssueId,
+        ],
         [
           blockerAttentionByIssueId,
           reviewAttentionByIssueId,
           blockedInboxAttentionByIssueId,
-        ] = attentionTuple;
-      }
+        ],
+      ] = await Promise.all([
+        overlappedLabelsPromise
+          ? overlappedLabelsPromise.then((labelsByIssueId) => attachIssueLabels(rows, labelsByIssueId))
+          : timePhase("labels", () => withIssueLabels(db, rows, { omitWatchdog: isCompactProjection })),
+        filters?.listProjection === "index"
+          ? Promise.resolve(new Map<string, IssueActiveRunRow>())
+          : timePhase("active_runs", () => activeRunMapForIssues(db, rows)),
+        overlappedWave3Promise ?? startIdOnlyWave3(issueIds),
+        filters?.listProjection === "index" && !includeBlockedInboxAttention
+          ? Promise.resolve([
+              new Map<string, IssueBlockerAttention>(),
+              new Map<string, IssueReviewAttention>(),
+              new Map<string, IssueBlockedInboxAttention>(),
+            ] as const)
+          : timePhase("attention", () => Promise.all([
+              filters?.listProjection === "index"
+                ? Promise.resolve(new Map<string, IssueBlockerAttention>())
+                : timePhase("blocker_attention", () => listIssueBlockerAttentionMap(db, companyId, rows)),
+              filters?.listProjection === "index"
+                ? Promise.resolve(new Map<string, IssueReviewAttention>())
+                : timePhase("review_attention", () => listIssueReviewAttentionMap(db, companyId, rows, readExternalReviewWaits)),
+              includeBlockedInboxAttention
+                ? timePhase("blocked_inbox_attention", () => listIssueBlockedInboxAttentionMap(db, companyId, rows, readExternalReviewWaits))
+                : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
+            ] as const)),
+      ]);
       const withRuns = withActiveRuns(withLabels, runMap);
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),

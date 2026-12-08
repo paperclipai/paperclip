@@ -1,6 +1,7 @@
-import { useContext, useLayoutEffect } from "react";
-import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useContext } from "react";
+import { QueryClient, QueryClientContext } from "@tanstack/react-query";
 import type { BoardBootstrapSession, WorkspacePreference } from "@paperclipai/shared";
+import { useBootstrapQuery } from "@/api/bootstrap-query";
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { useResolvedViewerId } from "./useResolvedViewerId";
 import { workspacePreferencesApi } from "@/api/workspacePreferences";
@@ -8,7 +9,6 @@ import { queryKeys } from "@/lib/queryKeys";
 
 let detachedClient: QueryClient | null = null;
 const getDetachedClient = () => detachedClient ??= new QueryClient();
-const appliedBootstrapPreferences = new WeakMap<QueryClient, WeakSet<object>>();
 
 export function useCoordinatorWorkspaceEnabled() {
   const contextClient = useContext(QueryClientContext);
@@ -24,37 +24,14 @@ export function useCoordinatorWorkspaceEnabled() {
       ? sessionBootstrap.workspacePreference
       : undefined;
   const bootstrapUpdatedAt = sessionState?.dataUpdatedAt ?? 0;
-  const preferenceKey = queryKeys.workspacePreferences.mine(userId);
-  const bootstrapPending =
-    !!contextClient &&
-    !!bootstrapPreference &&
-    (!appliedBootstrapPreferences.get(contextClient)?.has(bootstrapPreference) ||
-      client.getQueryState(preferenceKey)?.data === undefined);
-
-  useLayoutEffect(() => {
-    if (!contextClient || !bootstrapPreference) return;
-    let applied = appliedBootstrapPreferences.get(contextClient);
-    if (!applied) {
-      applied = new WeakSet();
-      appliedBootstrapPreferences.set(contextClient, applied);
-    }
-    if (applied.has(bootstrapPreference) && contextClient.getQueryState(preferenceKey)?.data !== undefined) {
-      return;
-    }
-    applied.add(bootstrapPreference);
-    void contextClient.cancelQueries({ queryKey: preferenceKey, exact: true });
-    contextClient.setQueryData(preferenceKey, bootstrapPreference, { updatedAt: bootstrapUpdatedAt });
-  }, [bootstrapPreference, bootstrapUpdatedAt, contextClient, preferenceKey]);
-
-  const preference = useQuery({
-    queryKey: preferenceKey,
+  const preference = useBootstrapQuery({
+    queryKey: queryKeys.workspacePreferences.mine(userId),
     queryFn: () => workspacePreferencesApi.get(),
-    initialData: bootstrapPreference,
-    initialDataUpdatedAt: bootstrapPreference ? bootstrapUpdatedAt : undefined,
-    enabled: contextClient != null && !!userId && !bootstrapPending,
-  }, client);
-  const effectivePreference = bootstrapPending && bootstrapPreference ? bootstrapPreference : preference.data;
-  const preferenceLoaded = bootstrapPending || preference.isFetched || !!bootstrapPreference;
+    enabled: contextClient != null && !!userId,
+  }, contextClient && sessionBootstrap && bootstrapPreference
+    ? { identity: sessionBootstrap, data: bootstrapPreference, updatedAt: bootstrapUpdatedAt }
+    : undefined, client);
+  const preferenceLoaded = preference.isSuccess || preference.isFetched;
   const mutation = useAccountBoundMutation({
     mutationFn: async ({ companyId, enabled, owner }: { companyId: string; enabled: boolean; owner: string }) => {
       const result = await workspacePreferencesApi.update(companyId, { coordinatorWorkspaceEnabled: enabled });
@@ -66,8 +43,8 @@ export function useCoordinatorWorkspaceEnabled() {
       client.setQueryData(queryKeys.workspacePreferences.mine(result.userId), result);
     },
   }, client);
-  const classicWorkspaceEnabled = !!userId && (bootstrapPending || preference.isSuccess)
-    && effectivePreference?.userId === userId && effectivePreference.coordinatorWorkspaceEnabled === false;
+  const classicWorkspaceEnabled = !!userId && preference.isSuccess
+    && preference.data?.userId === userId && preference.data.coordinatorWorkspaceEnabled === false;
   return {
     enabled: !!contextClient && !classicWorkspaceEnabled,
     loaded: !contextClient || (viewer.loaded && (!userId || preferenceLoaded)),

@@ -6,6 +6,7 @@ import {
   EARLY_MINE_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
+import { extractLikelyMineCompanyPrefix } from "./task-views";
 
 function bootstrap(
   pathname: string,
@@ -27,6 +28,7 @@ function bootstrap(
   const listeners = new Map<string, (event: unknown) => void>();
   const win: Record<string, unknown> = { addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener) };
   runInNewContext(tags[0].children, {
+    URLSearchParams,
     location: { pathname, search, origin: "https://board.example" },
     fetch: (...args: unknown[]) => {
       fetches.push(args);
@@ -107,13 +109,15 @@ it.each([
   ["/PAP/issues", "?view=mine", "PAP"],
   ["/PAP/issues", "?view=inbox", "PAP"],
   ["/PAP/issues", "", "PAP"],
+  ["/PAP/issues", "?status=todo", "PAP"],
   ["/PAP/tasks", "", "PAP"],
   ["/PAP/inbox", "", "PAP"],
   ["/PAP/inbox/mine", "", "PAP"],
   ["/pap/issues", "?view=mine", "PAP"],
 ])("starts the early Mine snapshot fetch on a hard load of %s%s", (pathname, search, expectedPrefix) => {
   const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search);
-  const rawPrefix = pathname.split("/").filter(Boolean)[0];
+  const rawPrefix = extractLikelyMineCompanyPrefix(pathname, search);
+  expect(rawPrefix).toBe(pathname.split("/").filter(Boolean)[0]);
   expect(page.fetches).toContainEqual([
     `/api/companies/by-prefix/${encodeURIComponent(rawPrefix!)}/inbox/mine`,
     { credentials: "include", headers: { Accept: "application/json" } },
@@ -123,12 +127,16 @@ it.each([
 
 it.each([
   ["/PAP/issues", "?view=all"],
-  ["/PAP/issues", "?status=todo"],
   ["/PAP/issues", "?assignee=agent-1"],
+  ["/PAP/issues", "?workspace=ws-1"],
+  ["/PAP/issues", "?participantAgentId=agent-1"],
+  ["/PAP/issues", "?originKind=routine_execution"],
+  ["/PAP/issues", "?q=latency"],
   ["/PAP/inbox/unread", ""],
   ["/PAP/issues/PAP-1", ""],
   ["/issues", ""],
 ])("does not start the early Mine snapshot fetch on %s%s", (pathname, search) => {
+  expect(extractLikelyMineCompanyPrefix(pathname, search)).toBeNull();
   const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search);
   expect(page.fetches.filter(([url]) => String(url).includes("/inbox/mine"))).toEqual([]);
   expect(page.win[EARLY_MINE_BOOTSTRAP_GLOBAL]).toBeUndefined();
@@ -159,6 +167,7 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
   const run = (pathname: string) => {
     const links: { rel: string; href: string; crossOrigin: string }[] = [];
     runInNewContext(tags[0].children, {
+      URLSearchParams,
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
@@ -184,6 +193,7 @@ it("preloads the Issues and Inbox collection chunks on hard loads without preloa
   const run = (pathname: string) => {
     const links: { rel: string; href: string; crossOrigin: string }[] = [];
     runInNewContext(tags[0].children, {
+      URLSearchParams,
       location: { pathname, origin: "https://board.example" },
       fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
       window: { addEventListener: () => {} },
