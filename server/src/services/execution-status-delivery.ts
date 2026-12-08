@@ -4,6 +4,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "./live-events.js";
 import { logger } from "../middleware/logger.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 /** Status delivery is at-least-once; clients invalidate by run id. It grants no execution authority. */
 export async function deliverExecutionStatuses(
@@ -43,6 +44,20 @@ export async function deliverExecutionStatuses(
     )
     .where(isNotNull(heartbeatRuns.executionStatusDeliveryId))
     .limit(100);
+  const runsByCompany = new Map<string, typeof rows>();
+  for (const run of rows) {
+    const peers = runsByCompany.get(run.companyId) ?? [];
+    peers.push(run);
+    runsByCompany.set(run.companyId, peers);
+  }
+  const redactedRunById = new Map<string, (typeof rows)[number]>();
+  const redactions = createRunSecretRedactionRegistry(db);
+  for (const [companyId, peers] of runsByCompany) {
+    const redact = await redactions.prepareRedactorForRuns(companyId, peers.map((run) => run.id), null, {
+      preloadedRegistries: new Map(peers.map((run) => [run.id, { contextSnapshot: run.contextSnapshot }])),
+    });
+    for (const redacted of redact(peers)) redactedRunById.set(redacted.id, redacted);
+  }
   let delivered = 0;
   for (const run of rows) {
     try {
@@ -50,7 +65,7 @@ export async function deliverExecutionStatuses(
         companyId: run.companyId,
         type: "heartbeat.run.status",
         payload: {
-          ...buildHeartbeatRunStatusLiveEventPayload(run),
+          ...buildHeartbeatRunStatusLiveEventPayload(redactedRunById.get(run.id) ?? run),
           issueId: run.issueId,
           deliveryId: run.executionStatusDeliveryId,
         },
