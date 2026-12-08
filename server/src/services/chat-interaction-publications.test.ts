@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
+import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { TelegramAdapter } from "@chat-adapter/telegram";
 import { Actions, Button, Card, CardText } from "chat";
 import {
@@ -55,6 +55,26 @@ describe("native chat question eligibility", () => {
 
   it("keeps an explicitly open question on the Paperclip-only response path", () => {
     expect(nativeChatQuestion(closedQuestion(true))).toBeNull();
+  });
+
+  it("answers a choice with the form's written Other answer from its listed choices", () => {
+    // A button press resolves through this same question, so its options are
+    // the ones a chat app shows; the written answer stays in Paperclip.
+    const interaction = closedQuestion();
+    interaction.payload = questionSetToAskUserQuestionsPayload({
+      schema: "paperclip.question_set.v1",
+      questions: [{
+        id: "priority", prompt: "Which priority should we use?", answerMode: "single_select", required: true,
+        options: [{ id: "high", label: "High" }, { id: "normal", label: "Normal" }],
+        customAnswer: { enabled: true },
+      }],
+    });
+    expect(interaction.payload.questions[0]?.options.map(option => option.id)).toEqual(["high", "normal", "paperclip_custom_answer"]);
+    expect(nativeChatQuestion(interaction)).toMatchObject({
+      id: "priority",
+      options: [{ id: "high" }, { id: "normal" }],
+    });
+    expect(nativeChatQuestion(interaction)!.options).toHaveLength(2);
   });
 });
 

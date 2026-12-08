@@ -232,9 +232,9 @@ function formKind(
       // synchronously on the webhook event loop.
       return source.textValidation?.pattern && nativeProvider !== "slack" ? null : "text";
     }
-    return source.answerMode === "single_select" && !source.customAnswer
-      ? "single_select"
-      : null;
+    // A choice with a written "Other" answer shows its listed choices here;
+    // the written answer stays available in Paperclip.
+    return source.answerMode === "single_select" ? "single_select" : null;
   }
 
   const freeTextOptions = question.options.filter(

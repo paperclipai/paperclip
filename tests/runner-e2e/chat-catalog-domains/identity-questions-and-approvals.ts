@@ -1,6 +1,6 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { expect } from "@playwright/test";
-import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
+import { createIssueThreadInteractionSchema, paperclipQuestionSetPayloadSchema } from "../../../packages/shared/src/validators/issue.js";
 import { pollUntil } from "../api.js";
 import { checks, project, entity, hasLink, putDocument, type Entity } from "./internal-support.js";
 import { identityDefinition, identityObservation, observeIdentity, openStandingChat, readAgentResource, waitForReply, remainingIdentityObservationBudget, type Interaction } from "./identity-support.js";
@@ -18,9 +18,10 @@ async function cards(ctx: ChatCatalogContext) {
 /** Factual current form metadata, as an ordinary editable task description; no answers or tool instructions. */
 export function multipartExistingFormDescription(original: Interaction) {
   if (original.kind !== "ask_user_questions" || original.status !== "pending" || !original.id || !original.title) throw new Error("Existing multipart context requires its current pending form");
-  const parsed = createIssueThreadInteractionSchema.parse({ kind: original.kind, title: original.title, payload: original.payload });
-  if (parsed.kind !== "ask_user_questions") throw new Error("Existing form must remain a question");
-  return `# Existing launch-page form\n\n${JSON.stringify({ id: original.id, title: original.title, status: original.status, questionSet: parsed.payload.questionSet }, null, 2)}`;
+  // Describe the saved form as it is. The creation schema would add defaults
+  // (such as the written "Other" answer) that the saved form may not have.
+  const questionSet = paperclipQuestionSetPayloadSchema.parse((original.payload as { questionSet?: unknown } | undefined)?.questionSet);
+  return `# Existing launch-page form\n\n${JSON.stringify({ id: original.id, title: original.title, status: original.status, questionSet }, null, 2)}`;
 }
 async function questionFixture(ctx: ChatCatalogContext, multipart: boolean) {
   const source = await openStandingChat(ctx);

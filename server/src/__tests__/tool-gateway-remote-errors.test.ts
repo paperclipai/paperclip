@@ -577,6 +577,9 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
           },
         ],
       });
+      // The app accepts only its own values, so the card has no written
+      // "Other" answer (elicitationContent would drop it).
+      expect((interaction.payload as { questionSet: { questions: unknown[] } }).questionSet.questions[0]).not.toHaveProperty("customAnswer");
       const [invocation] = await db.select().from(toolInvocations);
       expect(invocation).toMatchObject({
         status: "awaiting_approval",

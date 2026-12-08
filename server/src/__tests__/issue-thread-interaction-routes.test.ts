@@ -855,10 +855,13 @@ describe("issue thread interaction routes", () => {
       .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
       .send({ kind: "ask_user_questions", payload: { version: 1, questionSet } });
     expect(res.status).toBe(201);
+    const scope = { ...questionSet.questions[1], customAnswer: { enabled: true } };
     expect(mockInteractionService.create).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      payload: expect.objectContaining({ questionSet, questions: [
+      payload: expect.objectContaining({ questionSet: { ...questionSet, questions: [questionSet.questions[0], scope] }, questions: [
         expect.objectContaining({ id: "repo", options: [{ id: "paperclip_text_answer", label: "Type an answer", freeText: true }] }),
-        expect.objectContaining({ id: "scope", options: questionSet.questions[1].options }),
+        expect.objectContaining({ id: "scope", allowOther: true, options: [
+          ...questionSet.questions[1].options!, { id: "paperclip_custom_answer", label: "Other", freeText: true },
+        ] }),
       ] }),
     }), expect.anything());
   });

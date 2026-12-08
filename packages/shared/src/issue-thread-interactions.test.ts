@@ -23,7 +23,7 @@ describe("issue thread interaction schemas", () => {
       schema: "paperclip.question_set.v1",
       questions: [
         { id: "repo", prompt: "Repository URL?", required: true, answerMode: "text", textValidation: { minLength: 1 } },
-        { id: "scope", prompt: "Review scope?", required: true, answerMode: "single_select", options: [{ id: "all", label: "All changes", recommended: true }, { id: "selected", label: "Selected changes" }] },
+        { id: "scope", prompt: "Review scope?", required: true, answerMode: "single_select", options: [{ id: "all", label: "All changes", recommended: true }, { id: "selected", label: "Selected changes" }], customAnswer: { enabled: true } },
         { id: "hosting", prompt: "Preview hosting?", required: false, answerMode: "multi_select", options: [{ id: "paperclip_custom_answer", label: "Existing host" }, { id: "new", label: "New host" }], customAnswer: { enabled: true } },
       ],
     });
@@ -32,10 +32,51 @@ describe("issue thread interaction schemas", () => {
     expect(parsed.payload.questionSet).toEqual(questionSet);
     expect(parsed.payload.questions).toMatchObject([
       { id: "repo", required: true, selectionMode: "single", options: [{ id: "paperclip_text_answer", freeText: true }] },
-      { id: "scope", required: true, selectionMode: "single", allowOther: false, options: [{ id: "all", label: "All changes" }, { id: "selected", label: "Selected changes" }] },
+      { id: "scope", required: true, selectionMode: "single", allowOther: true, options: [{ id: "all", label: "All changes" }, { id: "selected", label: "Selected changes" }, { id: "paperclip_custom_answer", freeText: true }] },
       { id: "hosting", required: false, selectionMode: "multi", allowOther: true, options: [{ id: "paperclip_custom_answer" }, { id: "new" }, { id: "paperclip_custom_answer_2", freeText: true }] },
     ]);
     expect(askUserQuestionsPayloadSchema.parse(parsed.payload)).toEqual(parsed.payload);
+  });
+
+  it("offers a written Other answer on new choice questions unless the author turns it off", () => {
+    const options = [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }];
+    const parsed = createIssueThreadInteractionSchema.parse({ kind: "ask_user_questions", payload: { version: 1, questionSet: {
+      schema: "paperclip.question_set.v1",
+      questions: [
+        { id: "default", prompt: "Default?", required: true, answerMode: "single_select", options },
+        { id: "multi", prompt: "Multi?", required: false, answerMode: "multi_select", options },
+        { id: "off", prompt: "Off?", required: true, answerMode: "single_select", options, customAnswer: { enabled: false } },
+        { id: "labelled", prompt: "Labelled?", required: true, answerMode: "single_select", options, customAnswer: { enabled: true, label: "Something else" } },
+        // Naming the default answer needs no enabled flag.
+        { id: "named", prompt: "Named?", required: true, answerMode: "single_select", options, customAnswer: { label: "Another team", placeholder: "Team name" } },
+        { id: "text", prompt: "Text?", required: true, answerMode: "text" },
+      ],
+    } } });
+    if (parsed.kind !== "ask_user_questions") throw new Error("expected questions");
+    expect(parsed.payload.questionSet?.questions.map((question) => question.customAnswer)).toEqual([
+      { enabled: true }, { enabled: true }, undefined, { enabled: true, label: "Something else" },
+      { enabled: true, label: "Another team", placeholder: "Team name" }, undefined,
+    ]);
+    expect(parsed.payload.questions).toMatchObject([
+      { id: "default", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { id: "paperclip_custom_answer", label: "Other", freeText: true }] },
+      { id: "multi", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { id: "paperclip_custom_answer", freeText: true }] },
+      { id: "off", allowOther: false, options: [{ id: "yes" }, { id: "no" }] },
+      { id: "labelled", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { label: "Something else", freeText: true }] },
+      { id: "named", allowOther: true, options: [{ id: "yes" }, { id: "no" }, { label: "Another team", description: "Team name", freeText: true }] },
+      { id: "text", options: [{ id: "paperclip_text_answer", freeText: true }] },
+    ]);
+    expect(askUserQuestionsPayloadSchema.parse(parsed.payload)).toEqual(parsed.payload);
+  });
+
+  it("keeps an explicit dual form's written-answer choice", () => {
+    const options = [{ id: "all", label: "All" }, { id: "selected", label: "Selected" }];
+    const parsed = createIssueThreadInteractionSchema.parse({ kind: "ask_user_questions", payload: { version: 1,
+      questions: [{ id: "scope", prompt: "Scope?", required: true, selectionMode: "single", options }],
+      questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "scope", prompt: "Scope?", required: true, answerMode: "single_select", options }] },
+    } });
+    if (parsed.kind !== "ask_user_questions") throw new Error("expected questions");
+    expect(parsed.payload.questionSet?.questions[0]?.customAnswer).toBeUndefined();
+    expect(parsed.payload.questions[0]?.options).toEqual(options);
   });
 
   it("rejects canonical-only forms with invalid modes or missing questions", () => {
@@ -48,12 +89,13 @@ describe("issue thread interaction schemas", () => {
 
   it("preserves canonical display whitespace while deriving trimmed storage fields", () => {
     const questionSet = { schema: "paperclip.question_set.v1", questions: [
-      { id: "scope", prompt: "  Review scope? \n", required: true, answerMode: "single_select", options: [{ id: "all", label: " All changes " }, { id: "selected", label: " Selected changes " }] },
+      { id: "scope", prompt: "  Review scope? \n", required: true, answerMode: "single_select", options: [{ id: "all", label: " All changes " }, { id: "selected", label: " Selected changes " }], customAnswer: { enabled: false } },
       { id: "repo", prompt: " Repository URL? ", required: true, answerMode: "text" },
     ] };
     const parsed = createIssueThreadInteractionSchema.parse({ kind: "ask_user_questions", payload: { version: 1, questionSet } });
     if (parsed.kind !== "ask_user_questions") throw new Error("expected questions");
-    expect(parsed.payload.questionSet).toEqual(questionSet);
+    const { customAnswer: _off, ...scope } = questionSet.questions[0]!;
+    expect(parsed.payload.questionSet).toEqual({ ...questionSet, questions: [scope, questionSet.questions[1]] });
     expect(parsed.payload.questions[0]).toMatchObject({ prompt: "Review scope?", options: [{ label: "All changes" }, { label: "Selected changes" }] });
     expect(parsed.payload.questions[1].prompt).toBe("Repository URL?");
   });
