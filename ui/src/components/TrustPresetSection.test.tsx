@@ -31,14 +31,11 @@ function renderSection(props: Parameters<typeof TrustPresetSection>[0]) {
   return container;
 }
 
-describe("TrustPresetSection requireBoundaryBeforeCommit", () => {
-  it("defers committing low_trust_review until a concrete boundary is selected and notifies draft state", () => {
+describe("TrustPresetSection", () => {
+  it("applies low_trust_review immediately when selected", () => {
     const onChange = vi.fn();
-    const onLowTrustDraftChange = vi.fn();
     const el = renderSection({
       layout: "cards",
-      requireBoundaryBeforeCommit: true,
-      onLowTrustDraftChange,
       companyId: "company-1",
       permissions: { trustPreset: "standard", canCreateAgents: true, canCreateSkills: true },
       projectCandidates: [],
@@ -54,24 +51,39 @@ describe("TrustPresetSection requireBoundaryBeforeCommit", () => {
       lowTrustCard!.click();
     });
 
-    expect(onChange).not.toHaveBeenCalled();
-    expect(onLowTrustDraftChange).toHaveBeenLastCalledWith(true);
-    expect(el.textContent).toContain("Select a boundary to enable low-trust review");
-
-    const selects = el.querySelectorAll<HTMLSelectElement>("select");
-    expect(selects.length).toBe(2);
-    const targetSelect = selects[1]!;
-    act(() => {
-      targetSelect.value = "issue-1";
-      targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-
-    expect(onLowTrustDraftChange).toHaveBeenLastCalledWith(false);
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
       trustPreset: "low_trust_review",
-      authorizationPolicy: expect.objectContaining({
+      canCreateAgents: false,
+    }));
+  });
+
+  it("defaults boundary type to root_issue when no projects exist and issues are available", () => {
+    const onChange = vi.fn();
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: {
         trustPreset: "low_trust_review",
+        authorizationPolicy: { trustPreset: "low_trust_review" },
+      },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange,
+    });
+
+    const selects = el.querySelectorAll<HTMLSelectElement>("select");
+    expect(selects.length).toBe(2);
+    expect(selects[0]!.value).toBe("root_issue");
+
+    act(() => {
+      selects[1]!.value = "issue-1";
+      selects[1]!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
+      trustPreset: "low_trust_review",
+      authorizationPolicy: expect.objectContaining({
         trustBoundary: expect.objectContaining({
           mode: "low_trust_review",
           companyId: "company-1",
@@ -81,42 +93,10 @@ describe("TrustPresetSection requireBoundaryBeforeCommit", () => {
     }));
   });
 
-  it("cancels a pending low-trust draft when switching back to Standard without firing onChange", () => {
-    const onChange = vi.fn();
-    const onLowTrustDraftChange = vi.fn();
-    const el = renderSection({
-      layout: "cards",
-      requireBoundaryBeforeCommit: true,
-      onLowTrustDraftChange,
-      companyId: "company-1",
-      permissions: { trustPreset: "standard" },
-      projectCandidates: [{ id: "project-1", label: "Core" }],
-      issueCandidates: [],
-      onChange,
-    });
-
-    const cards = Array.from(el.querySelectorAll<HTMLButtonElement>('button[role="radio"]'));
-    const lowTrustCard = cards.find((btn) => btn.textContent?.includes("Low-trust review"))!;
-    const standardCard = cards.find((btn) => btn.textContent?.includes("Standard"))!;
-
-    act(() => {
-      lowTrustCard.click();
-    });
-    expect(onChange).not.toHaveBeenCalled();
-    expect(onLowTrustDraftChange).toHaveBeenLastCalledWith(true);
-
-    act(() => {
-      standardCard.click();
-    });
-    expect(onChange).not.toHaveBeenCalled();
-    expect(onLowTrustDraftChange).toHaveBeenLastCalledWith(false);
-  });
-
   it("lets users change boundary type on a saved boundary without snapping back", () => {
     const onChange = vi.fn();
     const el = renderSection({
       layout: "cards",
-      requireBoundaryBeforeCommit: true,
       companyId: "company-1",
       permissions: {
         trustPreset: "low_trust_review",
@@ -143,36 +123,5 @@ describe("TrustPresetSection requireBoundaryBeforeCommit", () => {
     });
 
     expect(typeSelect.value).toBe("root_issue");
-  });
-
-  it("still allows restoring Standard immediately when an agent already has persisted unscoped low-trust", () => {
-    const onChange = vi.fn();
-    const el = renderSection({
-      layout: "cards",
-      requireBoundaryBeforeCommit: true,
-      companyId: "company-1",
-      permissions: {
-        trustPreset: "low_trust_review",
-        authorizationPolicy: { trustPreset: "low_trust_review" },
-      },
-      projectCandidates: [],
-      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
-      onChange,
-    });
-
-    expect(el.textContent).toContain("Containment not configured");
-
-    const standardCard = Array.from(el.querySelectorAll<HTMLButtonElement>('button[role="radio"]'))
-      .find((btn) => btn.textContent?.includes("Standard"))!;
-
-    act(() => {
-      standardCard.click();
-    });
-
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
-      trustPreset: "standard",
-      authorizationPolicy: {},
-    }));
   });
 });

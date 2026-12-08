@@ -62,8 +62,6 @@ export function TrustPresetSection({
   projectAccessEditor,
   layout = "select",
   aside,
-  requireBoundaryBeforeCommit = false,
-  onLowTrustDraftChange,
 }: {
   permissions: Partial<AgentPermissions> | null | undefined;
   onChange: (permissions: Partial<AgentPermissions>) => void;
@@ -77,18 +75,10 @@ export function TrustPresetSection({
   /** "cards" shows the presets as selectable cards beside `aside` (the agent page). */
   layout?: "select" | "cards";
   aside?: ReactNode;
-  requireBoundaryBeforeCommit?: boolean;
-  onLowTrustDraftChange?: (active: boolean) => void;
 }) {
   const [policyOpen, setPolicyOpen] = useState(false);
-  const [pendingLowTrust, setPendingLowTrust] = useState(false);
-  const [pendingClearedBoundary, setPendingClearedBoundary] = useState(false);
-  const persistedPreset = getTrustPreset(permissions);
-  const persistedBoundary = getLowTrustBoundary(permissions);
-  const preset: TrustPreset =
-    requireBoundaryBeforeCommit && pendingLowTrust ? "low_trust_review" : persistedPreset;
-  const boundary =
-    requireBoundaryBeforeCommit && pendingClearedBoundary ? null : persistedBoundary;
+  const preset = getTrustPreset(permissions);
+  const boundary = getLowTrustBoundary(permissions);
   const boundaryTarget = getSingleLowTrustBoundaryTarget(boundary);
   const defaultTargetType: LowTrustBoundaryTargetType =
     boundaryTarget?.type ??
@@ -96,8 +86,6 @@ export function TrustPresetSection({
   const [targetType, setTargetType] = useState<LowTrustBoundaryTargetType>(defaultTargetType);
   const lowTrust = preset === "low_trust_review";
   const hasScope = lowTrustBoundaryHasScope(boundary);
-  const draftAwaitingBoundary =
-    requireBoundaryBeforeCommit && !hasScope && (pendingLowTrust || pendingClearedBoundary);
   const boundaryEditable = isCeLowTrustBoundaryEditable(boundary);
   const policy = permissions?.authorizationPolicy ?? null;
   const managedPermissions = useMemo(
@@ -115,41 +103,17 @@ export function TrustPresetSection({
     }
   }, [boundaryTarget, projectCandidates.length, issueCandidates.length]);
 
-  useEffect(() => {
-    if (persistedPreset === "low_trust_review") setPendingLowTrust(false);
-  }, [persistedPreset]);
-
-  useEffect(() => {
-    onLowTrustDraftChange?.(draftAwaitingBoundary);
-  }, [draftAwaitingBoundary, onLowTrustDraftChange]);
-
   function handlePresetChange(value: string) {
     const nextPreset: TrustPreset = value === "low_trust_review" ? "low_trust_review" : "standard";
-    if (requireBoundaryBeforeCommit) {
-      if (nextPreset === "low_trust_review" && !lowTrustBoundaryHasScope(persistedBoundary)) {
-        setPendingLowTrust(true);
-        setPendingClearedBoundary(false);
-        return;
-      }
-      setPendingLowTrust(false);
-      setPendingClearedBoundary(false);
-      if (nextPreset === persistedPreset) return;
-    }
     onChange(buildPermissionsForTrustPreset(permissions, nextPreset));
   }
 
   function handleBoundaryTargetChange(targetId: string) {
     if (!companyId || !targetId) return;
-    setPendingLowTrust(false);
-    setPendingClearedBoundary(false);
     onChange(setSingleLowTrustBoundaryTarget(permissions, companyId, { type: targetType, id: targetId }));
   }
 
   function handleClearBoundary() {
-    if (requireBoundaryBeforeCommit) {
-      setPendingClearedBoundary(true);
-      return;
-    }
     onChange(clearSingleLowTrustBoundaryTarget(permissions));
   }
 
@@ -175,20 +139,12 @@ export function TrustPresetSection({
             <div className="min-w-0 flex-1 space-y-2">
               <div>
                 <p className="font-medium">
-                  {hasScope
-                    ? "Containment active"
-                    : draftAwaitingBoundary
-                      ? "Select a boundary to enable low-trust review"
-                      : "Containment not configured"}
+                  {hasScope ? "Containment active" : "Containment not configured"}
                 </p>
                 <p className="mt-1 text-xs leading-5">
                   {hasScope
                     ? "This agent can only read and mutate work inside its assigned review boundary. Raw output is quarantined from higher-trust agents until a trusted reviewer promotes it."
-                    : draftAwaitingBoundary
-                      ? pendingClearedBoundary
-                        ? "Choose a replacement project, root issue, or issue scope below, or switch back to Standard. Changes are not saved until a boundary is selected."
-                        : "Choose a project, root issue, or issue scope below. This agent stays on Standard until a boundary is selected."
-                      : "This agent is set to low-trust review, but no project, root issue, or issue scope is set in the core policy. Add a scope before this agent can run without denial."}
+                    : "This agent is set to low-trust review, but no project, root issue, or issue scope is set in the core policy. Add a scope before this agent can run without denial."}
                 </p>
               </div>
               {projectAccessEditor && (boundary?.projectIds?.length ?? 0) > 1 ? null : boundaryEditable ? (

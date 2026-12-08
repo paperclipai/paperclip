@@ -1641,11 +1641,7 @@ export function ConfigurationTab({
     enabled: Boolean(companyId) && content === "configuration",
   });
 
-  const [lowTrustDraft, setLowTrustDraft] = useState(false);
-  useEffect(() => {
-    setLowTrustDraft(false);
-  }, [agent.id]);
-  const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review" || lowTrustDraft;
+  const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
 
   const { data: boundaryProjects, isLoading: boundaryProjectsLoading } = useQuery({
     ...companyProjectsQuery(companyId ?? ""),
@@ -1739,8 +1735,6 @@ export function ConfigurationTab({
       ) : null}
 
       {content === "configuration" ? <TrustPresetSection
-        requireBoundaryBeforeCommit
-        onLowTrustDraftChange={setLowTrustDraft}
         projectAccessEditor={<AgentProjectAccessSettings agent={agent} />}
         permissions={agent.permissions}
         disabled={updatePermissions.isPending}
